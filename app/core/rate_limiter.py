@@ -400,6 +400,8 @@ class RateLimitMiddleware:
     PATH_LIMITS = {
         "/auth/login": (5, 60, "mw_auth_login"),
         "/auth/forgot-password": (3, 60, "mw_auth_forgot_pw"),
+        "/auth/verify-reset-otp": (5, 60, "mw_auth_otp"),
+        "/auth/resend-reset-otp": (5, 60, "mw_auth_otp"),
         "/auth/verify-email": (5, 60, "mw_auth_otp"),
         "/auth/resend-verification": (5, 60, "mw_auth_otp"),
         "/auth/resend-otp": (5, 60, "mw_auth_otp"),

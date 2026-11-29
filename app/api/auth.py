@@ -947,6 +947,37 @@ async def verify_reset_otp(
 
 
 @router.post(
+    "/resend-reset-otp",
+    status_code=status.HTTP_200_OK,
+    response_model=ResendResetOTPResponse,
+    dependencies=[Depends(check_otp_rate_limit)],
+    responses={
+        status.HTTP_400_BAD_REQUEST: {"model": APIResponse[None], "description": "Invalid request or cooldown active"},
+        status.HTTP_404_NOT_FOUND: {"model": APIResponse[None], "description": "User not found"},
+        status.HTTP_429_TOO_MANY_REQUESTS: {"model": APIResponse[None], "description": "Too many resend attempts"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"model": APIResponse[None], "description": "Invalid input"},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"model": APIResponse[None], "description": "Internal server error"},
+    },
+)
+async def resend_reset_otp(
+    payload: ResendResetOTPRequest,
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
+) -> ResendResetOTPResponse:
+    """Resend password reset OTP after validating the resend cooldown and rate limits. Invalidates the previous OTP."""
+
+    meta = await auth_service.resend_reset_otp(payload)
+    return ResendResetOTPResponse(
+        success=True,
+        message="OTP resent successfully.",
+        data=ResendResetOTPResponseData(
+            expires_in=meta.get("expires_in", 300),
+            resend_after=meta.get("resend_after", 60),
+        ),
+        errors=None,
+    )
+
+
+@router.post(
     "/reset-password",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[None],

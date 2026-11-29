@@ -22,9 +22,15 @@ async def inspect_schema_drift(engine) -> dict:
     from app.db.base import Base
 
     async with engine.connect() as connection:
-        revisions = set(
-            (await connection.execute(text("SELECT version_num FROM alembic_version"))).scalars()
-        )
+        has_alembic_tbl = (
+            await connection.execute(text("SELECT to_regclass('public.alembic_version')"))
+        ).scalar()
+        if has_alembic_tbl is not None:
+            revisions = set(
+                (await connection.execute(text("SELECT version_num FROM alembic_version"))).scalars()
+            )
+        else:
+            revisions = set()
         rows = (
             await connection.execute(
                 text(

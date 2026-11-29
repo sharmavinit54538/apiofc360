@@ -212,12 +212,25 @@ def _cls_has_alias_or_loader_target(stmt, cls: type) -> bool:
     return False
 
 
+def _has_existing_loader_criteria(stmt, cls: type, col, raw_tenant_id: Any) -> bool:
+    """Return True if a matching LoaderCriteriaOption is already attached (e.g. via propagate_to_loaders)."""
+    for opt in getattr(stmt, "_with_options", ()) or ():
+        if not getattr(opt, "_is_criteria_option", False):
+            continue
+        ent = getattr(opt, "entity", None)
+        ent_cls = ent if isinstance(ent, type) else getattr(ent, "class_", None)
+        if ent_cls is cls and _is_exact_tenant_eq(getattr(opt, "where_criteria", None), col, raw_tenant_id):
+            return True
+    return False
+
+
 def _filter_redundant_classes(
     stmt, classes: tuple[type, ...], raw_tenant_id: Any, Company: type
 ) -> tuple[type, ...]:
-    """Omit redundant root with_loader_criteria when top-level AND WHERE already pins exact tenant_id."""
+    """Omit redundant with_loader_criteria when WHERE or propagated criteria already pins exact tenant_id."""
     where_criteria = getattr(stmt, "_where_criteria", ()) or ()
-    if not where_criteria:
+    has_options = bool(getattr(stmt, "_with_options", ()) or ())
+    if not where_criteria and not has_options:
         return classes
 
     clauses = list(_iter_conjunctive_clauses(where_criteria))
@@ -226,9 +239,12 @@ def _filter_redundant_classes(
         if cls is Company or not hasattr(cls, "company_id"):
             needed.append(cls)
             continue
-        col = getattr(cls, "__table__", None).c.get("company_id") if getattr(cls, "__table__", None) is not None else None
+        tbl = getattr(cls, "__table__", None)
+        col = tbl.c.get("company_id") if tbl is not None else None
         if col is None:
             needed.append(cls)
+            continue
+        if _has_existing_loader_criteria(stmt, cls, col, raw_tenant_id):
             continue
         has_exact_where = any(_is_exact_tenant_eq(c, col, raw_tenant_id) for c in clauses)
         if has_exact_where and not _cls_has_alias_or_loader_target(stmt, cls):

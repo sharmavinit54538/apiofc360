@@ -242,7 +242,7 @@ class TestSendPasswordResetOTPIntegration:
             mock_send.assert_called_once()
             call_args = mock_send.call_args
             assert call_args[0][0] == "user@example.com"
-            assert "Reset Your OFC360 Password" in call_args[0][1]
+            assert "OFC360 Password Reset OTP" in call_args[0][1]
             assert "654321" in call_args[0][2]  # OTP in HTML body
 
     @pytest.mark.asyncio
@@ -290,23 +290,27 @@ class TestForgotPasswordEndpoint:
     @pytest.mark.asyncio
     async def test_valid_email_returns_200(self, client):
         with patch("app.services.auth_service.AuthService.forgot_password", new_callable=AsyncMock) as mock_fp:
+            mock_fp.return_value = {"expires_in": 300, "resend_after": 60}
             async with client as c:
-                resp = await c.post("/api/v1/auth/forgot-password", json={"identifier": "user@example.com"})
+                resp = await c.post("/api/v1/auth/forgot-password", json={"email": "user@example.com"})
             assert resp.status_code == 200
             body = resp.json()
             assert body["success"] is True
-            assert "password reset" in body["message"].lower()
+            assert "OTP" in body["message"]
+            assert body["meta"]["expires_in"] == 300
+            assert body["meta"]["resend_after"] == 60
 
     @pytest.mark.asyncio
     async def test_unregistered_email_returns_200(self, client):
         """Must NOT reveal whether account exists."""
         with patch("app.services.auth_service.AuthService.forgot_password", new_callable=AsyncMock) as mock_fp:
+            mock_fp.return_value = {"expires_in": 300, "resend_after": 60}
             async with client as c:
-                resp = await c.post("/api/v1/auth/forgot-password", json={"identifier": "nobody@nowhere.com"})
+                resp = await c.post("/api/v1/auth/forgot-password", json={"email": "nobody@nowhere.com"})
             assert resp.status_code == 200  # Not 404
 
     @pytest.mark.asyncio
-    async def test_missing_identifier_returns_422(self, client):
+    async def test_missing_email_returns_422(self, client):
         async with client as c:
             resp = await c.post("/api/v1/auth/forgot-password", json={})
         assert resp.status_code == 422
@@ -315,8 +319,9 @@ class TestForgotPasswordEndpoint:
     async def test_no_internal_error_after_fix(self, client):
         """After the fix, the endpoint should not raise AttributeError / 500."""
         with patch("app.services.auth_service.AuthService.forgot_password", new_callable=AsyncMock) as mock_fp:
+            mock_fp.return_value = {"expires_in": 300, "resend_after": 60}
             async with client as c:
-                resp = await c.post("/api/v1/auth/forgot-password", json={"identifier": "test@test.com"})
+                resp = await c.post("/api/v1/auth/forgot-password", json={"email": "test@test.com"})
             assert resp.status_code != 500
 
 

@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "local"
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
+    DEBUG_OTP: bool = Field(
+        default=False,
+        description="Enable OTP printing in terminal for local development debugging. Only works in local/development environment.",
+    )
     ENABLE_DOCS: bool | None = Field(
         default=None,
         description="Explicitly enable or disable public API docs (/docs, /redoc, /openapi.json). Defaults to True in dev/local and False in production.",

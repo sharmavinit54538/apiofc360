@@ -573,12 +573,11 @@ class AuthService:
         
         now = datetime.now(timezone.utc)
         
-        # Lookup user by identifier (email or phone)
-        identifier = payload.email.strip().lower() if payload.email else ""
-        if not identifier:
+        email = payload.email.strip().lower()
+        if not email:
             raise AppException(message="Email is required.", status_code=status.HTTP_422_UNPROCESSABLE_ENTITY)
         
-        user = await self.auth_repository.get_user_by_email(identifier)
+        user = await self.auth_repository.get_user_by_email(email)
         if not user:
             raise AppException(message="User not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -602,7 +601,7 @@ class AuthService:
         if not is_valid:
             # Increment attempts
             attempts = await self.auth_repository.increment_otp_attempts(otp_record.id)
-            if attempts >= settings.OTP_MAX_ATTEMPTS:
+            if attempts >= settings.PASSWORD_RESET_MAX_OTP_ATTEMPTS:
                 # Invalidate current OTP
                 await self.auth_repository.invalidate_all_user_otps(user.id, "password_reset")
                 raise AppException(
@@ -622,19 +621,25 @@ class AuthService:
         # Generate a secure reset session token (short-lived, for the reset-password step)
         raw_token = secrets.token_urlsafe(32)
         hashed_token = hashlib.sha256(raw_token.encode()).hexdigest()
-        reset_token_expires = now + timedelta(minutes=10)  # 10 minutes to complete password reset
+        reset_token_expires = now + timedelta(seconds=settings.PASSWORD_RESET_TOKEN_EXPIRY_SECONDS)
         
         # Store reset token in PasswordResetToken table
         await self.auth_repository.create_password_reset_token(
             user_id=user.id,
-            role=user.role,
+            role=user.role.value if hasattr(user.role, "value") else str(user.role),
             hashed_token=hashed_token,
             expires_at=reset_token_expires,
         )
         await self.session.commit()
 
         # Return the raw token for the frontend to use in reset-password
-        return {"success": True, "message": "OTP verified successfully", "reset_token": raw_token, "errors": None}
+        return {
+            "success": True, 
+            "message": "OTP verified successfully", 
+            "reset_token": raw_token, 
+            "expires_in": settings.PASSWORD_RESET_TOKEN_EXPIRY_SECONDS,
+            "errors": None
+        }
 
     async def login(
         self,
@@ -1225,31 +1230,31 @@ class AuthService:
 
         await self.session.commit()
 
-    async def forgot_password(self, payload: ForgotPasswordRequest) -> None:
-        """Generate a password reset OTP and send it via email/SMS, handling users defensively.
+    async def forgot_password(self, payload: ForgotPasswordRequest) -> dict:
+        """Generate a password reset OTP and send it via email, handling users defensively.
         
-        Supports both email and phone as identifier.
+        Returns metadata with expires_in and resend_after for frontend timer display.
         """
 
-        # Lookup user by identifier (email or phone)
-        identifier = payload.identifier.strip().lower() if payload.identifier else ""
-        if not identifier:
-            raise AppException(message="Identifier is required.", status_code=status.HTTP_422_UNPROCESSABLE_ENTITY)
+        # Lookup user by email
+        email = payload.email.strip().lower()
+        if not email:
+            raise AppException(message="Email is required.", status_code=status.HTTP_422_UNPROCESSABLE_ENTITY)
         
-        user = None
-        if "@" in identifier:
-            user = await self.auth_repository.get_user_by_email(identifier)
-        else:
-            user = await self.auth_repository.get_user_by_phone(identifier)
+        user = await self.auth_repository.get_user_by_email(email)
         
         # Defensively exit if user does not exist or is deleted (don't reveal user existence)
         if not user or user.is_deleted:
-            logger.info("Forgot password requested for non-existent or deleted identifier: %s", identifier)
-            return
+            logger.info("Forgot password requested for non-existent or deleted email: %s", email)
+            # Return same metadata to prevent enumeration
+            now = datetime.now(timezone.utc)
+            expires_at = now + timedelta(seconds=settings.PASSWORD_RESET_OTP_EXPIRY_SECONDS)
+            return _build_otp_meta(now, expires_at, settings.PASSWORD_RESET_RESEND_COOLDOWN_SECONDS)
 
         # Generate OTP
         otp_code = generate_otp()
-        expires_at = datetime.now(timezone.utc) + timedelta(minutes=settings.OTP_EXPIRE_MINUTES)
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(seconds=settings.PASSWORD_RESET_OTP_EXPIRY_SECONDS)
 
         try:
             # Invalidate any previous reset OTPs
@@ -1269,12 +1274,122 @@ class AuthService:
                 email=user.email,
                 name=user.name,
                 otp=otp_code,
-                expiry_minutes=settings.OTP_EXPIRE_MINUTES,
+                expiry_minutes=settings.PASSWORD_RESET_OTP_EXPIRY_SECONDS // 60,
+                company_name=user.company.name if user.company else "OFC360",
             )
             await self.session.commit()
+            
+            # Debug OTP printing for local development only
+            if settings.DEBUG_OTP and not settings.is_production:
+                expiry_minutes = settings.PASSWORD_RESET_OTP_EXPIRY_SECONDS // 60
+                print(
+                    f"\n[FORGOT PASSWORD]\n"
+                    f"Email: {email}\n"
+                    f"OTP: {otp_code}\n"
+                    f"Expires In: {expiry_minutes} minutes\n"
+                    f"Email Status: Sent Successfully\n"
+                )
+            
+            self._last_otp_meta = _build_otp_meta(now, expires_at, settings.PASSWORD_RESET_RESEND_COOLDOWN_SECONDS)
+            return self._last_otp_meta
         except RuntimeError as exc:
             await self.session.rollback()
             logger.exception("Forgot password OTP sending failed", exc_info=exc)
+            raise AppException(
+                message="Failed to send password reset OTP.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                errors=[{"field": None, "message": str(exc)}],
+            ) from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+
+    async def resend_reset_otp(self, payload: ResendResetOTPRequest) -> dict:
+        """Resend password reset OTP after validating cooldown and rate limits. Invalidates the previous OTP."""
+
+        email = payload.email.strip().lower()
+        if not email:
+            raise AppException(message="Email is required.", status_code=status.HTTP_422_UNPROCESSABLE_ENTITY)
+
+        user = await self.auth_repository.get_user_by_email(email)
+        
+        # Defensively exit if user does not exist or is deleted (don't reveal user existence)
+        if not user or user.is_deleted:
+            logger.info("Resend reset OTP requested for non-existent or deleted email: %s", email)
+            now = datetime.now(timezone.utc)
+            expires_at = now + timedelta(seconds=settings.PASSWORD_RESET_OTP_EXPIRY_SECONDS)
+            return _build_otp_meta(now, expires_at, settings.PASSWORD_RESET_RESEND_COOLDOWN_SECONDS)
+
+        now = datetime.now(timezone.utc)
+
+        # Check rate limiting cooldown
+        latest_otp = await self.auth_repository.get_latest_otp(user.id, "password_reset")
+        if latest_otp:
+            created_at = _normalize_utc(latest_otp.created_at)
+            elapsed = (now - created_at).total_seconds()
+            if elapsed < settings.PASSWORD_RESET_RESEND_COOLDOWN_SECONDS:
+                remaining_cooldown = max(1, int(settings.PASSWORD_RESET_RESEND_COOLDOWN_SECONDS - elapsed))
+                logger.warning("Resend reset OTP failed: rate limited | email=%s | elapsed=%ds", email, elapsed)
+                raise AppException(
+                    message=f"Please wait {remaining_cooldown} seconds before requesting another OTP.",
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    code="RESEND_COOLDOWN",
+                    errors=[{"field": "email", "message": f"Please wait {remaining_cooldown} seconds before requesting another OTP."}],
+                )
+
+        # Check hourly resend limit
+        from sqlalchemy import func as sa_func, select
+        from app.models.otp import OTP
+        hour_ago = now - timedelta(hours=1)
+        resend_count_result = await self.session.execute(
+            select(sa_func.count()).select_from(OTP).where(
+                OTP.user_id == user.id,
+                OTP.purpose == "password_reset",
+                OTP.created_at >= hour_ago,
+            )
+        )
+        resend_count = resend_count_result.scalar_one() or 0
+        if resend_count >= settings.PASSWORD_RESET_MAX_RESENDS_PER_HOUR:
+            logger.warning("Resend reset OTP failed: hourly limit exceeded | email=%s | count=%d", email, resend_count)
+            raise AppException(
+                message="Maximum resend attempts reached for this hour. Please try again later.",
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                code="RESEND_LIMIT_EXCEEDED",
+                errors=[{"field": "email", "message": "Maximum resend attempts reached for this hour."}],
+            )
+
+        try:
+            # Invalidate previous OTP
+            await self.auth_repository.invalidate_all_user_otps(user.id, "password_reset")
+
+            # Generate new OTP
+            new_otp_code = generate_otp()
+            expires_at = now + timedelta(seconds=settings.PASSWORD_RESET_OTP_EXPIRY_SECONDS)
+            hashed_otp = hash_otp(otp=new_otp_code, user_id=user.id, purpose="password_reset")
+
+            await self.auth_repository.create_otp(
+                user_id=user.id,
+                otp_hash=hashed_otp,
+                purpose="password_reset",
+                expires_at=expires_at,
+            )
+
+            # Send OTP via email
+            await self.email_service.send_password_reset_otp(
+                email=user.email,
+                name=user.name,
+                otp=new_otp_code,
+                expiry_minutes=settings.PASSWORD_RESET_OTP_EXPIRY_SECONDS // 60,
+                company_name=user.company.name if user.company else "OFC360",
+            )
+
+            await self.session.commit()
+            self._last_otp_meta = _build_otp_meta(now, expires_at, settings.PASSWORD_RESET_RESEND_COOLDOWN_SECONDS)
+            logger.info("Resend reset OTP sent successfully | email=%s", email)
+            return self._last_otp_meta
+        except RuntimeError as exc:
+            await self.session.rollback()
+            logger.exception("Resend reset OTP sending failed", exc_info=exc)
             raise AppException(
                 message="Failed to send password reset OTP.",
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

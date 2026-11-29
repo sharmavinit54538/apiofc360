@@ -932,7 +932,7 @@ class EmployeeService:
     ) -> EmployeeListResponse:
         try:
             offset = (page - 1) * limit
-            if isinstance(self.repo, EmployeeRepository):
+            if type(self.repo) is EmployeeRepository:
                 employees, total_raw = await self.repo.list_and_count_employees(
                     company_id=company_id,
                     department=department,
