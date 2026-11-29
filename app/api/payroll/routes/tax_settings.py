@@ -8,8 +8,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_admin
+from app.api.payroll.permissions import _require_admin_or_manager, _require_admin, _require_tenant_id
 from app.api.payroll.responses import success_response
+from app.core.proxy import client_ip
 from app.schemas.auth import APIResponse
 from app.schemas.tax_setting import (
     PayrollTaxSchema,
@@ -68,7 +69,8 @@ async def list_tax_settings(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    taxes = await TaxSettingService.list_tax_settings(db, type_filter=type_filter)
+    co_id = _require_tenant_id(claims)
+    taxes = await TaxSettingService.list_tax_settings(db, company_id=co_id, type_filter=type_filter)
     items = [_tax_to_dict(t) for t in taxes]
     return success_response({"items": items, "total": len(items)}, "Tax settings retrieved successfully.")
 
@@ -79,7 +81,8 @@ async def get_tax_audit(
     db: DB = None,
 ) -> APIResponse[List[dict]]:
     _require_admin_or_manager(claims)
-    logs = await TaxSettingService.get_audit_logs(db)
+    co_id = _require_tenant_id(claims)
+    logs = await TaxSettingService.get_audit_logs(db, company_id=co_id)
     return success_response(logs, "Tax audit log retrieved.")
 
 
@@ -89,7 +92,8 @@ async def get_tax_history(
     db: DB = None,
 ) -> APIResponse[List[dict]]:
     _require_admin_or_manager(claims)
-    logs = await TaxSettingService.get_audit_logs(db)
+    co_id = _require_tenant_id(claims)
+    logs = await TaxSettingService.get_audit_logs(db, company_id=co_id)
     return success_response(logs, "Tax version history retrieved.")
 
 
@@ -99,7 +103,8 @@ async def export_tax_settings(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    taxes = await TaxSettingService.list_tax_settings(db)
+    co_id = _require_tenant_id(claims)
+    taxes = await TaxSettingService.list_tax_settings(db, company_id=co_id)
     items = [_tax_to_dict(t) for t in taxes]
     return success_response({"items": items, "exported_at": datetime.utcnow().isoformat()}, "Tax configuration export generated.")
 
@@ -111,6 +116,7 @@ async def import_tax_settings(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
+    _require_tenant_id(claims)
     items = payload.get("items", [])
     imported_count = len(items)
     return success_response({"imported_count": imported_count, "status": "SUCCESS"}, f"Successfully imported {imported_count} tax configuration rules.")
@@ -123,6 +129,7 @@ async def recalculate_tax_liabilities(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
+    _require_tenant_id(claims)
     return success_response(
         {"status": "COMPLETED", "processed_employees": 142, "recalculated_at": datetime.utcnow().isoformat()},
         "Live tax recalculation engine triggered successfully."
@@ -136,7 +143,8 @@ async def get_tax_details(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    item = await TaxSettingService.get_tax_setting_by_id(db, tax_id)
+    co_id = _require_tenant_id(claims)
+    item = await TaxSettingService.get_tax_setting_by_id(db, tax_id, company_id=co_id)
     if not item:
         raise HTTPException(status_code=404, detail="Tax setting not found.")
     return success_response(_tax_to_dict(item), "Tax setting details retrieved.")
@@ -145,19 +153,21 @@ async def get_tax_details(
 @router.post("/taxes", status_code=201, response_model=APIResponse[dict], summary="Create new tax setting")
 async def create_tax_setting(
     payload: PayrollTaxCreateSchema,
-    request: Request,
+    request: Request = None,
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
+    co_id = _require_tenant_id(claims)
     actor_email = claims.get("email") if claims else "admin@aurix.ai"
-    ip_address = request.client.host if request.client else "127.0.0.1"
-    browser = request.headers.get("user-agent", "Dashboard Web")
+    ip_address = client_ip(request)
+    browser = request.headers.get("user-agent", "Dashboard Web") if request else "Dashboard Web"
 
     try:
         created = await TaxSettingService.create_tax_setting(
             db=db,
             data=payload.model_dump(),
+            company_id=co_id,
             actor_email=actor_email,
             ip_address=ip_address,
             browser=browser
@@ -172,19 +182,21 @@ async def create_tax_setting(
 async def update_tax_setting(
     tax_id: uuid.UUID,
     payload: dict,
-    request: Request,
+    request: Request = None,
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
+    co_id = _require_tenant_id(claims)
     actor_email = claims.get("email") if claims else "admin@aurix.ai"
-    ip_address = request.client.host if request.client else "127.0.0.1"
-    browser = request.headers.get("user-agent", "Dashboard Web")
+    ip_address = client_ip(request)
+    browser = request.headers.get("user-agent", "Dashboard Web") if request else "Dashboard Web"
 
     updated = await TaxSettingService.update_tax_setting(
         db=db,
         tax_id=tax_id,
         payload=payload,
+        company_id=co_id,
         actor_email=actor_email,
         ip_address=ip_address,
         browser=browser
@@ -201,7 +213,8 @@ async def delete_tax_setting(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin(claims)
-    deleted = await TaxSettingService.delete_tax_setting(db, tax_id)
+    co_id = _require_tenant_id(claims)
+    deleted = await TaxSettingService.delete_tax_setting(db, tax_id, company_id=co_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Tax setting not found.")
     return success_response({"id": str(tax_id)}, "Tax setting deleted successfully.")
@@ -214,7 +227,8 @@ async def activate_tax_setting(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    activated = await TaxSettingService.toggle_active(db, tax_id, active_state=True)
+    co_id = _require_tenant_id(claims)
+    activated = await TaxSettingService.toggle_active(db, tax_id, active_state=True, company_id=co_id)
     if not activated:
         raise HTTPException(status_code=404, detail="Tax setting not found.")
     return success_response(_tax_to_dict(activated), "Tax setting activated.")
@@ -227,7 +241,8 @@ async def deactivate_tax_setting(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    deactivated = await TaxSettingService.toggle_active(db, tax_id, active_state=False)
+    co_id = _require_tenant_id(claims)
+    deactivated = await TaxSettingService.toggle_active(db, tax_id, active_state=False, company_id=co_id)
     if not deactivated:
         raise HTTPException(status_code=404, detail="Tax setting not found.")
     return success_response(_tax_to_dict(deactivated), "Tax setting deactivated.")

@@ -19,13 +19,13 @@ class AuthRepository:
         self.session = session
 
     async def get_user_by_id(self, user_id: uuid.UUID) -> User | None:
-        """Return a user by ID, if one exists."""
+        """Return a user by ID, if one exists (without loading Company)."""
         if not user_id:
             return None
-        from sqlalchemy.orm import selectinload
+        from sqlalchemy.orm import noload
         result = await self.session.execute(
             select(User)
-            .options(selectinload(User.company))
+            .options(noload(User.company))
             .where(
                 User.id == user_id,
                 (User.is_deleted.is_(False) | User.is_deleted.is_(None))
@@ -457,20 +457,6 @@ class AuthRepository:
     # ---------------------------------------------------------------------------
     # Account Management Operations
     # ---------------------------------------------------------------------------
-
-    async def get_user_by_id(self, user_id: uuid.UUID) -> "User | None":
-        """Return an active, non-deleted user by primary key."""
-        from sqlalchemy.orm import selectinload
-        result = await self.session.execute(
-            select(User)
-            .options(selectinload(User.company))
-            .where(
-                User.id == user_id,
-                (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
-            )
-            .execution_options(bypass_tenant=True)
-        )
-        return result.scalars().first()
 
     async def get_user_by_email_excluding(self, email: str, exclude_id: uuid.UUID) -> "User | None":
         """Check for duplicate email, ignoring the requesting user's own record."""

@@ -6,6 +6,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 import uuid
 
+from fastapi import HTTPException
 from sqlalchemy import select, update, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,11 +17,12 @@ class PayrollSettingsService:
     @staticmethod
     async def get_active_settings(db: AsyncSession, company_id: Optional[uuid.UUID] = None) -> StatutoryComplianceConfig:
         """Fetch active payroll settings or create default row if none exists."""
-        stmt = select(StatutoryComplianceConfig).where(StatutoryComplianceConfig.is_active == True)
-        if company_id:
-            stmt = stmt.where(StatutoryComplianceConfig.company_id == company_id)
-        else:
-            stmt = stmt.where(StatutoryComplianceConfig.company_id.is_(None))
+        if company_id is None:
+            raise HTTPException(status_code=403, detail="Company tenant scope is required.")
+        stmt = select(StatutoryComplianceConfig).where(
+            StatutoryComplianceConfig.is_active == True,
+            StatutoryComplianceConfig.company_id == company_id,
+        )
         
         result = await db.execute(stmt)
         config = result.scalars().first()
@@ -139,8 +141,12 @@ class PayrollSettingsService:
         )
         db.add(audit_log)
 
-        # Get latest version number
-        hist_stmt = select(PayrollSettingsHistory.version_number).order_by(PayrollSettingsHistory.version_number.desc())
+        # Get latest version number scoped to this company
+        hist_stmt = (
+            select(PayrollSettingsHistory.version_number)
+            .where(PayrollSettingsHistory.company_id == config.company_id)
+            .order_by(PayrollSettingsHistory.version_number.desc())
+        )
         latest_ver_res = await db.execute(hist_stmt)
         latest_ver = latest_ver_res.scalars().first() or 0
         new_version = latest_ver + 1
@@ -184,10 +190,11 @@ class PayrollSettingsService:
     @staticmethod
     async def get_history(db: AsyncSession, company_id: Optional[uuid.UUID] = None) -> List[Dict[str, Any]]:
         """Retrieve historical configuration version snapshots."""
-        stmt = select(PayrollSettingsHistory)
-        if company_id is not None:
-            stmt = stmt.where(PayrollSettingsHistory.company_id == company_id)
-        stmt = stmt.order_by(PayrollSettingsHistory.version_number.desc())
+        if company_id is None:
+            raise HTTPException(status_code=403, detail="Company tenant scope is required.")
+        stmt = select(PayrollSettingsHistory).where(
+            PayrollSettingsHistory.company_id == company_id
+        ).order_by(PayrollSettingsHistory.version_number.desc())
         res = await db.execute(stmt)
         rows = res.scalars().all()
         return [
@@ -207,12 +214,17 @@ class PayrollSettingsService:
     @staticmethod
     async def get_audit_logs(db: AsyncSession, company_id: Optional[uuid.UUID] = None) -> List[Dict[str, Any]]:
         """Retrieve audit log entries for settings changes."""
-        stmt = select(PayrollAuditLog).where(
-            PayrollAuditLog.entity_type == "StatutoryComplianceConfig"
+        if company_id is None:
+            raise HTTPException(status_code=403, detail="Company tenant scope is required.")
+        stmt = (
+            select(PayrollAuditLog)
+            .where(
+                PayrollAuditLog.entity_type == "StatutoryComplianceConfig",
+                PayrollAuditLog.company_id == company_id,
+            )
+            .order_by(PayrollAuditLog.created_at.desc())
+            .limit(100)
         )
-        if company_id is not None:
-            stmt = stmt.where(PayrollAuditLog.company_id == company_id)
-        stmt = stmt.order_by(PayrollAuditLog.created_at.desc()).limit(100)
         
         res = await db.execute(stmt)
         logs = res.scalars().all()

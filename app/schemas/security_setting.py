@@ -59,3 +59,14 @@ class IPWhitelistCreateSchema(BaseModel):
         if not re.match(r"^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$", v) and v != "*":
             raise ValueError("Invalid IP address or CIDR range format (e.g., 192.168.1.1 or 10.0.0.0/16)")
         return v
+
+
+class SecurityAuditLogSchema(BaseModel):
+    id: str
+    company_id: Optional[str] = None
+    action: str
+    actor: str
+    details: str
+    ip_address: str
+    browser: str
+    timestamp: str

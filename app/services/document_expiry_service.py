@@ -32,6 +32,14 @@ async def process_document_expiry_alerts(session: AsyncSession) -> int:
         stmt = (
             select(EmployeeDocument)
             .options(
+                load_only(
+                    EmployeeDocument.id,
+                    EmployeeDocument.employee_id,
+                    EmployeeDocument.title,
+                    EmployeeDocument.expiry_date,
+                    EmployeeDocument.status,
+                    EmployeeDocument.is_deleted,
+                ),
                 selectinload(EmployeeDocument.employee).load_only(
                     Employee.id, Employee.user_id, Employee.company_id
                 ),
@@ -82,7 +90,8 @@ async def process_document_expiry_alerts(session: AsyncSession) -> int:
 
                     try:
                         from app.services import notification_service
-                        if doc.employee and doc.employee.user_id and doc.company_id:
+                        emp_company_id = doc.employee.company_id if doc.employee else None
+                        if doc.employee and doc.employee.user_id and emp_company_id:
                             is_expired = threshold == 0
                             notif_type = "documents.expired" if is_expired else "documents.expiring_soon"
                             notif_title = f"Document Expired: {doc.title}" if is_expired else f"Document Expiring Soon: {doc.title}"
@@ -93,7 +102,7 @@ async def process_document_expiry_alerts(session: AsyncSession) -> int:
                             )
                             await notification_service.notify(
                                 session,
-                                company_id=doc.company_id,
+                                company_id=emp_company_id,
                                 recipient_ids=[doc.employee.user_id],
                                 type=notif_type,
                                 category="documents",

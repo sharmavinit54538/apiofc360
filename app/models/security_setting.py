@@ -25,6 +25,8 @@ class SecurityRole(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     company_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=True)
+    reconciliation_needed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    reconciliation_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     role_name: Mapped[str] = mapped_column(String(100), nullable=False)
     role_code: Mapped[str] = mapped_column(String(50), nullable=False)
@@ -61,7 +63,12 @@ class SecurityPolicy(Base):
     __tablename__ = "security_policies"
     __table_args__ = (
         Index("ix_security_policies_company_id", "company_id"),
-        # One policy per company enforced by unique constraint (added via migration)
+        Index(
+            "uq_security_policies_company_id_not_null",
+            "company_id",
+            unique=True,
+            postgresql_where=text("company_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -119,15 +126,22 @@ class IPWhitelist(Base):
 
 
 class SecurityAuditLog(Base):
-    """Immutable Security Event Audit Trail."""
+    """Immutable Security Event Audit Trail (tenant-scoped)."""
     __tablename__ = "security_audit_logs"
+    __table_args__ = (
+        Index("ix_security_audit_logs_company_id", "company_id"),
+        Index("ix_security_audit_logs_company_created", "company_id", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=True)
     action: Mapped[str] = mapped_column(String(50), nullable=False)
     actor: Mapped[str] = mapped_column(String(100), nullable=False)
     details: Mapped[str] = mapped_column(Text, nullable=False)
     ip_address: Mapped[str | None] = mapped_column(String(50), nullable=True)
     browser: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    reconciliation_needed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    reconciliation_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 

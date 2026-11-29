@@ -325,6 +325,8 @@ class Payslip(Base):
         Index("ix_payslips_employee_id", "employee_id"),
         Index("ix_payslips_payroll_run_id", "payroll_run_id"),
         Index("ix_payslips_run_employee", "payroll_run_id", "employee_id"),
+        Index("ix_payslips_company_created", "company_id", "created_at"),
+        Index("ix_payslips_company_period_created", "company_id", "period_year", "period_month", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

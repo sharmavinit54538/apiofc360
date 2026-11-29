@@ -1,6 +1,7 @@
 """Session views are backed exclusively by issued refresh-token records."""
 from datetime import datetime, timezone
 from sqlalchemy import select, update, or_
+from sqlalchemy.orm import load_only, noload
 from app.models.refresh_token import RefreshToken
 from app.models.user import User
 
@@ -8,9 +9,19 @@ from app.models.user import User
 def active_sessions(company_id, user_id=None):
     if company_id is None:
         raise ValueError("Company scope is required")
-    stmt = select(RefreshToken, User).join(User, User.id == RefreshToken.user_id).where(
-        User.company_id == company_id, RefreshToken.revoked.is_(False),
-        RefreshToken.expires_at > datetime.now(timezone.utc))
+    stmt = (
+        select(RefreshToken, User)
+        .join(User, User.id == RefreshToken.user_id)
+        .options(
+            load_only(User.id, User.email, User.company_id),
+            noload(User.company),
+        )
+        .where(
+            User.company_id == company_id,
+            RefreshToken.revoked.is_(False),
+            RefreshToken.expires_at > datetime.now(timezone.utc),
+        )
+    )
     if user_id:
         stmt = stmt.where(User.id == user_id)
     return stmt.order_by(RefreshToken.created_at.desc())

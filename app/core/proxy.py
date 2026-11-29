@@ -4,6 +4,8 @@ from app.core.config import settings
 
 
 def client_ip(request):
+    if request is None:
+        return "unknown"
     peer = request.client.host if request.client else "unknown"
     networks = [ip_network(value.strip(), strict=False) for value in settings.TRUSTED_PROXY_CIDRS.split(",") if value.strip()]
     def trusted(value):

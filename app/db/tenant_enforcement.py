@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Iterable
+from typing import Any, Iterable
 
 from sqlalchemy import inspect
 from sqlalchemy.orm import configure_mappers, with_loader_criteria
+from sqlalchemy.sql import visitors
 from sqlalchemy.sql.dml import Insert
 from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.sql.selectable import FromClause
@@ -19,6 +20,13 @@ def require_company(value, tenant_id):
 
 
 @lru_cache(maxsize=1)
+def _company_model() -> type:
+    from app.models.company import Company
+
+    return Company
+
+
+@lru_cache(maxsize=1)
 def _tenant_registry_index() -> tuple[
     tuple[type, ...],
     dict[FromClause, tuple[type, ...]],
@@ -26,7 +34,7 @@ def _tenant_registry_index() -> tuple[
 ]:
     """Build cached lookup tables for tenant-scoped ORM classes without per-query mapper loops."""
     configure_mappers()
-    from app.models.company import Company
+    Company = _company_model()
 
     all_classes: list[type] = []
     table_to_classes: dict[FromClause, list[type]] = {}
@@ -85,44 +93,73 @@ def warm_tenant_enforcement_cache() -> int:
 
 
 def _extract_target_classes(stmt, table_to_classes: dict[FromClause, tuple[type, ...]], reachable_cache: dict[type, tuple[type, ...]]) -> tuple[type, ...] | None:
-    """Resolve tenant-scoped ORM classes referenced by ``stmt`` or reachable via loaders."""
+    """Resolve tenant-scoped ORM classes referenced by ``stmt`` without compiling SQL."""
     roots: list[type] = []
+    seen_roots: set[type] = set()
+
+    def _add_root(cls: type | None) -> None:
+        if cls is not None and cls not in seen_roots:
+            seen_roots.add(cls)
+            roots.append(cls)
 
     def _add_entity(entity) -> None:
         if entity is None:
             return
         if isinstance(entity, type):
-            roots.append(entity)
+            _add_root(entity)
             return
         parent = getattr(entity, "parent", None)
         if parent is not None and hasattr(parent, "class_"):
-            roots.append(parent.class_)
+            _add_root(parent.class_)
             return
         entity_cls = getattr(entity, "entity", None)
         if isinstance(entity_cls, type):
-            roots.append(entity_cls)
+            _add_root(entity_cls)
+
+    def _add_table(tbl) -> None:
+        if isinstance(tbl, FromClause):
+            for cls in table_to_classes.get(tbl, ()):
+                _add_root(cls)
 
     for desc in getattr(stmt, "column_descriptions", ()) or ():
         _add_entity(desc.get("entity"))
         expr = desc.get("expr")
         if expr is not None:
             _add_entity(getattr(expr, "class_", None))
+            _add_table(getattr(expr, "table", None))
 
-    for from_obj in getattr(stmt, "get_final_froms", lambda: ())() or ():
-        for cls in table_to_classes.get(from_obj, ()):
-            roots.append(cls)
+    for from_obj in getattr(stmt, "_from_obj", ()) or ():
+        _add_table(from_obj)
+        _add_table(getattr(from_obj, "element", None))
+
+    for join_entry in getattr(stmt, "_setup_joins", ()) or ():
+        target = join_entry[0] if isinstance(join_entry, (tuple, list)) and join_entry else join_entry
+        if target is None:
+            continue
+        _add_entity(target)
+        _add_table(target)
+        _add_table(getattr(target, "table", None))
+        prop = getattr(target, "property", None)
+        if prop is not None and hasattr(prop, "mapper") and hasattr(prop.mapper, "class_"):
+            _add_root(prop.mapper.class_)
 
     for opt in getattr(stmt, "_with_options", ()) or ():
         for path_item in getattr(opt, "path", ()) or ():
             if hasattr(path_item, "class_"):
-                roots.append(path_item.class_)
+                _add_root(path_item.class_)
             elif hasattr(path_item, "mapper") and hasattr(path_item.mapper, "class_"):
-                roots.append(path_item.mapper.class_)
+                _add_root(path_item.mapper.class_)
+
+    # Walk expression AST directly (never calls stmt.get_final_froms() / SQL compile)
+    for node in visitors.iterate(stmt):
+        _add_table(node)
+        _add_table(getattr(node, "table", None))
+        _add_table(getattr(node, "element", None))
 
     if not roots:
         return None
 
-    from app.models.company import Company
+    Company = _company_model()
 
     resolved: list[type] = []
     seen: set[type] = set()
@@ -135,7 +172,7 @@ def _extract_target_classes(stmt, table_to_classes: dict[FromClause, tuple[type,
 
 
 def _criteria_for_classes(classes: tuple[type, ...], raw_tenant_id: Any) -> tuple:
-    from app.models.company import Company
+    Company = _company_model()
 
     criteria = []
     for cls in classes:
@@ -193,33 +230,7 @@ def enforce_statement(state):
         return
     if state.is_select:
         all_classes, table_to_classes, reachable_cache = _tenant_registry_index()
-        # Preserve global safety for explicit subqueries/WHERE clauses when non-trivial expressions appear
-        where_criteria = getattr(stmt, "_where_criteria", ()) or ()
-        target_classes: tuple[type, ...] | None = None
-        if not where_criteria and not getattr(stmt, "_setup_joins", ()):
-            target_classes = _extract_target_classes(stmt, table_to_classes, reachable_cache)
-        else:
-            # Walk statement tables to include any joined/subquery models cleanly
-            extracted = _extract_target_classes(stmt, table_to_classes, reachable_cache)
-            if extracted is not None:
-                from sqlalchemy.sql import visitors
-                sub_tables = {
-                    node
-                    for node in visitors.iterate(stmt)
-                    if isinstance(node, FromClause) and node in table_to_classes
-                }
-                if sub_tables:
-                    extra = []
-                    seen_e = set(extracted)
-                    for tbl in sub_tables:
-                        for root in table_to_classes[tbl]:
-                            for cand in reachable_cache.get(root, (root,)):
-                                if cand not in seen_e:
-                                    seen_e.add(cand)
-                                    extra.append(cand)
-                    target_classes = extracted + tuple(extra)
-                else:
-                    target_classes = extracted
+        target_classes = _extract_target_classes(stmt, table_to_classes, reachable_cache)
         if not target_classes:
             target_classes = all_classes
         criteria = _criteria_for_classes(target_classes, tenant_id)

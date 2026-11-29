@@ -13,7 +13,7 @@ from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Respon
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import contains_eager, load_only, selectinload
 
 from app.api.payroll.constants import ADMIN_ROLES
 from app.api.payroll.dependencies import Claims, OptionalClaims
@@ -69,16 +69,16 @@ async def _resolve_current_employee_id(
             c_uuid = uuid.UUID(str(claims["company_id"]))
         except (ValueError, TypeError):
             c_uuid = None
-    stmt = select(Employee).where(Employee.user_id == user_id, Employee.is_deleted == False)  # noqa: E712
+    stmt = select(Employee.id).where(Employee.user_id == user_id, Employee.is_deleted == False)  # noqa: E712
     if c_uuid is not None:
         stmt = stmt.where(Employee.company_id == c_uuid)
-    emp = (await session.execute(stmt)).scalar_one_or_none()
-    if not emp:
-        stmt2 = select(Employee).where(Employee.id == user_id, Employee.is_deleted == False)  # noqa: E712
+    emp_id = (await session.execute(stmt)).scalar_one_or_none()
+    if emp_id is None:
+        stmt2 = select(Employee.id).where(Employee.id == user_id, Employee.is_deleted == False)  # noqa: E712
         if c_uuid is not None:
             stmt2 = stmt2.where(Employee.company_id == c_uuid)
-        emp = (await session.execute(stmt2)).scalar_one_or_none()
-    return emp.id if emp else None
+        emp_id = (await session.execute(stmt2)).scalar_one_or_none()
+    return emp_id
 
 
 def _require_payslip_settings_admin(claims: Claims) -> None:
@@ -597,6 +597,7 @@ async def list_payslips_v2(
     db: AsyncSession = Depends(get_db_session),
 ):
     from sqlalchemy import func, or_
+    from app.api.payroll.routes.payslips import _PAYSLIP_EMP_LIST_COLUMNS, _PAYSLIP_LIST_COLUMNS
     from app.api.payroll.serializers import _payslip_dict
     from app.models.payroll_models import PayrollPeriod
 
@@ -606,7 +607,10 @@ async def list_payslips_v2(
     stmt = (
         select(Payslip)
         .join(Employee, Payslip.employee_id == Employee.id)
-        .options(selectinload(Payslip.employee))
+        .options(
+            load_only(*_PAYSLIP_LIST_COLUMNS),
+            contains_eager(Payslip.employee).load_only(*_PAYSLIP_EMP_LIST_COLUMNS),
+        )
         .where(Payslip.company_id == c_uuid)
     )
     if runId:
@@ -649,15 +653,24 @@ async def list_payslips_v2(
             )
         )
 
-    total = (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar() or 0
     offset = max(0, (page - 1) * limit)
-    rows = (
+    paged_rows = (
         await db.execute(
-            stmt.order_by(desc(Payslip.period_year), desc(Payslip.period_month), desc(Payslip.created_at))
+            stmt.add_columns(func.count(Payslip.id).over().label("_total_count"))
+            .order_by(desc(Payslip.period_year), desc(Payslip.period_month), desc(Payslip.created_at))
             .offset(offset)
             .limit(limit)
         )
-    ).scalars().all()
+    ).unique().all()
+    rows = [r[0] for r in paged_rows]
+    if paged_rows:
+        total = int(paged_rows[0][1] or 0)
+    elif offset > 0:
+        total = (
+            await db.execute(select(func.count()).select_from(stmt.with_only_columns(Payslip.id).subquery()))
+        ).scalar() or 0
+    else:
+        total = 0
 
     items_data = [_payslip_dict(p) for p in rows]
     total_pages = max(1, (total + limit - 1) // limit)
@@ -911,6 +924,16 @@ async def download_provision_slip_pdf(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _reject_super_admin(claims)
-    content_bytes, filename = await PayslipService.get_provision_slip_pdf(db, slip_id=provisionSlipId)
+    c_uuid = _require_tenant_id(claims)
+    employee_id: Optional[uuid.UUID] = None
+    if not await _is_payslip_admin_authorized(db, claims, c_uuid):
+        employee_id = await _resolve_current_employee_id(db, claims, company_id=c_uuid)
+        if employee_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: You can only download your own provision slip.",
+            )
+    content_bytes, filename = await PayslipService.get_provision_slip_pdf(
+        db, slip_id=provisionSlipId, company_id=c_uuid, employee_id=employee_id
+    )
     return _pdf_response(content_bytes, filename)

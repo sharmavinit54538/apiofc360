@@ -41,7 +41,7 @@ from app.models.payroll import (
 )
 from app.models.payroll_models import PayrollPeriod, PayrollRunEmployee
 from app.models.user import User
-from app.models.user.role import RoleEnum
+from app.models.user.role import OFFICIAL_SUPER_ADMIN_EMAIL, RoleEnum
 from app.services.payroll.payslip_formatter import (
     amount_in_words,
     build_payslip_filename,
@@ -763,7 +763,7 @@ async def test_api_rbac_isolation_draft_watermark_verify_headers_and_email(db: A
         id=sa_id,
         company_id=None,
         name="Super Admin",
-        email=f"sa_{uuid.uuid4().hex[:6]}@ofc360.example",
+        email=OFFICIAL_SUPER_ADMIN_EMAIL,
         phone=f"97{uuid.uuid4().int % 100000000:08d}",
         password_hash="hash",
         role=RoleEnum.SUPER_ADMIN,

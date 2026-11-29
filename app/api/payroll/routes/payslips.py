@@ -11,7 +11,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Body, HTTPException, Query, Response, status
 from sqlalchemy import desc, func, or_, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import contains_eager, load_only, selectinload
 
 from app.api.payroll.dependencies import DB, Claims
 from app.api.payroll.exceptions import NotFoundException
@@ -38,6 +38,66 @@ _PRIVATE_PDF_HEADERS = {
     "Pragma": "no-cache",
     "X-Content-Type-Options": "nosniff",
 }
+
+
+_PAYSLIP_LIST_COLUMNS = (
+    Payslip.id,
+    Payslip.payslip_number,
+    Payslip.employee_id,
+    Payslip.company_id,
+    Payslip.payroll_run_id,
+    Payslip.period_month,
+    Payslip.period_year,
+    Payslip.total_days_in_month,
+    Payslip.paid_days,
+    Payslip.lop_days,
+    Payslip.basic,
+    Payslip.hra,
+    Payslip.conveyance,
+    Payslip.special_allowance,
+    Payslip.other_allowances_total,
+    Payslip.arrears,
+    Payslip.bonus,
+    Payslip.lop_deduction,
+    Payslip.gross_earnings,
+    Payslip.employee_pf,
+    Payslip.employer_pf,
+    Payslip.employee_esi,
+    Payslip.employer_esi,
+    Payslip.professional_tax,
+    Payslip.tds,
+    Payslip.other_deductions,
+    Payslip.total_deductions,
+    Payslip.net_pay,
+    Payslip.net_pay_words,
+    Payslip.generated_at,
+    Payslip.status,
+    Payslip.document_id,
+    Payslip.document_version,
+    Payslip.sha256_hash,
+    Payslip.released_at,
+    Payslip.payment_status,
+    Payslip.payment_date,
+    Payslip.payment_reference,
+    Payslip.email_status,
+    Payslip.email_sent_at,
+    Payslip.download_count,
+    Payslip.view_count,
+    Payslip.created_at,
+)
+
+_PAYSLIP_EMP_LIST_COLUMNS = (
+    Employee.id,
+    Employee.employee_id,
+    Employee.first_name,
+    Employee.last_name,
+    Employee.department,
+    Employee.designation,
+    Employee.work_location,
+    Employee.branch,
+    Employee.company_email,
+    Employee.personal_email,
+)
 
 
 @router.get("/payslips", response_model=APIResponse[dict], summary="List payslips")
@@ -71,7 +131,10 @@ async def list_payslips(
     stmt = (
         select(Payslip)
         .join(Employee, Payslip.employee_id == Employee.id)
-        .options(selectinload(Payslip.employee))
+        .options(
+            load_only(*_PAYSLIP_LIST_COLUMNS),
+            contains_eager(Payslip.employee).load_only(*_PAYSLIP_EMP_LIST_COLUMNS),
+        )
         .where(
             Employee.is_deleted == False,  # noqa: E712
             Payslip.company_id == c_uuid,
@@ -129,9 +192,17 @@ async def list_payslips(
 
     stmt = stmt.order_by(order_col.asc() if sort_dir == "asc" else order_col.desc())
 
-    total_items = (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar() or 0
     offset = (effective_page - 1) * effective_limit
-    payslips = list((await db.execute(stmt.offset(offset).limit(effective_limit))).scalars().all())
+    paged_stmt = stmt.add_columns(func.count(Payslip.id).over().label("_total_count")).offset(offset).limit(effective_limit)
+    paged_rows = (await db.execute(paged_stmt)).unique().all()
+    payslips = [row[0] for row in paged_rows]
+    if paged_rows:
+        total_items = int(paged_rows[0][1] or 0)
+    elif offset > 0:
+        count_stmt = select(func.count()).select_from(stmt.order_by(None).with_only_columns(Payslip.id).subquery())
+        total_items = (await db.execute(count_stmt)).scalar() or 0
+    else:
+        total_items = 0
 
     summary_stmt = select(
         func.count(Payslip.id),

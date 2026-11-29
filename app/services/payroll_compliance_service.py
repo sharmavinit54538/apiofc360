@@ -6,7 +6,9 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 import uuid
 
+from fastapi import HTTPException
 from sqlalchemy import select, update, delete
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.payroll_compliance import (
@@ -18,11 +20,28 @@ from app.models.payroll_compliance import (
 )
 
 
+def _require_company_id(company_id: Optional[uuid.UUID]) -> uuid.UUID:
+    """Enforce mandatory non-null UUID company tenant scope."""
+    if company_id is None:
+        raise HTTPException(status_code=403, detail="Company tenant scope is required.")
+    if isinstance(company_id, uuid.UUID):
+        return company_id
+    try:
+        return uuid.UUID(str(company_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=403, detail="Invalid company tenant scope.") from exc
+
+
 class PayrollComplianceService:
     @staticmethod
-    async def list_compliance(db: AsyncSession, category_filter: Optional[str] = None) -> List[PayrollCompliance]:
-        """Fetch all statutory compliance rules ordered by category."""
-        stmt = select(PayrollCompliance)
+    async def list_compliance(
+        db: AsyncSession,
+        company_id: Optional[uuid.UUID] = None,
+        category_filter: Optional[str] = None,
+    ) -> List[PayrollCompliance]:
+        """Fetch all statutory compliance rules ordered by category for a company."""
+        tenant_id = _require_company_id(company_id)
+        stmt = select(PayrollCompliance).where(PayrollCompliance.company_id == tenant_id)
         if category_filter and category_filter != "ALL":
             stmt = stmt.where(PayrollCompliance.category == category_filter.upper())
         stmt = stmt.order_by(PayrollCompliance.created_at.asc())
@@ -31,98 +50,120 @@ class PayrollComplianceService:
         rules = res.scalars().all()
 
         if not rules:
-            # Seed Indian Statutory Payroll Compliance Rules
-            defaults = [
-                PayrollCompliance(
-                    compliance_name="EPFO Electronic Challan Return (ECR)",
-                    compliance_code="COMP_EPF_ECR",
-                    category="EPF",
-                    description="Monthly EPFO portal-compliant ECR text file generation & filing",
-                    financial_year="2026-2027",
-                    state="ALL_INDIA",
-                    status="COMPLIANT",
-                    filing_frequency="MONTHLY",
-                    due_day_of_month=15,
-                    is_enabled=True,
-                    auto_file=False,
-                    auto_remind=True,
-                    compliance_score=100
-                ),
-                PayrollCompliance(
-                    compliance_name="Labour Welfare Fund (LWF) Auto Deduct",
-                    compliance_code="COMP_LWF_DEDUCTION",
-                    category="LWF",
-                    description="Semi-annual state LWF statutory contributions (June & December)",
-                    financial_year="2026-2027",
-                    state="TELANGANA",
-                    status="COMPLIANT",
-                    filing_frequency="SEMI_ANNUAL",
-                    due_day_of_month=30,
-                    is_enabled=True,
-                    auto_file=False,
-                    auto_remind=True,
-                    compliance_score=100
-                ),
-                PayrollCompliance(
-                    compliance_name="Form 16 Part A & B Automated Bundling",
-                    compliance_code="COMP_FORM16_BUNDLING",
-                    category="TDS",
-                    description="Annual TRACES Part A & System Part B digitally signed (DSC) bundle",
-                    financial_year="2026-2027",
-                    state="ALL_INDIA",
-                    status="COMPLIANT",
-                    filing_frequency="ANNUAL",
-                    due_day_of_month=15,
-                    is_enabled=True,
-                    auto_file=False,
-                    auto_remind=True,
-                    compliance_score=100
-                ),
-                PayrollCompliance(
-                    compliance_name="Minimum Wages Act Statutory Audit Check",
-                    compliance_code="COMP_MINIMUM_WAGES",
-                    category="MINIMUM_WAGES",
-                    description="Automated audit checking basic wages against state statutory thresholds",
-                    financial_year="2026-2027",
-                    state="TELANGANA",
-                    status="COMPLIANT",
-                    filing_frequency="MONTHLY",
-                    due_day_of_month=1,
-                    is_enabled=True,
-                    auto_file=True,
-                    auto_remind=True,
-                    compliance_score=100
-                ),
-                PayrollCompliance(
-                    compliance_name="ESIC Monthly Return & Challan",
-                    compliance_code="COMP_ESI_CHALLAN",
-                    category="ESI",
-                    description="Monthly ESI contribution submission & portal filing",
-                    financial_year="2026-2027",
-                    state="ALL_INDIA",
-                    status="COMPLIANT",
-                    filing_frequency="MONTHLY",
-                    due_day_of_month=15,
-                    is_enabled=True,
-                    auto_file=False,
-                    auto_remind=True,
-                    compliance_score=100
-                ),
-            ]
+            any_existing = (
+                await db.execute(
+                    select(PayrollCompliance.id).where(PayrollCompliance.company_id == tenant_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if any_existing is None:
+                # Seed Indian Statutory Payroll Compliance Rules
+                defaults = [
+                    PayrollCompliance(
+                        company_id=tenant_id,
+                        compliance_name="EPFO Electronic Challan Return (ECR)",
+                        compliance_code="COMP_EPF_ECR",
+                        category="EPF",
+                        description="Monthly EPFO portal-compliant ECR text file generation & filing",
+                        financial_year="2026-2027",
+                        state="ALL_INDIA",
+                        status="COMPLIANT",
+                        filing_frequency="MONTHLY",
+                        due_day_of_month=15,
+                        is_enabled=True,
+                        auto_file=False,
+                        auto_remind=True,
+                        compliance_score=100
+                    ),
+                    PayrollCompliance(
+                        company_id=tenant_id,
+                        compliance_name="Labour Welfare Fund (LWF) Auto Deduct",
+                        compliance_code="COMP_LWF_DEDUCTION",
+                        category="LWF",
+                        description="Semi-annual state LWF statutory contributions (June & December)",
+                        financial_year="2026-2027",
+                        state="TELANGANA",
+                        status="COMPLIANT",
+                        filing_frequency="SEMI_ANNUAL",
+                        due_day_of_month=30,
+                        is_enabled=True,
+                        auto_file=False,
+                        auto_remind=True,
+                        compliance_score=100
+                    ),
+                    PayrollCompliance(
+                        company_id=tenant_id,
+                        compliance_name="Form 16 Part A & B Automated Bundling",
+                        compliance_code="COMP_FORM16_BUNDLING",
+                        category="TDS",
+                        description="Annual TRACES Part A & System Part B digitally signed (DSC) bundle",
+                        financial_year="2026-2027",
+                        state="ALL_INDIA",
+                        status="COMPLIANT",
+                        filing_frequency="ANNUAL",
+                        due_day_of_month=15,
+                        is_enabled=True,
+                        auto_file=False,
+                        auto_remind=True,
+                        compliance_score=100
+                    ),
+                    PayrollCompliance(
+                        company_id=tenant_id,
+                        compliance_name="Minimum Wages Act Statutory Audit Check",
+                        compliance_code="COMP_MINIMUM_WAGES",
+                        category="MINIMUM_WAGES",
+                        description="Automated audit checking basic wages against state statutory thresholds",
+                        financial_year="2026-2027",
+                        state="TELANGANA",
+                        status="COMPLIANT",
+                        filing_frequency="MONTHLY",
+                        due_day_of_month=1,
+                        is_enabled=True,
+                        auto_file=True,
+                        auto_remind=True,
+                        compliance_score=100
+                    ),
+                    PayrollCompliance(
+                        company_id=tenant_id,
+                        compliance_name="ESIC Monthly Return & Challan",
+                        compliance_code="COMP_ESI_CHALLAN",
+                        category="ESI",
+                        description="Monthly ESI contribution submission & portal filing",
+                        financial_year="2026-2027",
+                        state="ALL_INDIA",
+                        status="COMPLIANT",
+                        filing_frequency="MONTHLY",
+                        due_day_of_month=15,
+                        is_enabled=True,
+                        auto_file=False,
+                        auto_remind=True,
+                        compliance_score=100
+                    ),
+                ]
 
-            for item in defaults:
-                db.add(item)
-            await db.commit()
+                for item in defaults:
+                    db.add(item)
+                try:
+                    await db.commit()
+                except IntegrityError:
+                    await db.rollback()
 
-            res = await db.execute(stmt)
-            rules = res.scalars().all()
+                res = await db.execute(stmt)
+                rules = res.scalars().all()
 
         return list(rules)
 
     @staticmethod
-    async def get_compliance_by_id(db: AsyncSession, compliance_id: uuid.UUID) -> Optional[PayrollCompliance]:
-        """Fetch single compliance rule by ID."""
-        stmt = select(PayrollCompliance).where(PayrollCompliance.id == compliance_id)
+    async def get_compliance_by_id(
+        db: AsyncSession,
+        compliance_id: uuid.UUID,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> Optional[PayrollCompliance]:
+        """Fetch single compliance rule by ID for a company."""
+        tenant_id = _require_company_id(company_id)
+        stmt = select(PayrollCompliance).where(
+            PayrollCompliance.id == compliance_id,
+            PayrollCompliance.company_id == tenant_id,
+        )
         res = await db.execute(stmt)
         return res.scalars().first()
 
@@ -130,17 +171,25 @@ class PayrollComplianceService:
     async def create_compliance(
         db: AsyncSession,
         data: Dict[str, Any],
+        company_id: Optional[uuid.UUID] = None,
         actor_email: Optional[str] = None,
         ip_address: Optional[str] = None,
         browser: Optional[str] = None
     ) -> PayrollCompliance:
-        """Create new compliance rule and log audit trail."""
+        """Create new compliance rule and log audit trail for a company."""
+        tenant_id = _require_company_id(company_id)
         code = data.get("compliance_code", "").strip().upper()
-        existing = await db.execute(select(PayrollCompliance).where(PayrollCompliance.compliance_code == code))
+        existing = await db.execute(
+            select(PayrollCompliance).where(
+                PayrollCompliance.company_id == tenant_id,
+                PayrollCompliance.compliance_code == code,
+            )
+        )
         if existing.scalars().first():
             raise ValueError(f"Compliance code '{code}' already exists")
 
         new_rule = PayrollCompliance(
+            company_id=tenant_id,
             compliance_name=data.get("compliance_name", "New Compliance Rule"),
             compliance_code=code,
             category=data.get("category", "EPF"),
@@ -176,9 +225,13 @@ class PayrollComplianceService:
         return new_rule
 
     @staticmethod
-    async def run_validation(db: AsyncSession) -> Dict[str, Any]:
-        """Run full statutory minimum wage & compliance audit scan."""
-        rules = await PayrollComplianceService.list_compliance(db)
+    async def run_validation(
+        db: AsyncSession,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> Dict[str, Any]:
+        """Run full statutory minimum wage & compliance audit scan for a company."""
+        tenant_id = _require_company_id(company_id)
+        rules = await PayrollComplianceService.list_compliance(db, company_id=tenant_id)
         return {
             "overall_score": 100,
             "status": "HEALTHY",
@@ -190,8 +243,15 @@ class PayrollComplianceService:
         }
 
     @staticmethod
-    async def generate_challan(db: AsyncSession, challan_type: str, period_month: int, period_year: int) -> ComplianceChallan:
-        """Generate EPFO ECR or ESIC Challan text payload."""
+    async def generate_challan(
+        db: AsyncSession,
+        challan_type: str,
+        period_month: int,
+        period_year: int,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> ComplianceChallan:
+        """Generate EPFO ECR or ESIC Challan text payload for a company."""
+        tenant_id = _require_company_id(company_id)
         sample_ecr_payload = (
             "UAN#MEMBER_NAME#GROSS_WAGES#EPF_WAGES#EPS_WAGES#EDLI_WAGES#EE_SHARE#ER_SHARE#EPS_SHARE\n"
             "100984758192#RAMESH KUMAR#45000#15000#15000#15000#1800#550#1250\n"
@@ -200,6 +260,7 @@ class PayrollComplianceService:
         )
 
         challan = ComplianceChallan(
+            company_id=tenant_id,
             challan_type=challan_type.upper(),
             period_month=period_month,
             period_year=period_year,
@@ -216,9 +277,19 @@ class PayrollComplianceService:
         return challan
 
     @staticmethod
-    async def get_audit_logs(db: AsyncSession) -> List[Dict[str, Any]]:
-        """Retrieve audit log entries for compliance changes."""
-        stmt = select(ComplianceAuditLog).order_by(ComplianceAuditLog.created_at.desc()).limit(100)
+    async def get_audit_logs(
+        db: AsyncSession,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve audit log entries for compliance changes for a company."""
+        tenant_id = _require_company_id(company_id)
+        stmt = (
+            select(ComplianceAuditLog)
+            .join(PayrollCompliance, ComplianceAuditLog.compliance_id == PayrollCompliance.id)
+            .where(PayrollCompliance.company_id == tenant_id)
+            .order_by(ComplianceAuditLog.created_at.desc())
+            .limit(100)
+        )
         res = await db.execute(stmt)
         logs = res.scalars().all()
         return [

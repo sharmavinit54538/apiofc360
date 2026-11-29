@@ -486,17 +486,18 @@ async def test_multi_tenant_isolation_cross_company_it_admin_access():
 @pytest.mark.asyncio
 async def test_security_roles_list_and_system_roles():
     """Verify SecuritySettingService lists security roles and seeds defaults if missing."""
+    company_id = uuid.uuid4()
     mock_session = AsyncMock()
     # Mock empty db returning empty list on first select
     mock_empty = MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[]))))
-    r_admin = SecurityRole(role_name="IT Admin", role_code="IT_ADMIN", is_system_role=True)
-    r_emp = SecurityRole(role_name="Employee", role_code="EMPLOYEE", is_system_role=True)
+    r_admin = SecurityRole(role_name="IT Admin", role_code="IT_ADMIN", is_system_role=True, company_id=company_id)
+    r_emp = SecurityRole(role_name="Employee", role_code="EMPLOYEE", is_system_role=True, company_id=company_id)
     mock_seeded = MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[r_admin, r_emp]))))
     mock_session.execute = AsyncMock(side_effect=[mock_empty, mock_seeded])
     mock_session.add = MagicMock()
     mock_session.commit = AsyncMock()
 
-    roles = await SecuritySettingService.list_roles(mock_session)
+    roles = await SecuritySettingService.list_roles(mock_session, company_id)
     assert len(roles) >= 2
     assert any(r["role_code"] == "IT_ADMIN" for r in roles)
 
@@ -504,19 +505,22 @@ async def test_security_roles_list_and_system_roles():
 @pytest.mark.asyncio
 async def test_security_policy_get_and_update():
     """Verify SecuritySettingService gets and updates global enterprise security policies."""
+    company_id = uuid.uuid4()
     mock_session = AsyncMock()
-    policy = SecurityPolicy(min_password_length=12, require_uppercase=True, session_timeout_minutes=30)
+    policy = SecurityPolicy(company_id=company_id, min_password_length=12, require_uppercase=True, session_timeout_minutes=30)
     mock_session.execute = AsyncMock(return_value=MagicMock(scalars=MagicMock(return_value=MagicMock(first=MagicMock(return_value=policy)))))
     mock_session.commit = AsyncMock()
+    mock_session.refresh = AsyncMock()
     mock_session.add = MagicMock()
 
     # Get policy
-    res_get = await SecuritySettingService.get_security_policy(mock_session)
+    res_get = await SecuritySettingService.get_security_policy(mock_session, company_id)
     assert res_get["min_password_length"] == 12
 
     # Update policy
     updated = await SecuritySettingService.update_security_policy(
         mock_session,
+        company_id,
         {"min_password_length": 14, "session_timeout_minutes": 45},
         actor_email="it.admin@company.com",
     )
@@ -528,8 +532,9 @@ async def test_security_policy_get_and_update():
 @pytest.mark.asyncio
 async def test_ip_whitelist_add_list_delete():
     """Verify SecuritySettingService creates, lists, and deletes IP whitelist entries."""
+    company_id = uuid.uuid4()
     mock_session = AsyncMock()
-    ip_entry = IPWhitelist(id=uuid.uuid4(), ip_address_or_range="192.168.1.0/24", description="Corporate VPN")
+    ip_entry = IPWhitelist(id=uuid.uuid4(), company_id=company_id, ip_address_or_range="192.168.1.0/24", description="Corporate VPN")
     
     mock_session.add = MagicMock()
     mock_session.commit = AsyncMock()
@@ -538,6 +543,7 @@ async def test_ip_whitelist_add_list_delete():
     # Add IP
     added = await SecuritySettingService.add_ip_whitelist(
         mock_session,
+        company_id,
         ip="192.168.1.0/24",
         desc="Corporate VPN",
         actor_email="it.admin@company.com",
@@ -546,34 +552,38 @@ async def test_ip_whitelist_add_list_delete():
 
     # List IP
     mock_session.execute = AsyncMock(return_value=MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[ip_entry])))))
-    items = await SecuritySettingService.list_ip_whitelist(mock_session)
+    items = await SecuritySettingService.list_ip_whitelist(mock_session, company_id)
     assert len(items) == 1
     assert items[0]["ip_address_or_range"] == "192.168.1.0/24"
 
     # Delete IP
     mock_session.execute = AsyncMock(return_value=MagicMock(scalars=MagicMock(return_value=MagicMock(first=MagicMock(return_value=ip_entry)))))
     mock_session.delete = AsyncMock()
-    deleted = await SecuritySettingService.delete_ip_whitelist(mock_session, ip_entry.id, actor_email="it.admin@company.com")
+    deleted = await SecuritySettingService.delete_ip_whitelist(mock_session, company_id, ip_entry.id, actor_email="it.admin@company.com")
     assert deleted is True
 
 
 @pytest.mark.asyncio
 async def test_user_session_revocation_and_force_logout():
     """Verify SecuritySettingService revokes individual active sessions and force logouts all."""
+    company_id = uuid.uuid4()
     mock_session = AsyncMock()
-    session_obj = UserSession(id=uuid.uuid4(), user_email="dev@company.com", is_active=True)
-    mock_session.execute = AsyncMock(return_value=MagicMock(scalars=MagicMock(return_value=MagicMock(first=MagicMock(return_value=session_obj)))))
+    token_obj = MagicMock(id=uuid.uuid4(), revoked=False)
+    user_obj = MagicMock(id=uuid.uuid4(), company_id=company_id)
+    mock_session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[(token_obj, user_obj)])))
+    mock_session.flush = AsyncMock()
     mock_session.commit = AsyncMock()
     mock_session.add = MagicMock()
 
     # Revoke single session
-    revoked = await SecuritySettingService.revoke_session(mock_session, session_obj.id, actor_email="it.admin@company.com")
+    revoked = await SecuritySettingService.revoke_session(mock_session, token_obj.id, actor_email="it.admin@company.com", company_id=company_id)
     assert revoked is True
-    assert session_obj.is_active is False
+    assert token_obj.revoked is True
 
     # Force logout all
-    mock_session.execute = AsyncMock(return_value=MagicMock(rowcount=5))
-    count = await SecuritySettingService.logout_all_sessions(mock_session, actor_email="it.admin@company.com")
+    batch_rows = [(MagicMock(id=uuid.uuid4(), revoked=False), user_obj) for _ in range(5)]
+    mock_session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=batch_rows)))
+    count = await SecuritySettingService.logout_all_sessions(mock_session, actor_email="it.admin@company.com", company_id=company_id)
     assert count == 5
 
 

@@ -275,8 +275,10 @@ class ParallelPayrollComparisonService:
 
     @classmethod
     async def get_report(cls, session: AsyncSession, report_id: uuid.UUID, company_id: Optional[uuid.UUID] = None):
+        if company_id is None:
+            raise HTTPException(status_code=403, detail="Company tenant scope is required.")
         report = await session.get(ParallelPayrollComparisonReport, report_id)
-        if report is None or (company_id is not None and report.company_id != company_id):
+        if report is None or report.company_id != company_id:
             raise HTTPException(status_code=404, detail="Parallel comparison report not found.")
         return report
 

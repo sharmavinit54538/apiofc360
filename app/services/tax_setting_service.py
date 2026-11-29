@@ -6,17 +6,41 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 import uuid
 
+from fastapi import HTTPException
 from sqlalchemy import select, update, delete
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.models.tax_setting import PayrollTaxSetting, PayrollTaxSlab, PayrollTaxHistory, PayrollTaxAuditLog
 
 
+def _require_company_id(company_id: Optional[uuid.UUID]) -> uuid.UUID:
+    """Enforce mandatory non-null UUID company tenant scope."""
+    if company_id is None:
+        raise HTTPException(status_code=403, detail="Company tenant scope is required.")
+    if isinstance(company_id, uuid.UUID):
+        return company_id
+    try:
+        return uuid.UUID(str(company_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=403, detail="Invalid company tenant scope.") from exc
+
+
 class TaxSettingService:
     @staticmethod
-    async def list_tax_settings(db: AsyncSession, type_filter: Optional[str] = None) -> List[PayrollTaxSetting]:
-        """Fetch all tax settings ordered by display order."""
-        stmt = select(PayrollTaxSetting)
+    async def list_tax_settings(
+        db: AsyncSession,
+        company_id: Optional[uuid.UUID] = None,
+        type_filter: Optional[str] = None,
+    ) -> List[PayrollTaxSetting]:
+        """Fetch all tax settings ordered by display order for a company."""
+        tenant_id = _require_company_id(company_id)
+        stmt = (
+            select(PayrollTaxSetting)
+            .options(selectinload(PayrollTaxSetting.slabs))
+            .where(PayrollTaxSetting.company_id == tenant_id)
+        )
         if type_filter and type_filter != "ALL":
             stmt = stmt.where(PayrollTaxSetting.tax_type == type_filter.upper())
         stmt = stmt.order_by(PayrollTaxSetting.display_order.asc(), PayrollTaxSetting.created_at.asc())
@@ -25,96 +49,121 @@ class TaxSettingService:
         tax_settings = res.scalars().all()
 
         if not tax_settings:
-            # Seed Indian Statutory Tax Rules for FY 2026-27
-            new_regime = PayrollTaxSetting(
-                tax_name="Income Tax (New Tax Regime - FY 2026-27)",
-                tax_code="TAX_NEW_REGIME_FY26",
-                tax_type="INCOME_TAX_NEW",
-                description="Default simplified tax regime with standard deduction of ₹75,000",
-                financial_year="2026-2027",
-                country="IND",
-                calc_type="PROGRESSIVE_SLAB",
-                std_deduction=Decimal("75000.00"),
-                is_active=True,
-                display_order=1
-            )
-            db.add(new_regime)
-            await db.flush()
+            any_existing = (
+                await db.execute(
+                    select(PayrollTaxSetting.id).where(PayrollTaxSetting.company_id == tenant_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if any_existing is None:
+                # Seed Indian Statutory Tax Rules for FY 2026-27
+                new_regime = PayrollTaxSetting(
+                    company_id=tenant_id,
+                    tax_name="Income Tax (New Tax Regime - FY 2026-27)",
+                    tax_code="TAX_NEW_REGIME_FY26",
+                    tax_type="INCOME_TAX_NEW",
+                    description="Default simplified tax regime with standard deduction of ₹75,000",
+                    financial_year="2026-2027",
+                    country="IND",
+                    calc_type="PROGRESSIVE_SLAB",
+                    std_deduction=Decimal("75000.00"),
+                    is_active=True,
+                    display_order=1
+                )
+                db.add(new_regime)
+                await db.flush()
 
-            # Seed New Regime Slabs
-            new_slabs = [
-                PayrollTaxSlab(tax_setting_id=new_regime.id, min_income=Decimal("0.00"), max_income=Decimal("300000.00"), tax_rate=Decimal("0.00")),
-                PayrollTaxSlab(tax_setting_id=new_regime.id, min_income=Decimal("300000.00"), max_income=Decimal("700000.00"), tax_rate=Decimal("0.05")),
-                PayrollTaxSlab(tax_setting_id=new_regime.id, min_income=Decimal("700000.00"), max_income=Decimal("1000000.00"), tax_rate=Decimal("0.10")),
-                PayrollTaxSlab(tax_setting_id=new_regime.id, min_income=Decimal("1000000.00"), max_income=Decimal("1200000.00"), tax_rate=Decimal("0.15")),
-                PayrollTaxSlab(tax_setting_id=new_regime.id, min_income=Decimal("1200000.00"), max_income=Decimal("1500000.00"), tax_rate=Decimal("0.20")),
-                PayrollTaxSlab(tax_setting_id=new_regime.id, min_income=Decimal("1500000.00"), max_income=None, tax_rate=Decimal("0.30")),
-            ]
-            for s in new_slabs:
-                db.add(s)
+                # Seed New Regime Slabs
+                new_slabs = [
+                    PayrollTaxSlab(tax_setting_id=new_regime.id, min_income=Decimal("0.00"), max_income=Decimal("300000.00"), tax_rate=Decimal("0.00")),
+                    PayrollTaxSlab(tax_setting_id=new_regime.id, min_income=Decimal("300000.00"), max_income=Decimal("700000.00"), tax_rate=Decimal("0.05")),
+                    PayrollTaxSlab(tax_setting_id=new_regime.id, min_income=Decimal("700000.00"), max_income=Decimal("1000000.00"), tax_rate=Decimal("0.10")),
+                    PayrollTaxSlab(tax_setting_id=new_regime.id, min_income=Decimal("1000000.00"), max_income=Decimal("1200000.00"), tax_rate=Decimal("0.15")),
+                    PayrollTaxSlab(tax_setting_id=new_regime.id, min_income=Decimal("1200000.00"), max_income=Decimal("1500000.00"), tax_rate=Decimal("0.20")),
+                    PayrollTaxSlab(tax_setting_id=new_regime.id, min_income=Decimal("1500000.00"), max_income=None, tax_rate=Decimal("0.30")),
+                ]
+                for s in new_slabs:
+                    db.add(s)
 
-            # Seed Provident Fund (EPF)
-            epf = PayrollTaxSetting(
-                tax_name="Provident Fund (EPF)",
-                tax_code="TAX_PF_EPF",
-                tax_type="PF_EPF",
-                description="Statutory EPF deduction (12% employee / 12% employer)",
-                financial_year="2026-2027",
-                country="IND",
-                calc_type="PERCENTAGE",
-                employee_rate=Decimal("0.1200"),
-                employer_rate=Decimal("0.1200"),
-                wage_ceiling=Decimal("15000.00"),
-                is_active=True,
-                display_order=2
-            )
-            db.add(epf)
+                # Seed Provident Fund (EPF)
+                epf = PayrollTaxSetting(
+                    company_id=tenant_id,
+                    tax_name="Provident Fund (EPF)",
+                    tax_code="TAX_PF_EPF",
+                    tax_type="PF_EPF",
+                    description="Statutory EPF deduction (12% employee / 12% employer)",
+                    financial_year="2026-2027",
+                    country="IND",
+                    calc_type="PERCENTAGE",
+                    employee_rate=Decimal("0.1200"),
+                    employer_rate=Decimal("0.1200"),
+                    wage_ceiling=Decimal("15000.00"),
+                    is_active=True,
+                    display_order=2
+                )
+                db.add(epf)
 
-            # Seed ESI
-            esi = PayrollTaxSetting(
-                tax_name="Employee State Insurance (ESI)",
-                tax_code="TAX_ESI_STATUTORY",
-                tax_type="ESI",
-                description="Statutory social security contribution (0.75% employee / 3.25% employer)",
-                financial_year="2026-2027",
-                country="IND",
-                calc_type="PERCENTAGE",
-                employee_rate=Decimal("0.0075"),
-                employer_rate=Decimal("0.0325"),
-                wage_ceiling=Decimal("21000.00"),
-                is_active=True,
-                display_order=3
-            )
-            db.add(esi)
+                # Seed ESI
+                esi = PayrollTaxSetting(
+                    company_id=tenant_id,
+                    tax_name="Employee State Insurance (ESI)",
+                    tax_code="TAX_ESI_STATUTORY",
+                    tax_type="ESI",
+                    description="Statutory social security contribution (0.75% employee / 3.25% employer)",
+                    financial_year="2026-2027",
+                    country="IND",
+                    calc_type="PERCENTAGE",
+                    employee_rate=Decimal("0.0075"),
+                    employer_rate=Decimal("0.0325"),
+                    wage_ceiling=Decimal("21000.00"),
+                    is_active=True,
+                    display_order=3
+                )
+                db.add(esi)
 
-            # Seed Professional Tax (PT Telangana)
-            pt = PayrollTaxSetting(
-                tax_name="Professional Tax (Telangana)",
-                tax_code="TAX_PT_TELANGANA",
-                tax_type="PROFESSIONAL_TAX",
-                description="State Professional Tax jurisdiction rule",
-                financial_year="2026-2027",
-                country="IND",
-                state="TELANGANA",
-                calc_type="FIXED",
-                employee_rate=Decimal("0.00"),
-                wage_ceiling=Decimal("200.00"),
-                is_active=True,
-                display_order=4
-            )
-            db.add(pt)
+                # Seed Professional Tax (PT Telangana)
+                pt = PayrollTaxSetting(
+                    company_id=tenant_id,
+                    tax_name="Professional Tax (Telangana)",
+                    tax_code="TAX_PT_TELANGANA",
+                    tax_type="PROFESSIONAL_TAX",
+                    description="State Professional Tax jurisdiction rule",
+                    financial_year="2026-2027",
+                    country="IND",
+                    state="TELANGANA",
+                    calc_type="FIXED",
+                    employee_rate=Decimal("0.00"),
+                    wage_ceiling=Decimal("200.00"),
+                    is_active=True,
+                    display_order=4
+                )
+                db.add(pt)
 
-            await db.commit()
+                try:
+                    await db.commit()
+                except IntegrityError:
+                    await db.rollback()
 
-            res = await db.execute(stmt)
-            tax_settings = res.scalars().all()
+                res = await db.execute(stmt)
+                tax_settings = res.scalars().all()
 
         return list(tax_settings)
 
     @staticmethod
-    async def get_tax_setting_by_id(db: AsyncSession, tax_id: uuid.UUID) -> Optional[PayrollTaxSetting]:
-        """Fetch single tax setting by ID with slabs."""
-        stmt = select(PayrollTaxSetting).where(PayrollTaxSetting.id == tax_id)
+    async def get_tax_setting_by_id(
+        db: AsyncSession,
+        tax_id: uuid.UUID,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> Optional[PayrollTaxSetting]:
+        """Fetch single tax setting by ID with slabs for a company."""
+        tenant_id = _require_company_id(company_id)
+        stmt = (
+            select(PayrollTaxSetting)
+            .options(selectinload(PayrollTaxSetting.slabs))
+            .where(
+                PayrollTaxSetting.id == tax_id,
+                PayrollTaxSetting.company_id == tenant_id,
+            )
+        )
         res = await db.execute(stmt)
         return res.scalars().first()
 
@@ -122,17 +171,25 @@ class TaxSettingService:
     async def create_tax_setting(
         db: AsyncSession,
         data: Dict[str, Any],
+        company_id: Optional[uuid.UUID] = None,
         actor_email: Optional[str] = None,
         ip_address: Optional[str] = None,
         browser: Optional[str] = None
     ) -> PayrollTaxSetting:
-        """Create new tax setting and record audit log."""
+        """Create new tax setting and record audit log for a company."""
+        tenant_id = _require_company_id(company_id)
         code = data.get("tax_code", "").strip().upper()
-        existing = await db.execute(select(PayrollTaxSetting).where(PayrollTaxSetting.tax_code == code))
+        existing = await db.execute(
+            select(PayrollTaxSetting).where(
+                PayrollTaxSetting.company_id == tenant_id,
+                PayrollTaxSetting.tax_code == code,
+            )
+        )
         if existing.scalars().first():
             raise ValueError(f"Tax code '{code}' already exists")
 
         new_item = PayrollTaxSetting(
+            company_id=tenant_id,
             tax_name=data.get("tax_name", "New Tax Rule"),
             tax_code=code,
             tax_type=data.get("tax_type", "INCOME_TAX_NEW"),
@@ -176,25 +233,26 @@ class TaxSettingService:
         db.add(audit_entry)
 
         await db.commit()
-        await db.refresh(new_item)
-        return new_item
+        return await TaxSettingService.get_tax_setting_by_id(db, new_item.id, company_id=tenant_id)  # type: ignore[return-value]
 
     @staticmethod
     async def update_tax_setting(
         db: AsyncSession,
         tax_id: uuid.UUID,
         payload: Dict[str, Any],
+        company_id: Optional[uuid.UUID] = None,
         actor_email: Optional[str] = None,
         ip_address: Optional[str] = None,
         browser: Optional[str] = None
     ) -> Optional[PayrollTaxSetting]:
-        """Update tax setting and refresh slabs."""
-        item = await TaxSettingService.get_tax_setting_by_id(db, tax_id)
+        """Update tax setting and refresh slabs for a company."""
+        tenant_id = _require_company_id(company_id)
+        item = await TaxSettingService.get_tax_setting_by_id(db, tax_id, company_id=tenant_id)
         if not item:
             return None
 
         for key, val in payload.items():
-            if hasattr(item, key) and val is not None and key != "slabs":
+            if hasattr(item, key) and val is not None and key not in ("id", "company_id", "slabs", "created_at"):
                 if key in ("employee_rate", "employer_rate", "wage_ceiling", "std_deduction"):
                     setattr(item, key, Decimal(str(val)))
                 else:
@@ -228,13 +286,18 @@ class TaxSettingService:
         db.add(audit_entry)
 
         await db.commit()
-        await db.refresh(item)
-        return item
+        return await TaxSettingService.get_tax_setting_by_id(db, item.id, company_id=tenant_id)
 
     @staticmethod
-    async def toggle_active(db: AsyncSession, tax_id: uuid.UUID, active_state: bool) -> Optional[PayrollTaxSetting]:
-        """Activate or deactivate tax setting."""
-        item = await TaxSettingService.get_tax_setting_by_id(db, tax_id)
+    async def toggle_active(
+        db: AsyncSession,
+        tax_id: uuid.UUID,
+        active_state: bool,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> Optional[PayrollTaxSetting]:
+        """Activate or deactivate tax setting for a company."""
+        tenant_id = _require_company_id(company_id)
+        item = await TaxSettingService.get_tax_setting_by_id(db, tax_id, company_id=tenant_id)
         if not item:
             return None
 
@@ -242,13 +305,17 @@ class TaxSettingService:
         item.updated_at = datetime.utcnow()
         db.add(item)
         await db.commit()
-        await db.refresh(item)
-        return item
+        return await TaxSettingService.get_tax_setting_by_id(db, item.id, company_id=tenant_id)
 
     @staticmethod
-    async def delete_tax_setting(db: AsyncSession, tax_id: uuid.UUID) -> bool:
-        """Delete custom tax setting."""
-        item = await TaxSettingService.get_tax_setting_by_id(db, tax_id)
+    async def delete_tax_setting(
+        db: AsyncSession,
+        tax_id: uuid.UUID,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> bool:
+        """Delete custom tax setting for a company."""
+        tenant_id = _require_company_id(company_id)
+        item = await TaxSettingService.get_tax_setting_by_id(db, tax_id, company_id=tenant_id)
         if not item:
             return False
 
@@ -257,9 +324,19 @@ class TaxSettingService:
         return True
 
     @staticmethod
-    async def get_audit_logs(db: AsyncSession) -> List[Dict[str, Any]]:
-        """Retrieve audit log entries for tax changes."""
-        stmt = select(PayrollTaxAuditLog).order_by(PayrollTaxAuditLog.created_at.desc()).limit(100)
+    async def get_audit_logs(
+        db: AsyncSession,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve audit log entries for tax changes for a company."""
+        tenant_id = _require_company_id(company_id)
+        stmt = (
+            select(PayrollTaxAuditLog)
+            .join(PayrollTaxSetting, PayrollTaxAuditLog.tax_setting_id == PayrollTaxSetting.id)
+            .where(PayrollTaxSetting.company_id == tenant_id)
+            .order_by(PayrollTaxAuditLog.created_at.desc())
+            .limit(100)
+        )
         res = await db.execute(stmt)
         logs = res.scalars().all()
         return [

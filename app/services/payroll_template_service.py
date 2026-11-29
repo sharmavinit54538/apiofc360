@@ -6,7 +6,9 @@ from typing import Any, Dict, List, Optional
 import uuid
 import re
 
+from fastapi import HTTPException
 from sqlalchemy import select, update, delete
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.payroll_template import (
@@ -17,11 +19,28 @@ from app.models.payroll_template import (
 )
 
 
+def _require_company_id(company_id: Optional[uuid.UUID]) -> uuid.UUID:
+    """Enforce mandatory non-null UUID company tenant scope."""
+    if company_id is None:
+        raise HTTPException(status_code=403, detail="Company tenant scope is required.")
+    if isinstance(company_id, uuid.UUID):
+        return company_id
+    try:
+        return uuid.UUID(str(company_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=403, detail="Invalid company tenant scope.") from exc
+
+
 class PayrollTemplateService:
     @staticmethod
-    async def list_templates(db: AsyncSession, category_filter: Optional[str] = None) -> List[PayrollTemplate]:
-        """Fetch all payroll document templates ordered by created_at."""
-        stmt = select(PayrollTemplate)
+    async def list_templates(
+        db: AsyncSession,
+        company_id: Optional[uuid.UUID] = None,
+        category_filter: Optional[str] = None,
+    ) -> List[PayrollTemplate]:
+        """Fetch all payroll document templates ordered by created_at for a company."""
+        tenant_id = _require_company_id(company_id)
+        stmt = select(PayrollTemplate).where(PayrollTemplate.company_id == tenant_id)
         if category_filter and category_filter != "ALL":
             stmt = stmt.where(PayrollTemplate.category == category_filter.upper())
         stmt = stmt.order_by(PayrollTemplate.created_at.asc())
@@ -30,97 +49,117 @@ class PayrollTemplateService:
         templates = res.scalars().all()
 
         if not templates:
-            # Seed Default Enterprise Payroll Templates
-            defaults = [
-                PayrollTemplate(
-                    template_name="Modern Dark Sapphire Payslip",
-                    template_code="TMPL_PAYSLIP_DARK",
-                    category="PAYSLIP",
-                    description="Default high-end dark themed PDF payslip template with brand header and salary breakdown grid",
-                    doc_format="PDF",
-                    language="EN",
-                    status="PUBLISHED",
-                    version_number=1,
-                    is_default=True,
-                    styling_theme="MODERN_DARK",
-                    html_content=(
-                        "<div style='font-family: sans-serif; background: #0d1526; color: #fff; p: 20px; border-radius: 12px;'>"
-                        "<h1 style='color: #6366f1;'>{{company_name}} — Payslip</h1>"
-                        "<p>Employee: <strong>{{employee_name}}</strong> ({{employee_id}})</p>"
-                        "<p>Designation: {{designation}} | Dept: {{department}}</p>"
-                        "<hr style='border-color: #334155;'/>"
-                        "<table>"
-                        "<tr><td>Basic Salary:</td><td>₹{{basic_salary}}</td></tr>"
-                        "<tr><td>Gross Salary:</td><td>₹{{gross_salary}}</td></tr>"
-                        "<tr><td>Net Salary Credited:</td><td><strong style='color: #10b981;'>₹{{net_salary}}</strong></td></tr>"
-                        "</table>"
-                        "<p>Bank: {{bank_name}} (A/C: {{account_number}})</p>"
-                        "</div>"
+            any_existing = (
+                await db.execute(
+                    select(PayrollTemplate.id).where(PayrollTemplate.company_id == tenant_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if any_existing is None:
+                # Seed Default Enterprise Payroll Templates
+                defaults = [
+                    PayrollTemplate(
+                        company_id=tenant_id,
+                        template_name="Modern Dark Sapphire Payslip",
+                        template_code="TMPL_PAYSLIP_DARK",
+                        category="PAYSLIP",
+                        description="Default high-end dark themed PDF payslip template with brand header and salary breakdown grid",
+                        doc_format="PDF",
+                        language="EN",
+                        status="PUBLISHED",
+                        version_number=1,
+                        is_default=True,
+                        styling_theme="MODERN_DARK",
+                        html_content=(
+                            "<div style='font-family: sans-serif; background: #0d1526; color: #fff; p: 20px; border-radius: 12px;'>"
+                            "<h1 style='color: #6366f1;'>{{company_name}} — Payslip</h1>"
+                            "<p>Employee: <strong>{{employee_name}}</strong> ({{employee_id}})</p>"
+                            "<p>Designation: {{designation}} | Dept: {{department}}</p>"
+                            "<hr style='border-color: #334155;'/>"
+                            "<table>"
+                            "<tr><td>Basic Salary:</td><td>₹{{basic_salary}}</td></tr>"
+                            "<tr><td>Gross Salary:</td><td>₹{{gross_salary}}</td></tr>"
+                            "<tr><td>Net Salary Credited:</td><td><strong style='color: #10b981;'>₹{{net_salary}}</strong></td></tr>"
+                            "</table>"
+                            "<p>Bank: {{bank_name}} (A/C: {{account_number}})</p>"
+                            "</div>"
+                        ),
+                        header_logo_url="https://aurix.ai/assets/logo.png",
+                        footer_text="Confidential — Generated by Aurix AI Enterprise HRMS System"
                     ),
-                    header_logo_url="https://aurix.ai/assets/logo.png",
-                    footer_text="Confidential — Generated by Aurix AI Enterprise HRMS System"
-                ),
-                PayrollTemplate(
-                    template_name="Enterprise Minimal White Payslip",
-                    template_code="TMPL_PAYSLIP_CLEAN",
-                    category="PAYSLIP",
-                    description="Clean white light-mode PDF payslip template for standard printer output",
-                    doc_format="PDF",
-                    language="EN",
-                    status="PUBLISHED",
-                    version_number=1,
-                    is_default=False,
-                    styling_theme="ENTERPRISE_CLEAN",
-                    html_content=(
-                        "<div style='font-family: Arial; background: #ffffff; color: #1e293b; padding: 24px; border: 1px solid #cbd5e1;'>"
-                        "<h2 style='color: #0f172a;'>PAYSLIP STATEMENT — {{company_name}}</h2>"
-                        "<p>Name: {{employee_name}} | ID: {{employee_id}}</p>"
-                        "<p>Designation: {{designation}}</p>"
-                        "<table style='width: 100%; border-collapse: collapse;'>"
-                        "<tr style='background: #f8fafc;'><td>Basic:</td><td>₹{{basic_salary}}</td></tr>"
-                        "<tr><td>Net Payable:</td><td><strong>₹{{net_salary}}</strong></td></tr>"
-                        "</table>"
-                        "</div>"
+                    PayrollTemplate(
+                        company_id=tenant_id,
+                        template_name="Enterprise Minimal White Payslip",
+                        template_code="TMPL_PAYSLIP_CLEAN",
+                        category="PAYSLIP",
+                        description="Clean white light-mode PDF payslip template for standard printer output",
+                        doc_format="PDF",
+                        language="EN",
+                        status="PUBLISHED",
+                        version_number=1,
+                        is_default=False,
+                        styling_theme="ENTERPRISE_CLEAN",
+                        html_content=(
+                            "<div style='font-family: Arial; background: #ffffff; color: #1e293b; padding: 24px; border: 1px solid #cbd5e1;'>"
+                            "<h2 style='color: #0f172a;'>PAYSLIP STATEMENT — {{company_name}}</h2>"
+                            "<p>Name: {{employee_name}} | ID: {{employee_id}}</p>"
+                            "<p>Designation: {{designation}}</p>"
+                            "<table style='width: 100%; border-collapse: collapse;'>"
+                            "<tr style='background: #f8fafc;'><td>Basic:</td><td>₹{{basic_salary}}</td></tr>"
+                            "<tr><td>Net Payable:</td><td><strong>₹{{net_salary}}</strong></td></tr>"
+                            "</table>"
+                            "</div>"
+                        ),
+                        header_logo_url="https://aurix.ai/assets/logo-black.png",
+                        footer_text="System Generated Statement"
                     ),
-                    header_logo_url="https://aurix.ai/assets/logo-black.png",
-                    footer_text="System Generated Statement"
-                ),
-                PayrollTemplate(
-                    template_name="Annual Salary Revision Letter",
-                    template_code="TMPL_SALARY_REVISION",
-                    category="SALARY_REVISION",
-                    description="Official company letterhead document for annual CTC increment and revision",
-                    doc_format="PDF",
-                    language="EN",
-                    status="PUBLISHED",
-                    version_number=1,
-                    is_default=False,
-                    styling_theme="CLASSIC_CORPORATE",
-                    html_content=(
-                        "<div style='font-family: Georgia, serif; padding: 30px; line-height: 1.6;'>"
-                        "<h3>SALARY REVISION LETTER</h3>"
-                        "<p>Dear <strong>{{employee_name}}</strong>,</p>"
-                        "<p>We are pleased to inform you that effective April 1st, 2026, your gross revised CTC is updated to <strong>₹{{gross_salary}}</strong>.</p>"
-                        "<p>Sincerely,<br/>Management Team<br/>{{company_name}}</p>"
-                        "</div>"
+                    PayrollTemplate(
+                        company_id=tenant_id,
+                        template_name="Annual Salary Revision Letter",
+                        template_code="TMPL_SALARY_REVISION",
+                        category="SALARY_REVISION",
+                        description="Official company letterhead document for annual CTC increment and revision",
+                        doc_format="PDF",
+                        language="EN",
+                        status="PUBLISHED",
+                        version_number=1,
+                        is_default=False,
+                        styling_theme="CLASSIC_CORPORATE",
+                        html_content=(
+                            "<div style='font-family: Georgia, serif; padding: 30px; line-height: 1.6;'>"
+                            "<h3>SALARY REVISION LETTER</h3>"
+                            "<p>Dear <strong>{{employee_name}}</strong>,</p>"
+                            "<p>We are pleased to inform you that effective April 1st, 2026, your gross revised CTC is updated to <strong>₹{{gross_salary}}</strong>.</p>"
+                            "<p>Sincerely,<br/>Management Team<br/>{{company_name}}</p>"
+                            "</div>"
+                        ),
+                        footer_text="Aurix AI HR Operations"
                     ),
-                    footer_text="Aurix AI HR Operations"
-                ),
-            ]
+                ]
 
-            for item in defaults:
-                db.add(item)
-            await db.commit()
+                for item in defaults:
+                    db.add(item)
+                try:
+                    await db.commit()
+                except IntegrityError:
+                    await db.rollback()
 
-            res = await db.execute(stmt)
-            templates = res.scalars().all()
+                res = await db.execute(stmt)
+                templates = res.scalars().all()
 
         return list(templates)
 
     @staticmethod
-    async def get_template_by_id(db: AsyncSession, template_id: uuid.UUID) -> Optional[PayrollTemplate]:
-        """Fetch single payroll template by ID."""
-        stmt = select(PayrollTemplate).where(PayrollTemplate.id == template_id)
+    async def get_template_by_id(
+        db: AsyncSession,
+        template_id: uuid.UUID,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> Optional[PayrollTemplate]:
+        """Fetch single payroll template by ID for a company."""
+        tenant_id = _require_company_id(company_id)
+        stmt = select(PayrollTemplate).where(
+            PayrollTemplate.id == template_id,
+            PayrollTemplate.company_id == tenant_id,
+        )
         res = await db.execute(stmt)
         return res.scalars().first()
 
@@ -128,17 +167,25 @@ class PayrollTemplateService:
     async def create_template(
         db: AsyncSession,
         data: Dict[str, Any],
+        company_id: Optional[uuid.UUID] = None,
         actor_email: Optional[str] = None,
         ip_address: Optional[str] = None,
         browser: Optional[str] = None
     ) -> PayrollTemplate:
-        """Create new payroll template and log audit trail."""
+        """Create new payroll template and log audit trail for a company."""
+        tenant_id = _require_company_id(company_id)
         code = data.get("template_code", "").strip().upper()
-        existing = await db.execute(select(PayrollTemplate).where(PayrollTemplate.template_code == code))
+        existing = await db.execute(
+            select(PayrollTemplate).where(
+                PayrollTemplate.company_id == tenant_id,
+                PayrollTemplate.template_code == code,
+            )
+        )
         if existing.scalars().first():
             raise ValueError(f"Template code '{code}' already exists")
 
         new_tmpl = PayrollTemplate(
+            company_id=tenant_id,
             template_name=data.get("template_name", "New Document Template"),
             template_code=code,
             category=data.get("category", "PAYSLIP"),
@@ -178,12 +225,14 @@ class PayrollTemplateService:
         db: AsyncSession,
         template_id: uuid.UUID,
         payload: Dict[str, Any],
+        company_id: Optional[uuid.UUID] = None,
         actor_email: Optional[str] = None,
         ip_address: Optional[str] = None,
         browser: Optional[str] = None
     ) -> Optional[PayrollTemplate]:
         """Update template with automatic version increment if html_content changes."""
-        tmpl = await PayrollTemplateService.get_template_by_id(db, template_id)
+        tenant_id = _require_company_id(company_id)
+        tmpl = await PayrollTemplateService.get_template_by_id(db, template_id, company_id=tenant_id)
         if not tmpl:
             return None
 
@@ -202,7 +251,7 @@ class PayrollTemplateService:
             tmpl.version_number += 1
 
         for key, val in payload.items():
-            if hasattr(tmpl, key) and val is not None:
+            if hasattr(tmpl, key) and val is not None and key not in ("id", "company_id", "created_at"):
                 setattr(tmpl, key, val)
 
         tmpl.updated_at = datetime.utcnow()
@@ -225,14 +274,20 @@ class PayrollTemplateService:
         return tmpl
 
     @staticmethod
-    async def duplicate_template(db: AsyncSession, template_id: uuid.UUID) -> Optional[PayrollTemplate]:
-        """Clone existing template into a new draft template."""
-        tmpl = await PayrollTemplateService.get_template_by_id(db, template_id)
+    async def duplicate_template(
+        db: AsyncSession,
+        template_id: uuid.UUID,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> Optional[PayrollTemplate]:
+        """Clone existing template into a new draft template for a company."""
+        tenant_id = _require_company_id(company_id)
+        tmpl = await PayrollTemplateService.get_template_by_id(db, template_id, company_id=tenant_id)
         if not tmpl:
             return None
 
         clone_code = f"{tmpl.template_code}_COPY_{uuid.uuid4().hex[:4].upper()}"
         clone = PayrollTemplate(
+            company_id=tenant_id,
             template_name=f"{tmpl.template_name} (Copy)",
             template_code=clone_code,
             category=tmpl.category,
@@ -278,9 +333,19 @@ class PayrollTemplateService:
         return merged
 
     @staticmethod
-    async def get_audit_logs(db: AsyncSession) -> List[Dict[str, Any]]:
-        """Retrieve audit log entries for template operations."""
-        stmt = select(PayrollTemplateAuditLog).order_by(PayrollTemplateAuditLog.created_at.desc()).limit(100)
+    async def get_audit_logs(
+        db: AsyncSession,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve audit log entries for template operations for a company."""
+        tenant_id = _require_company_id(company_id)
+        stmt = (
+            select(PayrollTemplateAuditLog)
+            .join(PayrollTemplate, PayrollTemplateAuditLog.template_id == PayrollTemplate.id)
+            .where(PayrollTemplate.company_id == tenant_id)
+            .order_by(PayrollTemplateAuditLog.created_at.desc())
+            .limit(100)
+        )
         res = await db.execute(stmt)
         logs = res.scalars().all()
         return [

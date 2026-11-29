@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.payroll.dependencies import DB, Claims
 from app.api.payroll.permissions import _require_admin_or_manager, _require_tenant_id, _uid
 from app.api.payroll.responses import success_response
+from app.core.proxy import client_ip
 from app.schemas.auth import APIResponse
 from app.schemas.payroll_settings import (
     PayrollSettingsSchema,
@@ -110,9 +111,9 @@ async def update_payroll_settings(
     _require_admin_or_manager(claims)
     company_id = _require_tenant_id(claims, allow_super_admin_global=True)
 
-    actor_email = claims.get("email") if claims else "admin@aurix.ai"
+    actor_email = (claims.get("email") if claims else None) or "system_admin@ofc360.local"
     actor_role = claims.get("role") if claims else "ADMIN"
-    ip_address = request.client.host if request.client else "127.0.0.1"
+    ip_address = client_ip(request)
     user_agent = request.headers.get("user-agent", "Browser Dashboard")
 
     # Normalize camelCase UI form keys if sent directly alongside snake_case schema keys

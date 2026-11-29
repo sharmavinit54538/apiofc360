@@ -6,7 +6,9 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 import uuid
 
+from fastapi import HTTPException
 from sqlalchemy import select, update, delete
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.overtime_setting import (
@@ -17,16 +19,37 @@ from app.models.overtime_setting import (
 )
 
 
+def _require_company_id(company_id: Optional[uuid.UUID]) -> uuid.UUID:
+    """Enforce mandatory non-null UUID company tenant scope."""
+    if company_id is None:
+        raise HTTPException(status_code=403, detail="Company tenant scope is required.")
+    if isinstance(company_id, uuid.UUID):
+        return company_id
+    try:
+        return uuid.UUID(str(company_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=403, detail="Invalid company tenant scope.") from exc
+
+
 class OvertimeSettingService:
     @staticmethod
-    async def get_settings(db: AsyncSession) -> PayrollOvertimeSetting:
+    async def get_settings(
+        db: AsyncSession,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> PayrollOvertimeSetting:
         """Fetch or initialize company overtime policy settings."""
-        stmt = select(PayrollOvertimeSetting).order_by(PayrollOvertimeSetting.created_at.asc())
+        tenant_id = _require_company_id(company_id)
+        stmt = (
+            select(PayrollOvertimeSetting)
+            .where(PayrollOvertimeSetting.company_id == tenant_id)
+            .order_by(PayrollOvertimeSetting.created_at.asc())
+        )
         res = await db.execute(stmt)
         setting = res.scalars().first()
 
         if not setting:
             setting = PayrollOvertimeSetting(
+                company_id=tenant_id,
                 overtime_enabled=True,
                 overtime_code="OT_POLICY_STD",
                 calc_method="HOURLY_MULTIPLIER",
@@ -46,8 +69,12 @@ class OvertimeSettingService:
                 comp_off_expiry_days=90
             )
             db.add(setting)
-            await db.commit()
-            await db.refresh(setting)
+            try:
+                await db.commit()
+                await db.refresh(setting)
+            except IntegrityError:
+                await db.rollback()
+                setting = (await db.execute(stmt)).scalars().first()
 
         return setting
 
@@ -55,15 +82,17 @@ class OvertimeSettingService:
     async def update_settings(
         db: AsyncSession,
         payload: Dict[str, Any],
+        company_id: Optional[uuid.UUID] = None,
         actor_email: Optional[str] = None,
         ip_address: Optional[str] = None,
         browser: Optional[str] = None
     ) -> PayrollOvertimeSetting:
         """Update overtime settings with audit log."""
-        setting = await OvertimeSettingService.get_settings(db)
+        tenant_id = _require_company_id(company_id)
+        setting = await OvertimeSettingService.get_settings(db, company_id=tenant_id)
 
         for key, val in payload.items():
-            if hasattr(setting, key) and val is not None:
+            if hasattr(setting, key) and val is not None and key not in ("id", "company_id", "created_at"):
                 if key.endswith("_multiplier") or key.endswith("_hours") or key.startswith("max_") or key.startswith("min_"):
                     setattr(setting, key, Decimal(str(val)))
                 else:
@@ -93,12 +122,14 @@ class OvertimeSettingService:
         db: AsyncSession,
         basic_salary: float,
         overtime_hours: float,
+        company_id: Optional[uuid.UUID] = None,
         ot_type: str = "STANDARD",
         working_days: int = 26,
         hours_per_day: int = 8
     ) -> Dict[str, Any]:
         """Calculate overtime payout based on basic salary, hours, and OT type multiplier."""
-        setting = await OvertimeSettingService.get_settings(db)
+        tenant_id = _require_company_id(company_id)
+        setting = await OvertimeSettingService.get_settings(db, company_id=tenant_id)
 
         hourly_rate = basic_salary / (working_days * hours_per_day)
 
@@ -125,9 +156,19 @@ class OvertimeSettingService:
         }
 
     @staticmethod
-    async def get_audit_logs(db: AsyncSession) -> List[Dict[str, Any]]:
+    async def get_audit_logs(
+        db: AsyncSession,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> List[Dict[str, Any]]:
         """Retrieve audit log entries for overtime policy changes."""
-        stmt = select(PayrollOvertimeAuditLog).order_by(PayrollOvertimeAuditLog.created_at.desc()).limit(100)
+        tenant_id = _require_company_id(company_id)
+        stmt = (
+            select(PayrollOvertimeAuditLog)
+            .join(PayrollOvertimeSetting, PayrollOvertimeAuditLog.setting_id == PayrollOvertimeSetting.id)
+            .where(PayrollOvertimeSetting.company_id == tenant_id)
+            .order_by(PayrollOvertimeAuditLog.created_at.desc())
+            .limit(100)
+        )
         res = await db.execute(stmt)
         logs = res.scalars().all()
         return [

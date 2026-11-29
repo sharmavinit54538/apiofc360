@@ -6,8 +6,9 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_admin
+from app.api.payroll.permissions import _require_admin_or_manager, _require_admin, _require_tenant_id
 from app.api.payroll.responses import success_response
+from app.core.proxy import client_ip
 from app.schemas.auth import APIResponse
 from app.schemas.payroll_template import (
     PayrollTemplateSchema,
@@ -52,7 +53,8 @@ async def list_payroll_templates(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    templates = await PayrollTemplateService.list_templates(db, category_filter=category_filter)
+    co_id = _require_tenant_id(claims)
+    templates = await PayrollTemplateService.list_templates(db, company_id=co_id, category_filter=category_filter)
     items = [_tmpl_to_dict(t) for t in templates]
     return success_response({"items": items, "total": len(items)}, "Payroll templates retrieved successfully.")
 
@@ -63,7 +65,8 @@ async def get_template_audit(
     db: DB = None,
 ) -> APIResponse[List[dict]]:
     _require_admin_or_manager(claims)
-    logs = await PayrollTemplateService.get_audit_logs(db)
+    co_id = _require_tenant_id(claims)
+    logs = await PayrollTemplateService.get_audit_logs(db, company_id=co_id)
     return success_response(logs, "Template audit log retrieved.")
 
 
@@ -73,7 +76,8 @@ async def get_template_history(
     db: DB = None,
 ) -> APIResponse[List[dict]]:
     _require_admin_or_manager(claims)
-    logs = await PayrollTemplateService.get_audit_logs(db)
+    co_id = _require_tenant_id(claims)
+    logs = await PayrollTemplateService.get_audit_logs(db, company_id=co_id)
     return success_response(logs, "Template version history retrieved.")
 
 
@@ -84,7 +88,8 @@ async def get_template_details(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    tmpl = await PayrollTemplateService.get_template_by_id(db, template_id)
+    co_id = _require_tenant_id(claims)
+    tmpl = await PayrollTemplateService.get_template_by_id(db, template_id, company_id=co_id)
     if not tmpl:
         raise HTTPException(status_code=404, detail="Template not found.")
     return success_response(_tmpl_to_dict(tmpl), "Template details retrieved.")
@@ -93,19 +98,21 @@ async def get_template_details(
 @router.post("/templates", status_code=201, response_model=APIResponse[dict], summary="Create new payroll template")
 async def create_template(
     payload: PayrollTemplateCreateSchema,
-    request: Request,
+    request: Request = None,
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
+    co_id = _require_tenant_id(claims)
     actor_email = claims.get("email") if claims else "admin@aurix.ai"
-    ip_address = request.client.host if request.client else "127.0.0.1"
-    browser = request.headers.get("user-agent", "Dashboard Web")
+    ip_address = client_ip(request)
+    browser = request.headers.get("user-agent", "Dashboard Web") if request else "Dashboard Web"
 
     try:
         created = await PayrollTemplateService.create_template(
             db=db,
             data=payload.model_dump(),
+            company_id=co_id,
             actor_email=actor_email,
             ip_address=ip_address,
             browser=browser
@@ -120,19 +127,21 @@ async def create_template(
 async def update_template(
     template_id: uuid.UUID,
     payload: dict,
-    request: Request,
+    request: Request = None,
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
+    co_id = _require_tenant_id(claims)
     actor_email = claims.get("email") if claims else "admin@aurix.ai"
-    ip_address = request.client.host if request.client else "127.0.0.1"
-    browser = request.headers.get("user-agent", "Dashboard Web")
+    ip_address = client_ip(request)
+    browser = request.headers.get("user-agent", "Dashboard Web") if request else "Dashboard Web"
 
     updated = await PayrollTemplateService.update_template(
         db=db,
         template_id=template_id,
         payload=payload,
+        company_id=co_id,
         actor_email=actor_email,
         ip_address=ip_address,
         browser=browser
@@ -149,7 +158,8 @@ async def duplicate_template(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    cloned = await PayrollTemplateService.duplicate_template(db, template_id)
+    co_id = _require_tenant_id(claims)
+    cloned = await PayrollTemplateService.duplicate_template(db, template_id, company_id=co_id)
     if not cloned:
         raise HTTPException(status_code=404, detail="Template not found.")
     return success_response(_tmpl_to_dict(cloned), "Template duplicated successfully.")
@@ -163,7 +173,8 @@ async def preview_template(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    tmpl = await PayrollTemplateService.get_template_by_id(db, template_id)
+    co_id = _require_tenant_id(claims)
+    tmpl = await PayrollTemplateService.get_template_by_id(db, template_id, company_id=co_id)
     if not tmpl:
         raise HTTPException(status_code=404, detail="Template not found.")
     rendered_html = await PayrollTemplateService.render_merged_template(tmpl, payload or {})
@@ -177,7 +188,8 @@ async def publish_template(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    tmpl = await PayrollTemplateService.get_template_by_id(db, template_id)
+    co_id = _require_tenant_id(claims)
+    tmpl = await PayrollTemplateService.get_template_by_id(db, template_id, company_id=co_id)
     if not tmpl:
         raise HTTPException(status_code=404, detail="Template not found.")
     tmpl.status = "PUBLISHED"
@@ -192,7 +204,8 @@ async def archive_template(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    tmpl = await PayrollTemplateService.get_template_by_id(db, template_id)
+    co_id = _require_tenant_id(claims)
+    tmpl = await PayrollTemplateService.get_template_by_id(db, template_id, company_id=co_id)
     if not tmpl:
         raise HTTPException(status_code=404, detail="Template not found.")
     tmpl.status = "ARCHIVED"

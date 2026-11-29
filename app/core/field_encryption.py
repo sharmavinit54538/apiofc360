@@ -20,6 +20,7 @@ written by this type: new/updated values are encrypted, while
 from __future__ import annotations
 
 import base64
+from functools import lru_cache
 import hashlib
 import hmac
 import json
@@ -124,10 +125,11 @@ def _decode_key_material(material: str) -> bytes:
     return hashlib.sha256(b"ofc360:field-key:v1\x00" + encoded).digest()
 
 
-def _key_ring() -> list[tuple[str, bytes]]:
+@lru_cache(maxsize=8)
+def _build_key_ring(configured_keys: tuple[str, ...]) -> tuple[tuple[str, bytes], ...]:
     ring: list[tuple[str, bytes]] = []
     seen_ids: set[str] = set()
-    for material in _configured_keys():
+    for material in configured_keys:
         key = _decode_key_material(material)
         # The key id is only a short fingerprint, never key material itself.
         key_id = hashlib.sha256(b"ofc360:key-id:v1\x00" + key).hexdigest()[:12]
@@ -138,7 +140,11 @@ def _key_ring() -> list[tuple[str, bytes]]:
         raise FieldEncryptionError(
             "FIELD_ENCRYPTION_KEY is required to read or write encrypted PII fields."
         )
-    return ring
+    return tuple(ring)
+
+
+def _key_ring() -> tuple[tuple[str, bytes], ...]:
+    return _build_key_ring(tuple(_configured_keys()))
 
 
 def extract_key_id(value: Any) -> str | None:

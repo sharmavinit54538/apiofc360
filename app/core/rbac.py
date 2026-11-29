@@ -6,7 +6,7 @@ import logging
 from typing import Annotated, Callable, Sequence
 import uuid
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db_session
@@ -325,6 +325,7 @@ def require_roles(*allowed_roles: RoleEnum | str) -> Callable[[dict], dict]:
 async def require_super_admin(
     claims: Annotated[dict, Depends(get_current_user_claims)],
     session: Annotated[AsyncSession | None, Depends(get_db_session)] = None,
+    request: Request = None,
 ) -> dict:
     """Allow only the official, active Super Admin identity (superadmin@ofc360.com)."""
     user_role = (claims.get("role") or "").lower().strip()
@@ -370,9 +371,17 @@ async def require_super_admin(
                 detail="Invalid user ID in token.",
             )
 
-        from app.repositories.auth_repository import AuthRepository
-        repo = AuthRepository(session)
-        user = await repo.get_user_by_id(user_id)
+        cached_user = getattr(request.state, "_validated_user", None) if request is not None else None
+        if (
+            cached_user is not None
+            and str(getattr(cached_user, "id", "")) == str(user_id)
+            and not getattr(cached_user, "is_deleted", False)
+        ):
+            user = cached_user
+        else:
+            from app.repositories.auth_repository import AuthRepository
+            repo = AuthRepository(session)
+            user = await repo.get_user_by_id(user_id)
         if not user or user.is_deleted:
             logger.warning("RBAC: Super Admin resolution failed: User %s not found in DB or is deleted.", user_id)
             raise HTTPException(

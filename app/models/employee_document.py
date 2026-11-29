@@ -35,6 +35,11 @@ class EmployeeDocument(Base):
         Index("ix_employee_documents_employee_id", "employee_id"),
         Index("ix_employee_documents_status", "status"),
         Index("ix_employee_documents_is_deleted", "is_deleted"),
+        Index(
+            "ix_employee_documents_active_expiry",
+            "expiry_date",
+            postgresql_where=text("is_deleted = false AND status <> 'REJECTED' AND expiry_date IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

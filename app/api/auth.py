@@ -1053,11 +1053,13 @@ async def get_auth_status(request: Request) -> APIResponse[dict]:
 async def get_me(
     claims: Annotated[dict, Depends(get_current_user_claims)],
     account_service: Annotated[AccountService, Depends(get_account_service)],
+    request: Request = None,
 ) -> UserProfileResponse:
     """Return the profile of the currently authenticated user."""
 
     user_id = uuid.UUID(claims["sub"])
-    profile = await account_service.get_profile(user_id)
+    preloaded_user = getattr(request.state, "_validated_user", None) if request is not None else None
+    profile = await account_service.get_profile(user_id, preloaded_user=preloaded_user)
     return UserProfileResponse(
         success=True,
         message="Profile retrieved successfully.",

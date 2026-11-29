@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
 
 from app.api.payroll.dependencies import Claims
-from app.api.payroll.permissions import _require_admin_or_manager
+from app.api.payroll.permissions import _require_admin_or_manager, _require_tenant_id
 from app.db.database import get_db_session
 from app.schemas.payroll_v2.reports import PayrollReportExportRequest
 from app.services.payroll.report_service import PayrollReportService
@@ -50,13 +50,15 @@ async def get_parallel_payroll_comparison(
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_admin_or_manager(claims)
-    company_id = uuid.UUID(claims["company_id"]) if claims and claims.get("company_id") else None
+    company_id = _require_tenant_id(claims)
     if reportId:
         report = await ParallelPayrollComparisonService.get_report(db, reportId, company_id)
         return _ok(_comparison_dict(report), "Parallel payroll comparison retrieved successfully")
-    stmt = select(ParallelPayrollComparisonReport).order_by(desc(ParallelPayrollComparisonReport.created_at))
-    if company_id:
-        stmt = stmt.where(ParallelPayrollComparisonReport.company_id == company_id)
+    stmt = (
+        select(ParallelPayrollComparisonReport)
+        .where(ParallelPayrollComparisonReport.company_id == company_id)
+        .order_by(desc(ParallelPayrollComparisonReport.created_at))
+    )
     if runId:
         stmt = stmt.where(ParallelPayrollComparisonReport.run_id == runId)
         report = (await db.execute(stmt.limit(1))).scalars().first()
@@ -91,8 +93,7 @@ async def get_payroll_report(
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    c_uuid = _require_tenant_id(claims)
 
     filters = {
         "periodId": str(periodId) if periodId else None,
@@ -132,10 +133,8 @@ async def export_payroll_report(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    from app.api.payroll.permissions import _require_tenant_id
-
     _require_admin_or_manager(claims)
-    company_id = _require_tenant_id(claims, allow_super_admin_global=True)
+    company_id = _require_tenant_id(claims)
     export_id = uuid.uuid4()
     job_id = await dispatch_report_export(
         export_id=export_id,
@@ -157,10 +156,8 @@ async def download_report_export(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    from app.api.payroll.permissions import _require_tenant_id
-
     _require_admin_or_manager(claims)
-    company_id = _require_tenant_id(claims, allow_super_admin_global=True)
+    company_id = _require_tenant_id(claims)
     content_bytes, filename = await PayrollReportService.get_export_download(
         db, export_id=exportId, company_id=company_id
     )

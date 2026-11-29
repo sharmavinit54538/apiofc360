@@ -1693,12 +1693,26 @@ class PayslipService:
 
     @classmethod
     async def get_provision_slip_pdf(
-        cls, session: AsyncSession, slip_id: uuid.UUID
+        cls,
+        session: AsyncSession,
+        slip_id: uuid.UUID,
+        company_id: Optional[uuid.UUID] = None,
+        employee_id: Optional[uuid.UUID] = None,
     ) -> tuple[bytes, str]:
-        stmt = select(ProvisionSlip).where(ProvisionSlip.id == slip_id)
+        if company_id is None:
+            raise HTTPException(status_code=403, detail="Company tenant scope is required.")
+        stmt = select(ProvisionSlip).where(
+            ProvisionSlip.id == slip_id,
+            ProvisionSlip.company_id == company_id,
+        )
         slip = (await session.execute(stmt)).scalar_one_or_none()
         if not slip:
             raise HTTPException(status_code=404, detail="Provision slip not found.")
+        if employee_id is not None and slip.employee_id != employee_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: You can only download your own provision slip.",
+            )
         gross = paise_to_decimal(slip.gross_earnings_paise)
         ded = paise_to_decimal(slip.total_deductions_paise)
         net = paise_to_decimal(slip.net_pay_paise)

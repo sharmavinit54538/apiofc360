@@ -43,23 +43,46 @@ class PayrollReportService:
         sort_dir: Optional[str] = "asc",
         company_id: Optional[uuid.UUID] = None,
     ) -> dict[str, Any]:
+        if company_id is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Company tenant scope is required.")
+
         key = report_key.lower().replace("-", "_")
 
-        # Base query joining Payslip and Employee
+        # Project only the exact scalar columns needed (avoids snapshot JSON blobs and encrypted PII columns)
         stmt = (
-            select(Payslip, Employee)
+            select(
+                Payslip.id.label("payslip_id"),
+                Payslip.period_month,
+                Payslip.period_year,
+                Payslip.gross_earnings,
+                Payslip.total_deductions,
+                Payslip.net_pay,
+                Payslip.payment_status,
+                Payslip.basic,
+                Payslip.hra,
+                Payslip.employee_pf,
+                Payslip.employee_esi,
+                Payslip.professional_tax,
+                Payslip.tds,
+                Employee.employee_id.label("employee_code"),
+                Employee.first_name,
+                Employee.last_name,
+                Employee.department,
+                Employee.designation,
+                func.count(Payslip.id).over().label("_total_count"),
+            )
             .join(Employee, Payslip.employee_id == Employee.id)
+            .where(Payslip.company_id == company_id)
         )
-        if company_id:
-            stmt = stmt.where(Payslip.company_id == company_id)
 
         period_id = filters.get("periodId") or filters.get("period_id")
         if period_id:
             try:
                 p_uuid = uuid.UUID(str(period_id))
-                p_stmt = select(PayrollPeriod).where(PayrollPeriod.id == p_uuid)
-                if company_id is not None:
-                    p_stmt = p_stmt.where(PayrollPeriod.company_id == company_id)
+                p_stmt = select(PayrollPeriod).where(
+                    PayrollPeriod.id == p_uuid,
+                    PayrollPeriod.company_id == company_id,
+                )
                 p_obj = (await session.execute(p_stmt)).scalar_one_or_none()
                 if p_obj:
                     stmt = stmt.where(
@@ -94,33 +117,38 @@ class PayrollReportService:
         if payment_status:
             stmt = stmt.where(Payslip.payment_status == payment_status.upper())
 
-        count_stmt = select(func.count()).select_from(stmt.subquery())
-        total = (await session.execute(count_stmt)).scalar() or 0
-
         offset = max(0, (page - 1) * limit)
-        stmt = stmt.order_by(desc(Payslip.created_at)).offset(offset).limit(limit)
+        data_stmt = stmt.order_by(desc(Payslip.created_at)).offset(offset).limit(limit)
 
-        records = (await session.execute(stmt)).all()
+        records = (await session.execute(data_stmt)).all()
+        if records:
+            total = int(records[0]._total_count or 0)
+        elif offset > 0:
+            count_stmt = select(func.count()).select_from(stmt.with_only_columns(Payslip.id).subquery())
+            total = (await session.execute(count_stmt)).scalar() or 0
+        else:
+            total = 0
+
         rows = []
-        for ps, emp in records:
-            name = f"{emp.first_name} {emp.last_name}".strip()
+        for r in records:
+            name = f"{r.first_name} {r.last_name}".strip()
             row = {
-                "payslip_id": str(ps.id),
-                "employee_id": emp.employee_id,
+                "payslip_id": str(r.payslip_id),
+                "employee_id": r.employee_code,
                 "name": name,
-                "department": emp.department,
-                "designation": emp.designation,
-                "period": f"{ps.period_month:02d}/{ps.period_year}",
-                "gross_earnings": float(ps.gross_earnings),
-                "total_deductions": float(ps.total_deductions),
-                "net_pay": float(ps.net_pay),
-                "payment_status": ps.payment_status,
-                "basic": float(ps.basic),
-                "hra": float(ps.hra),
-                "pf": float(ps.employee_pf),
-                "esi": float(ps.employee_esi),
-                "pt": float(ps.professional_tax),
-                "tds": float(ps.tds),
+                "department": r.department,
+                "designation": r.designation,
+                "period": f"{r.period_month:02d}/{r.period_year}",
+                "gross_earnings": float(r.gross_earnings),
+                "total_deductions": float(r.total_deductions),
+                "net_pay": float(r.net_pay),
+                "payment_status": r.payment_status,
+                "basic": float(r.basic),
+                "hra": float(r.hra),
+                "pf": float(r.employee_pf),
+                "esi": float(r.employee_esi),
+                "pt": float(r.professional_tax),
+                "tds": float(r.tds),
             }
             rows.append(row)
 
@@ -145,7 +173,12 @@ class PayrollReportService:
                 company_id = uuid.UUID(str(filters["company_id"]))
             except ValueError:
                 company_id = None
-        stmt = select(PayrollReportExport).where(PayrollReportExport.id == export_id)
+        if company_id is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Company tenant scope is required.")
+        stmt = select(PayrollReportExport).where(
+            PayrollReportExport.id == export_id,
+            PayrollReportExport.company_id == company_id,
+        )
         export_rec = (await session.execute(stmt)).scalar_one_or_none()
         if not export_rec:
             export_rec = PayrollReportExport(
@@ -189,9 +222,12 @@ class PayrollReportService:
         export_id: uuid.UUID,
         company_id: Optional[uuid.UUID] = None,
     ) -> tuple[bytes, str]:
-        stmt = select(PayrollReportExport).where(PayrollReportExport.id == export_id)
-        if company_id is not None:
-            stmt = stmt.where(PayrollReportExport.company_id == company_id)
+        if company_id is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Company tenant scope is required.")
+        stmt = select(PayrollReportExport).where(
+            PayrollReportExport.id == export_id,
+            PayrollReportExport.company_id == company_id,
+        )
         export_rec = (await session.execute(stmt)).scalar_one_or_none()
         if not export_rec:
             raise HTTPException(status_code=404, detail="Export not found.")

@@ -47,58 +47,70 @@ class AccountService:
         self.auth_repository = auth_repository
         self.email_service = email_service
 
-    async def get_profile(self, user_id: uuid.UUID) -> UserProfileData:
+    async def get_profile(
+        self,
+        user_id: uuid.UUID,
+        preloaded_user: object | None = None,
+    ) -> UserProfileData:
         """Return the authenticated user profile. Raises 404 if not found."""
         logger.info("get_profile | file=account_service.py | func=get_profile | user_id=%s", user_id)
         try:
-            user = await self.auth_repository.get_user_by_id(user_id)
+            user = preloaded_user if (
+                preloaded_user is not None
+                and str(getattr(preloaded_user, "id", "")) == str(user_id)
+                and not getattr(preloaded_user, "is_deleted", False)
+            ) else await self.auth_repository.get_user_by_id(user_id)
             if not user:
                 logger.warning("get_profile: user not found | user_id=%s | file=account_service.py | func=get_profile", user_id)
                 raise AppException(message="User not found.", status_code=status.HTTP_404_NOT_FOUND)
 
-            if user.role in ("super_admin", "hr_admin") and user.company and user.company.onboarding_completed and not user.onboarding_completed:
+            company_name = None
+            company_onboarding_completed = False
+            loaded_company = user.__dict__.get("company") if hasattr(user, "__dict__") else getattr(user, "company", None)
+            if loaded_company is not None:
+                try:
+                    company_name = getattr(loaded_company, "name", None)
+                    company_onboarding_completed = bool(getattr(loaded_company, "onboarding_completed", False))
+                except Exception:
+                    company_name = None
+            elif getattr(user, "company_id", None):
+                try:
+                    from sqlalchemy import select
+                    from app.models.company import Company
+                    comp_res = await self.session.execute(
+                        select(Company.name, Company.onboarding_completed)
+                        .where(Company.id == user.company_id)
+                        .execution_options(bypass_tenant=True)
+                    )
+                    comp_row = comp_res.first() if hasattr(comp_res, "first") else None
+                    if comp_row is not None:
+                        company_name = comp_row[0]
+                        company_onboarding_completed = bool(comp_row[1])
+                except Exception:
+                    company_name = None
+
+            if user.role in ("super_admin", "hr_admin") and company_onboarding_completed and not user.onboarding_completed:
                 user.onboarding_completed = True
                 user.onboarding_step = 7
                 self.session.add(user)
                 await self.session.commit()
-                # Reload user to keep instance state active and avoid lazy loading
-                user = await self.auth_repository.get_user_by_id(user_id)
 
             onboarding_completed = user.onboarding_completed
             if user.role == "employee":
                 from sqlalchemy import select
                 from app.models.employee import Employee
-                stmt = select(Employee).where(
+                stmt = select(Employee.employee_onboarding_completed).where(
                     (Employee.user_id == user.id) |
                     (Employee.personal_email == user.email.lower().strip()) |
                     (Employee.company_email == user.email.lower().strip())
                 )
                 emp_res = await self.session.execute(stmt)
-                emp = emp_res.scalars().first()
-                if emp:
-                    onboarding_completed = bool(emp.employee_onboarding_completed)
+                emp_val = emp_res.scalars().first()
+                if emp_val is not None:
+                    onboarding_completed = bool(emp_val)
 
             # Safely resolve role string
             role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
-
-            # Safely resolve company name without lazy-loading crash
-            company_name = None
-            if getattr(user, "company", None):
-                try:
-                    company_name = user.company.name
-                except Exception:
-                    company_name = None
-
-            if not company_name and user.company_id:
-                try:
-                    from sqlalchemy import select
-                    from app.models.company import Company
-                    comp_res = await self.session.execute(
-                        select(Company.name).where(Company.id == user.company_id).execution_options(bypass_tenant=True)
-                    )
-                    company_name = comp_res.scalar_one_or_none()
-                except Exception:
-                    company_name = None
 
             return UserProfileData(
                 id=user.id,

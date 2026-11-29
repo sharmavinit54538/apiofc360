@@ -161,6 +161,19 @@ async def get_current_user_claims(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    if request is not None:
+        cached_token = getattr(request.state, "_auth_token", None)
+        cached_claims = getattr(request.state, "user_claims", None)
+        if cached_token == token and isinstance(cached_claims, dict):
+            tenant_id_ctx.set(None)
+            cached_company_id = cached_claims.get("company_id")
+            if cached_company_id:
+                try:
+                    tenant_id_ctx.set(uuid.UUID(str(cached_company_id)))
+                except ValueError:
+                    pass
+            return cached_claims
+
     # 1. Check Redis token blocklist and user revocation in a single round trip
     # In development, allow fallback only if explicitly configured
     is_production = settings.ENVIRONMENT.lower() in {"production", "prod", "staging"}
@@ -257,7 +270,9 @@ async def get_current_user_claims(
             pass
 
     if request is not None:
+        request.state._auth_token = token
         request.state.user_claims = claims
+        request.state._validated_user = validated_user
 
     return claims
 
@@ -265,6 +280,7 @@ async def get_current_user_claims(
 async def get_current_user(
     claims: Annotated[dict[str, Any], Depends(get_current_user_claims)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    request: Request = None,
 ) -> User:
     """Resolve and return the authenticated User instance from DB, validating both User and employment/management active state."""
     user_id_raw = claims.get("sub")
@@ -284,14 +300,32 @@ async def get_current_user(
     company_id_raw = claims.get("company_id")
     company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
 
-    # Use cached active state check
-    is_active, reason = await _check_user_active_cached(user_id, company_id, session)
-    if not is_active:
-        logger.warning("User resolution rejected: User %s - %s", user_id, reason)
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=reason,
+    validated_user = getattr(request.state, "_validated_user", None) if request is not None else None
+    same_validated_user = (
+        isinstance(validated_user, User)
+        and str(getattr(validated_user, "id", "")) == str(user_id)
+        and not getattr(validated_user, "is_deleted", False)
+    )
+
+    if not (
+        same_validated_user
+        and getattr(request.state, "user_claims", None) is claims
+    ):
+        is_active, reason = await _check_user_active_cached(
+            user_id,
+            company_id,
+            session,
+            validated_user=validated_user if same_validated_user else None,
         )
+        if not is_active:
+            logger.warning("User resolution rejected: User %s - %s", user_id, reason)
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=reason,
+            )
+
+    if same_validated_user:
+        return validated_user
 
     repo = AuthRepository(session)
     user = await repo.get_user_by_id(user_id)
@@ -302,9 +336,6 @@ async def get_current_user(
             detail="User account no longer exists.",
         )
 
-    # Preserve side effect: set user.is_active = False when profile is terminated
-    # This is only reached if cache was bypassed or missed and check passed
-    # The actual rejection would have happened in _check_user_active_cached
     return user
 
 

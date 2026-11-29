@@ -7,8 +7,9 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_admin
+from app.api.payroll.permissions import _require_admin_or_manager, _require_admin, _require_tenant_id
 from app.api.payroll.responses import success_response
+from app.core.proxy import client_ip
 from app.schemas.auth import APIResponse
 from app.schemas.payroll_compliance import (
     PayrollComplianceSchema,
@@ -53,7 +54,8 @@ async def list_compliance_rules(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    rules = await PayrollComplianceService.list_compliance(db, category_filter=category_filter)
+    co_id = _require_tenant_id(claims)
+    rules = await PayrollComplianceService.list_compliance(db, company_id=co_id, category_filter=category_filter)
     items = [_comp_to_dict(r) for r in rules]
     return success_response({"items": items, "total": len(items)}, "Statutory compliance rules retrieved successfully.")
 
@@ -64,7 +66,8 @@ async def get_compliance_audit(
     db: DB = None,
 ) -> APIResponse[List[dict]]:
     _require_admin_or_manager(claims)
-    logs = await PayrollComplianceService.get_audit_logs(db)
+    co_id = _require_tenant_id(claims)
+    logs = await PayrollComplianceService.get_audit_logs(db, company_id=co_id)
     return success_response(logs, "Compliance audit log retrieved.")
 
 
@@ -74,7 +77,8 @@ async def get_compliance_history(
     db: DB = None,
 ) -> APIResponse[List[dict]]:
     _require_admin_or_manager(claims)
-    logs = await PayrollComplianceService.get_audit_logs(db)
+    co_id = _require_tenant_id(claims)
+    logs = await PayrollComplianceService.get_audit_logs(db, company_id=co_id)
     return success_response(logs, "Compliance version history retrieved.")
 
 
@@ -86,11 +90,12 @@ async def get_compliance_calendar(
     db: DB = None,
 ) -> APIResponse[List[dict]]:
     _require_admin_or_manager(claims)
+    co_id = _require_tenant_id(claims)
     today = date.today()
     target_month = month or today.month
     target_year = year or today.year
 
-    rules = await PayrollComplianceService.list_compliance(db)
+    rules = await PayrollComplianceService.list_compliance(db, company_id=co_id)
     events: List[dict] = []
 
     if rules:
@@ -154,7 +159,8 @@ async def validate_statutory_compliance(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    res = await PayrollComplianceService.run_validation(db)
+    co_id = _require_tenant_id(claims)
+    res = await PayrollComplianceService.run_validation(db, company_id=co_id)
     return success_response(res, "Statutory compliance validation scan completed.")
 
 
@@ -165,11 +171,13 @@ async def generate_statutory_challan(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
+    co_id = _require_tenant_id(claims)
     challan = await PayrollComplianceService.generate_challan(
         db=db,
         challan_type=payload.challan_type,
         period_month=payload.period_month,
-        period_year=payload.period_year
+        period_year=payload.period_year,
+        company_id=co_id,
     )
     return success_response({
         "id": str(challan.id),
@@ -189,7 +197,8 @@ async def get_compliance_rule_details(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    item = await PayrollComplianceService.get_compliance_by_id(db, rule_id)
+    co_id = _require_tenant_id(claims)
+    item = await PayrollComplianceService.get_compliance_by_id(db, rule_id, company_id=co_id)
     if not item:
         raise HTTPException(status_code=404, detail="Compliance rule not found.")
     return success_response(_comp_to_dict(item), "Compliance rule details retrieved.")
@@ -198,19 +207,21 @@ async def get_compliance_rule_details(
 @router.post("/compliance", status_code=201, response_model=APIResponse[dict], summary="Create new statutory compliance rule")
 async def create_compliance_rule(
     payload: PayrollComplianceCreateSchema,
-    request: Request,
+    request: Request = None,
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
+    co_id = _require_tenant_id(claims)
     actor_email = claims.get("email") if claims else "admin@aurix.ai"
-    ip_address = request.client.host if request.client else "127.0.0.1"
-    browser = request.headers.get("user-agent", "Dashboard Web")
+    ip_address = client_ip(request)
+    browser = request.headers.get("user-agent", "Dashboard Web") if request else "Dashboard Web"
 
     try:
         created = await PayrollComplianceService.create_compliance(
             db=db,
             data=payload.model_dump(),
+            company_id=co_id,
             actor_email=actor_email,
             ip_address=ip_address,
             browser=browser
