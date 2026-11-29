@@ -408,28 +408,19 @@ class RefreshTokenResponse(APIResponse[RefreshTokenResponseData]):
 
 
 class ForgotPasswordRequest(BaseModel):
-    """Forgot password request payload. Accepts email or phone as 'identifier'."""
+    """Forgot password request payload. Accepts email as 'identifier'."""
 
     model_config = ConfigDict(extra="ignore")
 
-    identifier: str = Field(..., examples=["john@example.com", "9876543210"])
+    email: EmailStr = Field(..., examples=["employee@example.com"])
 
     @model_validator(mode="before")
     @classmethod
-    def populate_identifier(cls, data: Any) -> Any:
-        """Allow 'email', 'phone', or 'phone_number' field to be used as 'identifier' for backwards compatibility."""
+    def populate_email(cls, data: Any) -> Any:
+        """Allow 'identifier' field to populate 'email' for backwards compatibility."""
         if isinstance(data, dict):
-            if not data.get("identifier"):
-                if data.get("email"):
-                    data["identifier"] = data["email"]
-                elif data.get("phone"):
-                    data["identifier"] = str(data["phone"])
-                elif data.get("phone_number"):
-                    data["identifier"] = str(data["phone_number"])
-                elif data.get("contact_number"):
-                    data["identifier"] = str(data["contact_number"])
-                elif data.get("mobile"):
-                    data["identifier"] = str(data["mobile"])
+            if not data.get("email") and data.get("identifier"):
+                data["email"] = data["identifier"]
         return data
 
 
@@ -484,29 +475,21 @@ class VerifyResetOTPRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    email: EmailStr
-    identifier: str | None = Field(default=None, description="User email or phone for OTP verification")
-    otp: str = Field(..., min_length=6, max_length=6, examples=["123456"])
+    email: EmailStr = Field(..., examples=["employee@example.com"])
+    otp: str = Field(..., min_length=6, max_length=6, examples=["583921"])
 
     @field_validator("email", mode="before")
     @classmethod
     def normalize_email_field(cls, value: str) -> str:
         return normalize_email(value)
 
-    @model_validator(mode="before")
-    @classmethod
-    def populate_identifier(cls, data: Any) -> Any:
-        """Allow 'identifier' to populate 'email' for backwards compatibility."""
-        if isinstance(data, dict):
-            if not data.get("email") and data.get("identifier"):
-                data["email"] = data["identifier"]
-        return data
-
     @field_validator("otp")
     @classmethod
     def validate_otp_field(cls, value: str) -> str:
         if not value.isdigit():
             raise ValueError("OTP must contain only digits.")
+        if len(value) != 6:
+            raise ValueError("OTP must be exactly 6 digits.")
         return value
 
 
@@ -515,10 +498,39 @@ class VerifyResetOTPResponseData(BaseModel):
 
     email: EmailStr
     resetToken: str
+    expiresIn: int = Field(..., alias="expires_in", examples=[600])
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class VerifyResetOTPResponse(APIResponse[VerifyResetOTPResponseData]):
     """Verify reset OTP response envelope."""
+
+
+class ResendResetOTPRequest(BaseModel):
+    """Resend reset OTP request payload."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    email: EmailStr = Field(..., examples=["employee@example.com"])
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email_field(cls, value: str) -> str:
+        return normalize_email(value)
+
+
+class ResendResetOTPResponseData(BaseModel):
+    """Data payload for resend reset OTP response."""
+
+    expiresIn: int = Field(..., alias="expires_in", examples=[300])
+    resendAfter: int = Field(..., alias="resend_after", examples=[60])
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class ResendResetOTPResponse(APIResponse[ResendResetOTPResponseData]):
+    """Resend reset OTP response envelope."""
 
 
 # ---------------------------------------------------------------------------

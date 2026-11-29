@@ -178,6 +178,27 @@ class EmployeeRepository:
         result = await self.session.execute(stmt.options(*options))
         return result.scalar_one_or_none()
 
+    async def get_access_metadata(
+        self,
+        employee_uuid: uuid.UUID,
+        company_id: uuid.UUID | None = None,
+    ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID | None, uuid.UUID | None, uuid.UUID | None] | None:
+        """Return (id, company_id, user_id, reporting_manager_id, manager_id) without loading relations or PII."""
+        stmt = select(
+            Employee.id,
+            Employee.company_id,
+            Employee.user_id,
+            Employee.reporting_manager_id,
+            Employee.manager_id,
+        ).where(and_(Employee.id == employee_uuid, self._active_filter()))
+        if company_id is not None:
+            stmt = stmt.where(Employee.company_id == company_id)
+        result = await self.session.execute(stmt)
+        row = result.first()
+        if row is None:
+            return None
+        return (row[0], row[1], row[2], row[3], row[4])
+
     async def get_by_id_raw(self, employee_uuid: uuid.UUID, company_id: uuid.UUID | None = None) -> Employee | None:
         """Return employee without eager-loading relations (lightweight). Strictly enforces company_id when provided."""
         stmt = select(Employee).where(Employee.id == employee_uuid)

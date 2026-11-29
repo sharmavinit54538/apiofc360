@@ -15,6 +15,7 @@ from app.models.hierarchy_audit import HierarchyAuditLog
 from app.models.recruitment import Job
 
 logger = logging.getLogger(__name__)
+_UNSET_MANAGER_ID = object()
 
 # Strict safe column projection for hierarchy queries: excludes encrypted national IDs
 # so org charts and reporting chains never decrypt or leak PAN/Aadhaar/UAN/Passport/Voter ID.
@@ -213,16 +214,20 @@ class HierarchyRepository:
         employee_uuid: uuid.UUID,
         company_id: uuid.UUID | None = None,
         max_depth: int = 50,
+        known_manager_id: Any = _UNSET_MANAGER_ID,
     ) -> list[Employee]:
         """Fetch reporting chain up to top root recursively using depth-bounded CTE, top-down."""
-        emp_conds = [Employee.id == employee_uuid, Employee.is_deleted == False]  # noqa: E712
-        if company_id is not None:
-            emp_conds.append(Employee.company_id == company_id)
+        if known_manager_id is _UNSET_MANAGER_ID:
+            emp_conds = [Employee.id == employee_uuid, Employee.is_deleted == False]  # noqa: E712
+            if company_id is not None:
+                emp_conds.append(Employee.company_id == company_id)
 
-        emp_manager_res = await self.session.execute(
-            select(self._effective_manager_expr()).where(and_(*emp_conds))
-        )
-        manager_id = emp_manager_res.scalar()
+            emp_manager_res = await self.session.execute(
+                select(self._effective_manager_expr()).where(and_(*emp_conds))
+            )
+            manager_id = emp_manager_res.scalar()
+        else:
+            manager_id = known_manager_id
         if not manager_id or manager_id == employee_uuid:
             return []
 

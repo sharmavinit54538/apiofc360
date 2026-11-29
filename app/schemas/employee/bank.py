@@ -17,6 +17,10 @@ class EmployeeBankAccountCreate(BaseModel):
     account_number: str = Field(..., min_length=5, max_length=30)
     ifsc_code: str = Field(..., min_length=11, max_length=11, pattern=r"^[A-Z]{4}0[A-Z0-9]{6}$")
     account_type: str = Field("SAVINGS")
+    branch: str | None = Field(None, max_length=100)
+    upi_id: str | None = Field(None, max_length=50)
+    cancelled_cheque_url: str | None = Field(None, max_length=500)
+    passbook_url: str | None = Field(None, max_length=500)
     is_primary: bool = False
 
     @model_validator(mode="before")
@@ -31,6 +35,11 @@ class EmployeeBankAccountCreate(BaseModel):
                 data["account_holder_name"] = None
             elif isinstance(data.get("account_holder_name"), str):
                 data["account_holder_name"] = data["account_holder_name"].strip()
+            for opt_key in ("branch", "upi_id", "cancelled_cheque_url", "passbook_url"):
+                if opt_key in data and (data[opt_key] is None or str(data[opt_key]).strip() == ""):
+                    data[opt_key] = None
+                elif isinstance(data.get(opt_key), str):
+                    data[opt_key] = data[opt_key].strip()
         return data
 
     @field_validator("ifsc_code", mode="before")
@@ -61,6 +70,10 @@ class EmployeeBankAccountResponse(BaseModel):
     account_number: str
     ifsc_code: str
     account_type: str
+    branch: str | None = None
+    upi_id: str | None = None
+    cancelled_cheque_url: str | None = None
+    passbook_url: str | None = None
     is_primary: bool
     created_at: datetime
     updated_at: datetime

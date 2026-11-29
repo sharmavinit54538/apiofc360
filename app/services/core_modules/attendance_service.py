@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import HTTPException, Query
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.attendance.models.attendance import Attendance, AttendanceState
 from app.models.core_modules import AttendanceRegularizationRequest
@@ -30,14 +31,46 @@ from app.schemas.core_modules.attendance import (
 logger = logging.getLogger(__name__)
 
 
+_ATTENDANCE_EMPLOYEE_COLUMNS = (
+    Employee.id,
+    Employee.company_id,
+    Employee.user_id,
+    Employee.employee_id,
+    Employee.first_name,
+    Employee.last_name,
+    Employee.reporting_manager_id,
+    Employee.manager_id,
+    Employee.shift,
+    Employee.shift_id,
+    Employee.is_deleted,
+    Employee.is_active,
+    Employee.status,
+    Employee.employment_status,
+)
+
+
 class AttendanceCoreService:
     """Service handling check-in, check-out, face punch, regularization, and analytics."""
 
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
+    async def _get_employee_non_pii(self, employee_id: uuid.UUID) -> Employee | None:
+        """Load attendance-relevant Employee columns without touching encrypted PII."""
+        stmt = (
+            select(Employee)
+            .options(load_only(*_ATTENDANCE_EMPLOYEE_COLUMNS))
+            .where(Employee.id == employee_id)
+        )
+        res = await self.session.execute(stmt)
+        return res.scalar_one_or_none()
+
     async def get_employee_by_user_id(self, user_id: uuid.UUID) -> Employee | None:
-        stmt = select(Employee).where(Employee.user_id == user_id, Employee.is_deleted == False)
+        stmt = (
+            select(Employee)
+            .options(load_only(*_ATTENDANCE_EMPLOYEE_COLUMNS))
+            .where(Employee.user_id == user_id, Employee.is_deleted == False)
+        )
         res = await self.session.execute(stmt)
         return res.scalar_one_or_none()
 
@@ -59,8 +92,8 @@ class AttendanceCoreService:
     ) -> Attendance:
         now = datetime.now(UTC)
         
-        # Get employee to access company_id and shift
-        emp = await self.session.get(Employee, employee_id)
+        # Get employee to access company_id and shift without decrypting PII
+        emp = await self._get_employee_non_pii(employee_id)
         if not emp:
             raise ValueError("Employee not found")
         
@@ -132,7 +165,7 @@ class AttendanceCoreService:
                 if emp.user_id:
                     recipients.append(emp.user_id)
                 if emp.reporting_manager_id or emp.manager_id:
-                    mgr = await self.session.get(Employee, emp.reporting_manager_id or emp.manager_id)
+                    mgr = await self._get_employee_non_pii(emp.reporting_manager_id or emp.manager_id)
                     if mgr and mgr.user_id:
                         recipients.append(mgr.user_id)
                 if recipients:
@@ -175,12 +208,12 @@ class AttendanceCoreService:
         record = await self.session.get(Attendance, attendance_id)
         if not record or not record.company_id:
             return
-        emp = await self.session.get(Employee, record.employee_id)
+        emp = await self._get_employee_non_pii(record.employee_id)
         recipients = []
         if emp and emp.user_id:
             recipients.append(emp.user_id)
         if emp and (emp.reporting_manager_id or emp.manager_id):
-            mgr = await self.session.get(Employee, emp.reporting_manager_id or emp.manager_id)
+            mgr = await self._get_employee_non_pii(emp.reporting_manager_id or emp.manager_id)
             if mgr and mgr.user_id:
                 recipients.append(mgr.user_id)
         if recipients:
@@ -208,8 +241,8 @@ class AttendanceCoreService:
     ) -> Attendance:
         now = datetime.now(UTC)
         
-        # Get employee to access company_id and shift
-        emp = await self.session.get(Employee, employee_id)
+        # Get employee to access company_id and shift without decrypting PII
+        emp = await self._get_employee_non_pii(employee_id)
         if not emp:
             raise ValueError("Employee not found")
         
@@ -425,11 +458,24 @@ class AttendanceCoreService:
         if status:
             stmt = stmt.where(Attendance.status.ilike(status))
 
-        total_stmt = select(func.count()).select_from(stmt.subquery())
-        total = (await self.session.execute(total_stmt)).scalar() or 0
-
-        stmt = stmt.order_by(desc(Attendance.date)).offset((page - 1) * limit).limit(limit)
-        items = (await self.session.execute(stmt)).scalars().all()
+        total_col = func.count(Attendance.id).over().label("_total_count")
+        paged_stmt = (
+            stmt.add_columns(total_col)
+            .order_by(desc(Attendance.date))
+            .offset((page - 1) * limit)
+            .limit(limit)
+        )
+        raw_rows = (await self.session.execute(paged_stmt)).all()
+        if raw_rows:
+            items = [r[0] for r in raw_rows]
+            total = int(raw_rows[0][1] or 0)
+        elif page > 1:
+            items = []
+            count_stmt = stmt.with_only_columns(func.count(Attendance.id)).order_by(None)
+            total = int((await self.session.execute(count_stmt)).scalar() or 0)
+        else:
+            items = []
+            total = 0
 
         return {
             "total": total,

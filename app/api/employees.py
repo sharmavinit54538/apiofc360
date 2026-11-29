@@ -339,6 +339,65 @@ async def validate_employee_invitation_alias(
 
 
 @router.get(
+    "/me",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[EmployeeResponse],
+    summary="Get current employee profile",
+)
+async def get_my_employee_profile(
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
+    service: Annotated[EmployeeService, Depends(get_employee_service)],
+) -> APIResponse[EmployeeResponse]:
+    """Retrieve the authenticated user's employee profile."""
+    user_id = uuid.UUID(claims["sub"])
+    company_id = _get_company_id(claims)
+
+    employee = await service.get_employee_by_user_id(user_id, company_id)
+    if not employee:
+        raise AppException(
+            message="No employee profile linked to your account.",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    return APIResponse[EmployeeResponse](
+        success=True,
+        message="Employee profile retrieved successfully.",
+        data=employee,
+        errors=None,
+    )
+
+
+@router.get(
+    "/me/kpis",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[dict],
+    summary="Get current employee KPIs",
+)
+async def get_my_employee_kpis(
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
+    service: Annotated[EmployeeService, Depends(get_employee_service)],
+) -> APIResponse[dict]:
+    """Retrieve the authenticated user's employee KPIs."""
+    user_id = uuid.UUID(claims["sub"])
+    company_id = _get_company_id(claims)
+
+    employee = await service.get_employee_by_user_id(user_id, company_id)
+    if not employee:
+        raise AppException(
+            message="No employee profile linked to your account.",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    kpis = await service.get_employee_kpis(employee.id, company_id)
+    return APIResponse[dict](
+        success=True,
+        message="Employee KPIs retrieved successfully.",
+        data=kpis,
+        errors=None,
+    )
+
+
+@router.get(
     "/{id}",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[EmployeeResponse],
@@ -638,21 +697,30 @@ async def reset_password(
 )
 async def get_onboarding_status(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     service: Annotated[EmployeeService, Depends(get_employee_service)],
 ) -> APIResponse[EmployeeOnboardingStatusResponse]:
-    """Retrieve progress of onboarding checklist steps. Admin/Manager or owner employee only."""
-    user_role = claims.get("role")
+    """Retrieve progress of onboarding checklist steps. Admin, authorized Manager, or owner employee only."""
+    user_role = normalize_operational_role(claims)
     user_id = uuid.UUID(claims["sub"])
     company_id = _get_company_id(claims)
 
-    if user_role not in ADMIN_MANAGER_ROLES:
-        employee = await service.get_employee(id, company_id)
-        if employee.user_id != user_id:
-            raise AppException(
-                message="You do not have permission to view this onboarding status.",
-                status_code=status.HTTP_403_FORBIDDEN,
-            )
+    # Enforce tenant + role + reporting-subtree/self access before returning onboarding status
+    if user_role not in {"hr_admin", "it_admin", "executive"}:
+        meta = await service.repo.get_access_metadata(id, company_id=company_id)
+        if meta is None:
+            raise AppException(message="Employee not found.", status_code=status.HTTP_404_NOT_FOUND)
+        _, target_company_id, target_user_id, target_rep_mgr_id, target_mgr_id = meta
+        await service._authorize_employee_view(
+            employee_uuid=id,
+            target_company_id=target_company_id,
+            target_user_id=target_user_id,
+            target_reporting_mgr_id=target_rep_mgr_id,
+            target_mgr_id=target_mgr_id,
+            company_id=company_id,
+            caller_user_id=user_id,
+            normalized_role=user_role,
+        )
 
     result = await service.get_onboarding_status(id, company_id)
     return APIResponse[EmployeeOnboardingStatusResponse](

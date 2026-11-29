@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db_session
@@ -102,9 +102,9 @@ async def get_executive_overview(
     thirty_days_ago = date.today() - timedelta(days=30)
     att_stmt = select(
         func.count(AttendanceRecord.id).label("total"),
-        func.sum(func.case((AttendanceRecord.status == "PRESENT", 1), else_=0)).label("present"),
-        func.sum(func.case((AttendanceRecord.status == "ABSENT", 1), else_=0)).label("absent"),
-        func.sum(func.case((AttendanceRecord.status == "LATE", 1), else_=0)).label("late"),
+        func.sum(case((AttendanceRecord.status == "PRESENT", 1), else_=0)).label("present"),
+        func.sum(case((AttendanceRecord.status == "ABSENT", 1), else_=0)).label("absent"),
+        func.sum(case((AttendanceRecord.status == "LATE", 1), else_=0)).label("late"),
     ).where(
         AttendanceRecord.company_id == company_id,
         AttendanceRecord.record_date >= thirty_days_ago,
@@ -123,9 +123,9 @@ async def get_executive_overview(
     year_start = date(date.today().year, 1, 1)
     leave_stmt = select(
         func.count(LeaveRequest.id).label("total"),
-        func.sum(func.case((LeaveRequest.status == "APPROVED", 1), else_=0)).label("approved"),
-        func.sum(func.case((LeaveRequest.status == "PENDING", 1), else_=0)).label("pending"),
-        func.sum(func.case((LeaveRequest.status == "REJECTED", 1), else_=0)).label("rejected"),
+        func.sum(case((LeaveRequest.status == "APPROVED", 1), else_=0)).label("approved"),
+        func.sum(case((LeaveRequest.status == "PENDING", 1), else_=0)).label("pending"),
+        func.sum(case((LeaveRequest.status == "REJECTED", 1), else_=0)).label("rejected"),
     ).where(
         LeaveRequest.company_id == company_id,
         LeaveRequest.start_date >= year_start,

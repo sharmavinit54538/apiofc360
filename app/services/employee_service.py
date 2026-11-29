@@ -20,11 +20,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.exceptions import AppException, ConflictException, DatabaseException
 from app.core.field_encryption import FieldEncryptionError
+from app.core.rbac import normalize_operational_role
 from app.core.redis_client import redis_client
 from app.core.security import hash_password, hash_password_async
 from app.db.database import get_db_session
 from app.repositories.auth_repository import AuthRepository
 from app.repositories.employee_repository import EmployeeRepository
+from app.repositories.hierarchy_repository import HierarchyRepository
 from app.schemas.employee import (
     ActivateEmployeeRequest,
     ApproveRejectRequest,
@@ -930,30 +932,46 @@ class EmployeeService:
     ) -> EmployeeListResponse:
         try:
             offset = (page - 1) * limit
-            employees = await self.repo.list_employees(
-                company_id=company_id,
-                department=department,
-                status=status_filter,
-                employment_type=employment_type,
-                search=search,
-                limit=limit,
-                offset=offset,
-                designation=designation,
-                shift=shift,
-                role=role,
-                sort=sort,
-                order=order,
-            )
-            total_raw = await self.repo.count_employees(
-                company_id=company_id,
-                department=department,
-                status=status_filter,
-                employment_type=employment_type,
-                search=search,
-                designation=designation,
-                shift=shift,
-                role=role,
-            )
+            if isinstance(self.repo, EmployeeRepository):
+                employees, total_raw = await self.repo.list_and_count_employees(
+                    company_id=company_id,
+                    department=department,
+                    status=status_filter,
+                    employment_type=employment_type,
+                    search=search,
+                    limit=limit,
+                    offset=offset,
+                    designation=designation,
+                    shift=shift,
+                    role=role,
+                    sort=sort,
+                    order=order,
+                )
+            else:
+                employees = await self.repo.list_employees(
+                    company_id=company_id,
+                    department=department,
+                    status=status_filter,
+                    employment_type=employment_type,
+                    search=search,
+                    limit=limit,
+                    offset=offset,
+                    designation=designation,
+                    shift=shift,
+                    role=role,
+                    sort=sort,
+                    order=order,
+                )
+                total_raw = await self.repo.count_employees(
+                    company_id=company_id,
+                    department=department,
+                    status=status_filter,
+                    employment_type=employment_type,
+                    search=search,
+                    designation=designation,
+                    shift=shift,
+                    role=role,
+                )
             # Defensive: a COUNT query must always yield an int.  Guard against
             # ``None`` (empty result set) or any non-numeric driver value so the
             # pagination maths below can never raise ``TypeError``.
@@ -985,17 +1003,120 @@ class EmployeeService:
     # Get single
     # ------------------------------------------------------------------
 
+    async def _authorize_employee_view(
+        self,
+        *,
+        employee_uuid: uuid.UUID,
+        target_company_id: uuid.UUID,
+        target_user_id: uuid.UUID | None,
+        target_reporting_mgr_id: uuid.UUID | None,
+        target_mgr_id: uuid.UUID | None,
+        company_id: uuid.UUID | None,
+        caller_user_id: uuid.UUID | None,
+        normalized_role: str,
+    ) -> bool:
+        """Enforce tenant and RBAC access policy; return whether sensitive PII may be loaded."""
+        if company_id is not None and target_company_id != company_id:
+            raise AppException(message="Employee not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+        if normalized_role == "hr_admin":
+            return True
+
+        is_self = caller_user_id is not None and target_user_id is not None and target_user_id == caller_user_id
+        if is_self:
+            return True
+
+        if normalized_role in {"it_admin", "executive"}:
+            return False
+
+        if normalized_role == "manager":
+            if caller_user_id is None:
+                raise AppException(
+                    message="You do not have permission to view this employee profile.",
+                    status_code=status.HTTP_403_FORBIDDEN,
+                )
+            caller_emp = await self.repo.get_by_user_id(caller_user_id, company_id=company_id)
+            if caller_emp is None:
+                raise AppException(
+                    message="You do not have permission to view this employee profile.",
+                    status_code=status.HTTP_403_FORBIDDEN,
+                )
+            if target_reporting_mgr_id == caller_emp.id or target_mgr_id == caller_emp.id:
+                return False
+            if target_reporting_mgr_id is not None or target_mgr_id is not None:
+                is_sub = await HierarchyRepository(self.session).is_subordinate(
+                    caller_emp.id,
+                    employee_uuid,
+                    company_id=company_id,
+                )
+                if is_sub:
+                    return False
+
+        raise AppException(
+            message="You do not have permission to view this employee profile.",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+
     async def get_employee(
         self,
         employee_uuid: uuid.UUID,
         company_id: uuid.UUID | None = None,
+        *,
+        caller_user_id: uuid.UUID | None = None,
+        caller_role: str | None = None,
     ) -> EmployeeResponse:
-        """Get a single employee, optionally scoped to a company."""
+        """Get a single employee enforcing tenant, role, and reporting-subtree isolation."""
+        normalized_role: str | None = None
+        if caller_role is not None:
+            normalized_role = normalize_operational_role({"role": caller_role})
+            if not normalized_role or normalized_role == "super_admin":
+                raise AppException(
+                    message="You do not have permission to view this employee profile.",
+                    status_code=status.HTTP_403_FORBIDDEN,
+                )
+        elif caller_user_id is not None:
+            # Fail closed when caller identity is passed without an operational role
+            raise AppException(
+                message="You do not have permission to view this employee profile.",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+
         try:
-            employee = await self.repo.get_by_id(employee_uuid, company_id=company_id)
+            # Backward-compatible internal/hr_admin fast path (single detail query)
+            if normalized_role is None or normalized_role == "hr_admin":
+                employee = await self.repo.get_by_id(employee_uuid, company_id=company_id)
+                if not employee:
+                    raise AppException(message="Employee not found.", status_code=status.HTTP_404_NOT_FOUND)
+                if company_id is not None and employee.company_id != company_id:
+                    raise AppException(message="Employee not found.", status_code=status.HTTP_404_NOT_FOUND)
+                return EmployeeResponse.model_validate(employee)
+
+            # Non-HR roles: check existence, tenant scope, and RBAC/subtree before loading relations or PII
+            meta = None
+            if hasattr(self.repo, "get_access_metadata"):
+                meta = await self.repo.get_access_metadata(employee_uuid, company_id=company_id)
+            if meta is None:
+                raise AppException(message="Employee not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+            _, target_company_id, target_user_id, target_rep_mgr_id, target_mgr_id = meta
+            allow_sensitive_pii = await self._authorize_employee_view(
+                employee_uuid=employee_uuid,
+                target_company_id=target_company_id,
+                target_user_id=target_user_id,
+                target_reporting_mgr_id=target_rep_mgr_id,
+                target_mgr_id=target_mgr_id,
+                company_id=company_id,
+                caller_user_id=caller_user_id,
+                normalized_role=normalized_role,
+            )
+
+            employee = await self.repo.get_by_id(
+                employee_uuid,
+                company_id=company_id,
+                include_sensitive_pii=allow_sensitive_pii,
+            )
             if not employee:
                 raise AppException(message="Employee not found.", status_code=status.HTTP_404_NOT_FOUND)
-            # Enforce company scope when company_id is provided
             if company_id is not None and employee.company_id != company_id:
                 raise AppException(message="Employee not found.", status_code=status.HTTP_404_NOT_FOUND)
             return EmployeeResponse.model_validate(employee)

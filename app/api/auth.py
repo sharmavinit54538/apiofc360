@@ -38,6 +38,9 @@ from app.schemas.auth import (
     ResendOTPRequest,
     ResendOTPResponse,
     ResetPasswordRequest,
+    ResendResetOTPRequest,
+    ResendResetOTPResponse,
+    ResendResetOTPResponseData,
     UserLoginPublic,
     UserProfileData,
     UserProfileResponse,
@@ -888,7 +891,7 @@ async def logout(
 @router.post(
     "/forgot-password",
     status_code=status.HTTP_200_OK,
-    response_model=APIResponse[None],
+    response_model=APIResponse[dict],
     dependencies=[Depends(check_forgot_password_rate_limit)],
     responses={
         status.HTTP_422_UNPROCESSABLE_ENTITY: {"model": APIResponse[None], "description": "Invalid input"},
@@ -898,15 +901,16 @@ async def logout(
 async def forgot_password(
     payload: ForgotPasswordRequest,
     auth_service: Annotated[AuthService, Depends(get_auth_service)],
-) -> APIResponse[None]:
-    """Send a secure password reset link to user's email if the account exists."""
+) -> APIResponse[dict]:
+    """Send a password reset OTP to user's email if the account exists."""
 
-    await auth_service.forgot_password(payload)
-    return APIResponse[None](
+    meta = await auth_service.forgot_password(payload)
+    return APIResponse[dict](
         success=True,
-        message="If an account exists, a password reset email has been sent.",
+        message="If the account exists, an OTP will be sent.",
         data=None,
         errors=None,
+        meta=meta,
     )
 
 
@@ -934,8 +938,9 @@ async def verify_reset_otp(
         success=True,
         message="OTP verified successfully.",
         data=VerifyResetOTPResponseData(
-            email=payload.email or payload.identifier or "",
+            email=payload.email,
             resetToken=result.get("reset_token", ""),
+            expires_in=result.get("expires_in", 600),
         ),
         errors=None,
     )
@@ -1292,4 +1297,4 @@ async def enterprise_saml_acs(request: Request, response: Response, SAMLResponse
         tokens = await _issue_enterprise_sso_session(user=user, request=request, response=response, db=db)
         return APIResponse[Any](success=True, data=tokens, message="SAML SSO login successful", errors=None)
     except (BadSignature, SignatureExpired, KeyError, ValueError, LookupError, PermissionError) as exc:
-        _translate_enterprise(exc)
+        _

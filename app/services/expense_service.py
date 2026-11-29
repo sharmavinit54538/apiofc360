@@ -111,12 +111,27 @@ class ExpenseService:
                        ReimbursementClaim.category, Employee.first_name,
                        Employee.last_name, Employee.employee_id)
             statement = statement.where(or_(*(c.ilike(term, escape="\\") for c in columns)))
-        total = (await self.db.execute(select(func.count()).select_from(statement.subquery()))).scalar_one()
         sort_field = "claim_date" if filters.sort_by == "expense_date" else filters.sort_by
         column = getattr(ReimbursementClaim, sort_field)
         order = column.asc() if filters.sort_order == "asc" else column.desc()
-        statement = statement.order_by(order, ReimbursementClaim.id.asc()).offset((filters.page - 1) * filters.limit).limit(filters.limit)
-        rows = (await self.db.execute(statement)).scalars().all()
+        total_col = func.count(ReimbursementClaim.id).over().label("_total_count")
+        paged_stmt = (
+            statement.add_columns(total_col)
+            .order_by(order, ReimbursementClaim.id.asc())
+            .offset((filters.page - 1) * filters.limit)
+            .limit(filters.limit)
+        )
+        raw_rows = (await self.db.execute(paged_stmt)).unique().all()
+        if raw_rows:
+            rows = [r[0] for r in raw_rows]
+            total = int(raw_rows[0][1] or 0)
+        elif filters.page > 1:
+            rows = []
+            count_stmt = statement.with_only_columns(func.count(ReimbursementClaim.id)).order_by(None)
+            total = int((await self.db.execute(count_stmt)).scalar_one() or 0)
+        else:
+            rows = []
+            total = 0
         pages = ceil(total / filters.limit)
         return {"items": [self.serialize(row) for row in rows], "total": total,
                 "page": filters.page, "limit": filters.limit, "pages": pages,

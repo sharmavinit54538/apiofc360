@@ -34,14 +34,23 @@ router = APIRouter()
 
 
 def _get_user_id(claims: dict) -> uuid.UUID:
-    return uuid.UUID(claims.get("sub"))
+    sub = claims.get("sub")
+    if not sub:
+        raise HTTPException(status_code=403, detail="User ID missing from claims")
+    try:
+        return uuid.UUID(str(sub))
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Invalid user ID in claims")
 
 
 def _get_company_id(claims: dict) -> uuid.UUID:
     company_id_str = claims.get("company_id")
     if not company_id_str:
         raise HTTPException(status_code=403, detail="Company context missing")
-    return uuid.UUID(company_id_str)
+    try:
+        return uuid.UUID(str(company_id_str))
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Invalid company ID in claims")
 
 
 def _format_time(time_obj: Optional[time]) -> Optional[str]:
@@ -127,10 +136,19 @@ async def get_my_shift_schedule(
     result = await db.execute(stmt)
     rows = result.all()
 
+    def _get_shift_type_value(st) -> str:
+        """Safely get shift type value handling both Enum and str."""
+        if st is None:
+            return "DAY"
+        if hasattr(st, "value"):
+            return st.value
+        return str(st)
+
     schedule = []
     for entry, plan, shift in rows:
-        is_off = entry.shift_type.value in ("OFF", "WEEKLY_OFF", "HOLIDAY")
-        shift_name = entry.shift_type.value
+        shift_type_val = _get_shift_type_value(entry.shift_type)
+        is_off = shift_type_val in ("OFF", "WEEKLY_OFF", "HOLIDAY")
+        shift_name = shift_type_val
         start_time = _format_time(entry.start_time)
         end_time = _format_time(entry.end_time)
         is_overnight = False
@@ -140,7 +158,7 @@ async def get_my_shift_schedule(
             shift_name = shift.name
             start_time = _format_time(shift.start_time)
             end_time = _format_time(shift.end_time)
-            is_overnight = shift.is_overnight
+            is_overnight = getattr(shift, "is_overnight", False)
             if shift.start_time and shift.end_time:
                 start_min = shift.start_time.hour * 60 + shift.start_time.minute
                 end_min = shift.end_time.hour * 60 + shift.end_time.minute
@@ -151,7 +169,7 @@ async def get_my_shift_schedule(
         schedule.append(ShiftScheduleItem(
             date=entry.shift_date,
             shift_name=shift_name,
-            shift_type=entry.shift_type.value,
+            shift_type=shift_type_val,
             start_time=start_time,
             end_time=end_time,
             is_off=is_off,
@@ -160,13 +178,16 @@ async def get_my_shift_schedule(
         ))
 
     current_shift = employee.shift
+    first_name = employee.first_name or ""
+    last_name = employee.last_name or ""
+    employee_name = f"{first_name} {last_name}".strip()
 
     return {
         "success": True,
         "message": "Shift schedule retrieved successfully.",
         "data": ShiftScheduleResponse(
             employee_id=employee.id,
-            employee_name=f"{employee.first_name} {employee.last_name}".strip(),
+            employee_name=employee_name,
             current_shift=current_shift,
             schedule=schedule,
         ).model_dump(mode="json"),

@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import uuid
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
@@ -142,7 +142,7 @@ async def _resolve_permissions(
     return frozenset(permissions), True
 
 
-async def resolve_expense_actor(db: AsyncSession, claims: dict) -> ExpenseActor:
+async def resolve_expense_actor(db: AsyncSession, claims: dict, request: Request | None = None) -> ExpenseActor:
     """Resolve a caller after the router's ``get_current_user_claims`` dependency.
 
     JWT verification/revocation remains owned by the existing authentication
@@ -154,7 +154,7 @@ async def resolve_expense_actor(db: AsyncSession, claims: dict) -> ExpenseActor:
         raise HTTPException(status_code=401, detail="Authentication is required.")
     user_id = _uuid_claim(claims, "sub", 401)
     company_id = _uuid_claim(claims, "company_id", 403)
-    user = await get_current_user(claims=claims, session=db)
+    user = await get_current_user(claims=claims, session=db, request=request)
     # The shared active-profile check is cached. Recheck the returned account so
     # a disabled account cannot retain financial access for the cache duration.
     if not user.is_active or user.is_deleted or (user.account_status or "").upper() in (

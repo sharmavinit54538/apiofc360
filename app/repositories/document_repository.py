@@ -104,9 +104,11 @@ class DocumentRepository:
             .options(
                 selectinload(EmployeeDocument.category),
                 selectinload(EmployeeDocument.employee).load_only(*_DOC_EMPLOYEE_SAFE_COLUMNS),
-                selectinload(EmployeeDocument.uploader),
+                selectinload(EmployeeDocument.uploader).load_only(User.id, User.name, User.email),
                 selectinload(EmployeeDocument.versions),
-                selectinload(EmployeeDocument.signatures).selectinload(DocumentSignature.signer),
+                selectinload(EmployeeDocument.signatures)
+                .selectinload(DocumentSignature.signer)
+                .load_only(User.id, User.name, User.email),
                 selectinload(EmployeeDocument.verifications),
             )
         )
@@ -134,41 +136,33 @@ class DocumentRepository:
         if employee_ids is not None and len(employee_ids) == 0:
             return [], 0
 
-        stmt = select(EmployeeDocument).where(self._emp_doc_active_filter())
-        count_stmt = select(func.count(EmployeeDocument.id)).where(self._emp_doc_active_filter())
+        total_col = func.count(EmployeeDocument.id).over().label("_total_count")
+        stmt = select(EmployeeDocument, total_col).where(self._emp_doc_active_filter())
 
         # Always join Employee when company_id or search on employee fields is present
         need_employee_join = company_id is not None or bool(search)
         if need_employee_join:
             stmt = stmt.join(Employee, EmployeeDocument.employee_id == Employee.id)
-            count_stmt = count_stmt.join(Employee, EmployeeDocument.employee_id == Employee.id)
 
         if company_id is not None:
             stmt = stmt.where(Employee.company_id == company_id)
-            count_stmt = count_stmt.where(Employee.company_id == company_id)
         elif is_super_admin:
             stmt = stmt.execution_options(bypass_tenant=True)
-            count_stmt = count_stmt.execution_options(bypass_tenant=True)
 
         if employee_id:
             stmt = stmt.where(EmployeeDocument.employee_id == employee_id)
-            count_stmt = count_stmt.where(EmployeeDocument.employee_id == employee_id)
 
         if employee_ids is not None:
             stmt = stmt.where(EmployeeDocument.employee_id.in_(employee_ids))
-            count_stmt = count_stmt.where(EmployeeDocument.employee_id.in_(employee_ids))
 
         if category_id:
             stmt = stmt.where(EmployeeDocument.category_id == category_id)
-            count_stmt = count_stmt.where(EmployeeDocument.category_id == category_id)
 
         if status:
             stmt = stmt.where(EmployeeDocument.status == status.upper())
-            count_stmt = count_stmt.where(EmployeeDocument.status == status.upper())
 
         if visibility:
             stmt = stmt.where(EmployeeDocument.visibility == visibility.upper())
-            count_stmt = count_stmt.where(EmployeeDocument.visibility == visibility.upper())
 
         if search:
             # Escape % and _ for safe ILIKE
@@ -185,18 +179,15 @@ class DocumentRepository:
                 Employee.employee_id.ilike(pattern, escape="\\"),
             )
             stmt = stmt.where(search_cond)
-            count_stmt = count_stmt.where(search_cond)
-
-        # Get total count
-        count_res = await self.session.execute(count_stmt)
-        total = count_res.scalar() or 0
 
         # Eager load relationships to prevent N+1 queries
         stmt = stmt.options(
             selectinload(EmployeeDocument.category),
             selectinload(EmployeeDocument.employee).load_only(*_DOC_EMPLOYEE_SAFE_COLUMNS),
-            selectinload(EmployeeDocument.uploader),
-            selectinload(EmployeeDocument.signatures).selectinload(DocumentSignature.signer),
+            selectinload(EmployeeDocument.uploader).load_only(User.id, User.name, User.email),
+            selectinload(EmployeeDocument.signatures)
+            .selectinload(DocumentSignature.signer)
+            .load_only(User.id, User.name, User.email),
             selectinload(EmployeeDocument.verifications),
         )
 
@@ -215,8 +206,17 @@ class DocumentRepository:
             stmt = stmt.order_by(sort_col.desc())
 
         stmt = stmt.limit(limit).offset(offset)
-        result = await self.session.execute(stmt)
-        records = list(result.scalars().all())
+        rows = (await self.session.execute(stmt)).all()
+        if rows:
+            records = [r[0] for r in rows]
+            total = int(rows[0][1] or 0)
+        elif offset > 0:
+            records = []
+            count_stmt = stmt.with_only_columns(func.count(EmployeeDocument.id)).options().order_by(None).limit(None).offset(None)
+            total = int((await self.session.execute(count_stmt)).scalar() or 0)
+        else:
+            records = []
+            total = 0
         return records, total
 
     async def update_employee_document(

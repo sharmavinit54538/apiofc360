@@ -3,7 +3,7 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, status, Response
+from fastapi import APIRouter, Depends, Query, Request, status, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db_session
@@ -32,6 +32,7 @@ router = APIRouter(prefix="/expenses", tags=["Expense Management v1"])
     summary="List expense claims with pagination and filters",
 )
 async def list_expenses(
+    request: Request,
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     status_filter: str | None = Query(None, alias="status", description="Filter by status"),
@@ -46,7 +47,7 @@ async def list_expenses(
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[ExpensePage]:
     """Retrieve paginated expense claims with tenant-scoped access control."""
-    actor = await resolve_expense_actor(db, claims)
+    actor = await resolve_expense_actor(db, claims, request=request)
     service = ExpenseService(db, actor)
 
     from datetime import date

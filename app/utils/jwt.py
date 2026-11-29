@@ -102,17 +102,24 @@ def _get_verification_key() -> Any:
 # ---------------------------------------------------------------------------
 
 
+_RESERVED_ACCESS_CLAIMS = frozenset(
+    {"sub", "role", "type", "exp", "iat", "jti", "sid", "email", "company_id"}
+)
+
+
 def create_access_token(
     user_id: Any,
     role: str,
     company_id: Any | None = None,
     email: str | None = None,
     session_id: Any | None = None,
+    expires_delta: timedelta | None = None,
+    extra_claims: dict[str, Any] | None = None,
 ) -> str:
     """Create a signed JWT access token valid for configured minutes."""
 
     now = datetime.now(timezone.utc)
-    expire = now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    expire = now + (expires_delta if expires_delta is not None else timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
     payload = {
         "sub": str(user_id),
         "role": role,
@@ -121,6 +128,10 @@ def create_access_token(
         "iat": int(now.timestamp()),
         "jti": str(uuid.uuid4()),
     }
+    if extra_claims:
+        for key, value in extra_claims.items():
+            if key not in _RESERVED_ACCESS_CLAIMS and value is not None:
+                payload[key] = value
     if session_id:
         payload["sid"] = str(session_id)
     if email:

@@ -99,22 +99,22 @@ class AssetRepository:
         vendor: str | None = None,
         location: str | None = None,
         department: str | None = None,
+        employee_id: uuid.UUID | None = None,
         sort_by: str = "created_at",
         sort_dir: str = "desc",
     ) -> tuple[list[Asset], int]:
         """Query paginated lists of assets with filters."""
-        # 1. Build Query
-        stmt = select(Asset).options(
+        # 1. Build Query with single-pass window count
+        total_col = func.count(Asset.id).over().label("_total_count")
+        stmt = select(Asset, total_col).options(
             selectinload(Asset.employee).load_only(*_ASSET_EMPLOYEE_COLUMNS),
             selectinload(Asset.maintenance_history),
         )
-        count_stmt = select(func.count(Asset.id))
-        
+
         needs_employee_join = bool(search or (department and department != "all") or sort_by in ("department", "assignedTo"))
         if needs_employee_join:
             stmt = stmt.outerjoin(Asset.employee)
-            count_stmt = count_stmt.outerjoin(Asset.employee)
-            
+
         filters = []
         if company_id is not None:
             filters.append(Asset.company_id == company_id)
@@ -135,7 +135,9 @@ class AssetRepository:
             filters.append(Asset.location == location)
         if department and department != "all":
             filters.append(Employee.department == department)
-                
+        if employee_id is not None:
+            filters.append(Asset.employee_id == employee_id)
+
         if search:
             search_pattern = f"%{search.lower()}%"
             search_filter = or_(
@@ -152,13 +154,8 @@ class AssetRepository:
 
         if filters:
             stmt = stmt.where(and_(*filters))
-            count_stmt = count_stmt.where(and_(*filters))
 
-        # 2. Count Total
-        count_res = await self.session.execute(count_stmt)
-        total = count_res.scalar_one()
-
-        # 3. Paginate Items
+        # 2. Paginate Items
         sort_mapping = {
             "tag": Asset.tag,
             "name": Asset.name,
@@ -175,12 +172,23 @@ class AssetRepository:
         }
         sort_col = sort_mapping.get(sort_by, Asset.created_at)
         sort_dir_fn = asc if sort_dir == "asc" else desc
-        stmt = stmt.order_by(sort_dir_fn(sort_col))
-        
-        stmt = stmt.offset((page - 1) * limit).limit(limit)
-        
-        items_res = await self.session.execute(stmt)
-        items = list(items_res.scalars().all())
+        stmt = stmt.order_by(sort_dir_fn(sort_col)).offset((page - 1) * limit).limit(limit)
+
+        rows = (await self.session.execute(stmt)).all()
+        if rows:
+            items = [r[0] for r in rows]
+            total = int(rows[0][1] or 0)
+        elif page > 1:
+            items = []
+            count_stmt = select(func.count(Asset.id))
+            if needs_employee_join:
+                count_stmt = count_stmt.outerjoin(Asset.employee)
+            if filters:
+                count_stmt = count_stmt.where(and_(*filters))
+            total = int((await self.session.execute(count_stmt)).scalar_one() or 0)
+        else:
+            items = []
+            total = 0
 
         return items, total
 

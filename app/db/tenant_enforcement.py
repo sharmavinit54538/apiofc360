@@ -6,10 +6,10 @@ from typing import Any, Iterable
 
 from sqlalchemy import inspect
 from sqlalchemy.orm import configure_mappers, with_loader_criteria
-from sqlalchemy.sql import visitors
+from sqlalchemy.sql import operators, visitors
 from sqlalchemy.sql.dml import Insert
-from sqlalchemy.sql.elements import TextClause
-from sqlalchemy.sql.selectable import FromClause
+from sqlalchemy.sql.elements import BinaryExpression, BindParameter, BooleanClauseList, TextClause
+from sqlalchemy.sql.selectable import Alias, FromClause
 
 from app.db.base import Base, tenant_id_ctx
 
@@ -171,6 +171,72 @@ def _extract_target_classes(stmt, table_to_classes: dict[FromClause, tuple[type,
     return tuple(resolved)
 
 
+def _iter_conjunctive_clauses(clauses):
+    """Yield top-level conjunctive WHERE predicates (never descending into OR/NOT)."""
+    for clause in clauses or ():
+        if isinstance(clause, BooleanClauseList) and clause.operator is operators.and_:
+            yield from _iter_conjunctive_clauses(clause.clauses)
+        else:
+            yield clause
+
+
+def _is_exact_tenant_eq(clause, col, raw_tenant_id: Any) -> bool:
+    """Return True only when ``clause`` is ``col == <literal/bind == raw_tenant_id>``."""
+    if not isinstance(clause, BinaryExpression) or clause.operator is not operators.eq:
+        return False
+    for left, right in ((clause.left, clause.right), (clause.right, clause.left)):
+        if left is col or (getattr(left, "table", None) is col.table and getattr(left, "name", None) == col.name):
+            if isinstance(right, BindParameter) and not getattr(right, "callable", None):
+                val = right.value
+                if val is not None and str(val) == str(raw_tenant_id):
+                    return True
+    return False
+
+
+def _cls_has_alias_or_loader_target(stmt, cls: type) -> bool:
+    """Return True if ``stmt`` aliases ``cls`` or eager-loads relationships targeting ``cls``."""
+    tbl = getattr(cls, "__table__", None)
+    for opt in getattr(stmt, "_with_options", ()) or ():
+        path = getattr(opt, "path", ()) or ()
+        for item in path[1:]:
+            item_cls = getattr(item, "class_", None)
+            if item_cls is None:
+                mapper = getattr(item, "mapper", None)
+                item_cls = getattr(mapper, "class_", None) if mapper is not None else None
+            if item_cls is cls:
+                return True
+    if tbl is not None:
+        for node in visitors.iterate(stmt):
+            if isinstance(node, Alias) and getattr(node, "element", None) is tbl:
+                return True
+    return False
+
+
+def _filter_redundant_classes(
+    stmt, classes: tuple[type, ...], raw_tenant_id: Any, Company: type
+) -> tuple[type, ...]:
+    """Omit redundant root with_loader_criteria when top-level AND WHERE already pins exact tenant_id."""
+    where_criteria = getattr(stmt, "_where_criteria", ()) or ()
+    if not where_criteria:
+        return classes
+
+    clauses = list(_iter_conjunctive_clauses(where_criteria))
+    needed: list[type] = []
+    for cls in classes:
+        if cls is Company or not hasattr(cls, "company_id"):
+            needed.append(cls)
+            continue
+        col = getattr(cls, "__table__", None).c.get("company_id") if getattr(cls, "__table__", None) is not None else None
+        if col is None:
+            needed.append(cls)
+            continue
+        has_exact_where = any(_is_exact_tenant_eq(c, col, raw_tenant_id) for c in clauses)
+        if has_exact_where and not _cls_has_alias_or_loader_target(stmt, cls):
+            continue
+        needed.append(cls)
+    return tuple(needed)
+
+
 def _criteria_for_classes(classes: tuple[type, ...], raw_tenant_id: Any) -> tuple:
     Company = _company_model()
 
@@ -230,9 +296,12 @@ def enforce_statement(state):
         return
     if state.is_select:
         all_classes, table_to_classes, reachable_cache = _tenant_registry_index()
+        Company = _company_model()
         target_classes = _extract_target_classes(stmt, table_to_classes, reachable_cache)
         if not target_classes:
             target_classes = all_classes
+        else:
+            target_classes = _filter_redundant_classes(stmt, target_classes, tenant_id, Company)
         criteria = _criteria_for_classes(target_classes, tenant_id)
         if criteria:
             state.statement = stmt.options(*criteria)

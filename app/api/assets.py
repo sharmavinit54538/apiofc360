@@ -63,6 +63,7 @@ async def list_assets(
     vendor: str | None = Query(None, description="Filter by exact vendor name"),
     location: str | None = Query(None, description="Filter by exact location"),
     department: str | None = Query(None, description="Filter by assigned employee's department"),
+    employee_id: uuid.UUID | None = Query(None, description="Filter by assigned employee UUID"),
     sort_by: str = Query("created_at", description="Column to sort by: tag, name, category, brand, serial, vendor, location, department, assignedTo, warranty_until, status, created_at"),
     sort_dir: str = Query("desc", description="asc or desc"),
 ) -> APIResponse[AssetListResponse]:
@@ -78,6 +79,7 @@ async def list_assets(
         vendor=vendor,
         location=location,
         department=department,
+        employee_id=employee_id,
         sort_by=sort_by,
         sort_dir=sort_dir,
     )

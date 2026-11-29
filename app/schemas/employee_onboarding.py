@@ -109,7 +109,7 @@ class ExperienceItem(BaseModel):
     end_date: Optional[date] = None
     is_current: bool = Field(False)
     description: Optional[str] = None
-    ctc: Optional[float] = None
+    ctc: Optional[float] = Field(None, ge=0)
     manager_name: Optional[str] = Field(None, max_length=150)
     reason_for_leaving: Optional[str] = None
     experience_certificate_url: Optional[str] = Field(None, max_length=500)
@@ -137,7 +137,7 @@ class TaxNomineeInput(BaseModel):
     uan_number: Optional[str] = Field(None, max_length=12)
     pf_number: Optional[str] = Field(None, max_length=30)
     esic_number: Optional[str] = Field(None, max_length=30)
-    professional_tax: Optional[float] = None
+    professional_tax: Optional[float] = Field(None, ge=0)
     
     # Nominee Details
     nominee_name: str = Field(..., max_length=150)

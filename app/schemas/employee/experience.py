@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
+from decimal import Decimal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -16,11 +18,16 @@ class EmployeeExperienceCreate(BaseModel):
     end_date: date | None = None
     is_current: bool = False
     description: str | None = None
+    ctc: Decimal | None = Field(None, ge=0)
+    manager_name: str | None = Field(None, max_length=150)
+    reason_for_leaving: str | None = None
+    experience_certificate_url: str | None = Field(None, max_length=500)
+    relieving_letter_url: str | None = Field(None, max_length=500)
+    salary_slip_url: str | None = Field(None, max_length=500)
 
     @model_validator(mode="before")
     @classmethod
     def map_frontend_fields(cls, data: Any) -> Any:
-        from typing import Any
         if isinstance(data, dict):
             if "job_title" in data and ("designation" not in data or not data["designation"]):
                 data["designation"] = data["job_title"]
@@ -36,6 +43,11 @@ class EmployeeExperienceCreate(BaseModel):
                 data["employment_type"] = None
             if "description" in data and (data["description"] is None or str(data["description"]).strip() == ""):
                 data["description"] = None
+            if "ctc" in data and (data["ctc"] is None or str(data["ctc"]).strip() == ""):
+                data["ctc"] = None
+            for opt_key in ("manager_name", "reason_for_leaving", "experience_certificate_url", "relieving_letter_url", "salary_slip_url"):
+                if opt_key in data and (data[opt_key] is None or str(data[opt_key]).strip() == ""):
+                    data[opt_key] = None
             if "tenure_months" in data and ("start_date" not in data or not data["start_date"]):
                 from datetime import date, timedelta
                 tenure = data.get("tenure_months", 12)
@@ -63,5 +75,11 @@ class EmployeeExperienceResponse(BaseModel):
     end_date: date | None
     is_current: bool
     description: str | None
+    ctc: Decimal | None = None
+    manager_name: str | None = None
+    reason_for_leaving: str | None = None
+    experience_certificate_url: str | None = None
+    relieving_letter_url: str | None = None
+    salary_slip_url: str | None = None
     created_at: datetime
     updated_at: datetime

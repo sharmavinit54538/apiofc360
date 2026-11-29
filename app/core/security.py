@@ -50,16 +50,20 @@ def create_access_token(
     claims: dict[str, Any] | None = None,
 ) -> str:
     """Create a signed JWT access token using RS256 via the centralized JWT utility."""
-    # Extract user_id from subject for the utility function
     user_id = subject
     role = claims.get("role", "employee") if claims else "employee"
     company_id = claims.get("company_id") if claims else None
     email = claims.get("email") if claims else None
+    session_id = claims.get("sid") if claims else None
+    reserved = {"sub", "role", "company_id", "email", "sid", "type", "exp", "iat", "jti"}
+    extra_claims = {k: v for k, v in claims.items() if k not in reserved} if claims else None
 
-    # The utility function handles the actual token creation with RS256
     return _create_access_token(
         user_id=user_id,
         role=role,
         company_id=company_id,
         email=email,
+        session_id=session_id,
+        expires_delta=expires_delta,
+        extra_claims=extra_claims,
     )

@@ -314,7 +314,10 @@ def get_v1_router() -> APIRouter:
     
     # Super Admin Platform Administration (/api/v1/super-admin/*)
     router.include_router(super_admin_router)
-    
+
+    # CTO Dashboard (/api/v1/cto/dashboard)
+    router.include_router(cto_dashboard_router)
+
     return router
 
 

@@ -136,7 +136,10 @@ class EmployeeOnboardingService:
         """Fetch employee record associated with a user ID."""
         result = await self.db.execute(
             select(Employee)
-            .where(Employee.user_id == user_id)
+            .where(
+                Employee.user_id == user_id,
+                Employee.is_deleted == False,  # noqa: E712
+            )
             .options(
                 selectinload(Employee.addresses),
                 selectinload(Employee.bank_accounts),
@@ -336,7 +339,7 @@ class EmployeeOnboardingService:
                     "end_date": exp.end_date.isoformat() if exp.end_date else None,
                     "is_current": exp.is_current,
                     "description": exp.description,
-                    "ctc": float(exp.ctc) if exp.ctc else None,
+                    "ctc": float(exp.ctc) if exp.ctc is not None else None,
                     "manager_name": exp.manager_name,
                     "reason_for_leaving": exp.reason_for_leaving,
                     "experience_certificate_url": exp.experience_certificate_url,
@@ -359,7 +362,7 @@ class EmployeeOnboardingService:
                 "uan_number": mask_uan(employee.uan_number),
                 "pf_number": employee.pf_number,
                 "esic_number": employee.esic_number,
-                "professional_tax": float(tax_info.professional_tax) if tax_info and tax_info.professional_tax else None,
+                "professional_tax": float(tax_info.professional_tax) if tax_info and tax_info.professional_tax is not None else None,
                 "nominee_name": tax_info.nominee_name if tax_info else None,
                 "nominee_relation": tax_info.nominee_relation if tax_info else None,
                 "nominee_aadhaar": redact_government_id(tax_info.nominee_aadhaar) if tax_info else None,
@@ -522,6 +525,13 @@ class EmployeeOnboardingService:
             if isinstance(end_date, str):
                 end_date = date.fromisoformat(end_date)
 
+            raw_ctc = exp_data.get("ctc")
+            ctc_value = (
+                Decimal(str(raw_ctc))
+                if raw_ctc is not None and str(raw_ctc).strip() != ""
+                else None
+            )
+
             exp = EmployeeExperience(
                 employee_id=employee.id,
                 company_name=exp_data["company_name"],
@@ -531,6 +541,12 @@ class EmployeeOnboardingService:
                 end_date=end_date,
                 is_current=exp_data.get("is_current", False),
                 description=exp_data.get("description"),
+                ctc=ctc_value,
+                manager_name=exp_data.get("manager_name"),
+                reason_for_leaving=exp_data.get("reason_for_leaving"),
+                experience_certificate_url=exp_data.get("experience_certificate_url"),
+                relieving_letter_url=exp_data.get("relieving_letter_url"),
+                salary_slip_url=exp_data.get("salary_slip_url"),
             )
             self.db.add(exp)
 
@@ -563,6 +579,10 @@ class EmployeeOnboardingService:
         bank_acc.account_number = bank["account_number"]
         bank_acc.ifsc_code = bank["ifsc_code"]
         bank_acc.account_type = bank.get("account_type", "SAVINGS") or "SAVINGS"
+        bank_acc.branch = bank.get("branch")
+        bank_acc.upi_id = bank.get("upi_id")
+        bank_acc.cancelled_cheque_url = bank.get("cancelled_cheque_url")
+        bank_acc.passbook_url = bank.get("passbook_url")
         bank_acc.is_primary = True
 
         self.db.add(bank_acc)

@@ -84,6 +84,7 @@ class AssetService:
         vendor: str | None = None,
         location: str | None = None,
         department: str | None = None,
+        employee_id: uuid.UUID | None = None,
         sort_by: str = "created_at",
         sort_dir: str = "desc",
     ) -> AssetListResponse:
@@ -98,6 +99,7 @@ class AssetService:
             vendor=vendor,
             location=location,
             department=department,
+            employee_id=employee_id,
             sort_by=sort_by,
             sort_dir=sort_dir,
         )

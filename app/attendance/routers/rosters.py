@@ -13,7 +13,7 @@ from sqlalchemy.orm import selectinload
 
 from app.attendance.services.roster_service import RosterService
 from app.core.exceptions import AppException
-from app.core.rbac import require_tenant_admin as require_admin, require_tenant_admin_or_manager as require_admin_or_manager
+from app.core.rbac import require_tenant_admin as require_admin, require_tenant_admin_or_manager as require_admin_or_manager, require_tenant_employee_or_above
 from app.db.database import get_db_session
 from app.models.employee import Employee
 from app.models.shift import Shift
@@ -100,6 +100,102 @@ async def _get_or_create_manual_plan(
 
 
 # Static routes MUST come before /{roster_id} to avoid path capture
+
+@router.get(
+    "/rosters/my",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[dict],
+    summary="Get current employee's roster entries",
+)
+async def get_my_rosters(
+    month: Optional[int] = Query(None, ge=1, le=12, description="Month (1-12)"),
+    year: Optional[int] = Query(None, ge=2000, le=2100, description="Year"),
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)] = None,
+    db: Annotated[AsyncSession, Depends(get_db_session)] = None,
+) -> APIResponse[dict]:
+    """Get roster entries for the authenticated employee, optionally filtered by month/year."""
+    from app.core.rbac import require_tenant_employee_or_above
+    user_id = uuid.UUID(claims["sub"])
+    company_id = _get_company_id(claims)
+
+    # Get employee
+    emp_stmt = select(Employee).where(
+        Employee.user_id == user_id,
+        Employee.company_id == company_id,
+        Employee.is_deleted == False,
+    )
+    emp_result = await db.execute(emp_stmt)
+    employee = emp_result.scalars().first()
+    if not employee:
+        raise AppException(message="Employee not found", status_code=status.HTTP_404_NOT_FOUND)
+
+    # Default to current month
+    today = date.today()
+    if month is None:
+        month = today.month
+    if year is None:
+        year = today.year
+
+    start_date = date(year, month, 1)
+    if month == 12:
+        end_date = date(year + 1, 1, 1) - timedelta(days=1)
+    else:
+        end_date = date(year, month + 1, 1) - timedelta(days=1)
+
+    # Build query
+    stmt = (
+        select(ShiftPlanEntry, ShiftPlan)
+        .join(ShiftPlan, ShiftPlanEntry.plan_id == ShiftPlan.id)
+        .where(
+            and_(
+                ShiftPlanEntry.employee_id == employee.id,
+                ShiftPlanEntry.company_id == company_id,
+                ShiftPlanEntry.shift_date >= start_date,
+                ShiftPlanEntry.shift_date <= end_date,
+                ShiftPlanEntry.approval_status == EntryApprovalStatus.APPROVED,
+                ShiftPlan.status == ShiftPlanStatus.PUBLISHED,
+            )
+        )
+        .order_by(ShiftPlanEntry.shift_date)
+    )
+
+    result = await db.execute(stmt)
+    rows = result.all()
+
+    items = []
+    for entry, plan in rows:
+        shift_name = entry.shift_type.value
+        is_off = entry.shift_type in (ShiftType.OFF, ShiftType.WEEKLY_OFF, ShiftType.HOLIDAY)
+
+        items.append({
+            "id": str(entry.id),
+            "plan_id": str(entry.plan_id),
+            "employee_id": str(employee.id),
+            "employee_code": employee.employee_id,
+            "employee_name": f"{employee.first_name} {employee.last_name}",
+            "department": employee.department,
+            "shift_date": entry.shift_date.isoformat(),
+            "shift_type": entry.shift_type.value,
+            "start_time": _format_time(entry.start_time),
+            "end_time": _format_time(entry.end_time),
+            "is_off": is_off,
+            "notes": entry.notes,
+        })
+
+    return APIResponse[dict](
+        success=True,
+        message="Roster entries retrieved.",
+        data={
+            "month": month,
+            "year": year,
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "total": len(items),
+            "items": items,
+        },
+        errors=None,
+    )
+
 
 @router.get(
     "/rosters",

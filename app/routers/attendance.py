@@ -119,6 +119,79 @@ async def get_team_attendance(
     return _ok(res)
 
 
+@router.get("/my-today")
+async def get_my_today_attendance(
+    claims: dict = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Get today's attendance record for the current employee (alias for /me)."""
+    cid = _get_cid(claims)
+    uid = _uid(claims)
+    srv = AttendanceCoreService(session)
+    emp = await srv.get_employee_by_user_id(uid)
+    if not emp:
+        return _ok(None, "No employee record associated with current user")
+    record = await srv.get_today_record(emp.id)
+    return _ok(record)
+
+
+@router.get("/my-history")
+async def get_my_attendance_history(
+    claims: dict = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+    from_date: Optional[date] = Query(None),
+    to_date: Optional[date] = Query(None),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+):
+    """Get attendance history for the current employee (alias for /history)."""
+    uid = _uid(claims)
+    srv = AttendanceCoreService(session)
+    emp = await srv.get_employee_by_user_id(uid)
+    emp_id = emp.id if emp else None
+    res = await srv.list_records(employee_id=emp_id, from_date=from_date, to_date=to_date, page=page, limit=limit)
+    return _ok(res)
+
+
+@router.get("/timeline")
+async def get_my_attendance_timeline(
+    claims: dict = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+    from_date: Optional[date] = Query(None),
+    to_date: Optional[date] = Query(None),
+    page: int = Query(1, ge=1),
+    limit: int = Query(50, ge=1, le=200),
+):
+    """Get attendance timeline/events for the current employee."""
+    uid = _uid(claims)
+    srv = AttendanceCoreService(session)
+    emp = await srv.get_employee_by_user_id(uid)
+    if not emp:
+        return _ok({"items": [], "total": 0, "page": page, "limit": limit})
+    emp_id = emp.id
+    res = await srv.list_records(employee_id=emp_id, from_date=from_date, to_date=to_date, page=page, limit=limit)
+    # Transform to timeline format
+    timeline_items = []
+    for item in res.get("items", []):
+        timeline_items.append({
+            "id": item.get("id"),
+            "date": item.get("date"),
+            "check_in_time": item.get("check_in_time"),
+            "check_out_time": item.get("check_out_time"),
+            "status": item.get("status"),
+            "is_late": item.get("is_late"),
+            "late_minutes": item.get("late_minutes"),
+            "working_hours": item.get("working_hours"),
+            "notes": item.get("notes"),
+        })
+    return _ok({
+        "items": timeline_items,
+        "total": res.get("total", 0),
+        "page": page,
+        "limit": limit,
+    })
+
+
 @router.get("/company")
 async def get_company_attendance(
     claims: dict = Depends(get_current_user_claims),

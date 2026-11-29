@@ -656,7 +656,7 @@ class HierarchyService:
         eff_mgr_id = self._mgr_id(employee)
 
         reporting_chain = await self.repo.get_recursive_ancestors(
-            employee_uuid, company_id=eff_company
+            employee_uuid, company_id=eff_company, known_manager_id=eff_mgr_id
         )
         direct_reports = await self.repo.get_direct_reports(
             employee_uuid, company_id=eff_company

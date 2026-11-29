@@ -153,6 +153,14 @@ class Settings(BaseSettings):
     OTP_RESEND_COOLDOWN_SECONDS: int = 30
     OTP_MAX_ATTEMPTS: int = 5
 
+    # Password Reset specific settings
+    PASSWORD_RESET_OTP_LENGTH: int = 6
+    PASSWORD_RESET_OTP_EXPIRY_SECONDS: int = 300
+    PASSWORD_RESET_TOKEN_EXPIRY_SECONDS: int = 600
+    PASSWORD_RESET_MAX_OTP_ATTEMPTS: int = 5
+    PASSWORD_RESET_RESEND_COOLDOWN_SECONDS: int = 60
+    PASSWORD_RESET_MAX_RESENDS_PER_HOUR: int = 5
+
     SMTP_HOST: str = "localhost"
     SMTP_PORT: int = 587
     SMTP_USERNAME: str | None = None

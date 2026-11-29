@@ -7,7 +7,7 @@ import uuid
 from typing import TYPE_CHECKING
 
 from fastapi import status
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
@@ -85,31 +85,37 @@ async def resolve_visible_employee_ids(claims: dict, session: AsyncSession) -> l
         return [caller_emp.id]
 
     if role == "manager":
-        # Bounded iterative traversal of reporting hierarchy with visited set (max depth 10)
-        # Includes manager themselves + direct/indirect reports. No department/branch fallback.
-        visited: set[uuid.UUID] = {caller_emp.id}
-        current_level: set[uuid.UUID] = {caller_emp.id}
-        depth = 0
-        max_depth = 10
-
-        while current_level and depth < max_depth:
-            stmt = select(Employee.id).where(
+        anchor = (
+            select(Employee.id.label("id"), literal(0).label("depth"))
+            .where(
                 and_(
+                    Employee.id == caller_emp.id,
                     Employee.company_id == caller_emp.company_id,
-                    Employee.is_deleted == False,
-                    or_(
-                        Employee.reporting_manager_id.in_(current_level),
-                        Employee.manager_id.in_(current_level),
-                    ),
+                    Employee.is_deleted == False,  # noqa: E712
                 )
             )
-            res = await session.execute(stmt)
-            next_level = set(res.scalars().all()) - visited
-            visited.update(next_level)
-            current_level = next_level
-            depth += 1
-
-        return list(visited)
+            .cte(name="doc_visible_team", recursive=True)
+        )
+        recursive_part = (
+            select(Employee.id.label("id"), (anchor.c.depth + 1).label("depth"))
+            .join(
+                anchor,
+                or_(
+                    Employee.reporting_manager_id == anchor.c.id,
+                    Employee.manager_id == anchor.c.id,
+                ),
+            )
+            .where(
+                and_(
+                    Employee.company_id == caller_emp.company_id,
+                    Employee.is_deleted == False,  # noqa: E712
+                    anchor.c.depth < 10,
+                )
+            )
+        )
+        cte_union = anchor.union(recursive_part)
+        res = await session.execute(select(cte_union.c.id))
+        return list(dict.fromkeys(res.scalars().all()))
 
     return []
 

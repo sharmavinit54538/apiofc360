@@ -339,6 +339,24 @@ class EmailService:
         )
         await send_email(email, "Reset Your Password", html)
 
+    async def send_password_reset_otp(
+        self, email: str, name: str, otp: str, expiry_minutes: int, company_name: str = "OFC360"
+    ) -> None:
+        """Send password reset OTP email."""
+
+        html = _render_template(
+            "password_reset_otp.html",
+            {
+                "name": name or "User",
+                "otp": otp,
+                "expiry_minutes": str(expiry_minutes),
+                "logo_url": settings.COMPANY_LOGO_URL or "",
+                "support_email": "support@ofc360.com",
+                "company_name": company_name,
+            },
+        )
+        await send_email(email, "Reset Your OFC360 Password", html)
+
     async def send_email_change_otp(
         self, email: str, name: str, otp: str, expiry_minutes: int
     ) -> None:
