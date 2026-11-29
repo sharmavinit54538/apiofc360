@@ -1297,4 +1297,4 @@ async def enterprise_saml_acs(request: Request, response: Response, SAMLResponse
         tokens = await _issue_enterprise_sso_session(user=user, request=request, response=response, db=db)
         return APIResponse[Any](success=True, data=tokens, message="SAML SSO login successful", errors=None)
     except (BadSignature, SignatureExpired, KeyError, ValueError, LookupError, PermissionError) as exc:
-        _
+        _translate_enterprise(exc)
