@@ -80,7 +80,6 @@ from app.api.v2.whitelabel_api import router as whitelabel_v2_router
 from app.api.v2.autopilot import router as autopilot_router
 
 # ── v2 Payroll Submodule ──────────────────────────────────────────────────────
-from app.api.v2.payroll.router import router as payroll_v2_router
 
 
 def get_v2_router() -> APIRouter:
@@ -158,8 +157,6 @@ def get_v2_router() -> APIRouter:
     ):
         router.include_router(r)
     
-    # Payroll v2 submodule
-    router.include_router(payroll_v2_router, prefix="/payroll")
     
     return router
 
