@@ -60,6 +60,8 @@ class PayrollReportService:
                 Payslip.payment_status,
                 Payslip.basic,
                 Payslip.hra,
+                Payslip.special_allowance,
+                Payslip.other_allowances_total,
                 Payslip.employee_pf,
                 Payslip.employee_esi,
                 Payslip.professional_tax,
@@ -69,6 +71,7 @@ class PayrollReportService:
                 Employee.last_name,
                 Employee.department,
                 Employee.designation,
+                Employee.employment_type,
                 func.count(Payslip.id).over().label("_total_count"),
             )
             .join(Employee, Payslip.employee_id == Employee.id)
@@ -138,6 +141,8 @@ class PayrollReportService:
                 "name": name,
                 "department": r.department,
                 "designation": r.designation,
+                "employment_type": r.employment_type,
+                "allowances": float(r.special_allowance + r.other_allowances_total),
                 "period": f"{r.period_month:02d}/{r.period_year}",
                 "gross_earnings": float(r.gross_earnings),
                 "total_deductions": float(r.total_deductions),
