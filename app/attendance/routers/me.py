@@ -9,9 +9,10 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, select
+from sqlalchemy import String, and_, cast, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.rbac import require_tenant_employee_or_above
 from app.db.database import get_db_session
 from app.db.base import Base
 from app.middleware.auth import get_current_user_claims
@@ -53,10 +54,35 @@ def _get_company_id(claims: dict) -> uuid.UUID:
         raise HTTPException(status_code=403, detail="Invalid company ID in claims")
 
 
-def _format_time(time_obj: Optional[time]) -> Optional[str]:
-    if time_obj is None:
+def _to_time(val: object) -> Optional[time]:
+    """Safely convert time/datetime/string value to datetime.time, or return None."""
+    if val is None:
         return None
-    return time_obj.strftime("%H:%M")
+    if isinstance(val, time):
+        return val
+    if isinstance(val, datetime):
+        return val.time()
+    if isinstance(val, str):
+        val_str = val.strip()
+        if not val_str:
+            return None
+        for fmt in ("%H:%M:%S", "%H:%M", "%I:%M %p", "%I:%M%p"):
+            try:
+                return datetime.strptime(val_str, fmt).time()
+            except ValueError:
+                continue
+        try:
+            return time.fromisoformat(val_str)
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
+def _format_time(time_obj: object) -> Optional[str]:
+    parsed = _to_time(time_obj)
+    if parsed is None:
+        return None
+    return parsed.strftime("%H:%M")
 
 
 # ── Shift Schedule ────────────────────────────────────────────────────────────
@@ -88,7 +114,7 @@ class ShiftScheduleResponse(BaseModel):
 async def get_my_shift_schedule(
     start_date: Optional[date] = Query(None, description="Start date (defaults to today)"),
     end_date: Optional[date] = Query(None, description="End date (defaults to start_date + 30 days)"),
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> dict:
     """Get shift schedule for the authenticated employee with shift details."""
@@ -102,7 +128,7 @@ async def get_my_shift_schedule(
         Employee.is_deleted == False,
     )
     emp_res = await db.execute(emp_stmt)
-    employee = emp_res.scalar_one_or_none()
+    employee = emp_res.scalars().first()
     if not employee:
         raise HTTPException(status_code=404, detail="Employee not found")
 
@@ -116,9 +142,19 @@ async def get_my_shift_schedule(
     if start_date > end_date:
         start_date, end_date = end_date, start_date
 
-    # Get roster entries for the employee
+    # Cast enum columns to String so queries work uniformly across PG enum naming variants
+    # (e.g. entry_approval_status vs entryapprovalstatus) and varchar/SQLite columns.
     stmt = (
-        select(ShiftPlanEntry, ShiftPlan, Shift)
+        select(
+            ShiftPlanEntry.shift_date.label("shift_date"),
+            cast(ShiftPlanEntry.shift_type, String).label("shift_type_str"),
+            ShiftPlanEntry.start_time.label("entry_start_time"),
+            ShiftPlanEntry.end_time.label("entry_end_time"),
+            Shift.name.label("shift_name"),
+            Shift.start_time.label("shift_start_time"),
+            Shift.end_time.label("shift_end_time"),
+            Shift.is_overnight.label("shift_is_overnight"),
+        )
         .join(ShiftPlan, ShiftPlanEntry.plan_id == ShiftPlan.id)
         .outerjoin(Shift, ShiftPlanEntry.shift_id == Shift.id)
         .where(
@@ -127,8 +163,8 @@ async def get_my_shift_schedule(
                 ShiftPlanEntry.shift_date >= start_date,
                 ShiftPlanEntry.shift_date <= end_date,
                 ShiftPlanEntry.company_id == company_id,
-                ShiftPlanEntry.approval_status == EntryApprovalStatus.APPROVED,
-                ShiftPlan.status == ShiftPlanStatus.PUBLISHED,
+                cast(ShiftPlanEntry.approval_status, String) == EntryApprovalStatus.APPROVED.value,
+                cast(ShiftPlan.status, String) == ShiftPlanStatus.PUBLISHED.value,
             )
         )
         .order_by(ShiftPlanEntry.shift_date)
@@ -136,38 +172,29 @@ async def get_my_shift_schedule(
     result = await db.execute(stmt)
     rows = result.all()
 
-    def _get_shift_type_value(st) -> str:
-        """Safely get shift type value handling both Enum and str."""
-        if st is None:
-            return "DAY"
-        if hasattr(st, "value"):
-            return st.value
-        return str(st)
-
     schedule = []
-    for entry, plan, shift in rows:
-        shift_type_val = _get_shift_type_value(entry.shift_type)
+    for row in rows:
+        shift_type_val = (str(row.shift_type_str).strip().upper() if row.shift_type_str else "DAY")
         is_off = shift_type_val in ("OFF", "WEEKLY_OFF", "HOLIDAY")
-        shift_name = shift_type_val
-        start_time = _format_time(entry.start_time)
-        end_time = _format_time(entry.end_time)
-        is_overnight = False
+        shift_name = row.shift_name or shift_type_val
+        raw_start = row.shift_start_time if row.shift_name else row.entry_start_time
+        raw_end = row.shift_end_time if row.shift_name else row.entry_end_time
+        parsed_start = _to_time(raw_start)
+        parsed_end = _to_time(raw_end)
+        start_time = _format_time(parsed_start)
+        end_time = _format_time(parsed_end)
+        is_overnight = bool(row.shift_is_overnight) if row.shift_name else False
         duration_hours = 0.0
 
-        if shift:
-            shift_name = shift.name
-            start_time = _format_time(shift.start_time)
-            end_time = _format_time(shift.end_time)
-            is_overnight = getattr(shift, "is_overnight", False)
-            if shift.start_time and shift.end_time:
-                start_min = shift.start_time.hour * 60 + shift.start_time.minute
-                end_min = shift.end_time.hour * 60 + shift.end_time.minute
-                if end_min <= start_min:
-                    end_min += 24 * 60
-                duration_hours = round((end_min - start_min) / 60.0, 2)
+        if parsed_start and parsed_end:
+            start_min = parsed_start.hour * 60 + parsed_start.minute
+            end_min = parsed_end.hour * 60 + parsed_end.minute
+            if end_min <= start_min:
+                end_min += 24 * 60
+            duration_hours = round((end_min - start_min) / 60.0, 2)
 
         schedule.append(ShiftScheduleItem(
-            date=entry.shift_date,
+            date=row.shift_date,
             shift_name=shift_name,
             shift_type=shift_type_val,
             start_time=start_time,

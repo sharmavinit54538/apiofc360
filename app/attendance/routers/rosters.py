@@ -7,7 +7,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Annotated, Any, List, Optional
 
 from fastapi import APIRouter, Depends, Query, status
-from sqlalchemy import and_, case, func, or_, select, text
+from sqlalchemy import String, and_, case, cast, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -152,8 +152,8 @@ async def get_my_rosters(
                 ShiftPlanEntry.company_id == company_id,
                 ShiftPlanEntry.shift_date >= start_date,
                 ShiftPlanEntry.shift_date <= end_date,
-                ShiftPlanEntry.approval_status == EntryApprovalStatus.APPROVED,
-                ShiftPlan.status == ShiftPlanStatus.PUBLISHED,
+                cast(ShiftPlanEntry.approval_status, String) == EntryApprovalStatus.APPROVED.value,
+                cast(ShiftPlan.status, String) == ShiftPlanStatus.PUBLISHED.value,
             )
         )
         .order_by(ShiftPlanEntry.shift_date)

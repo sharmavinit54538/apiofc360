@@ -1164,6 +1164,80 @@ class EmployeeService:
                 pass
             raise DatabaseException() from exc
 
+    async def get_employee_by_user_id(
+        self,
+        user_id: uuid.UUID,
+        company_id: uuid.UUID | None = None,
+    ) -> EmployeeResponse | None:
+        """Return the employee profile linked to user_id within the tenant, or None."""
+        try:
+            if type(self.repo) is EmployeeRepository:
+                employee = await self.repo.get_by_user_id(
+                    user_id,
+                    company_id=company_id,
+                    include_relations=True,
+                )
+            else:
+                employee = await self.repo.get_by_user_id(user_id, company_id=company_id)
+            if not employee:
+                return None
+            if company_id is not None and employee.company_id != company_id:
+                return None
+            return EmployeeResponse.model_validate(employee)
+        except AppException:
+            raise
+        except FieldEncryptionError:
+            raise
+        except SQLAlchemyError as exc:
+            logger.exception("get_employee_by_user_id: db error", exc_info=exc)
+            try:
+                await self.session.rollback()
+            except Exception:
+                pass
+            raise DatabaseException() from exc
+
+    async def get_employee_kpis(
+        self,
+        employee_uuid: uuid.UUID,
+        company_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
+        """Return summary performance KPI metrics for a specific employee."""
+        from sqlalchemy import func, select
+        from app.models.employee import Employee
+        from app.models.performance import EmployeePerformanceGoal
+
+        try:
+            stmt = (
+                select(EmployeePerformanceGoal.status, func.count(EmployeePerformanceGoal.id))
+                .join(Employee, EmployeePerformanceGoal.employee_id == Employee.id)
+                .where(
+                    EmployeePerformanceGoal.employee_id == employee_uuid,
+                    Employee.is_deleted == False,  # noqa: E712
+                )
+            )
+            if company_id is not None:
+                stmt = stmt.where(Employee.company_id == company_id)
+            stmt = stmt.group_by(EmployeePerformanceGoal.status)
+            rows = (await self.session.execute(stmt)).all()
+            by_status = {(st or "UNKNOWN").upper(): int(cnt or 0) for st, cnt in rows}
+            total_goals = sum(by_status.values())
+            achieved_goals = by_status.get("ACHIEVED", 0) + by_status.get("COMPLETED", 0)
+            completion_rate = round((achieved_goals / total_goals) * 100.0, 2) if total_goals > 0 else 0.0
+            return {
+                "employee_id": str(employee_uuid),
+                "total_goals": total_goals,
+                "achieved_goals": achieved_goals,
+                "completion_rate": completion_rate,
+                "goals_by_status": by_status,
+            }
+        except SQLAlchemyError as exc:
+            logger.exception("get_employee_kpis: db error", exc_info=exc)
+            try:
+                await self.session.rollback()
+            except Exception:
+                pass
+            raise DatabaseException() from exc
+
     # ------------------------------------------------------------------
     # Update
     # ------------------------------------------------------------------

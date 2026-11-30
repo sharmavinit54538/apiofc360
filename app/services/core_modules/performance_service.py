@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import logging
+import re
 import uuid
+from datetime import date
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.core_modules import PerformanceKPI
+from app.models.department import Department
+from app.models.employee import Employee
+from app.models.manager import Manager
 from app.models.performance import EmployeePerformanceGoal, PerformanceReview
 from app.schemas.core_modules.performance import (
     GoalCreateRequest,
@@ -22,12 +27,107 @@ from app.schemas.core_modules.performance import (
 
 logger = logging.getLogger(__name__)
 
+_NUMERIC_PREFIX_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)")
+_COMPANY_WIDE_GOAL_ROLES = frozenset({"hr_admin", "it_admin", "executive"})
+
+
+def _parse_goal_numeric(value: Any, default: float = 0.0) -> float:
+    """Safely parse numeric or descriptive goal progress strings (e.g. '100% automated') into float."""
+    if value is None:
+        return default
+    if isinstance(value, (int, float, Decimal)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return default
+    try:
+        return float(text)
+    except ValueError:
+        match = _NUMERIC_PREFIX_RE.match(text)
+        if match:
+            try:
+                return float(match.group(1))
+            except ValueError:
+                return default
+        return default
+
 
 class PerformanceCoreService:
     """Service handling performance management workflows."""
 
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
+
+    async def _resolve_visible_goal_employee_ids(
+        self,
+        *,
+        company_id: uuid.UUID,
+        caller_user_id: uuid.UUID,
+        caller_role: str,
+    ) -> Optional[set[uuid.UUID]]:
+        """Return allowed employee IDs for goal reads, or None when full tenant scope applies."""
+        if caller_role in _COMPANY_WIDE_GOAL_ROLES:
+            return None
+
+        own_emp_ids = set(
+            (
+                await self.session.scalars(
+                    select(Employee.id).where(
+                        Employee.company_id == company_id,
+                        Employee.user_id == caller_user_id,
+                        Employee.is_deleted == False,  # noqa: E712
+                    )
+                )
+            ).all()
+        )
+        if caller_role != "manager":
+            return own_emp_ids
+
+        mgr_record_ids = set(
+            (
+                await self.session.scalars(
+                    select(Manager.id).where(
+                        Manager.company_id == company_id,
+                        Manager.user_id == caller_user_id,
+                        Manager.is_deleted == False,  # noqa: E712
+                    )
+                )
+            ).all()
+        )
+        dept_ids = set(
+            (
+                await self.session.scalars(
+                    select(Department.id).where(
+                        Department.company_id == company_id,
+                        Department.manager_id == caller_user_id,
+                        Department.is_deleted == False,  # noqa: E712
+                    )
+                )
+            ).all()
+        )
+        manager_keys = own_emp_ids | mgr_record_ids
+        if not manager_keys and not dept_ids:
+            return set()
+
+        team_filters = []
+        if manager_keys:
+            team_filters.append(Employee.reporting_manager_id.in_(manager_keys))
+            team_filters.append(Employee.manager_id.in_(manager_keys))
+        if dept_ids:
+            team_filters.append(Employee.department_id.in_(dept_ids))
+
+        team_emp_ids = set(
+            (
+                await self.session.scalars(
+                    select(Employee.id).where(
+                        Employee.company_id == company_id,
+                        Employee.is_deleted == False,  # noqa: E712
+                        or_(*team_filters),
+                    )
+                )
+            ).all()
+        )
+        return own_emp_ids | team_emp_ids
 
     # ── Goals ──────────────────────────────────────────────────────────────────
 
@@ -37,12 +137,43 @@ class PerformanceCoreService:
         status: Optional[str] = None,
         page: int = 1,
         limit: int = 20,
+        *,
+        company_id: Optional[uuid.UUID] = None,
+        caller_user_id: Optional[uuid.UUID] = None,
+        caller_role: Optional[str] = None,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
     ) -> Dict[str, Any]:
-        stmt = select(EmployeePerformanceGoal)
+        stmt = (
+            select(EmployeePerformanceGoal)
+            .join(Employee, EmployeePerformanceGoal.employee_id == Employee.id)
+            .where(Employee.is_deleted == False)  # noqa: E712
+        )
+        if company_id is not None:
+            stmt = stmt.where(Employee.company_id == company_id)
+
+        if company_id is not None and caller_user_id is not None and caller_role is not None:
+            visible_ids = await self._resolve_visible_goal_employee_ids(
+                company_id=company_id,
+                caller_user_id=caller_user_id,
+                caller_role=caller_role,
+            )
+            if visible_ids is not None:
+                if not visible_ids:
+                    return {"total": 0, "page": page, "limit": limit, "items": []}
+                stmt = stmt.where(EmployeePerformanceGoal.employee_id.in_(visible_ids))
+
         if employee_id:
             stmt = stmt.where(EmployeePerformanceGoal.employee_id == employee_id)
         if status:
-            stmt = stmt.where(EmployeePerformanceGoal.status == status)
+            stmt = stmt.where(func.upper(EmployeePerformanceGoal.status) == status.strip().upper())
+
+        if start_date and end_date and start_date > end_date:
+            start_date, end_date = end_date, start_date
+        if start_date:
+            stmt = stmt.where(EmployeePerformanceGoal.due_date >= start_date)
+        if end_date:
+            stmt = stmt.where(EmployeePerformanceGoal.due_date <= end_date)
 
         total = (await self.session.execute(select(func.count()).select_from(stmt.subquery()))).scalar() or 0
         stmt = stmt.order_by(desc(EmployeePerformanceGoal.created_at)).offset((page - 1) * limit).limit(limit)
@@ -58,8 +189,8 @@ class PerformanceCoreService:
                     "employee_id": str(g.employee_id),
                     "title": g.title,
                     "description": g.description,
-                    "target_value": float(g.target_value or 0),
-                    "current_value": float(g.current_value or 0),
+                    "target_value": _parse_goal_numeric(g.target_value),
+                    "current_value": _parse_goal_numeric(g.current_value),
                     "due_date": g.due_date.isoformat() if g.due_date else None,
                     "status": g.status,
                     "created_at": g.created_at.isoformat() if g.created_at else None,
@@ -68,15 +199,33 @@ class PerformanceCoreService:
             ],
         }
 
-    async def create_goal(self, payload: GoalCreateRequest) -> EmployeePerformanceGoal:
+    async def create_goal(
+        self,
+        payload: GoalCreateRequest,
+        *,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> EmployeePerformanceGoal:
+        if company_id is not None:
+            emp = (
+                await self.session.scalars(
+                    select(Employee.id).where(
+                        Employee.id == payload.employee_id,
+                        Employee.company_id == company_id,
+                        Employee.is_deleted == False,  # noqa: E712
+                    )
+                )
+            ).first()
+            if emp is None:
+                raise LookupError("Employee not found in organization")
+
         goal = EmployeePerformanceGoal(
             id=uuid.uuid4(),
             employee_id=payload.employee_id,
             title=payload.title,
             description=payload.description,
-            target_value=payload.target_value,
-            current_value=0.0,
-            due_date=payload.due_date,
+            target_value=str(payload.target_value),
+            current_value="0",
+            due_date=payload.due_date or date.today(),
             status=payload.status,
         )
         self.session.add(goal)
@@ -84,21 +233,32 @@ class PerformanceCoreService:
         await self.session.refresh(goal)
         return goal
 
-    async def update_goal(self, goal_id: uuid.UUID, payload: GoalUpdateRequest) -> EmployeePerformanceGoal:
+    async def update_goal(
+        self,
+        goal_id: uuid.UUID,
+        payload: GoalUpdateRequest,
+        *,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> EmployeePerformanceGoal:
         stmt = select(EmployeePerformanceGoal).where(EmployeePerformanceGoal.id == goal_id)
+        if company_id is not None:
+            stmt = stmt.join(Employee, EmployeePerformanceGoal.employee_id == Employee.id).where(
+                Employee.company_id == company_id,
+                Employee.is_deleted == False,  # noqa: E712
+            )
         res = await self.session.execute(stmt)
         goal = res.scalar_one_or_none()
         if not goal:
-            raise ValueError("Performance goal not found")
+            raise LookupError("Performance goal not found")
 
         if payload.title is not None:
             goal.title = payload.title
         if payload.description is not None:
             goal.description = payload.description
         if payload.target_value is not None:
-            goal.target_value = payload.target_value
+            goal.target_value = str(payload.target_value)
         if payload.current_value is not None:
-            goal.current_value = payload.current_value
+            goal.current_value = str(payload.current_value)
         if payload.due_date is not None:
             goal.due_date = payload.due_date
         if payload.status is not None:
@@ -108,8 +268,18 @@ class PerformanceCoreService:
         await self.session.refresh(goal)
         return goal
 
-    async def delete_goal(self, goal_id: uuid.UUID) -> bool:
+    async def delete_goal(
+        self,
+        goal_id: uuid.UUID,
+        *,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> bool:
         stmt = select(EmployeePerformanceGoal).where(EmployeePerformanceGoal.id == goal_id)
+        if company_id is not None:
+            stmt = stmt.join(Employee, EmployeePerformanceGoal.employee_id == Employee.id).where(
+                Employee.company_id == company_id,
+                Employee.is_deleted == False,  # noqa: E712
+            )
         res = await self.session.execute(stmt)
         goal = res.scalar_one_or_none()
         if not goal:

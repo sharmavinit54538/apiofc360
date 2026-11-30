@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 import uuid
 from typing import Any, Dict, Optional
 
@@ -9,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.permissions import _require_admin_or_manager, _uid
+from app.core.rbac import normalize_operational_role, require_tenant_employee_or_above
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.schemas.core_modules.performance import (
@@ -51,26 +53,45 @@ async def get_performance_dashboard(
 
 @router.get("/goals")
 async def list_goals(
-    claims: dict = Depends(get_current_user_claims),
+    claims: dict = Depends(require_tenant_employee_or_above),
     session: AsyncSession = Depends(get_db_session),
     employee_id: Optional[uuid.UUID] = Query(None),
-    status: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
 ):
+    cid = _get_cid(claims)
+    caller_id = _uid(claims)
+    caller_role = normalize_operational_role(claims)
     srv = PerformanceCoreService(session)
-    res = await srv.list_goals(employee_id=employee_id, status=status, page=page, limit=limit)
+    res = await srv.list_goals(
+        employee_id=employee_id,
+        status=status_filter,
+        page=page,
+        limit=limit,
+        company_id=cid,
+        caller_user_id=caller_id,
+        caller_role=caller_role,
+        start_date=start_date,
+        end_date=end_date,
+    )
     return _ok(res)
 
 
 @router.post("/goals")
 async def create_goal(
     payload: GoalCreateRequest,
-    claims: dict = Depends(get_current_user_claims),
+    claims: dict = Depends(require_tenant_employee_or_above),
     session: AsyncSession = Depends(get_db_session),
 ):
+    cid = _get_cid(claims)
     srv = PerformanceCoreService(session)
-    goal = await srv.create_goal(payload)
+    try:
+        goal = await srv.create_goal(payload, company_id=cid)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return _ok({"id": str(goal.id), "title": goal.title, "status": goal.status})
 
 
@@ -78,22 +99,27 @@ async def create_goal(
 async def update_goal(
     id: uuid.UUID,
     payload: GoalUpdateRequest,
-    claims: dict = Depends(get_current_user_claims),
+    claims: dict = Depends(require_tenant_employee_or_above),
     session: AsyncSession = Depends(get_db_session),
 ):
+    cid = _get_cid(claims)
     srv = PerformanceCoreService(session)
-    goal = await srv.update_goal(id, payload)
+    try:
+        goal = await srv.update_goal(id, payload, company_id=cid)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return _ok({"id": str(goal.id), "title": goal.title, "status": goal.status})
 
 
 @router.delete("/goals/{id}")
 async def delete_goal(
     id: uuid.UUID,
-    claims: dict = Depends(get_current_user_claims),
+    claims: dict = Depends(require_tenant_employee_or_above),
     session: AsyncSession = Depends(get_db_session),
 ):
+    cid = _get_cid(claims)
     srv = PerformanceCoreService(session)
-    deleted = await srv.delete_goal(id)
+    deleted = await srv.delete_goal(id, company_id=cid)
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Goal not found")
     return _ok({"id": str(id), "deleted": True})

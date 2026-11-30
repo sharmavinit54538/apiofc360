@@ -323,13 +323,26 @@ class EmployeeRepository:
         )
         return result.scalar_one_or_none()
 
-    async def get_by_user_id(self, user_id: uuid.UUID, company_id: uuid.UUID | None = None) -> Employee | None:
+    async def get_by_user_id(
+        self,
+        user_id: uuid.UUID,
+        company_id: uuid.UUID | None = None,
+        *,
+        include_relations: bool = False,
+        include_sensitive_pii: bool = True,
+    ) -> Employee | None:
         """Look up employee by linked user_id. Strictly enforces company_id when provided."""
-        stmt = select(Employee).where(and_(Employee.user_id == user_id, self._active_filter()))
+        stmt = (
+            select(Employee)
+            .where(and_(Employee.user_id == user_id, self._active_filter()))
+            .order_by(Employee.created_at.desc())
+        )
         if company_id is not None:
             stmt = stmt.where(Employee.company_id == company_id)
+        if include_relations:
+            stmt = stmt.options(*self._with_relations(include_sensitive_pii=include_sensitive_pii))
         result = await self.session.execute(stmt)
-        return result.scalar_one_or_none()
+        return result.scalars().first()
 
     _LIST_LOAD_COLUMNS = (
         Employee.id,

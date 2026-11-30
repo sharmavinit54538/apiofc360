@@ -338,6 +338,23 @@ async def validate_employee_invitation_alias(
     )
 
 
+def _get_user_id(claims: dict) -> uuid.UUID:
+    """Extract and validate user UUID from JWT claims."""
+    raw = claims.get("sub")
+    if not raw:
+        raise AppException(
+            message="Authentication required.",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+        )
+    try:
+        return uuid.UUID(str(raw))
+    except ValueError:
+        raise AppException(
+            message="Invalid user identity in token.",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+        )
+
+
 @router.get(
     "/me",
     status_code=status.HTTP_200_OK,
@@ -349,7 +366,7 @@ async def get_my_employee_profile(
     service: Annotated[EmployeeService, Depends(get_employee_service)],
 ) -> APIResponse[EmployeeResponse]:
     """Retrieve the authenticated user's employee profile."""
-    user_id = uuid.UUID(claims["sub"])
+    user_id = _get_user_id(claims)
     company_id = _get_company_id(claims)
 
     employee = await service.get_employee_by_user_id(user_id, company_id)
@@ -378,7 +395,7 @@ async def get_my_employee_kpis(
     service: Annotated[EmployeeService, Depends(get_employee_service)],
 ) -> APIResponse[dict]:
     """Retrieve the authenticated user's employee KPIs."""
-    user_id = uuid.UUID(claims["sub"])
+    user_id = _get_user_id(claims)
     company_id = _get_company_id(claims)
 
     employee = await service.get_employee_by_user_id(user_id, company_id)
