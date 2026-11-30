@@ -69,7 +69,9 @@ TEST_TABLES = [
     "departments",
     "shifts",
     "users",
+    "refresh_tokens",
     "employees",
+    "managers",
     "employee_bank_accounts",
     "holiday_calendar",
     "payroll_periods",
@@ -85,7 +87,9 @@ TEST_TABLES = [
     "overtime_entries",
     "employee_ytd_salaries",
     "payroll_audit_logs",
-    "notifications",
+    "user_notifications",
+    "notification_automation_rules",
+    "automation_executions",
 ]
 
 
@@ -139,18 +143,17 @@ async def db():
 def _make_auth_headers(
     *,
     user_id: uuid.UUID,
-    company_id: uuid.UUID,
+    company_id: uuid.UUID | None,
     role: str = "hr_admin",
     permissions: list[str] | None = None,
 ) -> dict[str, str]:
     claims: dict[str, Any] = {
-        "sub": str(user_id),
-        "company_id": str(company_id),
+        "company_id": str(company_id) if company_id is not None else None,
         "role": role,
     }
     if permissions is not None:
         claims["permissions"] = permissions
-    token = create_access_token(claims)
+    token = create_access_token(str(user_id), claims=claims)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -252,7 +255,9 @@ async def _seed_payslip_scenario(
         phone=f"99{uuid.uuid4().int % 100000000:08d}",
         password_hash="test-hash",
         role=RoleEnum.HR_ADMIN,
+        is_active=True,
         is_verified=True,
+        account_status="ACTIVE",
     )
     db.add(admin_user)
 
@@ -297,7 +302,9 @@ async def _seed_payslip_scenario(
             phone=f"98{uuid.uuid4().int % 100000000:08d}",
             password_hash="test-hash",
             role=RoleEnum.EMPLOYEE,
+            is_active=True,
             is_verified=True,
+            account_status="ACTIVE",
         )
         db.add(u)
         users.append(u)
@@ -734,7 +741,9 @@ async def test_api_rbac_isolation_draft_watermark_verify_headers_and_email(db: A
         phone="9111222333",
         password_hash="hash",
         role=RoleEnum.MANAGER,
+        is_active=True,
         is_verified=True,
+        account_status="ACTIVE",
     )
     db.add(mgr_user)
     mgr_emp = Employee(
@@ -769,6 +778,7 @@ async def test_api_rbac_isolation_draft_watermark_verify_headers_and_email(db: A
         role=RoleEnum.SUPER_ADMIN,
         is_active=True,
         is_verified=True,
+        account_status="ACTIVE",
     )
     db.add(sa_user)
     await db.commit()
@@ -783,7 +793,7 @@ async def test_api_rbac_isolation_draft_watermark_verify_headers_and_email(db: A
         role="manager",
         permissions=["payroll:view_payslips"],
     )
-    headers_super_admin = _make_auth_headers(user_id=sa_id, company_id=co_a.id, role="super_admin")
+    headers_super_admin = _make_auth_headers(user_id=sa_id, company_id=None, role="super_admin")
 
     async def _override_db():
         yield db
@@ -832,7 +842,7 @@ async def test_api_rbac_isolation_draft_watermark_verify_headers_and_email(db: A
             # 5. Official bulk generate & download security headers (Scenario 18 & 24)
             r_bulk = await client.post(
                 "/api/v2/payroll/payslips/bulk-generate",
-                json={"run_id": str(tenant_a["run"].id)},
+                json={"run_id": str(tenant_a["run"].id), "force": True},
                 headers=headers_admin_a,
             )
             assert r_bulk.status_code == 200

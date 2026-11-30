@@ -53,9 +53,10 @@ from app.services.payroll.statutory_service import StatutoryService
 
 
 TEST_TABLES = (
-    "companies", "users", "employees", "employee_bank_accounts",
+    "companies", "legal_entities", "branches", "departments", "users", "employees", "employee_bank_accounts",
     "payroll_periods", "pay_cycles", "payroll_runs", "payroll_run_employees",
-    "payslips", "payroll_attendance_inputs", "advance_loans", "advance_loan_installments",
+    "payslips", "payslip_documents", "payment_batches", "payment_batch_items", "payment_batch_bank_files",
+    "payroll_attendance_inputs", "advance_loans", "advance_loan_installments",
     "compensations", "salary_structures", "variable_inputs",
     "overtime_entries", "overtime_policies", "attendances", "attendance_regularization_requests", "shifts",
     "shift_allowance_policies", "comp_off_ledgers", "arrear_ledgers",

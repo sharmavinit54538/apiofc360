@@ -40,6 +40,7 @@ from app.schemas.employee import (
 )
 from app.services.email_service import EmailService, get_email_service
 from app.models.audit_log import AuditLog
+from app.utils.calendar_dates import add_calendar_months
 from app.utils.employee import (
     generate_activation_token,
     generate_company_email,
@@ -454,6 +455,7 @@ class EmployeeService:
             from sqlalchemy import select
             from app.models.company import Company
             from app.models.employee import Employee
+            from app.models.settings_models import EmployeeSettings
 
             result = await self.session.execute(
                 select(Company).where(Company.id == company_id)
@@ -522,13 +524,42 @@ class EmployeeService:
                     )
 
             probation_end_date = None
-            if payload.probation_period_months and payload.probation_period_months > 0:
-                from datetime import date
-                jd = payload.joining_date
-                month = jd.month + payload.probation_period_months
-                year = jd.year + (month - 1) // 12
-                month = (month - 1) % 12 + 1
-                probation_end_date = date(year, month, jd.day)
+            if payload.probation_period_months is not None:
+                if payload.probation_period_months > 0:
+                    try:
+                        probation_end_date = add_calendar_months(
+                            payload.joining_date, payload.probation_period_months
+                        )
+                    except (ValueError, OverflowError) as exc:
+                        raise AppException(
+                            message="Joining date and probation duration are out of range.",
+                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            errors=[{"field": "joining_date", "message": "Probation end date is out of range."}],
+                        ) from exc
+            else:
+                policy_result = await self.session.execute(
+                    select(EmployeeSettings.probation_period_days).where(
+                        EmployeeSettings.company_id == company_id
+                    )
+                )
+                policy_days = policy_result.scalar_one_or_none()
+                if policy_days is None:
+                    policy_days = 90
+                if policy_days < 0:
+                    raise AppException(
+                        message="Invalid company probation policy.",
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        errors=[{"field": "probation_period_days", "message": "Must be non-negative."}],
+                    )
+                if policy_days:
+                    try:
+                        probation_end_date = payload.joining_date + timedelta(days=policy_days)
+                    except (ValueError, OverflowError) as exc:
+                        raise AppException(
+                            message="Joining date and company probation policy are out of range.",
+                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            errors=[{"field": "joining_date", "message": "Probation end date is out of range."}],
+                        ) from exc
 
             import secrets
             token = secrets.token_urlsafe(32)
@@ -562,6 +593,7 @@ class EmployeeService:
                 "employment_status": "PROBATION",
                 "joining_date": payload.joining_date,
                 "probation_end_date": probation_end_date,
+                "probation_period_months": payload.probation_period_months,
                 "shift": payload.shift,
                 "employee_capacity": getattr(payload, "employee_capacity", 100) or 100,
                 "cost_center_id": getattr(payload, "cost_center_id", None),
@@ -600,6 +632,8 @@ class EmployeeService:
             for ba in payload.bank_accounts:
                 await self.repo.create_bank_account(employee.id, ba.model_dump())
             await self.repo.create_onboarding_steps(employee.id)
+            full_employee = await self.repo.get_by_id(employee.id)
+            result_obj = EmployeeResponse.model_validate(full_employee or employee)
             await self.session.commit()
 
             activation_url = f"{settings.FRONTEND_BASE_URL}/employee/activate?token={token}"
@@ -636,20 +670,6 @@ class EmployeeService:
                 "create_employee: success | employee_id=%s | email_sent=%s",
                 employee_id, email_sent,
             )
-            try:
-                full_employee = await self.repo.get_by_id(employee.id)
-                if full_employee is not None:
-                    result_obj = EmployeeResponse.model_validate(full_employee)
-                else:
-                    result_obj = EmployeeResponse.model_validate(employee)
-            except SQLAlchemyError as load_exc:
-                logger.warning(
-                    "create_employee: post-commit eager-load failed (%s); building response from committed employee record",
-                    load_exc,
-                    exc_info=True,
-                )
-                result_obj = EmployeeResponse.model_validate(employee)
-
             result_obj.email_sent = email_sent
             result_obj.__dict__["_email_sent"] = email_sent
             return result_obj
@@ -694,6 +714,10 @@ class EmployeeService:
             await self.session.rollback()
             logger.exception("create_employee: db error", exc_info=exc)
             raise DatabaseException() from exc
+        except Exception:
+            await self.session.rollback()
+            logger.exception("create_employee: unexpected error")
+            raise
 
     # ------------------------------------------------------------------
     # Synchronization helper

@@ -48,28 +48,37 @@ class SecurityHeadersMiddleware:
                 # Do not override or interfere with CORS preflight responses
                 if method != "OPTIONS":
                     headers = list(message.get("headers", []))
+                    existing_names = {k.lower() for k, _ in headers}
+
+                    def _add_if_absent(name: bytes, value: bytes) -> None:
+                        if name not in existing_names:
+                            headers.append((name, value))
+                            existing_names.add(name)
 
                     # Content Security Policy
-                    headers.append((b"content-security-policy", self.csp_policy.encode()))
+                    _add_if_absent(b"content-security-policy", self.csp_policy.encode())
 
                     # HSTS - only in production with HTTPS
                     if settings.ENVIRONMENT.lower() in {"production", "prod", "staging"}:
-                        headers.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains; preload"))
+                        _add_if_absent(b"strict-transport-security", b"max-age=31536000; includeSubDomains; preload")
 
                     # Prevent clickjacking
-                    headers.append((b"x-frame-options", b"DENY"))
+                    _add_if_absent(b"x-frame-options", b"DENY")
 
                     # Prevent MIME type sniffing
-                    headers.append((b"x-content-type-options", b"nosniff"))
+                    _add_if_absent(b"x-content-type-options", b"nosniff")
 
                     # Referrer Policy
-                    headers.append((b"referrer-policy", b"strict-origin-when-cross-origin"))
+                    _add_if_absent(b"referrer-policy", b"strict-origin-when-cross-origin")
 
                     # Permissions Policy
-                    headers.append((b"permissions-policy", b"geolocation=(), microphone=(), camera=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"))
+                    _add_if_absent(
+                        b"permissions-policy",
+                        b"geolocation=(), microphone=(), camera=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()",
+                    )
 
                     # Cross-Origin policies
-                    headers.append((b"cross-origin-resource-policy", b"cross-origin"))
+                    _add_if_absent(b"cross-origin-resource-policy", b"cross-origin")
 
                     message["headers"] = headers
             await send(message)

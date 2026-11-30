@@ -246,7 +246,10 @@ async def test_executive_create_full_lifecycle():
     mock_session = AsyncMock()
     mock_company = MagicMock()
     mock_company.name = "TechCorp"
-    mock_session.execute = AsyncMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=mock_company)))
+    mock_session.execute = AsyncMock(side_effect=[
+        MagicMock(scalar_one_or_none=MagicMock(return_value=mock_company)),
+        MagicMock(scalar_one_or_none=MagicMock(return_value=90)),
+    ])
     mock_session.commit = AsyncMock()
 
     mock_repo = AsyncMock(spec=EmployeeRepository)

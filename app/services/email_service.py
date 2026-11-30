@@ -95,10 +95,17 @@ def _render_template(template_name: str, context: dict) -> str:
 
 
 def _html_to_plain(html: str) -> str:
-    """Very lightweight HTML → plain-text converter for the fallback MIME part."""
+    """Lightweight HTML → plain-text converter for fallback MIME parts and dev logs."""
+    import html as html_lib
 
-    text = re.sub(r"<br\s*/?>", "\n", html, flags=re.IGNORECASE)
+    text = re.sub(r"<head\b[^>]*>.*?</head>", "", html, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<style\b[^>]*>.*?</style>", "", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<script\b[^>]*>.*?</script>", "", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</(?:div|p|tr|li|h[1-6])>", "\n", text, flags=re.IGNORECASE)
     text = re.sub(r"<[^>]+>", "", text)
+    text = html_lib.unescape(text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
@@ -201,19 +208,18 @@ async def send_email(
     subject: str,
     html_content: str,
     attachments: list[tuple[str, bytes, str]] | None = None,
-) -> None:
+) -> bool:
     """Send an HTML email (with plain-text fallback) over real SMTP.
 
     ``attachments`` is optional and backward compatible with the original
     three-argument API.
     Retries up to ``_SMTP_MAX_RETRIES`` times with exponential back-off.
-    In local/debug environments logs failure but does NOT raise, so the
-    application continues. In production raises ``RuntimeError`` so the
-    caller can surface an appropriate HTTP error.
+    In local/debug environments logs failure and returns False without raising,
+    so local workflows continue. In production/staging raises ``RuntimeError``.
     """
 
     last_exc: Exception | None = None
-    is_local = settings.ENVIRONMENT.lower() in {"local", "development", "dev"} or settings.DEBUG
+    is_local = (settings.ENVIRONMENT.lower() in {"local", "development", "dev"} or settings.DEBUG) and not settings.is_production
     max_attempts = 1 if is_local else _SMTP_MAX_RETRIES
 
     for attempt in range(1, max_attempts + 1):
@@ -227,7 +233,7 @@ async def send_email(
                 "Email delivered | attempt=%d | to=%s | subject=%r",
                 attempt, to_email, subject,
             )
-            return
+            return True
 
         except smtplib.SMTPAuthenticationError as exc:
             logger.error(
@@ -284,7 +290,7 @@ async def send_email(
             f"{_html_to_plain(html_content)}\n"
             f"{'='*60}\n"
         )
-        return
+        return False
 
     raise RuntimeError(
         f"Failed to send email to {to_email!r} after {max_attempts} attempts: {last_exc}"
@@ -341,8 +347,8 @@ class EmailService:
 
     async def send_password_reset_otp(
         self, email: str, name: str, otp: str, expiry_minutes: int, company_name: str = "OFC360"
-    ) -> None:
-        """Send password reset OTP email."""
+    ) -> bool:
+        """Send password reset OTP email (OTP-only, no reset link)."""
 
         html = _render_template(
             "password_reset_otp.html",
@@ -355,7 +361,7 @@ class EmailService:
                 "company_name": company_name,
             },
         )
-        await send_email(email, "OFC360 Password Reset OTP", html)
+        return await send_email(email, "OFC360 Password Reset OTP", html)
 
     async def send_email_change_otp(
         self, email: str, name: str, otp: str, expiry_minutes: int

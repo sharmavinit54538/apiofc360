@@ -52,7 +52,7 @@ from app.api.departments import router as departments_router
 from app.api.hr_interview_dashboard import router as hr_interview_dashboard_router
 from app.api.file_downloads import router as file_downloads_router
 
-from app.db.database import engine, get_db_session
+from app.db.database import _sanitize_db_error, engine, get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.core.config import settings
 from app.core.exceptions import install_exception_handlers
@@ -62,29 +62,34 @@ logger = logging.getLogger("app.main")
 
 
 async def init_db_with_retry(max_retries: int = 5, initial_delay: float = 1.0, backoff_factor: float = 2.0) -> bool:
-    """Attempt database connection with exponential backoff retry logic."""
+    """Attempt database connection with exponential backoff retry logic, then verify schema readiness."""
     import asyncio
     delay = initial_delay
+    connected = False
     for attempt in range(1, max_retries + 1):
         try:
             logger.info("Initializing database connection (Attempt %d/%d)...", attempt, max_retries)
             async with engine.connect() as conn:
                 await conn.execute(text("SELECT 1"))
             logger.info("Database connectivity check SUCCESSFUL on attempt %d.", attempt)
-            
-            from app.core.readiness import check_schema
-            await check_schema(engine)
-
-            return True
+            connected = True
+            break
         except Exception as e:
-            if "postgres.railway.internal" in str(e):
+            err_msg = _sanitize_db_error(e)
+            if "postgres.railway.internal" in err_msg:
                 logger.error(
                     "DATABASE CONNECTIVITY CRITICAL ERROR: 'postgres.railway.internal' is unreachable. "
                     "You are using Railway's internal hostname on Render. Replace DATABASE_URL with Railway's Public / External URL."
                 )
             else:
-                logger.error("Database connection attempt %d/%d failed (%s)", attempt, max_retries, type(e).__name__)
-                
+                logger.error(
+                    "Database connection attempt %d/%d failed (%s: %s)",
+                    attempt,
+                    max_retries,
+                    type(e).__name__,
+                    err_msg.split("\n")[0][:200],
+                )
+
             if attempt < max_retries:
                 logger.info("Retrying database connection in %.1f seconds...", delay)
                 await asyncio.sleep(delay)
@@ -92,6 +97,24 @@ async def init_db_with_retry(max_retries: int = 5, initial_delay: float = 1.0, b
             else:
                 logger.error("Database connection failed after %d retries. Readiness will remain unavailable.", max_retries)
                 return False
+
+    if not connected:
+        return False
+
+    try:
+        from app.core.readiness import check_schema
+        await check_schema(engine)
+        return True
+    except RuntimeError as schema_err:
+        logger.critical(
+            "Database schema readiness check failed (database is reachable, but schema/migrations are incomplete): %s. "
+            "Run `alembic upgrade head`.",
+            schema_err,
+        )
+        return False
+    except Exception as schema_err:
+        logger.error("Database schema readiness check errored (%s): %s", type(schema_err).__name__, schema_err)
+        return False
 
 
 async def ensure_superadmin_provisioned():
@@ -328,7 +351,7 @@ async def lifespan(app: FastAPI):
             except Exception as dup_err:
                 logger.debug("Duplicate listener check skipped: %s", dup_err)
     else:
-        logger.error("Application started without active database connection. Verify DATABASE_URL in Render environment variables.")
+        logger.error("Application started without ready database connection/schema. Check connectivity, credentials, and Alembic migrations.")
         
     try:
         yield

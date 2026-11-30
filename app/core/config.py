@@ -3,6 +3,7 @@
 from functools import lru_cache
 import json
 from typing import Any
+from urllib.parse import quote_plus
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -33,6 +34,14 @@ class Settings(BaseSettings):
         return self.ENVIRONMENT.lower() in {"production", "prod", "staging"}
 
     @property
+    def should_print_debug_otp(self) -> bool:
+        """Enable terminal OTP output only when DEBUG_OTP=true in local/development environments."""
+        env = (self.ENVIRONMENT or "").strip().lower()
+        if env in {"production", "prod", "staging", "stage"}:
+            return False
+        return bool(self.DEBUG_OTP) and env in {"local", "development", "dev"}
+
+    @property
     def should_enable_docs(self) -> bool:
         """
         Determine whether API docs (/docs, /redoc, /openapi.json) should be enabled.
@@ -43,6 +52,11 @@ class Settings(BaseSettings):
             return self.ENABLE_DOCS
         return not self.is_production
 
+    POSTGRES_USER: str = ""
+    POSTGRES_PASSWORD: str = ""
+    POSTGRES_DB: str = ""
+    POSTGRES_HOST: str = ""
+    POSTGRES_PORT: int = 5432
     DATABASE_URL: str = Field(
         default="",
         description="Async SQLAlchemy PostgreSQL URL. Must be set via env var in production.",
@@ -371,7 +385,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("DEBUG", "DB_ECHO", "SMTP_USE_TLS", "SMTP_USE_SSL", "OCR_PREPROCESSING_ENABLED", "USE_CELERY", "RESET_SUPER_ADMIN_PASSWORD", "AI_AUTO_REJECT_ENABLED", mode="before")
+    @field_validator("DEBUG", "DEBUG_OTP", "FORCE_IPV4_DB", "DB_ECHO", "SMTP_USE_TLS", "SMTP_USE_SSL", "OCR_PREPROCESSING_ENABLED", "USE_CELERY", "RESET_SUPER_ADMIN_PASSWORD", "AI_AUTO_REJECT_ENABLED", mode="before")
     @classmethod
     def parse_bool(cls, value: Any) -> bool:
         """Parse booleans defensively when global env vars are present."""
@@ -395,6 +409,8 @@ class Settings(BaseSettings):
             val = value.strip().strip('"').strip("'")
             if val.startswith("DATABASE_URL="):
                 val = val[len("DATABASE_URL="):].strip().strip('"').strip("'")
+            if not val:
+                return ""
             if "postgres.railway.internal" in val:
                 raise ValueError(
                     "DATABASE_URL contains Railway internal host 'postgres.railway.internal' which is unreachable from Render/outside Railway. "
@@ -404,11 +420,27 @@ class Settings(BaseSettings):
                 val = val.replace("postgres://", "postgresql+asyncpg://", 1)
             elif val.startswith("postgresql://"):
                 val = val.replace("postgresql://", "postgresql+asyncpg://", 1)
-            
+            elif val.startswith("postgresql+psycopg2://"):
+                val = val.replace("postgresql+psycopg2://", "postgresql+asyncpg://", 1)
+            elif val.startswith("postgresql+psycopg://"):
+                val = val.replace("postgresql+psycopg://", "postgresql+asyncpg://", 1)
+
             if not val.startswith("postgresql+asyncpg://"):
                 raise ValueError("DATABASE_URL must start with postgresql+asyncpg://")
             return val
         return value
+
+    @model_validator(mode="after")
+    def assemble_database_url_fallback(self) -> "Settings":
+        """Build DATABASE_URL from POSTGRES_* env vars when DATABASE_URL is omitted in local/dev."""
+        if (not self.DATABASE_URL) and self.POSTGRES_HOST and self.POSTGRES_USER and self.POSTGRES_DB:
+            user_enc = quote_plus(self.POSTGRES_USER)
+            pwd_enc = quote_plus(self.POSTGRES_PASSWORD) if self.POSTGRES_PASSWORD else ""
+            auth = f"{user_enc}:{pwd_enc}" if pwd_enc else user_enc
+            self.DATABASE_URL = (
+                f"postgresql+asyncpg://{auth}@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+            )
+        return self
 
     @field_validator("CORS_ORIGINS", "BACKEND_CORS_ORIGINS", "ALLOWED_ORIGINS", "DEV_CORS_ORIGINS", mode="before")
     @classmethod

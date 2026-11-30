@@ -1270,7 +1270,7 @@ class AuthService:
             )
 
             # Send OTP via email
-            await self.email_service.send_password_reset_otp(
+            email_sent = await self.email_service.send_password_reset_otp(
                 email=user.email,
                 name=user.name,
                 otp=otp_code,
@@ -1278,18 +1278,18 @@ class AuthService:
                 company_name=user.company.name if user.company else "OFC360",
             )
             await self.session.commit()
-            
+
             # Debug OTP printing for local development only
-            if settings.DEBUG_OTP and not settings.is_production:
+            if settings.should_print_debug_otp:
                 expiry_minutes = settings.PASSWORD_RESET_OTP_EXPIRY_SECONDS // 60
                 print(
                     f"\n[FORGOT PASSWORD]\n"
                     f"Email: {email}\n"
                     f"OTP: {otp_code}\n"
                     f"Expires In: {expiry_minutes} minutes\n"
-                    f"Email Status: Sent Successfully\n"
+                    f"Email Status: {'Sent Successfully' if email_sent else 'SMTP delivery failed (local fallback)'}\n",
+                    flush=True,
                 )
-            
             self._last_otp_meta = _build_otp_meta(now, expires_at, settings.PASSWORD_RESET_RESEND_COOLDOWN_SECONDS)
             return self._last_otp_meta
         except RuntimeError as exc:
@@ -1375,7 +1375,7 @@ class AuthService:
             )
 
             # Send OTP via email
-            await self.email_service.send_password_reset_otp(
+            email_sent = await self.email_service.send_password_reset_otp(
                 email=user.email,
                 name=user.name,
                 otp=new_otp_code,
@@ -1384,8 +1384,20 @@ class AuthService:
             )
 
             await self.session.commit()
+
+            # Debug OTP printing for local development only
+            if settings.should_print_debug_otp:
+                expiry_minutes = settings.PASSWORD_RESET_OTP_EXPIRY_SECONDS // 60
+                print(
+                    f"\n[FORGOT PASSWORD]\n"
+                    f"Email: {email}\n"
+                    f"OTP: {new_otp_code}\n"
+                    f"Expires In: {expiry_minutes} minutes\n"
+                    f"Email Status: {'Sent Successfully' if email_sent else 'SMTP delivery failed (local fallback)'}\n",
+                    flush=True,
+                )
             self._last_otp_meta = _build_otp_meta(now, expires_at, settings.PASSWORD_RESET_RESEND_COOLDOWN_SECONDS)
-            logger.info("Resend reset OTP sent successfully | email=%s", email)
+            logger.info("Resend reset OTP processed | email=%s | email_sent=%s", email, email_sent)
             return self._last_otp_meta
         except RuntimeError as exc:
             await self.session.rollback()

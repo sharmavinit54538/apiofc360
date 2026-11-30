@@ -1,8 +1,10 @@
 """Application exceptions and common error response handlers."""
 
 import logging
+import socket
 from typing import Any
 
+import asyncpg
 from fastapi import FastAPI, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -17,6 +19,7 @@ from sqlalchemy.exc import (
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.field_encryption import FieldEncryptionError
+from app.db.database import DatabaseUnavailableError, _sanitize_db_error
 
 logger = logging.getLogger(__name__)
 
@@ -466,17 +469,48 @@ def _classify_integrity_error(exc: IntegrityError) -> tuple[int, str, str]:
     )
 
 
-def _is_db_unavailable_error(exc: SQLAlchemyError) -> bool:
-    """Return True when a SQLAlchemy error indicates DB connectivity or timeout outage."""
-    if isinstance(exc, (OperationalError, InterfaceError, SATimeoutError)):
+def _is_db_unavailable_error(exc: BaseException) -> bool:
+    """Return True when an error indicates DB connectivity, auth/bootstrap, or timeout outage."""
+    if isinstance(
+        exc,
+        (
+            DatabaseUnavailableError,
+            OperationalError,
+            InterfaceError,
+            SATimeoutError,
+            ConnectionError,
+            TimeoutError,
+            socket.gaierror,
+            asyncpg.exceptions.PostgresConnectionError,
+            asyncpg.exceptions.CannotConnectNowError,
+            asyncpg.exceptions.TooManyConnectionsError,
+            asyncpg.exceptions.ConnectionDoesNotExistError,
+            asyncpg.exceptions.InterfaceError,
+            asyncpg.exceptions.InvalidPasswordError,
+            asyncpg.exceptions.InvalidCatalogNameError,
+        ),
+    ):
         return True
     orig = getattr(exc, "orig", None)
-    sqlstate = str(getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None) or "")
-    if sqlstate.startswith(("08", "57")) or sqlstate == "53300":
+    if orig is not None and orig is not exc and _is_db_unavailable_error(orig):
+        return True
+    sqlstate = str(getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None) or getattr(exc, "sqlstate", None) or "")
+    if sqlstate.startswith(("08", "57")) or sqlstate in {"53300", "28P01", "3D000"}:
         return True
     orig_name = type(orig).__name__.lower() if orig is not None else ""
-    msg = str(orig or exc).lower()
-    markers = ("connection", "timeout", "timed out", "refused", "closed", "too many clients", "cannot connect")
+    msg = _sanitize_db_error(orig or exc).lower()
+    markers = (
+        "connection",
+        "timeout",
+        "timed out",
+        "refused",
+        "closed",
+        "too many clients",
+        "cannot connect",
+        "could not translate host",
+        "name or service not known",
+        "getaddrinfo",
+    )
     return any(marker in orig_name or marker in msg for marker in markers)
 
 
@@ -526,20 +560,21 @@ async def field_encryption_exception_handler(request: Request, exc: FieldEncrypt
     return add_cors_headers(request, response)
 
 
-async def database_exception_handler(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+async def database_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Render uncaught database exceptions with accurate status codes and without leaking internals."""
 
     user_id, role = _extract_user_and_role(request)
     req_id = _resolve_request_id(request)
 
-    logger.exception(
-        "Database error on %s %s | RequestID: %s | User: %s | Role: %s",
+    logger.error(
+        "Database error on %s %s | RequestID: %s | User: %s | Role: %s | Type: %s | Detail: %s",
         request.method,
         request.url.path,
         req_id,
         user_id,
         role,
-        exc_info=exc,
+        type(exc).__name__,
+        _sanitize_db_error(exc),
     )
     if isinstance(exc, IntegrityError):
         status_code, code, message = _classify_integrity_error(exc)
@@ -654,5 +689,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ValidationError, pydantic_validation_exception_handler)
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)
     app.add_exception_handler(FieldEncryptionError, field_encryption_exception_handler)
+    app.add_exception_handler(DatabaseUnavailableError, database_exception_handler)
+    app.add_exception_handler(asyncpg.PostgresError, database_exception_handler)
     app.add_exception_handler(SQLAlchemyError, database_exception_handler)
     app.add_exception_handler(Exception, unhandled_exception_handler)

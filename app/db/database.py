@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import socket
 import ssl
 from collections.abc import AsyncGenerator
@@ -16,6 +17,24 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+_URI_CREDS_RE = re.compile(r"([a-zA-Z0-9+._-]+://[^:\s/]+:)([^@\s]+)(@)")
+
+
+class DatabaseUnavailableError(Exception):
+    """Raised when the PostgreSQL database cannot be reached or initialized."""
+
+
+def _sanitize_db_error(exc: BaseException) -> str:
+    """Return an error string guaranteed to strip embedded DSN credentials."""
+    return _URI_CREDS_RE.sub(r"\1[MASKED]\3", str(exc))
+
+
+def _first_query_val(query: Any, key: str) -> str | None:
+    val = query.get(key)
+    if isinstance(val, (list, tuple)):
+        return str(val[-1]) if val else None
+    return str(val) if val is not None else None
 
 
 def should_force_ipv4(host: str) -> bool:
@@ -47,39 +66,59 @@ async def get_asyncpg_connection() -> asyncpg.Connection:
     This function uses direct hostname connections by default, while retaining an opt-in IPv4 forcing workaround
     (via FORCE_IPV4_DB=True) for legacy providers (e.g. Supabase direct connections with IPv6 issues).
     """
-    db_url = make_url(settings.DATABASE_URL)
+    if not settings.DATABASE_URL:
+        raise DatabaseUnavailableError("DATABASE_URL is not configured.")
+    try:
+        db_url = make_url(settings.DATABASE_URL)
+    except Exception as exc:
+        raise DatabaseUnavailableError(f"Invalid DATABASE_URL configuration ({type(exc).__name__}).") from exc
+
     host = db_url.host or "localhost"
     port = db_url.port or 5432
 
-    # Handle SSL configuration from URL query parameters
-    ssl_mode = db_url.query.get("sslmode")
-    ssl_param = db_url.query.get("ssl")
+    # Handle SSL configuration from URL query parameters and Render external host defaults
+    ssl_mode = _first_query_val(db_url.query, "sslmode")
+    ssl_param = _first_query_val(db_url.query, "ssl")
     ssl_setting: Any = None
 
     if ssl_mode:
-        if ssl_mode.lower() in ("disable", "off", "0", "false"):
+        mode = ssl_mode.strip().lower()
+        if mode in ("disable", "off", "0", "false"):
             ssl_setting = False
-        elif ssl_mode.lower() in ("require", "verify-ca", "verify-full", "prefer", "allow"):
+        elif mode in ("allow", "prefer", "require", "verify-ca", "verify-full"):
+            ssl_setting = mode
+        else:
             ssl_setting = "require"
     elif ssl_param:
-        if ssl_param.lower() in ("false", "disable", "off", "0"):
+        param = ssl_param.strip().lower()
+        if param in ("false", "disable", "off", "0"):
             ssl_setting = False
-        elif ssl_param.lower() in ("true", "require", "on", "1"):
-            ssl_setting = True
+        elif param in ("true", "require", "on", "1"):
+            ssl_setting = "require"
         else:
             ssl_setting = ssl_param
+    elif ".render.com" in host.lower():
+        # External Render Postgres URLs require TLS even when ?sslmode=require is omitted.
+        ssl_setting = "require"
+
+    timeout_val = _first_query_val(db_url.query, "timeout") or _first_query_val(db_url.query, "connect_timeout")
+    try:
+        connect_timeout = float(timeout_val) if timeout_val else min(float(getattr(settings, "DB_POOL_TIMEOUT", 10.0) or 10.0), 10.0)
+    except (TypeError, ValueError):
+        connect_timeout = 10.0
 
     # Determine if IPv4 forcing workaround should be used
     use_ipv4_workaround = should_force_ipv4(host)
 
     if not use_ipv4_workaround:
-        logger.info("Using direct connection (no IPv4 workaround) for database host: %s", host)
+        logger.debug("Using direct connection (no IPv4 workaround) for database host: %s", host)
         kwargs: dict[str, Any] = {
             "host": host,
             "port": port,
             "user": db_url.username,
             "password": db_url.password,
             "database": db_url.database,
+            "timeout": connect_timeout,
             "server_settings": {
                 "statement_timeout": "15000",  # 15 second statement timeout
             },
@@ -87,15 +126,15 @@ async def get_asyncpg_connection() -> asyncpg.Connection:
         if ssl_setting is not None:
             kwargs["ssl"] = ssl_setting
 
-        if "timeout" in db_url.query:
-            kwargs["timeout"] = float(db_url.query["timeout"])
-        elif "connect_timeout" in db_url.query:
-            kwargs["timeout"] = float(db_url.query["connect_timeout"])
-
-        return await asyncpg.connect(**kwargs)
+        try:
+            return await asyncpg.connect(**kwargs)
+        except (OSError, TimeoutError, asyncio.TimeoutError, asyncpg.PostgresError) as exc:
+            raise DatabaseUnavailableError(
+                f"PostgreSQL connection failed for host '{host}:{port}' ({type(exc).__name__})"
+            ) from exc
 
     # Legacy IPv4-forcing workaround (for direct IPv6-only resolution issues e.g. Supabase)
-    logger.info("Using IPv4-forced connection with SNI-preserving SSL context for database host: %s", host)
+    logger.debug("Using IPv4-forced connection with SNI-preserving SSL context for database host: %s", host)
     loop = asyncio.get_running_loop()
     try:
         addr_info = await loop.getaddrinfo(
@@ -105,12 +144,12 @@ async def get_asyncpg_connection() -> asyncpg.Connection:
             type=socket.SOCK_STREAM,
         )
     except Exception as exc:
-        raise RuntimeError(
-            f"Failed to resolve IPv4 address for database host '{host}': {exc}"
+        raise DatabaseUnavailableError(
+            f"Failed to resolve IPv4 address for database host '{host}' ({type(exc).__name__})"
         ) from exc
 
     if not addr_info:
-        raise RuntimeError(f"No IPv4 address could be resolved for database host '{host}'.")
+        raise DatabaseUnavailableError(f"No IPv4 address could be resolved for database host '{host}'.")
 
     ipv4_address = addr_info[0][4][0]
 
@@ -120,6 +159,7 @@ async def get_asyncpg_connection() -> asyncpg.Connection:
         "user": db_url.username,
         "password": db_url.password,
         "database": db_url.database,
+        "timeout": connect_timeout,
         "server_settings": {
             "statement_timeout": "15000",  # 15 second statement timeout
         },
@@ -127,17 +167,19 @@ async def get_asyncpg_connection() -> asyncpg.Connection:
 
     if ssl_setting is not None and ssl_setting is not False:
         ssl_ctx = ssl.create_default_context()
-        ssl_ctx.check_hostname = False
+        if ssl_setting not in ("verify-ca", "verify-full"):
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
         kwargs["ssl"] = ssl_ctx
     elif ssl_setting is False:
         kwargs["ssl"] = False
 
-    if "timeout" in db_url.query:
-        kwargs["timeout"] = float(db_url.query["timeout"])
-    elif "connect_timeout" in db_url.query:
-        kwargs["timeout"] = float(db_url.query["connect_timeout"])
-
-    return await asyncpg.connect(**kwargs)
+    try:
+        return await asyncpg.connect(**kwargs)
+    except (OSError, TimeoutError, asyncio.TimeoutError, asyncpg.PostgresError) as exc:
+        raise DatabaseUnavailableError(
+            f"PostgreSQL connection failed for host '{host}:{port}' ({type(exc).__name__})"
+        ) from exc
 
 
 logger.info(
@@ -152,7 +194,7 @@ engine: AsyncEngine = create_async_engine(
     async_creator=get_asyncpg_connection,
     echo=settings.DB_ECHO and not settings.is_production,
     hide_parameters=True,
-    pool_pre_ping=False,  # Disabled for remote DBs - adds RTT on every checkout; use pool_recycle instead
+    pool_pre_ping=True,
     pool_use_lifo=True,   # Better connection reuse pattern
     pool_size=settings.DB_POOL_SIZE,
     max_overflow=settings.DB_MAX_OVERFLOW,
@@ -177,13 +219,17 @@ async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
         try:
             yield session
             logger.debug("[DB Lifecycle] Request execution completed. Session active: %s", session.is_active)
-        except (SQLAlchemyError, DBAPIError) as db_exc:
-            logger.exception(
-                "[DB Lifecycle] DBAPI/Query exception during session execution (id=%s): %s. Executing rollback...",
+        except (DatabaseUnavailableError, SQLAlchemyError, DBAPIError, asyncpg.PostgresError) as db_exc:
+            logger.error(
+                "[DB Lifecycle] DBAPI/Query exception during session execution (id=%s): %s (%s). Executing rollback...",
                 id(session),
-                str(db_exc),
+                type(db_exc).__name__,
+                _sanitize_db_error(db_exc),
             )
-            await session.rollback()
+            try:
+                await session.rollback()
+            except Exception:
+                pass
             logger.debug("[DB Lifecycle] Rollback completed for session id=%s", id(session))
             raise
         except (HTTPException, StarletteHTTPException, RequestValidationError):

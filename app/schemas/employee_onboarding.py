@@ -78,7 +78,7 @@ class EmploymentDetailsInput(BaseModel):
     employment_type: str = Field(...)
     work_location: Optional[str] = Field(None)
     joining_date: date = Field(...)
-    probation_period_months: int = Field(...)
+    probation_period_months: int = Field(..., ge=0, le=36)
     shift: Optional[str] = Field(None)
     work_mode: str = Field("ONSITE")
     office_location: Optional[str] = Field(None)

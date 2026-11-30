@@ -423,13 +423,19 @@ class ForgotPasswordRequest(BaseModel):
                 data["email"] = data["identifier"]
         return data
 
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email_field(cls, value: str) -> str:
+        """Trim and lowercase email before RFC validation."""
+        return normalize_email(value)
+
 
 class ResetPasswordRequest(BaseModel):
     """Reset password request payload - supports both OTP flow and token flow."""
 
     model_config = ConfigDict(extra="ignore")
 
-    email: EmailStr
+    email: EmailStr | None = None
     identifier: str | None = Field(default=None, description="User email or phone")
     otp: str | None = Field(default=None, min_length=6, max_length=6, examples=["123456"])
     reset_token: str | None = Field(default=None, description="Reset token from verify-reset-otp step")
@@ -438,16 +444,30 @@ class ResetPasswordRequest(BaseModel):
 
     @field_validator("email", mode="before")
     @classmethod
-    def normalize_email_field(cls, value: str) -> str:
+    def normalize_email_field(cls, value: str | None) -> str | None:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
         return normalize_email(value)
 
     @model_validator(mode="before")
     @classmethod
     def populate_identifier(cls, data: Any) -> Any:
-        """Allow 'identifier' to populate 'email' for backwards compatibility."""
+        """Allow aliases for email, reset_token, and passwords for client compatibility."""
         if isinstance(data, dict):
             if not data.get("email") and data.get("identifier"):
                 data["email"] = data["identifier"]
+            if not data.get("reset_token"):
+                if data.get("resetToken"):
+                    data["reset_token"] = data["resetToken"]
+                elif data.get("token"):
+                    data["reset_token"] = data["token"]
+            if not data.get("new_password"):
+                if data.get("newPassword"):
+                    data["new_password"] = data["newPassword"]
+                elif data.get("password"):
+                    data["new_password"] = data["password"]
+            if not data.get("confirm_password") and data.get("confirmPassword"):
+                data["confirm_password"] = data["confirmPassword"]
         return data
 
     @field_validator("otp")
@@ -463,7 +483,11 @@ class ResetPasswordRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_passwords(self) -> "ResetPasswordRequest":
-        """Validate passwords match and meet strength requirements."""
+        """Validate passwords match, meet strength requirements, and have token or OTP+email."""
+        if not self.reset_token and not self.otp:
+            raise ValueError("Either reset_token or OTP is required.")
+        if self.otp and not self.reset_token and not self.email:
+            raise ValueError("Email is required when resetting password with OTP.")
         if self.new_password != self.confirm_password:
             raise ValueError("Passwords do not match.")
         self.new_password = validate_password_strength(self.new_password)

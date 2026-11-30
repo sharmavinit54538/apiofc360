@@ -289,7 +289,6 @@ class HRAdminService:
         user_ids = [u.id for u in users]
         emp_map = {}
         if user_ids:
-            from sqlalchemy import select
             emp_stmt = select(Employee).where(
                 Employee.user_id.in_(user_ids),
                 Employee.company_id == company_id

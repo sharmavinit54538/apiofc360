@@ -414,6 +414,25 @@ class TestAuthServiceForgotPassword:
 
         session.rollback.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_local_smtp_failure_prints_usable_otp_without_claiming_delivery(self, monkeypatch, capsys):
+        from app.core.config import settings
+        from app.schemas.auth import ForgotPasswordRequest
+
+        monkeypatch.setattr(settings, "ENVIRONMENT", "local")
+        monkeypatch.setattr(settings, "DEBUG_OTP", True)
+        svc, _, email, session = self._make_service(mock_user=_make_mock_user())
+        email.send_password_reset_otp.return_value = False
+
+        with patch("app.services.auth_service.generate_otp", return_value="123456"):
+            await svc.forgot_password(ForgotPasswordRequest(email="john@example.com"))
+
+        output = capsys.readouterr().out
+        assert "OTP: 123456" in output
+        assert "SMTP delivery failed" in output
+        assert "Sent Successfully" not in output
+        session.commit.assert_called_once()
+
 
 # ===========================================================================
 # 7. AuthService.verify_reset_otp unit tests (mocked repos)

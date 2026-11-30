@@ -1,15 +1,30 @@
 """Authentication and OTP repository for database access."""
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from typing import Any
 import uuid
 
 from sqlalchemy import and_, func, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.base import tenant_id_ctx
+from app.db.database import DatabaseUnavailableError
 from app.models.otp import OTP
 from app.models.refresh_token import RefreshToken
 from app.models.user import User, UserAccountStatus, UserRole
 from app.models.password_reset import PasswordResetToken
+
+
+@contextmanager
+def _unscoped_tenant_lookup():
+    """Temporarily clear tenant_id_ctx solely for unauthenticated identity/token lookups."""
+    token = tenant_id_ctx.set(None)
+    try:
+        yield
+    finally:
+        tenant_id_ctx.reset(token)
 
 
 class AuthRepository:
@@ -23,35 +38,40 @@ class AuthRepository:
         if not user_id:
             return None
         from sqlalchemy.orm import noload
-        result = await self.session.execute(
-            select(User)
-            .options(noload(User.company))
-            .where(
-                User.id == user_id,
-                (User.is_deleted.is_(False) | User.is_deleted.is_(None))
+        with _unscoped_tenant_lookup():
+            result = await self.session.execute(
+                select(User)
+                .options(noload(User.company))
+                .where(
+                    User.id == user_id,
+                    (User.is_deleted.is_(False) | User.is_deleted.is_(None))
+                )
+                .execution_options(bypass_tenant=True)
             )
-            .execution_options(bypass_tenant=True)
-        )
-        return result.scalars().first()
+            return result.scalars().first()
 
     async def get_user_by_email(self, email: str) -> User | None:
-        """Return a user by email, if one exists."""
+        """Return a user by normalized email across tenants, excluding soft-deleted accounts."""
 
-        if not email:
+        if not email or not isinstance(email, str):
+            return None
+        clean_email = email.strip().lower()
+        if not clean_email:
             return None
         from sqlalchemy import func
         from sqlalchemy.orm import selectinload
-        result = await self.session.execute(
-            select(User)
-            .options(selectinload(User.company))
-            .where(
-                func.lower(User.email) == func.lower(email.strip()),
-                (User.is_deleted.is_(False) | User.is_deleted.is_(None))
+        with _unscoped_tenant_lookup():
+            result = await self.session.execute(
+                select(User)
+                .options(selectinload(User.company))
+                .where(
+                    func.lower(func.trim(User.email)) == clean_email,
+                    (User.is_deleted.is_(False) | User.is_deleted.is_(None))
+                )
+                .order_by(User.is_active.desc(), User.is_verified.desc(), User.created_at.desc())
+                .execution_options(bypass_tenant=True)
             )
-            .order_by(User.is_active.desc(), User.created_at.desc())
-            .execution_options(bypass_tenant=True)
-        )
-        return result.scalars().first()
+            return result.scalars().first()
 
     async def get_user_by_phone(self, phone: str) -> User | None:
         """Return a user by phone number, if one exists."""
@@ -102,33 +122,33 @@ class AuthRepository:
             elif clean_digits.startswith("0") and len(clean_digits) == 11:
                 clean_digits = clean_digits[1:]
 
-        result = await self.session.execute(
-            select(User)
-            .options(selectinload(User.company))
-            .where(
-                or_(
-                    func.lower(User.email) == func.lower(trimmed),
-                    User.phone == trimmed,
-                    User.phone == clean_digits,
-                ),
-                (User.is_deleted.is_(False) | User.is_deleted.is_(None))
+        with _unscoped_tenant_lookup():
+            result = await self.session.execute(
+                select(User)
+                .options(selectinload(User.company))
+                .where(
+                    or_(
+                        func.lower(func.trim(User.email)) == func.lower(trimmed),
+                        User.phone == trimmed,
+                        User.phone == clean_digits,
+                    ),
+                    (User.is_deleted.is_(False) | User.is_deleted.is_(None))
+                )
+                .order_by(User.is_active.desc(), User.created_at.desc())
+                .execution_options(bypass_tenant=True)
             )
-            .order_by(User.is_active.desc(), User.created_at.desc())
-            .execution_options(bypass_tenant=True)
-        )
-        user = result.scalars().first()
-        if user:
-            return user
+            user = result.scalars().first()
+            if user:
+                return user
 
-        # Resilient fallback: locate user via Employee company_email, personal_email, or employee_id
-        try:
+            # Resilient fallback: locate user via Employee company_email, personal_email, or employee_id
             from app.models.employee import Employee
             emp_match = await self.session.execute(
                 select(Employee.user_id)
                 .where(
                     or_(
-                        func.lower(Employee.company_email) == func.lower(trimmed),
-                        func.lower(Employee.personal_email) == func.lower(trimmed),
+                        func.lower(func.trim(Employee.company_email)) == func.lower(trimmed),
+                        func.lower(func.trim(Employee.personal_email)) == func.lower(trimmed),
                         func.lower(Employee.employee_id) == func.lower(trimmed),
                     ),
                     Employee.user_id.isnot(None),
@@ -148,8 +168,6 @@ class AuthRepository:
                     .execution_options(bypass_tenant=True)
                 )
                 return user_by_emp.scalars().first()
-        except Exception:
-            pass
 
         return None
 
@@ -158,16 +176,17 @@ class AuthRepository:
         if not token:
             return None
         from sqlalchemy.orm import selectinload
-        result = await self.session.execute(
-            select(User)
-            .options(selectinload(User.company))
-            .where(
-                User.email_verification_token == token.strip(),
-                (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+        with _unscoped_tenant_lookup():
+            result = await self.session.execute(
+                select(User)
+                .options(selectinload(User.company))
+                .where(
+                    User.email_verification_token == token.strip(),
+                    (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                )
+                .execution_options(bypass_tenant=True)
             )
-            .execution_options(bypass_tenant=True)
-        )
-        return result.scalars().first()
+            return result.scalars().first()
 
     async def update_user_verification(self, user_id: uuid.UUID) -> None:
         """Update user verification status to active and verified, persisting verification timestamp."""
@@ -257,6 +276,8 @@ class AuthRepository:
         otp_hash: str,
         purpose: str,
         expires_at: datetime,
+        resend_count: int = 0,
+        last_sent_at: datetime | None = None,
     ) -> OTP:
         """Create a new OTP record."""
 
@@ -267,6 +288,8 @@ class AuthRepository:
             expires_at=expires_at,
             attempts=0,
             is_used=False,
+            resend_count=resend_count,
+            last_sent_at=last_sent_at or datetime.now(timezone.utc),
         )
         self.session.add(otp_record)
         await self.session.flush()
@@ -296,6 +319,20 @@ class AuthRepository:
         )
         return result.scalar_one_or_none()
 
+    async def get_latest_otp_any_status(self, user_id: uuid.UUID, purpose: str) -> OTP | None:
+        """Retrieve the most recent OTP record for cooldown checks regardless of used status."""
+
+        result = await self.session.execute(
+            select(OTP)
+            .where(
+                OTP.user_id == user_id,
+                OTP.purpose == purpose,
+            )
+            .order_by(OTP.created_at.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
     async def increment_otp_attempts(self, otp_id: uuid.UUID) -> int:
         """Increment the failure count for an OTP record and return new count."""
 
@@ -308,16 +345,18 @@ class AuthRepository:
     async def mark_otp_used(self, otp_id: uuid.UUID) -> None:
         """Mark an OTP record as used."""
 
+        now = datetime.now(timezone.utc)
         await self.session.execute(
             update(OTP)
             .where(OTP.id == otp_id)
-            .values(is_used=True, updated_at=datetime.now(timezone.utc))
+            .values(is_used=True, updated_at=now)
         )
         await self.session.flush()
 
     async def consume_otp_atomic(self, otp_id: uuid.UUID) -> bool:
         """Atomically mark an OTP as used. Returns True only if successfully transitioned from is_used=False to is_used=True."""
 
+        now = datetime.now(timezone.utc)
         result = await self.session.execute(
             update(OTP)
             .where(
@@ -326,7 +365,7 @@ class AuthRepository:
                     OTP.is_used == False,  # noqa: E712
                 )
             )
-            .values(is_used=True, updated_at=datetime.now(timezone.utc))
+            .values(is_used=True, verified_at=now, updated_at=now)
         )
         await self.session.flush()
         return (result.rowcount or 0) > 0
@@ -626,13 +665,14 @@ class AuthRepository:
     async def get_password_reset_token(self, hashed_token: str) -> PasswordResetToken | None:
         """Retrieve a password reset token by its hash."""
         from sqlalchemy.orm import selectinload
-        result = await self.session.execute(
-            select(PasswordResetToken)
-            .options(selectinload(PasswordResetToken.user))
-            .where(PasswordResetToken.hashed_token == hashed_token)
-            .execution_options(bypass_tenant=True)
-        )
-        return result.scalars().first()
+        with _unscoped_tenant_lookup():
+            result = await self.session.execute(
+                select(PasswordResetToken)
+                .options(selectinload(PasswordResetToken.user))
+                .where(PasswordResetToken.hashed_token == hashed_token)
+                .execution_options(bypass_tenant=True)
+            )
+            return result.scalars().first()
 
     async def mark_password_reset_token_used(self, token_id: uuid.UUID) -> None:
         """Mark a password reset token as used."""

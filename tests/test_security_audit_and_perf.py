@@ -17,6 +17,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+import app.models  # noqa: F401
 from app.core import field_encryption
 from app.core.security import create_access_token
 from app.db.base import Base, tenant_id_ctx
@@ -25,26 +26,8 @@ from app.main import app
 from app.models.company import Company
 from app.models.employee import Employee
 from app.models.payroll import PayrollRun, Payslip
-from app.models.payroll_models import (
-    ParallelPayrollComparisonReport,
-    PayrollCompliance,
-    PayrollComplianceAuditLog,
-    PayrollOvertimeAuditLog,
-    PayrollOvertimeSetting,
-    PayrollTaxAuditLog,
-    PayrollTaxSetting,
-    PayrollTaxSlab,
-    PayrollTemplate,
-    PayrollTemplateAuditLog,
-    ProvisionSlip,
-)
 from app.models.refresh_token import RefreshToken
-from app.models.security_setting import (
-    IPWhitelist,
-    SecurityAuditLog,
-    SecurityPolicy,
-    SecurityRole,
-)
+from app.models.security_setting import SecurityAuditLog
 from app.models.user import User
 from app.models.user.role import OFFICIAL_SUPER_ADMIN_EMAIL, RoleEnum
 
@@ -61,6 +44,7 @@ TEST_TABLES = [
     "managers",
     "payroll_runs",
     "payroll_periods",
+    "salary_structures",
     "payslips",
     "payslip_documents",
     "provision_slips",
@@ -68,6 +52,7 @@ TEST_TABLES = [
     "security_permissions",
     "role_permissions",
     "security_policies",
+    "user_sessions",
     "ip_whitelist",
     "security_audit_logs",
     "payroll_tax_settings",
@@ -76,7 +61,7 @@ TEST_TABLES = [
     "payroll_overtime_settings",
     "payroll_overtime_audit_logs",
     "payroll_compliance",
-    "compliance_challans",
+    "payroll_compliance_challans",
     "payroll_compliance_audit_logs",
     "payroll_templates",
     "payroll_template_audit_logs",
@@ -155,7 +140,7 @@ async def _seed_user_with_token(
         id=uuid.uuid4(),
         user_id=user_id,
         family_id=family_id,
-        hashed_token=f"rt_{user_id.hex}",
+        token_hash=f"rt_{user_id.hex}",
         revoked=False,
         expires_at=datetime.now(timezone.utc) + timedelta(days=7),
     )
@@ -163,13 +148,13 @@ async def _seed_user_with_token(
     await session.flush()
 
     token = create_access_token(
-        {
-            "sub": str(user_id),
+        str(user_id),
+        claims={
             "company_id": str(company_id) if company_id else None,
             "role": role.value,
             "email": email,
             "sid": str(family_id),
-        }
+        },
     )
     return user, token
 
@@ -179,15 +164,11 @@ async def _seed_multi_tenant_env(factory):
         co_a = Company(
             id=uuid.uuid4(),
             name="Alpha Robotics Pvt Ltd",
-            company_code="ALPHA01",
-            country="India",
             onboarding_completed=True,
         )
         co_b = Company(
             id=uuid.uuid4(),
             name="Beta FinTech Pvt Ltd",
-            company_code="BETA02",
-            country="India",
             onboarding_completed=True,
         )
         session.add_all([co_a, co_b])
@@ -447,7 +428,7 @@ async def test_security_audit_and_multi_tenant_isolation(iso_db_factory):
             # 4. Sibling payroll modules (tax, overtime, compliance, templates) tenant isolation
             tax_a = await client.post(
                 "/api/v1/payroll/taxes",
-                json={"tax_code": "PF_TENANT", "tax_name": "Alpha PF", "tax_type": "PF", "rate_percent": 12.0},
+                json={"tax_code": "PF_TENANT", "tax_name": "Alpha PF", "tax_type": "PF", "employee_rate": 12.0},
                 headers=h_a,
             )
             assert tax_a.status_code == 201, tax_a.text
@@ -455,21 +436,26 @@ async def test_security_audit_and_multi_tenant_isolation(iso_db_factory):
             assert (await client.get(f"/api/v1/payroll/taxes/{tax_id}", headers=h_b)).status_code == 404
             tax_b_same_code = await client.post(
                 "/api/v1/payroll/taxes",
-                json={"tax_code": "PF_TENANT", "tax_name": "Beta PF", "tax_type": "PF", "rate_percent": 12.0},
+                json={"tax_code": "PF_TENANT", "tax_name": "Beta PF", "tax_type": "PF", "employee_rate": 12.0},
                 headers=h_b,
             )
             assert tax_b_same_code.status_code == 201, tax_b_same_code.text
-            tax_aud_b = await client.get("/api/v1/payroll/taxes/audit-logs", headers=h_b)
+            tax_aud_b = await client.get("/api/v1/payroll/taxes/audit", headers=h_b)
             assert tax_aud_b.status_code == 200
-            assert all(row["tax_id"] != tax_id for row in tax_aud_b.json()["data"])
+            assert all(row["tax_setting_id"] != tax_id for row in tax_aud_b.json()["data"])
 
-            ot_aud_a = await client.get("/api/v1/payroll/overtime/audit-logs", headers=h_a)
+            ot_aud_a = await client.get("/api/v1/payroll/overtime/audit", headers=h_a)
             assert ot_aud_a.status_code == 200
             comp_b = await client.get("/api/v1/payroll/compliance/rules", headers=h_b)
             assert comp_b.status_code == 200
             tpl_a = await client.post(
                 "/api/v1/payroll/templates",
-                json={"name": "Alpha Slip", "category": "PAYSLIP", "body_html": "<div>Alpha</div>"},
+                json={
+                    "template_name": "Alpha Slip",
+                    "template_code": "ALPHA_SLIP_01",
+                    "category": "PAYSLIP",
+                    "html_content": "<div>Alpha Enterprise Payslip</div>",
+                },
                 headers=h_a,
             )
             assert tpl_a.status_code == 201, tpl_a.text

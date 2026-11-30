@@ -22,6 +22,10 @@ _ARGON2_PATTERN = re.compile(r"\$argon2[a-z0-9]+(?:\$[^\s,]+)+")
 _PBKDF2_PATTERN = re.compile(r"\$pbkdf2-[a-z0-9-]+\$[^\s,]+")
 _JWT_PATTERN = re.compile(r"\beyJ[A-Za-z0-9-_=]+\.[A-Za-z0-9-_=]+\.[A-Za-z0-9-_.+/=]*\b")
 _BEARER_PATTERN = re.compile(r"\bBearer\s+[A-Za-z0-9\-_.~+/]+=*", re.IGNORECASE)
+_URI_CREDS_PATTERN = re.compile(
+    r"((?:postgres(?:ql)?(?:\+\w+)?|redis|rediss|amqps?|https?)://[^:\s/]+:)([^@\s]+)(@)",
+    re.IGNORECASE,
+)
 
 _CREDENTIAL_KEYS = (
     "password",
@@ -108,6 +112,7 @@ def mask_sensitive_data(text: str) -> str:
     sanitized = _BCRYPT_PATTERN.sub("[MASKED_PASSWORD_HASH]", text)
     sanitized = _ARGON2_PATTERN.sub("[MASKED_PASSWORD_HASH]", sanitized)
     sanitized = _PBKDF2_PATTERN.sub("[MASKED_PASSWORD_HASH]", sanitized)
+    sanitized = _URI_CREDS_PATTERN.sub(r"\1[MASKED]\3", sanitized)
     sanitized = _BEARER_PATTERN.sub("Bearer [MASKED_TOKEN]", sanitized)
     sanitized = _JWT_PATTERN.sub("[MASKED_JWT]", sanitized)
 

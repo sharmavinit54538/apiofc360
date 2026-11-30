@@ -311,7 +311,7 @@ class EmployeeOnboardingService:
                 "employment_type": employee.employment_type,
                 "work_location": employee.work_location,
                 "joining_date": employee.joining_date.isoformat() if employee.joining_date else None,
-                "probation_period_months": employee.probation_period_months or 3,
+                "probation_period_months": employee.probation_period_months if employee.probation_period_months is not None else 3,
                 "shift": employee.shift,
                 "work_mode": employee.work_mode or "ONSITE",
                 "office_location": employee.branch,
@@ -482,8 +482,14 @@ class EmployeeOnboardingService:
             employee.business_unit = emp_details["business_unit"]
         if emp_details.get("employee_category"):
             employee.employee_category = emp_details["employee_category"]
-        if emp_details.get("probation_period_months"):
-            employee.probation_period_months = emp_details["probation_period_months"]
+        if emp_details.get("probation_period_months") is not None:
+            from app.utils.calendar_dates import add_calendar_months
+
+            months = emp_details["probation_period_months"]
+            if not isinstance(months, int) or isinstance(months, bool) or not 0 <= months <= 36:
+                raise ValueError("probation_period_months must be between 0 and 36")
+            employee.probation_period_months = months
+            employee.probation_end_date = add_calendar_months(employee.joining_date, months) if months else None
 
         self.db.add(employee)
         await self._mark_step_completed(employee.id, 3)

@@ -895,7 +895,9 @@ async def logout(
     dependencies=[Depends(check_forgot_password_rate_limit)],
     responses={
         status.HTTP_422_UNPROCESSABLE_ENTITY: {"model": APIResponse[None], "description": "Invalid input"},
+        status.HTTP_429_TOO_MANY_REQUESTS: {"model": APIResponse[None], "description": "Too many requests"},
         status.HTTP_500_INTERNAL_SERVER_ERROR: {"model": APIResponse[None], "description": "Internal server error"},
+        status.HTTP_503_SERVICE_UNAVAILABLE: {"model": APIResponse[None], "description": "Database service unavailable"},
     },
 )
 async def forgot_password(
@@ -971,7 +973,7 @@ async def resend_reset_otp(
         message="OTP resent successfully.",
         data=ResendResetOTPResponseData(
             expires_in=meta.get("expires_in", 300),
-            resend_after=meta.get("resend_after", 60),
+            resend_after=meta.get("resend_after", meta.get("resend_cooldown_seconds", 60)),
         ),
         errors=None,
     )
