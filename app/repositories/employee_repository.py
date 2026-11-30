@@ -208,14 +208,19 @@ class EmployeeRepository:
         return result.scalar_one_or_none()
 
     async def get_by_employee_id(self, employee_id: str, company_id: uuid.UUID | None = None) -> Employee | None:
-        """Look up by string employee_id (e.g. EMP-202606-0001). Strictly enforces company_id when provided."""
+        """Look up by string employee_id (e.g. EMP-202606-0001). Strictly enforces company_id when provided.
+        
+        When company_id is provided, expects at most one result (enforced by unique constraint).
+        When company_id is None (global lookup), returns the first match (for backward compatibility
+        with flows like activation that use token as primary identifier).
+        """
         stmt = select(Employee).where(and_(Employee.employee_id == employee_id, self._active_filter()))
         if company_id is not None:
             stmt = stmt.where(Employee.company_id == company_id)
         else:
             stmt = stmt.execution_options(bypass_tenant=True)
         result = await self.session.execute(stmt)
-        return result.scalar_one_or_none()
+        return result.scalars().first()
 
     async def get_by_personal_email(self, email: str) -> Employee | None:
         """Check for duplicate personal email (excludes deleted) — cross-company."""

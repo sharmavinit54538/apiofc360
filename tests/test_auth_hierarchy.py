@@ -60,7 +60,8 @@ async def test_public_registration_forces_hr_admin_and_strips_injected_role():
     }
     payload = RegisterRequest.model_validate(valid_payload_data)
 
-    with patch("app.utils.employee.generate_employee_id", new=AsyncMock(return_value="EMP-202608-0001")):
+    with patch("app.utils.employee.generate_employee_id", new=AsyncMock(return_value="EMP-202608-0001")) as mock_gen:
+        mock_gen.side_effect = lambda session, company_id: "EMP-202608-0001"
         await service.register_user(payload)
 
     added_objects = [c.args[0] for c in mock_session.add.call_args_list]

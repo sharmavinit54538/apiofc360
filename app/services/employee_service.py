@@ -503,9 +503,9 @@ class EmployeeService:
                     errors=[{"field": "company_email", "message": "Company email already in use."}],
                 )
 
-            # Check: employee_id unique globally
+            # Check: employee_id unique within company
             if payload.employee_id:
-                if await self.repo.get_by_employee_id(payload.employee_id):
+                if await self.repo.get_by_employee_id(payload.employee_id, company_id=company_id):
                     raise ConflictException(
                         message="Employee ID already exists.",
                         field="employee_id",
@@ -513,7 +513,7 @@ class EmployeeService:
                     )
                 employee_id = payload.employee_id
             else:
-                employee_id = await generate_employee_id(self.session)
+                employee_id = await generate_employee_id(self.session, company_id)
 
 
             if payload.reporting_manager_id:
@@ -682,12 +682,20 @@ class EmployeeService:
         except IntegrityError as exc:
             await self.session.rollback()
             err_detail = str(getattr(exc, "orig", exc)).lower()
-            if ("ix_employees_employee_id" in err_detail or "key (employee_id)" in err_detail or "employees.employee_id" in err_detail) and not payload.employee_id and _retry < 3:
+            # Check for both old and new index names for employee_id uniqueness
+            is_employee_id_collision = (
+                "ix_employees_employee_id" in err_detail
+                or "ix_employees_company_employee_id" in err_detail
+                or "key (employee_id)" in err_detail
+                or "key (company_id, employee_id)" in err_detail
+                or "employees.employee_id" in err_detail
+            )
+            if is_employee_id_collision and not payload.employee_id and _retry < 3:
                 # Auto-generated employee_id collision — bounded retry with a fresh ID
                 logger.warning("create_employee: employee_id collision, retrying with new ID (attempt %d)", _retry + 1)
                 return await self.create_employee(admin_id, company_id, payload, _retry=_retry + 1)
             logger.exception("create_employee: integrity error", exc_info=exc)
-            if "ix_employees_employee_id" in err_detail or "employee_id" in err_detail:
+            if is_employee_id_collision:
                 raise ConflictException(
                     message="Employee ID already exists.",
                     field="employee_id",
@@ -1255,7 +1263,7 @@ class EmployeeService:
             if "employee_id" in update_data and update_data["employee_id"] is not None:
                 emp_id = str(update_data["employee_id"]).strip()
                 if emp_id != (employee.employee_id or "").strip():
-                    existing = await self.repo.get_by_employee_id(emp_id)
+                    existing = await self.repo.get_by_employee_id(emp_id, company_id=company_id)
                     if existing and existing.id != employee_uuid:
                         raise ConflictException(
                             message="Employee ID already exists for another employee.",
@@ -1516,7 +1524,8 @@ class EmployeeService:
                     field="company_email",
                     errors=[{"field": "company_email", "message": "Company email already in use."}],
                 )
-            if "ix_employees_employee_id" in orig_lower or "employee_id_key" in orig_lower:
+            if ("ix_employees_employee_id" in orig_lower or "ix_employees_company_employee_id" in orig_lower
+                    or "employee_id_key" in orig_lower or "key (company_id, employee_id)" in orig_lower):
                 raise ConflictException(
                     message="Employee ID already exists for another employee.",
                     field="employee_id",
@@ -2393,7 +2402,7 @@ class EmployeeService:
 
             cost_center = row.get("cost_center_id") or row.get("cost_center") or None
 
-            emp_id = row.get("employee_id") or await generate_employee_id(self.session)
+            emp_id = row.get("employee_id") or await generate_employee_id(self.session, company_id)
 
             try:
                 async with _maybe_savepoint(self.session):

@@ -155,7 +155,8 @@ async def test_auth_service_successful_registration_flow():
         "phone": "9999999999",
     })
 
-    with patch("app.utils.employee.generate_employee_id", new=AsyncMock(return_value="EMP-202608-0001")):
+    with patch("app.utils.employee.generate_employee_id", new=AsyncMock(return_value="EMP-202608-0001")) as mock_gen:
+        mock_gen.side_effect = lambda session, company_id: "EMP-202608-0001"
         await service.register_user(payload)
 
     added_objects = [c.args[0] for c in mock_session.add.call_args_list]

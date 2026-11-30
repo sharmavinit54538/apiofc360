@@ -145,7 +145,7 @@ def _seed_letters(db: AsyncSession, names=CANONICAL_LETTER_NAMES):
 
 @pytest.mark.asyncio
 async def test_offer_preboarding_is_idempotent_and_tracks_bgv_checklist(db, monkeypatch):
-    async def sqlite_test_employee_id(session):
+    async def sqlite_test_employee_id(session, company_id):
         return f"EMP-{uuid.uuid4().hex[:10].upper()}"
     monkeypatch.setattr("app.services.employee_service.generate_employee_id", sqlite_test_employee_id)
     company = await _company(db)

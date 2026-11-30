@@ -269,7 +269,8 @@ async def test_create_it_admin_user_full_lifecycle():
         designation="Lead IT Administrator",
     )
 
-    with patch("app.services.hr_admin_service.generate_employee_id", new=AsyncMock(return_value="EMP-IT-001")):
+    with patch("app.services.hr_admin_service.generate_employee_id", new=AsyncMock(return_value="EMP-IT-001")) as mock_gen:
+        mock_gen.side_effect = lambda session, company_id: "EMP-IT-001"
         res = await service.create_user(admin_id=admin_id, company_id=company_id, payload=payload)
 
     assert res.email == "it.praveen@company.com"

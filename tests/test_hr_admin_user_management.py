@@ -48,7 +48,8 @@ async def test_hr_admin_can_create_employee():
         designation="Software Engineer",
     )
 
-    with patch("app.services.hr_admin_service.generate_employee_id", new=AsyncMock(return_value="EMP-001")):
+    with patch("app.services.hr_admin_service.generate_employee_id", new=AsyncMock(return_value="EMP-001")) as mock_gen:
+        mock_gen.side_effect = lambda session, company_id: "EMP-001"
         res = await service.create_user(admin_id=admin_id, company_id=company_id, payload=req)
 
     assert res.email == "rahul@company.com"

@@ -128,7 +128,7 @@ class HRAdminService:
         await self.session.flush()
 
         # 5. Create Employee Profile
-        emp_code = await generate_employee_id(self.session)
+        emp_code = await generate_employee_id(self.session, company_id)
         employee = Employee(
             id=uuid.uuid4(),
             user_id=user.id,

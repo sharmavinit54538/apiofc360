@@ -189,7 +189,7 @@ class AuthService:
             await self.session.flush()
 
             # 3. Create the HR Admin Employee record
-            employee_id_str = await generate_employee_id(self.session)
+            employee_id_str = await generate_employee_id(self.session, company.id)
             first_name, _, last_name = payload.name.partition(" ")
             if not last_name:
                 last_name = "Admin"

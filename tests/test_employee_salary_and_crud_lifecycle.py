@@ -440,6 +440,7 @@ async def test_complete_crud_lifecycle_and_soft_delete():
 
     mock_repo = MagicMock()
     mock_repo.get_by_personal_email = AsyncMock(return_value=None)
+    mock_repo.get_any_by_personal_email = AsyncMock(return_value=None)
     mock_repo.get_by_company_email_in_company = AsyncMock(return_value=None)
     mock_repo.get_by_employee_id = AsyncMock(return_value=None)
     mock_repo.create_employee = AsyncMock(return_value=mock_emp)

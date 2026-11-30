@@ -670,10 +670,10 @@ class EmployeeOnboardingService:
             if department is not None:
                 department_id, branch_id = department.id, department.branch_id
         if employee is None:
-            from app.services.employee_service import generate_employee_id
+            from app.utils.employee import generate_employee_id
             employee = Employee(
                 company_id=company_id,
-                employee_id=await generate_employee_id(self.db),
+                employee_id=await generate_employee_id(self.db, company_id),
                 first_name=application.first_name,
                 last_name=application.last_name,
                 personal_email=email,

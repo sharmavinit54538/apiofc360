@@ -295,7 +295,8 @@ async def test_executive_create_full_lifecycle():
         bonus=Decimal("500000.00"),
     )
 
-    with patch("app.services.employee_service.generate_employee_id", new=AsyncMock(return_value="EMP-202608-0001")):
+    with patch("app.services.employee_service.generate_employee_id", new=AsyncMock(return_value="EMP-202608-0001")) as mock_gen:
+        mock_gen.side_effect = lambda session, company_id: "EMP-202608-0001"
         result = await service.create_employee(admin_id=admin_id, company_id=company_id, payload=payload)
 
     assert result.first_name == "Aravind"
@@ -679,7 +680,8 @@ async def test_hr_admin_service_creates_executive_user_and_employee():
         basic_salary=Decimal("2500000.00"),
     )
 
-    with patch("app.services.hr_admin_service.generate_employee_id", new=AsyncMock(return_value="EMP-EXEC-009")):
+    with patch("app.services.hr_admin_service.generate_employee_id", new=AsyncMock(return_value="EMP-EXEC-009")) as mock_gen:
+        mock_gen.side_effect = lambda session, company_id: "EMP-EXEC-009"
         user_res = await hr_service.create_user(admin_id=admin_id, company_id=company_id, payload=payload)
 
     assert user_res.email == "vikram.sarabhai@example.com"
