@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Optional
-import uuid
+from datetime import date
+from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, status
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
-from app.models.employee import Employee
 from app.schemas.ai_hub.analytics_center import (
     AnalyzeAnalyticsRequest,
     AnalyzeAnalyticsResult,
@@ -24,7 +21,12 @@ from app.schemas.ai_hub.analytics_center import (
     ExecutiveSummaryResponse,
 )
 from app.schemas.auth import APIResponse
-from app.services.ai_hub.utils import get_company_id_from_claims, resolve_department_id
+from app.services.ai_hub.utils import resolve_department_id
+from app.services.analytics_access import (
+    PAYROLL_ANALYTICS_ROLES,
+    AnalyticsContext,
+    require_analytics_access,
+)
 from app.services.analytics_center_service import AnalyticsCenterService
 
 router = APIRouter(prefix="/ai-hub/analytics-center", tags=["AI Hub - Analytics Center"])
@@ -43,24 +45,35 @@ async def get_service(
     summary="Analytics Center Overview",
 )
 async def get_overview(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[AnalyticsCenterOverview]:
     """Retrieve multi-module organization analytics dashboard KPIs."""
-    company_id = get_company_id_from_claims(claims)
-    dash = await service.get_dashboard(company_id=company_id)
+    dash = await service.get_dashboard(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+        include_payroll=(ctx.role in PAYROLL_ANALYTICS_ROLES),
+    )
 
     kpi_dict = {item.get("key"): item.get("value") for item in dash.kpis}
+    offer_rate = dash.recruitment.get("offerAcceptanceRate")
 
     data = AnalyticsCenterOverview(
-        totalAiInsights=28,
-        workforceHealthScore=float(kpi_dict.get("workforce_health", 92.4)),
-        attritionRiskPct=float(kpi_dict.get("attrition_risk", 3.8)),
-        hiringEfficiencyPct=88.5,
-        payrollHealthPct=float(kpi_dict.get("payroll_health", 96.0)),
-        complianceScore=float(kpi_dict.get("compliance_score", 92.5)),
-        activeEmployees=int(kpi_dict.get("active_employees", 0)),
-        openPositions=int(kpi_dict.get("open_positions", 0)),
+        totalAiInsights=dash.summary.totalInsights,
+        workforceHealthScore=kpi_dict.get("workforce_health"),
+        attritionRiskPct=kpi_dict.get("attrition_risk"),
+        hiringEfficiencyPct=float(offer_rate) if offer_rate is not None else None,
+        payrollHealthPct=kpi_dict.get("payroll_health"),
+        complianceScore=kpi_dict.get("compliance_score"),
+        activeEmployees=int(kpi_dict.get("active_employees") or 0),
+        openPositions=int(kpi_dict.get("open_positions") or 0),
+        hasData=dash.has_data,
         kpis=dash.kpis,
     )
     return APIResponse[AnalyticsCenterOverview](
@@ -78,18 +91,27 @@ async def get_overview(
     summary="Attrition & Flight Risk Analytics",
 )
 async def get_attrition(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[AttritionAnalysisResponse]:
     """Fetch predictive attrition risks and department breakdown."""
-    company_id = get_company_id_from_claims(claims)
-    res = await service.get_attrition(company_id=company_id)
+    res = await service.get_attrition(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+    )
 
     dept_items = [
         AttritionDepartmentItem(
             department=item.get("department", "General"),
-            attritionPct=float(item.get("attrition_pct", 0.0)),
+            attritionPct=item.get("attrition_pct"),
             headcount=int(item.get("headcount", 0)),
+            exitsCount=int(item.get("exits_count", 0)),
             riskLevel=str(item.get("risk_level", "LOW")),
         )
         for item in res.department_attrition
@@ -98,23 +120,31 @@ async def get_attrition(
     top_profiles = [
         AttritionRiskProfile(
             employeeId=str(item.employee_id),
-            employeeName=f"Staff in {item.department}",
+            employeeName=item.employee_name,
             department=item.department,
-            riskScore=float(item.risk_score),
-            riskFactors=item.risk_factors or ["High overtime workload", "Tenure milestone"],
+            riskScore=float(item.flight_risk_score),
+            riskFactors=item.risk_factors,
         )
         for item in res.items[:5]
     ]
+
+    recommendations: list[str] = []
+    if res.high_risk_count > 0:
+        recommendations.append(
+            f"Conduct retention reviews for {res.high_risk_count} employee(s) flagged at high flight risk."
+        )
+    high_depts = [d.department for d in dept_items if d.riskLevel == "HIGH"]
+    if high_depts:
+        recommendations.append(
+            f"Audit exit drivers and workload in high-attrition department(s): {', '.join(high_depts)}."
+        )
 
     data = AttritionAnalysisResponse(
         highRiskCount=res.high_risk_count,
         flightRiskScore=res.flight_risk_score,
         departmentAttrition=dept_items,
         topRiskProfiles=top_profiles,
-        mitigationRecommendations=[
-            "Conduct compensation review for employees with high overtime.",
-            "Schedule quarterly career alignment talks in high-risk departments.",
-        ],
+        mitigationRecommendations=recommendations,
     )
     return APIResponse[AttritionAnalysisResponse](
         success=True,
@@ -131,59 +161,35 @@ async def get_attrition(
     summary="Workforce Diversity Analytics",
 )
 async def get_diversity(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
+    service: Annotated[AnalyticsCenterService, Depends(get_service)],
 ) -> APIResponse[DiversityAnalysisResponse]:
-    """Compute demographic and department distribution metrics."""
-    company_id = get_company_id_from_claims(claims)
+    """Compute demographic and department distribution metrics without exposing or decrypting PII."""
+    div = await service.repo.get_diversity_statistics(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
 
-    stmt_emp = select(Employee).where(Employee.is_deleted == False)
-    if company_id is not None:
-        stmt_emp = stmt_emp.where(Employee.company_id == company_id)
+    gender_items = [DiversityBreakdownItem(**item) for item in div["gender_breakdown"]]
+    dept_items = [DiversityBreakdownItem(**item) for item in div["department_breakdown"]]
 
-    res_emp = await session.execute(stmt_emp)
-    employees = res_emp.scalars().all()
-    total = len(employees)
-
-    # Gender breakdown
-    gender_counts: dict[str, int] = {}
-    dept_counts: dict[str, int] = {}
-
-    for emp in employees:
-        g = (getattr(emp, "gender", None) or "Not Specified").title()
-        gender_counts[g] = gender_counts.get(g, 0) + 1
-
-        d = str(getattr(emp, "department", "General") or "General")
-        dept_counts[d] = dept_counts.get(d, 0) + 1
-
-    gender_items = [
-        DiversityBreakdownItem(
-            category=k,
-            count=v,
-            percentage=round((v / total * 100.0), 1) if total > 0 else 0.0,
+    insights: list[str] = []
+    if div["total_employees"] > 0:
+        insights.append(
+            f"Analyzed {div['total_employees']} active employee(s) across {len(dept_items)} department(s)."
         )
-        for k, v in gender_counts.items()
-    ]
-
-    dept_items = [
-        DiversityBreakdownItem(
-            category=k,
-            count=v,
-            percentage=round((v / total * 100.0), 1) if total > 0 else 0.0,
-        )
-        for k, v in dept_counts.items()
-    ]
+        if div["diversity_score"] is not None:
+            insights.append(f"Gender diversity balance index is {div['diversity_score']:.1f}%.")
+        if div["leadership_diversity_pct"] is not None:
+            insights.append(f"Non-male representation in leadership roles is {div['leadership_diversity_pct']:.1f}%.")
 
     data = DiversityAnalysisResponse(
-        totalEmployees=total,
+        totalEmployees=div["total_employees"],
         genderDiversity=gender_items,
         departmentDiversity=dept_items,
-        leadershipDiversityPct=42.0,
-        diversityScore=86.5,
-        insights=[
-            "Gender balance is trending positively across Engineering and HR teams.",
-            "Balanced distribution observed across organizational departments.",
-        ],
+        leadershipDiversityPct=div["leadership_diversity_pct"],
+        diversityScore=div["diversity_score"],
+        insights=insights,
     )
     return APIResponse[DiversityAnalysisResponse](
         success=True,
@@ -200,12 +206,21 @@ async def get_diversity(
     summary="Executive Summary",
 )
 async def get_executive_summary(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[ExecutiveSummaryResponse]:
     """Retrieve high-level narrative workforce summary and priorities."""
-    company_id = get_company_id_from_claims(claims)
-    summary_data = await service.get_summary(company_id=company_id)
+    summary_data = await service.get_summary(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+        include_payroll=(ctx.role in PAYROLL_ANALYTICS_ROLES),
+    )
 
     data = ExecutiveSummaryResponse(
         totalInsights=summary_data.total_insights,
@@ -231,29 +246,36 @@ async def get_executive_summary(
 )
 async def analyze_analytics(
     payload: AnalyzeAnalyticsRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_service)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[AnalyzeAnalyticsResult]:
-    """Perform category-specific analytics query filtered by department or location."""
-    company_id = get_company_id_from_claims(claims)
-    dash = await service.get_dashboard(company_id=company_id)
+    """Perform category-specific analytics query filtered by department or timeframe."""
+    department_id = await resolve_department_id(session, ctx.company_id, payload.filters.department)
+    dash = await service.get_dashboard(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        department_id=department_id,
+        date_range=payload.timeframe,
+        include_payroll=(ctx.role in PAYROLL_ANALYTICS_ROLES),
+    )
 
     dept_target = payload.filters.department or "Organization-wide"
+    kpi_map = {item["key"]: item["value"] for item in dash.kpis}
 
     result = AnalyzeAnalyticsResult(
         category=payload.category,
         timeframe=payload.timeframe,
         filtersApplied={"department": payload.filters.department, "location": payload.filters.location},
-        summary=f"Analysis of category '{payload.category}' over timeframe '{payload.timeframe}' for {dept_target}.",
+        summary=dash.summary.executive_summary or f"No analytics records found for {dept_target} in timeframe '{payload.timeframe}'.",
         metrics={
-            "workforceHealth": round(float(dash.summary.totalInsights) * 3.3, 1),
-            "confidenceScore": 93.5,
-            "sampleSize": len(dash.kpis),
+            "activeEmployees": kpi_map.get("active_employees", 0),
+            "workforceHealth": kpi_map.get("workforce_health"),
+            "attritionRiskPct": kpi_map.get("attrition_risk"),
+            "complianceScore": kpi_map.get("compliance_score"),
+            "totalInsights": dash.summary.totalInsights,
         },
-        recommendations=[
-            f"Review {payload.category.lower()} patterns periodically.",
-            "Establish proactive retention checkpoints.",
-        ],
+        recommendations=dash.summary.recommendations,
     )
     return APIResponse[AnalyzeAnalyticsResult](
         success=True,

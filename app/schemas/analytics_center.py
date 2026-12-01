@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
 class AnalyticsKPIItem(BaseModel):
     """Specific KPI metric item."""
 
-    key: str = Field("workforce_health", description="Metric key")
-    label: str = Field("Workforce Health Score", description="Metric display name")
-    value: Any = Field(92.4, description="Current value")
-    change: str = Field("+2.4%", description="Trend change indicator")
-    trend: str = Field("UP", description="UP | DOWN | STABLE")
+    key: str = Field(..., description="Metric key")
+    label: str = Field(..., description="Metric display name")
+    value: Any = Field(None, description="Current value or null when unavailable")
+    change: Optional[str] = Field(None, description="Trend change indicator vs previous period")
+    trend: str = Field("NO_DATA", description="UP | DOWN | STABLE | NO_DATA")
     category: str = Field("Workforce", description="Category grouping")
+    available: bool = Field(True, description="Whether backing data is available")
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -24,11 +24,11 @@ class AnalyticsKPIItem(BaseModel):
 class HeadcountForecastItem(BaseModel):
     """Headcount forecast monthly point."""
 
-    period: str = Field("Aug 2026", description="Month or Quarter")
-    actual_headcount: Optional[int] = Field(48, description="Actual headcount")
-    forecast_headcount: int = Field(52, description="AI predicted headcount")
-    hiring_impact: int = Field(5, description="Expected hires")
-    attrition_impact: int = Field(1, description="Expected departures")
+    period: str = Field(..., description="Month or Quarter")
+    actual_headcount: Optional[int] = Field(None, description="Actual headcount")
+    forecast_headcount: int = Field(0, description="Predicted headcount")
+    hiring_impact: int = Field(0, description="Expected hires")
+    attrition_impact: int = Field(0, description="Expected departures")
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -36,11 +36,11 @@ class HeadcountForecastItem(BaseModel):
 class HiringDemandItem(BaseModel):
     """Department hiring demand item."""
 
-    department: str = Field("Engineering", description="Department name")
-    open_positions: int = Field(8, description="Current vacancies")
-    demand_level: str = Field("HIGH", description="HIGH | MEDIUM | LOW")
-    hiring_velocity: str = Field("18 days", description="Avg days to hire")
-    estimated_cost: str = Field("$24,000", description="Cost estimate")
+    department: str = Field(..., description="Department name")
+    open_positions: int = Field(0, description="Current vacancies")
+    demand_level: str = Field("LOW", description="HIGH | MEDIUM | LOW")
+    hiring_velocity: Optional[str] = Field(None, description="Avg days to hire if available")
+    estimated_cost: Optional[str] = Field(None, description="Budget/salary estimate if available")
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -48,10 +48,10 @@ class HiringDemandItem(BaseModel):
 class PayrollTrendItem(BaseModel):
     """Monthly payroll trend item."""
 
-    month: str = Field("Jul 2026", description="Month")
-    payroll_cost: float = Field(240000.0, description="Base payroll cost")
-    overtime_cost: float = Field(18500.0, description="Overtime cost")
-    forecast_cost: float = Field(255000.0, description="AI predicted total")
+    month: str = Field(..., description="Month")
+    payroll_cost: float = Field(0.0, description="Actual payroll cost")
+    overtime_cost: float = Field(0.0, description="Actual overtime cost")
+    forecast_cost: Optional[float] = Field(None, description="Projected cost based on trend")
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -59,12 +59,12 @@ class PayrollTrendItem(BaseModel):
 class SkillGapItem(BaseModel):
     """Skill gap analysis item."""
 
-    skill_name: str = Field("Cloud Architecture (AWS)", description="Skill title")
-    department: str = Field("Engineering", description="Department")
-    current_level: float = Field(3.2, description="Current level 1-5")
-    required_level: float = Field(4.5, description="Required level 1-5")
-    gap_index: float = Field(1.3, description="Gap index")
-    training_recommendation: str = Field("AWS Solutions Architect Professional Certification Course", description="Course recommendation")
+    skill_name: str = Field(..., description="Skill title")
+    department: str = Field("General", description="Department")
+    current_level: Optional[float] = Field(None, description="Current level 0-5")
+    required_level: Optional[float] = Field(None, description="Required level 0-5")
+    gap_index: Optional[float] = Field(None, description="Gap index")
+    training_recommendation: Optional[str] = Field(None, description="Course recommendation if available")
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -75,9 +75,9 @@ class AttritionRiskItem(BaseModel):
     employee_id: uuid.UUID
     employee_name: str
     department: str
-    flight_risk_score: float = Field(84.5, description="Risk score 0-100")
+    flight_risk_score: float = Field(..., description="Risk score 0-100")
     risk_factors: list[str] = Field(default_factory=list, description="Key risk drivers")
-    recommendation: str = Field("Schedule 1-on-1 retention review and evaluate market pay adjustments.")
+    recommendation: Optional[str] = Field(None, description="Actionable retention recommendation")
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -85,10 +85,10 @@ class AttritionRiskItem(BaseModel):
 class ExecutiveSummaryData(BaseModel):
     """Executive summary payload for AI Analytics Center."""
 
-    totalInsights: int = Field(28, description="Total AI insights generated")
-    total_insights: int = Field(28, description="Total AI insights generated")
-    executiveSummary: str = Field("Workforce health remains strong at 92.4% with optimal hiring velocity across Core Engineering and Sales.", description="Executive summary markdown")
-    executive_summary: str = Field("Workforce health remains strong at 92.4% with optimal hiring velocity across Core Engineering and Sales.", description="Executive summary markdown")
+    totalInsights: int = Field(0, description="Total AI insights generated")
+    total_insights: int = Field(0, description="Total AI insights generated")
+    executiveSummary: str = Field("", description="Executive summary markdown")
+    executive_summary: str = Field("", description="Executive summary text")
     recommendations: list[str] = Field(default_factory=list, description="Top actionable recommendations")
     keyInsights: list[str] = Field(default_factory=list, description="Key insights list")
     risks: list[str] = Field(default_factory=list, description="Critical risks list")
@@ -100,6 +100,8 @@ class ExecutiveSummaryData(BaseModel):
 class AnalyticsDashboardData(BaseModel):
     """Data payload structure for fetchAIInsightsDashboard thunk."""
 
+    has_data: bool = Field(False, description="Whether organization has analytics data")
+    hasData: bool = Field(False, description="CamelCase alias for has_data")
     kpis: list[dict[str, Any]] = Field(default_factory=list)
     summary: ExecutiveSummaryData = Field(default_factory=ExecutiveSummaryData)
     headcountForecast: list[HeadcountForecastItem] = Field(default_factory=list)
@@ -124,18 +126,18 @@ class AnalyticsDashboardData(BaseModel):
 class AnalyticsKPIsResponse(BaseModel):
     """KPI metrics summary."""
 
-    total_ai_insights: int = 28
-    predictive_models_count: int = 12
-    workforce_health_score: float = 92.4
-    attrition_risk_pct: float = 3.8
-    hiring_efficiency_pct: float = 88.5
-    employee_satisfaction_score: float = 4.2
-    payroll_health_pct: float = 96.0
-    compliance_score: float = 92.5
-    productivity_index: float = 94.0
-    organization_efficiency: float = 91.2
-    open_positions: int = 12
-    active_employees: int = 48
+    total_ai_insights: int = 0
+    predictive_models_count: int = 0
+    workforce_health_score: Optional[float] = None
+    attrition_risk_pct: Optional[float] = None
+    hiring_efficiency_pct: Optional[float] = None
+    employee_satisfaction_score: Optional[float] = None
+    payroll_health_pct: Optional[float] = None
+    compliance_score: Optional[float] = None
+    productivity_index: Optional[float] = None
+    organization_efficiency: Optional[float] = None
+    open_positions: int = 0
+    active_employees: int = 0
     kpis: list[AnalyticsKPIItem] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
@@ -144,11 +146,11 @@ class AnalyticsKPIsResponse(BaseModel):
 class HeadcountForecastResponse(BaseModel):
     """Headcount forecast response."""
 
-    current_headcount: int = 48
-    ai_forecast_headcount: int = 56
-    growth_pct: float = 16.6
-    hiring_impact: int = 10
-    attrition_impact: int = 2
+    current_headcount: int = 0
+    ai_forecast_headcount: int = 0
+    growth_pct: Optional[float] = None
+    hiring_impact: int = 0
+    attrition_impact: int = 0
     forecast: list[HeadcountForecastItem] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
@@ -157,10 +159,10 @@ class HeadcountForecastResponse(BaseModel):
 class HiringDemandResponse(BaseModel):
     """Hiring demand response."""
 
-    open_positions: int = 12
-    hiring_velocity: str = "18 days"
-    hiring_cost: str = "$42,000"
-    time_to_fill: str = "21 days"
+    open_positions: int = 0
+    hiring_velocity: Optional[str] = None
+    hiring_cost: Optional[str] = None
+    time_to_fill: Optional[str] = None
     demand: list[HiringDemandItem] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
@@ -169,11 +171,13 @@ class HiringDemandResponse(BaseModel):
 class PayrollTrendResponse(BaseModel):
     """Payroll trend response."""
 
-    monthly_payroll_cost: float = 240000.0
-    forecast_payroll_cost: float = 255000.0
-    overtime_cost: float = 18500.0
-    cost_savings: float = 14200.0
-    budget_variance: float = 2.1
+    monthly_payroll_cost: float = 0.0
+    forecast_payroll_cost: Optional[float] = None
+    overtime_cost: float = 0.0
+    cost_savings: Optional[float] = None
+    budget_variance: Optional[float] = None
+    payroll_health_pct: Optional[float] = None
+    has_data: bool = False
     trend: list[PayrollTrendItem] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
@@ -182,8 +186,8 @@ class PayrollTrendResponse(BaseModel):
 class SkillGapResponse(BaseModel):
     """Skill gap analysis response."""
 
-    total_skills_analyzed: int = 24
-    critical_gaps_count: int = 4
+    total_skills_analyzed: int = 0
+    critical_gaps_count: int = 0
     items: list[SkillGapItem] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
@@ -192,10 +196,12 @@ class SkillGapResponse(BaseModel):
 class RecruitmentAnalyticsResponse(BaseModel):
     """Recruitment intelligence metrics."""
 
-    pipeline_health: str = "EXCELLENT"
-    offer_acceptance_rate: float = 84.5
-    time_to_hire: str = "18 days"
-    candidate_quality_score: float = 4.3
+    pipeline_health: str = "NO_DATA"
+    offer_acceptance_rate: Optional[float] = None
+    time_to_hire: Optional[str] = None
+    candidate_quality_score: Optional[float] = None
+    open_positions: int = 0
+    total_applications: int = 0
     sources: list[dict[str, Any]] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
@@ -204,10 +210,13 @@ class RecruitmentAnalyticsResponse(BaseModel):
 class PerformanceAnalyticsResponse(BaseModel):
     """Performance intelligence metrics."""
 
-    top_performers_count: int = 14
-    low_performers_count: int = 2
-    kpi_achievement_pct: float = 91.5
-    promotion_readiness_pct: float = 18.0
+    top_performers_count: int = 0
+    low_performers_count: int = 0
+    kpi_achievement_pct: Optional[float] = None
+    promotion_readiness_pct: Optional[float] = None
+    avg_rating: Optional[float] = None
+    active_goals: int = 0
+    completed_reviews: int = 0
     items: list[dict[str, Any]] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
@@ -216,9 +225,10 @@ class PerformanceAnalyticsResponse(BaseModel):
 class WorkforceAnalyticsResponse(BaseModel):
     """Workforce intelligence metrics."""
 
-    utilization_rate: float = 87.5
-    productivity_score: float = 94.0
-    workforce_health: float = 92.4
+    utilization_rate: Optional[float] = None
+    productivity_score: Optional[float] = None
+    workforce_health: Optional[float] = None
+    active_employees: int = 0
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -226,9 +236,9 @@ class WorkforceAnalyticsResponse(BaseModel):
 class HealthAnalyticsResponse(BaseModel):
     """Employee health analytics metrics."""
 
-    burnout_risk_count: int = 3
-    wellbeing_score: float = 88.0
-    workload_balance: str = "BALANCED"
+    burnout_risk_count: int = 0
+    wellbeing_score: Optional[float] = None
+    workload_balance: str = "NO_DATA"
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -236,10 +246,10 @@ class HealthAnalyticsResponse(BaseModel):
 class ComplianceAnalyticsResponse(BaseModel):
     """Compliance analytics metrics."""
 
-    compliance_score: float = 92.5
-    open_risks_count: int = 4
-    missing_docs_count: int = 12
-    audit_readiness_pct: float = 94.0
+    compliance_score: Optional[float] = None
+    open_risks_count: int = 0
+    missing_docs_count: int = 0
+    audit_readiness_pct: Optional[float] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -247,8 +257,9 @@ class ComplianceAnalyticsResponse(BaseModel):
 class AttritionPredictionResponse(BaseModel):
     """Attrition prediction metrics."""
 
-    high_risk_count: int = 2
-    flight_risk_score: float = 3.8
+    high_risk_count: int = 0
+    flight_risk_score: Optional[float] = None
+    attrition_rate: Optional[float] = None
     department_attrition: list[dict[str, Any]] = Field(default_factory=list)
     items: list[AttritionRiskItem] = Field(default_factory=list)
 
@@ -258,8 +269,8 @@ class AttritionPredictionResponse(BaseModel):
 class ExecutiveSummaryResponse(BaseModel):
     """Executive summary payload."""
 
-    executive_summary: str
-    total_insights: int = 28
+    executive_summary: str = ""
+    total_insights: int = 0
     key_insights: list[str] = Field(default_factory=list)
     risks: list[str] = Field(default_factory=list)
     opportunities: list[str] = Field(default_factory=list)
@@ -280,5 +291,5 @@ class AnalyticsGeneratePayload(BaseModel):
 class AnalyticsPredictPayload(BaseModel):
     """Payload to run predictive model simulation."""
 
-    forecast_months: int = Field(6, description="Forecast horizon in months")
+    forecast_months: int = Field(6, ge=1, le=24, description="Forecast horizon in months (1-24)")
     department_id: Optional[uuid.UUID] = None

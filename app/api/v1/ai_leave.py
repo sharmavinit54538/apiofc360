@@ -1,35 +1,47 @@
-"""FastAPI router for AI Leave Assistant endpoints (/api/v1/ai/leave/*)."""
+"""FastAPI routers for AI Leave Assistant endpoints (/api/v1/ai/leave-assistant and /api/v1/ai/leave/*)."""
 
 from __future__ import annotations
 
 import uuid
+from datetime import date
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
-from app.schemas.auth import APIResponse
 from app.schemas.ai_leave import (
     AnalyzeLeaveRequestPayload,
     ApprovalSuggestionItem,
     DetectConflictsPayload,
     ForecastLeaveRequestPayload,
     GenerateSuggestionsPayload,
+    LeaveAnalyticsResponse,
     LeaveApprovalSuggestionsResponse,
+    LeaveAssistantChatRequest,
+    LeaveAssistantChatResponse,
+    LeaveAssistantDashboardResponse,
+    LeaveChatHistoryResponse,
     LeaveConflictsResponse,
     LeaveDashboardResponse,
     LeaveDistributionResponse,
+    LeaveEligibilityRequest,
+    LeaveEligibilityResponse,
     LeaveForecastResponse,
     LeaveRequestDetailResponse,
     LeaveTrendsResponse,
-    LeaveAnalyticsResponse,
     TeamAvailabilityResponse,
 )
+from app.schemas.auth import APIResponse
 from app.services.ai_leave_service import AILeaveService
+from app.services.leave_assistant_access import (
+    LeaveAssistantContext,
+    require_leave_assistant_access,
+    require_leave_manager_or_admin,
+)
 
 router = APIRouter(prefix="/ai/leave", tags=["AI Leave Assistant"])
+assistant_router = APIRouter(prefix="/ai/leave-assistant", tags=["AI Leave Assistant"])
 
 
 async def get_ai_leave_service(
@@ -38,9 +50,95 @@ async def get_ai_leave_service(
     return AILeaveService(session=session)
 
 
-def get_company_id_from_claims(claims: dict) -> Optional[uuid.UUID]:
-    co_id_str = claims.get("company_id") if isinstance(claims, dict) else None
-    return uuid.UUID(str(co_id_str)) if co_id_str else None
+# ── Canonical Unified Endpoint (/api/v1/ai/leave-assistant) ───────────────────
+
+
+@assistant_router.get(
+    "",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[LeaveAssistantDashboardResponse],
+    summary="Get Unified AI Leave Assistant Workspace",
+)
+async def get_leave_assistant_workspace(
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
+    service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
+    department_id: Optional[uuid.UUID] = Query(None),
+) -> APIResponse[LeaveAssistantDashboardResponse]:
+    """Return role-scoped Leave Assistant KPIs, balances, policies, holidays, team availability, conflicts, and history."""
+    data = await service.get_unified_dashboard(ctx, department_id=department_id)
+    return APIResponse[LeaveAssistantDashboardResponse](
+        success=True,
+        message="Leave Assistant dashboard fetched successfully.",
+        data=data,
+        errors=None,
+    )
+
+
+@assistant_router.post(
+    "/eligibility",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[LeaveEligibilityResponse],
+    summary="Verify Leave Eligibility Against Policies and Holidays",
+)
+async def check_leave_eligibility(
+    payload: LeaveEligibilityRequest,
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
+    service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
+) -> APIResponse[LeaveEligibilityResponse]:
+    """Validate leave dates against balances, company settings, holidays, weekly offs, overlaps, and manager leave."""
+    data = await service.check_leave_eligibility(ctx, payload)
+    return APIResponse[LeaveEligibilityResponse](
+        success=True,
+        message="Leave eligibility verified.",
+        data=data,
+        errors=None,
+    )
+
+
+@assistant_router.post(
+    "/chat",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[LeaveAssistantChatResponse],
+    summary="Ask AI Leave Assistant (Policy & Balance Q&A)",
+)
+async def ask_leave_assistant(
+    payload: LeaveAssistantChatRequest,
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
+    service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
+) -> APIResponse[LeaveAssistantChatResponse]:
+    """Answer leave policy and balance questions grounded strictly in PostgreSQL company records."""
+    data = await service.ask_leave_assistant(ctx, payload.query)
+    return APIResponse[LeaveAssistantChatResponse](
+        success=True,
+        message="Leave Assistant response generated successfully.",
+        data=data,
+        errors=None,
+    )
+
+
+@assistant_router.get(
+    "/history",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[LeaveChatHistoryResponse],
+    summary="Get AI Leave Assistant Conversation History",
+)
+async def get_leave_assistant_history(
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
+    service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+) -> APIResponse[LeaveChatHistoryResponse]:
+    """Retrieve persisted Leave Assistant interactions for the current user and tenant."""
+    data = await service.get_chat_history(ctx, page=page, limit=limit)
+    return APIResponse[LeaveChatHistoryResponse](
+        success=True,
+        message="Leave Assistant conversation history fetched successfully.",
+        data=data,
+        errors=None,
+    )
+
+
+# ── Granular Leave Intelligence Endpoints (/api/v1/ai/leave/*) ────────────────
 
 
 @router.get(
@@ -50,13 +148,16 @@ def get_company_id_from_claims(claims: dict) -> Optional[uuid.UUID]:
     summary="Get AI Leave Assistant Dashboard KPIs",
 )
 async def get_leave_dashboard(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
     department_id: Optional[uuid.UUID] = Query(None),
 ) -> APIResponse[LeaveDashboardResponse]:
-    """Retrieve dynamic leave KPIs: Pending Requests, Approved/Rejected Counts, Approval Suggestions, Conflicts, Team Availability %, Employees On Leave Today."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_dashboard(company_id=company_id, department_id=department_id)
+    """Retrieve role-scoped leave KPIs from real PostgreSQL records."""
+    data = await service.get_dashboard(
+        company_id=ctx.company_id,
+        department_id=department_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[LeaveDashboardResponse](
         success=True,
         message="Leave dashboard fetched successfully.",
@@ -72,13 +173,20 @@ async def get_leave_dashboard(
     summary="Get Leave Forecast",
 )
 async def get_leave_forecast(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
     group_by: str = Query("weekly", description="weekly | monthly | department | team"),
+    department_id: Optional[uuid.UUID] = Query(None),
+    weeks_ahead: int = Query(12, ge=1, le=52),
 ) -> APIResponse[LeaveForecastResponse]:
-    """Retrieve expected leave demand forecast over upcoming weeks/months with peak risk levels."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_forecast(company_id=company_id, group_by=group_by)
+    """Retrieve expected leave demand forecast over upcoming weeks based on scheduled leaves and history."""
+    data = await service.get_forecast(
+        company_id=ctx.company_id,
+        group_by=group_by,
+        department_id=department_id,
+        weeks_ahead=weeks_ahead,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[LeaveForecastResponse](
         success=True,
         message="Leave forecast fetched successfully.",
@@ -94,12 +202,16 @@ async def get_leave_forecast(
     summary="Get Leave Type Distribution",
 )
 async def get_leave_distribution(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
+    department_id: Optional[uuid.UUID] = Query(None),
 ) -> APIResponse[LeaveDistributionResponse]:
-    """Retrieve leave type distribution (Casual, Sick, Vacation, WFH, Maternity, Paternity, Loss of Pay)."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_distribution(company_id=company_id)
+    """Retrieve real leave type distribution scoped to caller authorization."""
+    data = await service.get_distribution(
+        company_id=ctx.company_id,
+        department_id=department_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[LeaveDistributionResponse](
         success=True,
         message="Leave distribution fetched successfully.",
@@ -115,12 +227,17 @@ async def get_leave_distribution(
     summary="Get AI Leave Approval Suggestions",
 )
 async def get_approval_suggestions(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
+    department_id: Optional[uuid.UUID] = Query(None),
 ) -> APIResponse[LeaveApprovalSuggestionsResponse]:
-    """Retrieve AI-generated leave approval recommendations (APPROVE, REJECT, DISCUSS, MANUAL_REVIEW) with confidence scores."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_approval_suggestions(company_id=company_id)
+    """Retrieve leave approval recommendations for Manager/HR Admin pending queues."""
+    require_leave_manager_or_admin(ctx)
+    data = await service.get_approval_suggestions(
+        company_id=ctx.company_id,
+        department_id=department_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[LeaveApprovalSuggestionsResponse](
         success=True,
         message="Leave approval suggestions fetched successfully.",
@@ -136,12 +253,21 @@ async def get_approval_suggestions(
     summary="Get Leave Conflict Detections",
 )
 async def get_leave_conflicts(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
+    department_id: Optional[uuid.UUID] = Query(None),
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
 ) -> APIResponse[LeaveConflictsResponse]:
-    """Detect leave conflicts: Same Team Overlaps, Critical Resource Shortages, Manager Unavailable, Holiday Overlaps."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_conflicts(company_id=company_id)
+    """Detect real team overlap, manager absence, and holiday leave conflicts."""
+    require_leave_manager_or_admin(ctx)
+    data = await service.get_conflicts(
+        company_id=ctx.company_id,
+        department_id=department_id,
+        start_date=start_date,
+        end_date=end_date,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[LeaveConflictsResponse](
         success=True,
         message="Leave conflicts fetched successfully.",
@@ -157,12 +283,17 @@ async def get_leave_conflicts(
     summary="Get Team Availability Analysis",
 )
 async def get_team_availability(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
+    department_id: Optional[uuid.UUID] = Query(None),
 ) -> APIResponse[TeamAvailabilityResponse]:
-    """Retrieve team availability metrics, department breakdowns, and shift capacities."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_team_availability(company_id=company_id)
+    """Retrieve real team, department, and shift availability metrics."""
+    require_leave_manager_or_admin(ctx)
+    data = await service.get_team_availability(
+        company_id=ctx.company_id,
+        department_id=department_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[TeamAvailabilityResponse](
         success=True,
         message="Team availability fetched successfully.",
@@ -178,12 +309,16 @@ async def get_team_availability(
     summary="Get Leave Trends",
 )
 async def get_leave_trends(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
+    department_id: Optional[uuid.UUID] = Query(None),
 ) -> APIResponse[LeaveTrendsResponse]:
-    """Retrieve historical leave volume trends across months/quarters."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_trends(company_id=company_id)
+    """Retrieve historical leave volume trends across months from PostgreSQL."""
+    data = await service.get_trends(
+        company_id=ctx.company_id,
+        department_id=department_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[LeaveTrendsResponse](
         success=True,
         message="Leave trends fetched successfully.",
@@ -199,12 +334,16 @@ async def get_leave_trends(
     summary="Get Leave Analytics Overview",
 )
 async def get_leave_analytics(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
+    department_id: Optional[uuid.UUID] = Query(None),
 ) -> APIResponse[LeaveAnalyticsResponse]:
-    """Retrieve overall leave performance analytics, availability rates, and peak months."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_analytics(company_id=company_id)
+    """Retrieve real leave performance analytics, availability rate, and peak months."""
+    data = await service.get_analytics(
+        company_id=ctx.company_id,
+        department_id=department_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[LeaveAnalyticsResponse](
         success=True,
         message="Leave analytics fetched successfully.",
@@ -221,11 +360,11 @@ async def get_leave_analytics(
 )
 async def get_leave_request_detail(
     leave_request_id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
 ) -> APIResponse[LeaveRequestDetailResponse]:
-    """Retrieve detailed information for a specific Leave Request."""
-    data = await service.get_leave_request_detail(leave_request_id=leave_request_id)
+    """Retrieve detailed information for a specific Leave Request within caller tenant & RBAC scope."""
+    data = await service.get_leave_request_detail(leave_request_id=leave_request_id, ctx=ctx)
     return APIResponse[LeaveRequestDetailResponse](
         success=True,
         message="Leave request details fetched successfully.",
@@ -242,11 +381,12 @@ async def get_leave_request_detail(
 )
 async def analyze_leave_request(
     payload: AnalyzeLeaveRequestPayload,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
 ) -> APIResponse[ApprovalSuggestionItem]:
-    """Trigger AI LLM analysis of a single leave application."""
-    data = await service.analyze_leave_request(leave_request_id=payload.leave_request_id)
+    """Trigger real AI LLM evaluation of a pending leave request (requires Manager/HR Admin scope)."""
+    require_leave_manager_or_admin(ctx)
+    data = await service.analyze_leave_request(leave_request_id=payload.leave_request_id, ctx=ctx)
     return APIResponse[ApprovalSuggestionItem](
         success=True,
         message="Leave request analysis completed successfully.",
@@ -263,12 +403,16 @@ async def analyze_leave_request(
 )
 async def forecast_leave_demand(
     payload: ForecastLeaveRequestPayload,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
 ) -> APIResponse[LeaveForecastResponse]:
-    """Run AI forecasting model for upcoming leave demand."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_forecast(company_id=company_id)
+    """Run leave demand forecast from real schedule and history records."""
+    data = await service.get_forecast(
+        company_id=ctx.company_id,
+        department_id=payload.department_id,
+        weeks_ahead=payload.weeks_ahead,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[LeaveForecastResponse](
         success=True,
         message="Leave demand forecast generated successfully.",
@@ -285,12 +429,16 @@ async def forecast_leave_demand(
 )
 async def generate_approval_suggestions(
     payload: GenerateSuggestionsPayload,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
 ) -> APIResponse[LeaveApprovalSuggestionsResponse]:
-    """Generate batch AI approval suggestions for pending leave requests."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_approval_suggestions(company_id=company_id)
+    """Generate rule-grounded approval suggestions for pending leave requests."""
+    require_leave_manager_or_admin(ctx)
+    data = await service.get_approval_suggestions(
+        company_id=ctx.company_id,
+        department_id=payload.department_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[LeaveApprovalSuggestionsResponse](
         success=True,
         message="Approval suggestions generated successfully.",
@@ -307,12 +455,18 @@ async def generate_approval_suggestions(
 )
 async def detect_leave_conflicts(
     payload: DetectConflictsPayload,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
 ) -> APIResponse[LeaveConflictsResponse]:
-    """Run AI leave conflict detector for team coverage and schedule overlap."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_conflicts(company_id=company_id)
+    """Detect real leave overlaps, manager unavailability, and holiday conflicts."""
+    require_leave_manager_or_admin(ctx)
+    data = await service.get_conflicts(
+        company_id=ctx.company_id,
+        department_id=payload.department_id,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[LeaveConflictsResponse](
         success=True,
         message="Leave conflicts detected successfully.",

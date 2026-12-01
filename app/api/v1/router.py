@@ -67,7 +67,10 @@ from app.api.v1.ai import router as ai_router
 from app.api.v1.ai_recruiter import router as ai_recruiter_router
 from app.api.v1.ai_attendance import router as ai_attendance_router
 from app.api.v1.ai_performance import router as ai_performance_router
-from app.api.v1.ai_leave import router as ai_leave_router
+from app.api.v1.ai_leave import (
+    assistant_router as ai_leave_assistant_router,
+    router as ai_leave_router,
+)
 from app.api.v1.ai_payroll import router as ai_payroll_router
 from app.api.v1.ai_workforce import router as ai_workforce_router, ai_workforce_direct_router
 from app.api.v1.employee_health import router as employee_health_router
@@ -232,6 +235,7 @@ def get_v1_router() -> APIRouter:
         ai_recruiter_router,
         ai_attendance_router,
         ai_performance_router,
+        ai_leave_assistant_router,
         ai_leave_router,
         ai_payroll_router,
         v1_payroll_router,

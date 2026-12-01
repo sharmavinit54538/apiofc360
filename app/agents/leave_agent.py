@@ -156,28 +156,24 @@ class LeaveAgent:
             logger.exception("AI agent cancel_leave failed", exc_info=exc)
             return {"success": False, "error": str(exc)}
 
-    async def get_upcoming_holidays(self) -> list[dict[str, Any]]:
-        """Fetch holiday lists from calendar module."""
-        stmt = select(HolidayCalendar).order_by(HolidayCalendar.holiday_date.asc())
-        res = await self.db.execute(stmt)
-        holidays = res.scalars().all()
+    async def get_upcoming_holidays(self, company_id: uuid.UUID | None = None) -> list[dict[str, Any]]:
+        """Fetch real company holidays strictly scoped by company_id (never fabricates fallback holidays)."""
+        if company_id is None:
+            return []
 
-        results = []
-        for h in holidays:
-            results.append({
-                "date": h.holiday_date.isoformat(),
-                "name": h.holiday_name,
-                "day_of_week": h.holiday_date.strftime("%A"),
-            })
+        from app.repositories.ai_leave_repository import AILeaveRepository
 
-        # Fallback default calendar
-        if not results:
-            results = [
-                {"date": "2026-01-01", "name": "New Year's Day", "day_of_week": "Thursday"},
-                {"date": "2026-01-26", "name": "Republic Day", "day_of_week": "Monday"},
-                {"date": "2026-08-15", "name": "Independence Day", "day_of_week": "Saturday"},
-                {"date": "2026-10-02", "name": "Gandhi Jayanti", "day_of_week": "Friday"},
-                {"date": "2026-12-25", "name": "Christmas Day", "day_of_week": "Friday"},
-            ]
-
-        return results
+        hols = await AILeaveRepository(self.db).get_company_holidays(
+            company_id=company_id,
+            start_date=date.today(),
+            limit=20,
+        )
+        return [
+            {
+                "date": h["holiday_date"],
+                "name": h["name"],
+                "day_of_week": h["day_of_week"],
+                "holiday_type": h["holiday_type"],
+            }
+            for h in hols
+        ]

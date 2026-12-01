@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import uuid
+from datetime import date
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
 from app.schemas.analytics_center import (
     AnalyticsDashboardData,
     AnalyticsGeneratePayload,
@@ -28,6 +27,12 @@ from app.schemas.analytics_center import (
     WorkforceAnalyticsResponse,
 )
 from app.schemas.auth import APIResponse
+from app.services.analytics_access import (
+    PAYROLL_ANALYTICS_ROLES,
+    AnalyticsContext,
+    assert_can_view_payroll_cost,
+    require_analytics_access,
+)
 from app.services.analytics_center_service import AnalyticsCenterService
 
 router = APIRouter(prefix="/ai/analytics", tags=["AI Analytics Center"])
@@ -39,11 +44,6 @@ async def get_analytics_service(
     return AnalyticsCenterService(session=session)
 
 
-def get_company_id_from_claims(claims: dict) -> Optional[uuid.UUID]:
-    co_id_str = claims.get("company_id") if isinstance(claims, dict) else None
-    return uuid.UUID(str(co_id_str)) if co_id_str else None
-
-
 @router.get(
     "/dashboard",
     status_code=status.HTTP_200_OK,
@@ -51,12 +51,21 @@ def get_company_id_from_claims(claims: dict) -> Optional[uuid.UUID]:
     summary="Get Complete AI Insights Dashboard Data",
 )
 async def get_analytics_dashboard(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[AnalyticsDashboardData]:
-    """Retrieve full AI Insights Dashboard dataset expected by frontend thunk fetchAIInsightsDashboard and selectors (kpis, summary, headcountForecast, hiringDemand, payrollTrend, skillGap, recruitment, performance, employeeHealth, compliance, attrition, charts)."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_dashboard(company_id=company_id)
+    """Retrieve full AI Insights Dashboard dataset scoped strictly to the authenticated company and role."""
+    data = await service.get_dashboard(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+        include_payroll=(ctx.role in PAYROLL_ANALYTICS_ROLES),
+    )
     return APIResponse[AnalyticsDashboardData](
         success=True,
         message="AI Analytics dashboard fetched successfully.",
@@ -72,12 +81,21 @@ async def get_analytics_dashboard(
     summary="Get Executive Analytics KPIs",
 )
 async def get_analytics_kpis(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[AnalyticsKPIsResponse]:
-    """Retrieve executive KPIs: Workforce Health Score, Attrition Risk, Hiring Efficiency, Payroll Health, Compliance Score, Productivity Index."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_kpis(company_id=company_id)
+    """Retrieve executive KPIs derived from real company data."""
+    data = await service.get_kpis(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+        include_payroll=(ctx.role in PAYROLL_ANALYTICS_ROLES),
+    )
     return APIResponse[AnalyticsKPIsResponse](
         success=True,
         message="Analytics KPIs fetched successfully.",
@@ -93,12 +111,16 @@ async def get_analytics_kpis(
     summary="Get Headcount Forecast",
 )
 async def get_headcount_forecast(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
+    forecast_months: int = Query(6, ge=1, le=24),
 ) -> APIResponse[HeadcountForecastResponse]:
-    """Retrieve monthly/quarterly predictive headcount growth forecasts."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_headcount_forecast(company_id=company_id)
+    """Retrieve predictive headcount growth forecasts based on real hiring and exit velocity."""
+    data = await service.get_headcount_forecast(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        forecast_months=forecast_months,
+    )
     return APIResponse[HeadcountForecastResponse](
         success=True,
         message="Headcount forecast fetched successfully.",
@@ -114,12 +136,19 @@ async def get_headcount_forecast(
     summary="Get Department Hiring Demand",
 )
 async def get_hiring_demand(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[HiringDemandResponse]:
     """Retrieve department-wise hiring demand, velocity, and cost estimates."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_hiring_demand(company_id=company_id)
+    data = await service.get_hiring_demand(
+        company_id=ctx.company_id,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+    )
     return APIResponse[HiringDemandResponse](
         success=True,
         message="Hiring demand fetched successfully.",
@@ -135,12 +164,21 @@ async def get_hiring_demand(
     summary="Get Payroll Trends & Forecast",
 )
 async def get_payroll_trend(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[PayrollTrendResponse]:
     """Retrieve monthly payroll trends, overtime costs, forecast costs, and budget variance."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_payroll_trend(company_id=company_id)
+    assert_can_view_payroll_cost(ctx)
+    data = await service.get_payroll_trend(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+    )
     return APIResponse[PayrollTrendResponse](
         success=True,
         message="Payroll trend fetched successfully.",
@@ -156,12 +194,14 @@ async def get_payroll_trend(
     summary="Get Skill Gap Analysis",
 )
 async def get_skill_gap(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
 ) -> APIResponse[SkillGapResponse]:
     """Retrieve organizational skill gaps and training course recommendations."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_skill_gap(company_id=company_id)
+    data = await service.get_skill_gap(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[SkillGapResponse](
         success=True,
         message="Skill gap analysis fetched successfully.",
@@ -177,12 +217,19 @@ async def get_skill_gap(
     summary="Get Recruitment Intelligence",
 )
 async def get_recruitment_analytics(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[RecruitmentAnalyticsResponse]:
     """Retrieve recruitment pipeline health, offer acceptance rates, and candidate quality scores."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_recruitment(company_id=company_id)
+    data = await service.get_recruitment(
+        company_id=ctx.company_id,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+    )
     return APIResponse[RecruitmentAnalyticsResponse](
         success=True,
         message="Recruitment analytics fetched successfully.",
@@ -198,12 +245,20 @@ async def get_recruitment_analytics(
     summary="Get Performance Intelligence",
 )
 async def get_performance_analytics(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[PerformanceAnalyticsResponse]:
     """Retrieve performance metrics, top/low performers count, and promotion readiness %."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_performance(company_id=company_id)
+    data = await service.get_performance(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+    )
     return APIResponse[PerformanceAnalyticsResponse](
         success=True,
         message="Performance analytics fetched successfully.",
@@ -219,12 +274,20 @@ async def get_performance_analytics(
     summary="Get Workforce Intelligence",
 )
 async def get_workforce_analytics(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[WorkforceAnalyticsResponse]:
     """Retrieve workforce utilization rate, productivity score, and health score."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_workforce(company_id=company_id)
+    data = await service.get_workforce(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+    )
     return APIResponse[WorkforceAnalyticsResponse](
         success=True,
         message="Workforce analytics fetched successfully.",
@@ -240,12 +303,20 @@ async def get_workforce_analytics(
     summary="Get Employee Health Analytics",
 )
 async def get_health_analytics(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[HealthAnalyticsResponse]:
     """Retrieve burnout risks, wellbeing score, and workload analysis."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_health(company_id=company_id)
+    data = await service.get_health(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+    )
     return APIResponse[HealthAnalyticsResponse](
         success=True,
         message="Employee health analytics fetched successfully.",
@@ -261,12 +332,20 @@ async def get_health_analytics(
     summary="Get Compliance Analytics",
 )
 async def get_compliance_analytics(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[ComplianceAnalyticsResponse]:
     """Retrieve compliance score, open risks, missing docs, and audit readiness %."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_compliance(company_id=company_id)
+    data = await service.get_compliance(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+    )
     return APIResponse[ComplianceAnalyticsResponse](
         success=True,
         message="Compliance analytics fetched successfully.",
@@ -282,12 +361,20 @@ async def get_compliance_analytics(
     summary="Get Attrition Prediction Metrics",
 )
 async def get_attrition_prediction(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[AttritionPredictionResponse]:
     """Retrieve high risk employees list, flight risk scores, and department attrition trends."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_attrition(company_id=company_id)
+    data = await service.get_attrition(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+    )
     return APIResponse[AttritionPredictionResponse](
         success=True,
         message="Attrition prediction metrics fetched successfully.",
@@ -303,12 +390,21 @@ async def get_attrition_prediction(
     summary="Get AI Executive Summary",
 )
 async def get_executive_summary(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    date_range: Optional[str] = Query(None),
 ) -> APIResponse[ExecutiveSummaryResponse]:
-    """Retrieve AI-generated executive summary, key insights, risks, and recommendations."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_summary(company_id=company_id)
+    """Retrieve data-driven executive summary, key insights, risks, and recommendations."""
+    data = await service.get_summary(
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        start_date=start_date,
+        end_date=end_date,
+        date_range=date_range,
+        include_payroll=(ctx.role in PAYROLL_ANALYTICS_ROLES),
+    )
     return APIResponse[ExecutiveSummaryResponse](
         success=True,
         message="Executive summary fetched successfully.",
@@ -325,12 +421,16 @@ async def get_executive_summary(
 )
 async def generate_analytics(
     payload: AnalyticsGeneratePayload,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
 ) -> APIResponse[AnalyticsDashboardData]:
     """Trigger manual computation of AI analytics snapshot."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.generate_analytics(payload=payload, company_id=company_id)
+    data = await service.generate_analytics(
+        payload=payload,
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+        include_payroll=(ctx.role in PAYROLL_ANALYTICS_ROLES),
+    )
     return APIResponse[AnalyticsDashboardData](
         success=True,
         message="Analytics computation completed successfully.",
@@ -347,12 +447,15 @@ async def generate_analytics(
 )
 async def predict_analytics(
     payload: AnalyticsPredictPayload,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsCenterService, Depends(get_analytics_service)],
 ) -> APIResponse[HeadcountForecastResponse]:
     """Run AI predictive headcount simulation."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.predict_analytics(payload=payload, company_id=company_id)
+    data = await service.predict_analytics(
+        payload=payload,
+        company_id=ctx.company_id,
+        allowed_employee_ids=ctx.allowed_employee_ids,
+    )
     return APIResponse[HeadcountForecastResponse](
         success=True,
         message="Predictive simulation completed successfully.",

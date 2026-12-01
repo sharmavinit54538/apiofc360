@@ -31,11 +31,18 @@ def _get_cid(claims: dict) -> Optional[uuid.UUID]:
 
 @router.get("")
 @router.get("/")
-async def get_leave_assistant_status():
+async def get_leave_assistant_status(
+    claims: dict = Depends(get_current_user_claims),
+):
     return _ok({
         "status": "ONLINE",
-        "agent": "Aurix Leave Assistant",
-        "supported_features": ["Natural Language Policy Queries", "One-shot Leave Application", "Leave Balance Explanations"],
+        "agent": "OFC360 Leave Assistant",
+        "supported_features": [
+            "Natural Language Policy Queries",
+            "Leave Eligibility Verification",
+            "One-shot Leave Application",
+            "Leave Balance Explanations",
+        ],
     })
 
 
@@ -48,7 +55,7 @@ async def query_leave_assistant(
     uid = _uid(claims)
     cid = _get_cid(claims)
     srv = AIAssistantsCoreService(session)
-    res = await srv.query_leave(payload.query, user_id=uid, company_id=cid)
+    res = await srv.query_leave(payload.text or "", user_id=uid, company_id=cid)
     return _ok(res)
 
 
@@ -60,8 +67,17 @@ async def apply_leave_natural_language(
 ):
     uid = _uid(claims)
     cid = _get_cid(claims)
+    role = str((claims or {}).get("role") or "employee").lower()
     srv = AIAssistantsCoreService(session)
-    res = await srv.apply_leave_nl(payload.natural_language_prompt, user_id=uid, company_id=cid)
+    res = await srv.apply_leave_nl(
+        payload.natural_language_prompt,
+        user_id=uid,
+        company_id=cid,
+        leave_type=payload.leave_type,
+        start_date_str=payload.start_date,
+        end_date_str=payload.end_date,
+        role=role,
+    )
     return _ok(res)
 
 

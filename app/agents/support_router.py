@@ -161,9 +161,12 @@ class SupportRouter:
                 decision_notes = res.get("message") or res.get("error")
                 agent_data = res
             elif "holiday" in message.lower() or "calendar" in message.lower():
-                hols = await self.leave_agent.get_upcoming_holidays()
-                decision_notes = "**Upcoming Holidays:**\n" + "\n".join(
-                    f"- {h['date']}: {h['name']} ({h['day_of_week']})" for h in hols[:5]
+                hols = await self.leave_agent.get_upcoming_holidays(company_id=emp.company_id)
+                decision_notes = (
+                    "**Upcoming Holidays:**\n"
+                    + "\n".join(f"- {h['date']}: {h['name']} ({h['day_of_week']})" for h in hols[:5])
+                    if hols
+                    else "No upcoming company holidays are currently configured in the holiday calendar."
                 )
                 agent_data = {"holidays": hols}
             else:

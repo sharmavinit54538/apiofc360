@@ -31,7 +31,9 @@ def _get_cid(claims: dict) -> Optional[uuid.UUID]:
 
 @router.get("")
 @router.get("/")
-async def get_policy_assistant_status():
+async def get_policy_assistant_status(
+    claims: dict = Depends(get_current_user_claims),
+):
     return _ok({
         "status": "ONLINE",
         "agent": "Aurix Policy AI Assistant",
@@ -48,7 +50,7 @@ async def query_policy_assistant(
     uid = _uid(claims)
     cid = _get_cid(claims)
     srv = AIAssistantsCoreService(session)
-    res = await srv.query_policy(payload.query, user_id=uid, company_id=cid)
+    res = await srv.query_policy(payload.text, user_id=uid, company_id=cid)
     return _ok(res)
 
 

@@ -116,14 +116,28 @@ async def require_analytics_access(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid company_id format in token claims.",
             )
+        if company_id_query is not None and company_id_query != company_id:
+            logger.warning(
+                "Cross-tenant analytics query denied for role=%s token_company=%s query_company=%s",
+                raw_role,
+                company_id,
+                company_id_query,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: Cross-company analytics access is forbidden.",
+            )
 
     raw_uid = claims.get("sub") or claims.get("user_id") or claims.get("id")
     user_id = uuid.UUID(str(raw_uid)) if raw_uid else uuid.uuid4()
 
     # Resolve employee visibility scoping
-    # super_admin, hr_admin, executive get None (company-wide)
+    # super_admin, company_admin, admin, hr_admin, hr_manager, executive get None (company-wide)
     # manager gets their hierarchy of direct and indirect reports
-    visible_ids = await resolve_visible_employee_ids(claims, session)
+    if raw_role in {"super_admin", "company_admin", "admin", "hr_admin", "hr_manager", "executive"}:
+        visible_ids = None
+    else:
+        visible_ids = await resolve_visible_employee_ids(claims, session)
     is_company_wide = visible_ids is None
 
     return AnalyticsContext(

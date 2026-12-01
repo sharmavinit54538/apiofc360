@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,16 +47,20 @@ class ChatPolicyQuery(BaseModel):
 )
 async def upload_policy(
     body: UploadPolicyRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
-    db: Annotated[AsyncSession, Depends(get_db_session)] = None,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[dict]:
-    """Saves policy text and calculates chunk embeddings using local nomic-embed-text."""
+    """Saves policy text and calculates chunk embeddings (Policy Administrator only)."""
+    _require_policy_admin(claims)
+    caller_cid = _tenant(claims)
+    if body.company_id != caller_cid:
+        raise HTTPException(status_code=403, detail="Cross-company policy upload is forbidden")
     service = PolicyService(db)
     doc = await service.upload_policy_document(
-        company_id=body.company_id,
+        company_id=caller_cid,
         title=body.title,
         category=body.category,
-        raw_content=body.raw_content
+        raw_content=body.raw_content,
     )
     return APIResponse[dict](
         success=True,
@@ -66,7 +70,7 @@ async def upload_policy(
             "title": doc.title,
             "category": doc.category,
         },
-        errors=None
+        errors=None,
     )
 
 
@@ -77,22 +81,25 @@ async def upload_policy(
 )
 async def query_chatbot(
     body: ChatPolicyQuery,
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
-    db: Annotated[AsyncSession, Depends(get_db_session)] = None,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[dict]:
-    """Searches vector chunks and runs local LLM to answer policy queries in any language."""
+    """Searches vector chunks within caller tenant and runs local LLM to answer policy queries."""
+    caller_cid = _tenant(claims)
+    if body.company_id != caller_cid:
+        raise HTTPException(status_code=403, detail="Cross-company policy query is forbidden")
     service = PolicyService(db)
     result = await service.answer_policy_query(
-        company_id=body.company_id,
+        company_id=caller_cid,
         user_query=body.query,
         language=body.language,
-        model=body.model
+        model=body.model,
     )
     return APIResponse[dict](
         success=True,
         message="Policy query answered.",
         data=result,
-        errors=None
+        errors=None,
     )
 
 

@@ -9,14 +9,15 @@ from pydantic import BaseModel, ConfigDict, Field
 class AnalyticsCenterOverview(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    totalAiInsights: int = 28
-    workforceHealthScore: float = 92.4
-    attritionRiskPct: float = 3.8
-    hiringEfficiencyPct: float = 88.5
-    payrollHealthPct: float = 96.0
-    complianceScore: float = 92.5
+    totalAiInsights: int = 0
+    workforceHealthScore: Optional[float] = None
+    attritionRiskPct: Optional[float] = None
+    hiringEfficiencyPct: Optional[float] = None
+    payrollHealthPct: Optional[float] = None
+    complianceScore: Optional[float] = None
     activeEmployees: int = 0
     openPositions: int = 0
+    hasData: bool = False
     kpis: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -24,8 +25,9 @@ class AttritionDepartmentItem(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     department: str
-    attritionPct: float
+    attritionPct: Optional[float] = None
     headcount: int = 0
+    exitsCount: int = 0
     riskLevel: str = "LOW"
 
 
@@ -42,8 +44,8 @@ class AttritionRiskProfile(BaseModel):
 class AttritionAnalysisResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    highRiskCount: int
-    flightRiskScore: float
+    highRiskCount: int = 0
+    flightRiskScore: Optional[float] = None
     departmentAttrition: list[AttritionDepartmentItem] = Field(default_factory=list)
     topRiskProfiles: list[AttritionRiskProfile] = Field(default_factory=list)
     mitigationRecommendations: list[str] = Field(default_factory=list)
@@ -60,19 +62,19 @@ class DiversityBreakdownItem(BaseModel):
 class DiversityAnalysisResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    totalEmployees: int
+    totalEmployees: int = 0
     genderDiversity: list[DiversityBreakdownItem] = Field(default_factory=list)
     departmentDiversity: list[DiversityBreakdownItem] = Field(default_factory=list)
-    leadershipDiversityPct: float = 40.0
-    diversityScore: float = 85.0
+    leadershipDiversityPct: Optional[float] = None
+    diversityScore: Optional[float] = None
     insights: list[str] = Field(default_factory=list)
 
 
 class ExecutiveSummaryResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    totalInsights: int
-    executiveSummary: str
+    totalInsights: int = 0
+    executiveSummary: str = ""
     keyInsights: list[str] = Field(default_factory=list)
     risks: list[str] = Field(default_factory=list)
     opportunities: list[str] = Field(default_factory=list)

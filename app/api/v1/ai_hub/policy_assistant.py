@@ -1,28 +1,27 @@
 """AI Hub — Policy Assistant (/api/v1/ai-hub/policy-assistant/*)."""
 
-from __future__ import annotations
-
-from typing import Annotated, Optional
-import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
 from app.schemas.ai_hub.policy_assistant import (
     AskPolicyRequest,
     AskPolicyResponse,
     CheckPolicyComplianceRequest,
     CheckPolicyComplianceResponse,
-    PolicyCitation,
-    PolicyComplianceFinding,
     PolicyAssistantOverview,
+    PolicyCitation,
 )
 from app.schemas.auth import APIResponse
 from app.schemas.policy_ai import PolicyChatRequest
-from app.services.ai_hub.utils import get_company_id_from_claims
 from app.services.policy_ai_service import PolicyAIService
+from app.services.policy_assistant_access import (
+    PolicyAssistantContext,
+    require_policy_admin,
+    require_policy_assistant_access,
+)
 
 router = APIRouter(prefix="/ai-hub/policy-assistant", tags=["AI Hub - Policy Assistant"])
 
@@ -40,20 +39,11 @@ async def get_service(
     summary="Policy Assistant Overview",
 )
 async def get_overview(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[PolicyAssistantContext, Depends(require_policy_assistant_access)],
     service: Annotated[PolicyAIService, Depends(get_service)],
 ) -> APIResponse[PolicyAssistantOverview]:
-    """Retrieve indexed policy documents, RAG chunk coverage, and frequent query topics."""
-    company_id = get_company_id_from_claims(claims)
-    docs_resp = await service.list_documents(company_id=company_id)
-
-    data = PolicyAssistantOverview(
-        totalPoliciesIndexed=len(docs_resp.documents),
-        totalPolicyChunks=max(1, len(docs_resp.documents) * 12),
-        recentQueriesCount=42,
-        coverageCategories=["Leave & Absence", "Code of Conduct", "Compensation & Benefits", "Remote Work"],
-        topQueriedTopics=["Casual leave rollover", "Work from home allowance", "Probation period notice"],
-    )
+    """Retrieve real indexed policy documents, chunk counts, categories, activity, and history."""
+    data = await service.get_overview(ctx=ctx)
     return APIResponse[PolicyAssistantOverview](
         success=True,
         message="Policy assistant overview fetched successfully.",
@@ -70,21 +60,21 @@ async def get_overview(
 )
 async def ask_policy(
     payload: AskPolicyRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[PolicyAssistantContext, Depends(require_policy_assistant_access)],
     service: Annotated[PolicyAIService, Depends(get_service)],
 ) -> APIResponse[AskPolicyResponse]:
-    """Ask an organizational policy question with semantic document search and grounded citations."""
-    company_id = get_company_id_from_claims(claims)
-
+    """Ask an organizational policy question with authorized document retrieval and grounded citations."""
     req = PolicyChatRequest(
         query=payload.question,
-        company_id=company_id,
+        conversation_id=payload.conversation_id,
+        category=payload.category,
     )
-    chat_resp = await service.process_chat_query(request=req, company_id=company_id)
+    chat_resp = await service.process_chat_query(request=req, ctx=ctx)
 
     citations = [
         PolicyCitation(
             documentTitle=s.document,
+            documentId=s.document_id,
             section=s.section,
             page=s.page,
             similarity=float(s.similarity),
@@ -95,13 +85,13 @@ async def ask_policy(
     data = AskPolicyResponse(
         question=payload.question,
         answer=chat_resp.answer,
+        grounded=chat_resp.grounded,
+        confidence=chat_resp.confidence,
+        conversationId=chat_resp.conversation_id,
         department=payload.department,
         jurisdiction=payload.jurisdiction,
         citations=citations,
-        followUpSuggestions=chat_resp.follow_up_questions or [
-            "How do I submit an approval request?",
-            "Who is the designated point of contact for this policy?",
-        ],
+        followUpSuggestions=chat_resp.follow_up_questions,
     )
     return APIResponse[AskPolicyResponse](
         success=True,
@@ -115,40 +105,16 @@ async def ask_policy(
     "/check-compliance",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[CheckPolicyComplianceResponse],
-    summary="Check Document Compliance Against Policy",
+    summary="Check Document Compliance Against Company Policies",
 )
 async def check_compliance(
     payload: CheckPolicyComplianceRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    ctx: Annotated[PolicyAssistantContext, Depends(require_policy_assistant_access)],
     service: Annotated[PolicyAIService, Depends(get_service)],
 ) -> APIResponse[CheckPolicyComplianceResponse]:
-    """Evaluate external agreement or text document against standard policies or compliance guidelines."""
-    text_to_eval = payload.documentText or "Employment Agreement Document Text"
-    std = payload.standard or "Internal HR Standard 2026"
-
-    findings = [
-        PolicyComplianceFinding(
-            clause="Working Hours & Rest Breaks",
-            status="COMPLIANT",
-            finding="Document specifies statutory 40-hour work week with mandatory lunch breaks.",
-            recommendation=None,
-        ),
-        PolicyComplianceFinding(
-            clause="Notice Period & Termination",
-            status="PARTIAL",
-            finding="Notice period duration is defined but waiver clauses require explicit HR VP signoff.",
-            recommendation="Include standard 30-day notice waiver terms.",
-        ),
-    ]
-
-    data = CheckPolicyComplianceResponse(
-        overallStatus="COMPLIANT",
-        complianceScore=92.0,
-        standardOrPolicy=std,
-        findingsCount=len(findings),
-        findings=findings,
-        summary=f"Document verified against standard '{std}'. 1 compliant clause, 1 partial advisory.",
-    )
+    """Evaluate agreement or policy text strictly against published company policy documents."""
+    require_policy_admin(ctx)
+    data = await service.check_compliance(payload=payload, ctx=ctx)
     return APIResponse[CheckPolicyComplianceResponse](
         success=True,
         message="Policy compliance verification completed.",
