@@ -30,8 +30,6 @@ jobs:
           if [ -n "$DEV_ENV" ]; then
             printf '%s\n' "$DEV_ENV" > .env
             echo "[Deploy] Loaded .env from DEV_ENV secret."
-          elif [ -f .env ]; then
-            echo "[Deploy] Using existing workspace .env."
           elif [ -r /root/apiofc360/.env ]; then
             cp /root/apiofc360/.env .env
             echo "[Deploy] Copied .env from /root/apiofc360/.env."
@@ -39,6 +37,8 @@ jobs:
             sudo -n cp /root/apiofc360/.env .env
             sudo -n chown "$(id -u):$(id -g)" .env
             echo "[Deploy] Copied .env from /root/apiofc360/.env (via sudo)."
+          elif [ -f .env ]; then
+            echo "[Deploy] Using existing workspace .env."
           else
             echo "[Deploy] ERROR: .env missing. Set DEV_ENV secret or place .env at /root/apiofc360/.env."
             exit 1
