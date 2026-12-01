@@ -40,7 +40,8 @@ _IMAGE_SIGNATURES: dict[str, list[bytes]] = {
 }
 
 LOGOS_SUBDIR = "logos"
-UPLOAD_ROOT = os.path.abspath(getattr(settings, "UPLOAD_DIR", "uploads"))
+from app.services.company_branding_storage import upload_root
+UPLOAD_ROOT = str(upload_root())
 LOGOS_DIR = os.path.join(UPLOAD_ROOT, LOGOS_SUBDIR)
 os.makedirs(LOGOS_DIR, exist_ok=True)
 
@@ -194,9 +195,10 @@ class CompanyLogoService:
             if hasattr(company, "updated_at") and company.updated_at
             else datetime.now(timezone.utc).isoformat()
         )
+        private_url = "/api/v1/files/company-branding/logo"
         return {
-            "logo": logo_url,
-            "logo_url": logo_url,
-            "logoUrl": logo_url,
+            "logo": private_url,
+            "logo_url": private_url,
+            "logoUrl": private_url,
             "updated_at": updated_at,
         }

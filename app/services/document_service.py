@@ -800,6 +800,8 @@ class DocumentService:
         emp = await self.employee_repo.get_by_id(employee_uuid)
         if not emp:
             raise AppException(message="Employee profile not found.", status_code=status.HTTP_404_NOT_FOUND)
+        if template.company_id is not None and template.company_id != emp.company_id:
+            raise AppException(message="Template not found.", status_code=status.HTTP_404_NOT_FOUND)
 
         # Tenant isolation
         caller_role = (caller_claims.get("role") or "").lower()
@@ -824,8 +826,9 @@ class DocumentService:
             if mgr:
                 manager_name = f"{mgr.first_name} {mgr.last_name}".strip()
 
-        # Company name
+        # Company name and tenant-owned branding
         company_name = ""
+        comp_obj = None
         if emp.company_id:
             from app.models.company import Company
             comp_res = await self.session.execute(select(Company).where(Company.id == emp.company_id))
@@ -864,7 +867,8 @@ class DocumentService:
 
         # If requested, render to PDF and save to vault as EmployeeDocument (Rule 3.7)
         if save_as_document:
-            pdf_bytes = self._render_text_to_pdf(template.name, body)
+            from app.services.company_branding_storage import pdf_branding
+            pdf_bytes = self._render_text_to_pdf(template.name, body, pdf_branding(comp_obj) if comp_obj else None)
             from app.services.storage_service import DOCUMENTS_DIR_ABSOLUTE
             unique_filename = f"vault_{uuid.uuid4().hex}.pdf"
             save_path = os.path.join(DOCUMENTS_DIR_ABSOLUTE, unique_filename)
@@ -921,23 +925,37 @@ class DocumentService:
     def _render_text_to_pdf(title: str, text_content: str, branding: dict | None = None) -> bytes:
         """Render plain text / template output with an optional tenant header.
 
-        Branding contains display text and colours only.  Remote logo URLs are
-        deliberately not fetched during PDF generation, avoiding SSRF and making
-        document rendering deterministic and offline-safe.
+        Branding images are read from tenant-owned local storage before rendering.
+        Remote URLs are never fetched.
         """
         from reportlab.lib import colors
-        from reportlab.lib.pagesizes import letter
+        from reportlab.lib.pagesizes import A4
         from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+        from reportlab.lib.utils import ImageReader
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image, KeepTogether
 
         buf = io.BytesIO()
-        doc = SimpleDocTemplate(buf, pagesize=letter, leftMargin=54, rightMargin=54, topMargin=54, bottomMargin=54)
+        doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=54, rightMargin=54, topMargin=54, bottomMargin=54)
         styles = getSampleStyleSheet()
 
         title_style = styles["Heading1"]
         body_style = styles["Normal"]
         story = []
+
+        def fitted_image(raw: bytes | None, max_width: int, max_height: int):
+            if not raw:
+                return None
+            try:
+                width, height = ImageReader(io.BytesIO(raw)).getSize()
+                scale = min(max_width / width, max_height / height, 1)
+                return Image(io.BytesIO(raw), width=width * scale, height=height * scale)
+            except Exception:
+                return None
+
         if branding:
+            logo = fitted_image(branding.get("logo_bytes"), 150, 70)
+            if logo:
+                story.extend([logo, Spacer(1, 8)])
             primary = str(branding.get("pdf_header", {}).get("primary_color") or "#17365D")
             try:
                 brand_color = colors.HexColor(primary)
@@ -964,6 +982,10 @@ class DocumentService:
             else:
                 story.append(Spacer(1, 12))
 
+        if branding:
+            stamp = fitted_image(branding.get("stamp_bytes"), 110, 110)
+            if stamp:
+                story.append(KeepTogether([Spacer(1, 18), Paragraph("Authorized Signatory", body_style), Spacer(1, 8), stamp]))
         doc.build(story)
         buf.seek(0)
         return buf.read()

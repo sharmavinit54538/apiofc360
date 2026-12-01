@@ -380,7 +380,7 @@ async def generate_document(
     company_id = await _get_company_id(claims)
     user_role = claims.get("role", "").lower()
 
-    if user_role not in {"super_admin", "hr_admin", "hr_manager", "executive"}:
+    if user_role not in {"super_admin", "hr_admin", "hr_manager"}:
         raise HTTPException(status_code=403, detail="Document generation access required")
 
     # Validate template
@@ -414,7 +414,10 @@ async def generate_document(
     if missing:
         raise HTTPException(422, "Missing template variables: " + ", ".join(sorted(missing)))
     text = LetterService.substitute(template.template_body, variables)
-    pdf = DocumentService._render_text_to_pdf(template.name, text)
+    from app.models.company import Company
+    from app.services.company_branding_storage import pdf_branding
+    company = await db.scalar(select(Company).where(Company.id == company_id))
+    pdf = DocumentService._render_text_to_pdf(template.name, text, pdf_branding(company) if company else None)
     document = await LetterService(db).save_employee_pdf(
         employee=employee, title=template.name, document_type="GENERATED",
         pdf_bytes=pdf, actor_id=await _get_user_id(claims), commit=True)

@@ -817,7 +817,8 @@ async def upload_onboarding_asset(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty.")
 
     safe_category = "".join(filter(str.isalnum, category.lower())) or "general"
-    upload_dir = os.path.join("uploads", "onboarding", safe_category)
+    from app.services.company_branding_storage import upload_root
+    upload_dir = str(upload_root() / "onboarding" / safe_category)
     os.makedirs(upload_dir, exist_ok=True)
 
     clean_filename = re.sub(r"[^a-zA-Z0-9_\.-]", "_", filename)

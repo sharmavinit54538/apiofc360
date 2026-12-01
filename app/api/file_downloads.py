@@ -19,6 +19,8 @@ from app.core.config import settings
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.models.connect import ConnectSharedFile
+from app.models.company import Company
+from app.services.company_branding_storage import branding_file, branding_reference
 
 router = APIRouter(prefix="/api/v1/files", tags=["Authenticated File Downloads"])
 
@@ -47,6 +49,30 @@ def _get_company_id_from_claims(claims: dict) -> uuid.UUID | None:
         return uuid.UUID(str(co_id_str))
     except ValueError:
         return None
+
+
+@router.get("/company-branding/{kind}", summary="Get authenticated company branding image")
+async def get_company_branding_image(
+    kind: str,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+):
+    if kind not in {"logo", "stamp"}:
+        raise HTTPException(status_code=404, detail="Branding image not found.")
+    if kind == "stamp" and str(claims.get("role") or "").lower() not in {"super_admin", "hr_admin", "hr_manager", "company_admin"}:
+        raise HTTPException(status_code=403, detail="Official seal access required.")
+    company_id = _get_company_id_from_claims(claims)
+    if not company_id:
+        raise HTTPException(status_code=403, detail="No company association found.")
+    company = await session.scalar(select(Company).where(Company.id == company_id))
+    if not company:
+        raise HTTPException(status_code=404, detail="Company not found.")
+    reference = branding_reference(company.company_profile or {}, kind)
+    path = branding_file(reference, kind)
+    if not path or not path.is_file():
+        raise HTTPException(status_code=404, detail="Branding image missing. Re-upload it in Company Settings.")
+    media_type = "image/png" if path.suffix.lower() == ".png" else "image/webp" if path.suffix.lower() == ".webp" else "image/jpeg"
+    return FileResponse(path, media_type=media_type, headers={"Cache-Control": "private, no-store"})
 
 
 # ── Connect Shared Files ─────────────────────────────────────────────

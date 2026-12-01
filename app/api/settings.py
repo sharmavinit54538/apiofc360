@@ -12,7 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AppException
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
-from app.services.company_logo_service import CompanyLogoService
+from app.services.company_logo_service import CompanyLogoService, _validate_and_read
+from app.services.company_branding_storage import upload_root, branding_reference
+from sqlalchemy.orm.attributes import flag_modified
 from app.models.company import Company
 from app.models.employee import Employee
 from app.models.user import User
@@ -56,6 +58,9 @@ class CompanySettingsPayload(BaseModel):
     email: Optional[str] = None
     phone: Optional[str] = None
     website: Optional[str] = None
+    address: Optional[str] = None
+    registered_address: Optional[str] = None
+    postalCode: Optional[str] = None
     city: Optional[str] = None
     state: Optional[str] = None
     country: Optional[str] = None
@@ -325,6 +330,12 @@ async def get_company_settings(
         "company_name": company.name,
         "companyName": company.name,
     }
+    if branding_reference(profile, "logo"):
+        response_data["logo_url"] = "/api/v1/files/company-branding/logo"
+        response_data["company_logo_url"] = response_data["logo_url"]
+    if branding_reference(profile, "stamp"):
+        response_data["stamp_url"] = "/api/v1/files/company-branding/stamp"
+        response_data["company_stamp_url"] = response_data["stamp_url"]
             
     return APIResponse[Dict[str, Any]](
         success=True,
@@ -390,6 +401,10 @@ async def update_company_settings(
         "company_name": company.name,
         "companyName": company.name,
     }
+    if branding_reference(profile, "logo"):
+        response_data["company_logo_url"] = response_data["logo_url"] = "/api/v1/files/company-branding/logo"
+    if branding_reference(profile, "stamp"):
+        response_data["company_stamp_url"] = response_data["stamp_url"] = "/api/v1/files/company-branding/stamp"
     
     return APIResponse[Dict[str, Any]](
         success=True,
@@ -493,6 +508,41 @@ async def upload_company_logo(
         data=result,
         errors=None,
     )
+
+
+@router.post("/company/stamp", status_code=status.HTTP_200_OK)
+async def upload_company_stamp(
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    file: UploadFile = File(...),
+) -> APIResponse[Dict[str, Any]]:
+    if str(claims.get("role") or "").lower() not in {"super_admin", "hr_admin", "company_admin"}:
+        raise HTTPException(status_code=403, detail="Company administrator access required.")
+    co_id = claims.get("company_id")
+    if not co_id:
+        raise HTTPException(status_code=403, detail="No company association found.")
+    company = await session.scalar(select(Company).where(Company.id == uuid.UUID(str(co_id))))
+    if not company:
+        raise HTTPException(status_code=404, detail="Company not found.")
+    data, ext = await _validate_and_read(file)
+    target_dir = upload_root() / "onboarding" / "company_stamp"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{uuid.uuid4().hex}{ext}"
+    target = target_dir / filename
+    target.write_bytes(data)
+    reference = f"/uploads/onboarding/company_stamp/{filename}"
+    try:
+        profile = dict(company.company_profile or {})
+        profile.update(company_stamp_url=reference, company_stamp=reference, stamp_url=reference, stamp=reference)
+        company.company_profile = profile
+        flag_modified(company, "company_profile")
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        target.unlink(missing_ok=True)
+        raise
+    await create_audit_log(session, claims, "UPDATE_COMPANY_STAMP", f"Uploaded company stamp for {company.name}.")
+    return APIResponse[Dict[str, Any]](success=True, message="Company stamp uploaded successfully.", data={"stamp_url": "/api/v1/files/company-branding/stamp"}, errors=None)
 
 
 # --- Roles & Permissions ---

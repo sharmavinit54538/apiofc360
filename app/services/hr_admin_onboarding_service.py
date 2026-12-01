@@ -161,7 +161,8 @@ def _process_data_url_image(data_url: str | None, category: str = "company_logo"
     elif ext == ".webp" and not (image_bytes.startswith(b"RIFF") and b"WEBP" in image_bytes[:16]):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Corrupted WebP image.")
 
-    upload_dir = os.path.join("uploads", "onboarding", category)
+    from app.services.company_branding_storage import upload_root
+    upload_dir = str(upload_root() / "onboarding" / category)
     os.makedirs(upload_dir, exist_ok=True)
     unique_name = f"{secrets.token_hex(8)}_{category}{ext}"
     file_path = os.path.join(upload_dir, unique_name)

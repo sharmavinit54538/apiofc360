@@ -788,9 +788,10 @@ def create_app() -> FastAPI:
     import os
     # Security: Mount ONLY non-sensitive public assets. Private uploads (onboarding, connect, face_attendance, qrcodes)
     # MUST be served via authenticated, tenant-scoped download endpoints with path traversal + ownership validation.
-    public_subdirs = ["logos", "avatars"]
+    public_subdirs = ["avatars"]
     for subdir in public_subdirs:
-        dir_path = os.path.join(_PROJECT_ROOT, "uploads", subdir)
+        from app.services.company_branding_storage import upload_root
+        dir_path = str(upload_root() / subdir)
         try:
             os.makedirs(dir_path, exist_ok=True)
         except PermissionError as err:
