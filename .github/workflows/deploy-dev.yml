@@ -23,14 +23,24 @@ jobs:
       - name: Clean untracked files (keep uploads & .env)
         run: git clean -fd
 
-      - name: Setup .env from GitHub Secret
+      - name: Setup .env
         env:
           DEV_ENV: ${{ secrets.DEV_ENV }}
         run: |
           if [ -n "$DEV_ENV" ]; then
             printf '%s\n' "$DEV_ENV" > .env
-          elif [ ! -f .env ]; then
-            echo "[Deploy] ERROR: .env missing. Add DEV_ENV in GitHub repository secrets."
+            echo "[Deploy] Loaded .env from DEV_ENV secret."
+          elif [ -f .env ]; then
+            echo "[Deploy] Using existing workspace .env."
+          elif [ -r /root/apiofc360/.env ]; then
+            cp /root/apiofc360/.env .env
+            echo "[Deploy] Copied .env from /root/apiofc360/.env."
+          elif sudo -n test -f /root/apiofc360/.env 2>/dev/null; then
+            sudo -n cp /root/apiofc360/.env .env
+            sudo -n chown "$(id -u):$(id -g)" .env
+            echo "[Deploy] Copied .env from /root/apiofc360/.env (via sudo)."
+          else
+            echo "[Deploy] ERROR: .env missing. Set DEV_ENV secret or place .env at /root/apiofc360/.env."
             exit 1
           fi
           docker compose config --quiet
