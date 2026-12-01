@@ -15,6 +15,9 @@ jobs:
     runs-on: dev
 
     steps:
+      - name: Ensure clean workspace permissions
+        run: sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" 2>/dev/null || true
+
       - name: Sync latest code in workspace
         uses: actions/checkout@v4
 
