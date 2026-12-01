@@ -17,11 +17,6 @@ jobs:
     steps:
       - name: Sync latest code in workspace
         uses: actions/checkout@v4
-        with:
-          clean: false
-
-      - name: Clean untracked files (keep uploads & .env)
-        run: git clean -fd
 
       - name: Setup .env
         env:
