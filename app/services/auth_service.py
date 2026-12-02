@@ -24,6 +24,7 @@ from app.schemas.auth import (
     LoginRequest,
     RegisterRequest,
     ResendOTPRequest,
+    ResendResetOTPRequest,
     ResetPasswordRequest,
     VerifyEmailRequest,
     VerifyResetOTPRequest,

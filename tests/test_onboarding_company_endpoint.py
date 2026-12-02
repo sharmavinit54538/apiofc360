@@ -92,9 +92,10 @@ async def test_onboarding_company_exact_payload_success(unique_suffix):
         assert data["company_name"] == "Ecoygam"
         assert data["company_logo_url"] is not None
         assert not data["company_logo_url"].startswith("data:image")
-        assert data["company_logo_url"].startswith("/uploads/onboarding/company_logo/")
+        # API should return authenticated URL for secure access
+        assert data["company_logo_url"] == "/api/v1/files/company-branding/logo"
 
-        # Verify DB persistence directly
+        # Verify DB persistence directly - DB stores direct upload URL for internal resolution
         async with AsyncSessionLocal() as db:
             company = await db.get(Company, company_id)
             assert company is not None
@@ -105,6 +106,7 @@ async def test_onboarding_company_exact_payload_success(unique_suffix):
             logo_url_in_profile = company.company_profile.get("company_logo_url")
             assert logo_url_in_profile is not None
             assert not logo_url_in_profile.startswith("data:")
+            # Database stores direct upload path for branding_file() resolution
             assert logo_url_in_profile.startswith("/uploads/onboarding/company_logo/")
 
 

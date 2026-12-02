@@ -20,6 +20,24 @@ logger = logging.getLogger(__name__)
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _EMAIL_RE = re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
+_DEMO_PROFILE_VALUES = {
+    "contact@nexa.com", "contact@aurix.ai", "https://aurix.ai",
+    "+91 98765 43210", "+91 9876543210", "9876543210",
+    "29ABCDE1234F1Z5", "CIN-U72200KA2024PTC123456",
+}
+
+
+def _configured(*values: Any) -> Any | None:
+    """Return the first populated tenant field, excluding legacy demo settings."""
+    for value in values:
+        if value is None or value == "":
+            continue
+        if isinstance(value, str):
+            value = value.strip()
+            if not value or value in _DEMO_PROFILE_VALUES:
+                continue
+        return value
+    return None
 _PROJECT_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
@@ -39,7 +57,7 @@ DEFAULT_PAYSLIP_SETTINGS: dict[str, Any] = {
     "city": None,
     "state": None,
     "postal_code": None,
-    "country": "India",
+    "country": None,
     "official_email": None,
     "official_phone": None,
     "website": None,
@@ -144,44 +162,47 @@ class PayslipSettingsService:
 
         # Company identity (prefer LegalEntity if run belongs to one, else Company profile / Company row)
         merged["company_name"] = (
-            (legal_entity.name if legal_entity else None)
-            or (company.brand_display_name if company.whitelabel_enabled and company.brand_display_name else None)
-            or profile.get("companyName")
-            or company.name
+            _configured(
+                legal_entity.name if legal_entity else None,
+                company.name,
+                company.brand_display_name if company.whitelabel_enabled else None,
+                profile.get("company_name"), profile.get("companyName"),
+            )
         )
         merged["company_legal_name"] = (
-            custom_ps.get("company_legal_name")
-            or (legal_entity.legal_name if legal_entity else None)
-            or profile.get("legal_name")
-            or (config.legal_business_name if config and config.legal_business_name else None)
+            _configured(custom_ps.get("company_legal_name"),
+                        legal_entity.legal_name if legal_entity else None,
+                        profile.get("legal_name"),
+                        config.legal_business_name if config else None)
         )
         merged["registered_address"] = (
             custom_ps.get("registered_address")
             or (legal_entity.address if legal_entity and legal_entity.address else None)
-            or profile.get("address")
+            or profile.get("registered_office_address")
             or profile.get("registered_address")
+            or profile.get("address")
         )
         merged["city"] = custom_ps.get("city") or profile.get("city")
         merged["state"] = custom_ps.get("state") or profile.get("state") or (config.state if config else None)
         merged["postal_code"] = custom_ps.get("postal_code") or profile.get("postal_code") or profile.get("pincode")
         merged["country"] = custom_ps.get("country") or profile.get("country") or (config.country if config else "India")
-        merged["official_email"] = (
-            custom_ps.get("official_email")
-            or profile.get("email")
-            or company.email_sender_address
-        )
-        merged["official_phone"] = custom_ps.get("official_phone") or profile.get("phone")
-        merged["website"] = custom_ps.get("website") or profile.get("website")
+        merged["official_email"] = _configured(
+            custom_ps.get("official_email"), profile.get("company_email"),
+            profile.get("contact_email"), profile.get("email"), company.email_sender_address)
+        merged["official_phone"] = _configured(
+            custom_ps.get("official_phone"), profile.get("company_phone"),
+            profile.get("contact_phone"), profile.get("phone"))
+        merged["website"] = _configured(custom_ps.get("website"), profile.get("company_website"), profile.get("website"))
         merged["cin_number"] = (
-            custom_ps.get("cin_number")
-            or profile.get("registrationNumber")
-            or (config.cin_number if config else None)
+            _configured(custom_ps.get("cin_number"), profile.get("cin"),
+                        profile.get("cin_number"), profile.get("registrationNumber"),
+                        config.cin_number if config else None)
         )
         merged["gstin"] = (
-            custom_ps.get("gstin")
-            or (legal_entity.gstin if legal_entity and legal_entity.gstin else None)
-            or profile.get("taxId")
-            or (config.gst_number if config else None)
+            _configured(custom_ps.get("gstin"),
+                        legal_entity.gstin if legal_entity else None,
+                        profile.get("gstin"), profile.get("gst_number"), profile.get("taxId"),
+                        config.gst_number if config else None)
         )
         merged["pf_establishment_code"] = (
             custom_ps.get("pf_establishment_code")
@@ -201,12 +222,20 @@ class PayslipSettingsService:
         merged["company_logo_url"] = (
             custom_ps.get("company_logo_url")
             or company.brand_logo_url
+            or profile.get("company_logo_url")
+            or profile.get("logo_url")
             or profile.get("company_logo")
             or (config.company_logo_url if config else None)
         )
         merged["signature_image_url"] = (
             custom_ps.get("signature_image_url")
             or (config.digital_signature_url if config else None)
+        )
+        merged["company_seal_url"] = (
+            custom_ps.get("company_seal_url")
+            or profile.get("company_stamp_url")
+            or profile.get("stamp_url")
+            or profile.get("company_stamp")
         )
 
         # Explicit HR contact & support (never pick personal emails or random HR users)
@@ -229,6 +258,8 @@ class PayslipSettingsService:
         # Apply explicit payslip_settings overrides cleanly
         for key in ALLOWED_SETTING_KEYS:
             if key in custom_ps and custom_ps[key] is not None:
+                if isinstance(custom_ps[key], str) and custom_ps[key].strip() in _DEMO_PROFILE_VALUES:
+                    continue
                 merged[key] = custom_ps[key]
 
         merged["company_id"] = str(company.id)

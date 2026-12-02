@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import base64
 import logging
 import os
 from datetime import datetime
@@ -176,15 +177,26 @@ def _load_image_flowable(
     from app.services.payroll.payslip_settings_service import resolve_safe_local_image_path
 
     resolved = resolve_safe_local_image_path(asset_url_or_path)
-    if not resolved:
+    image_source: Any = resolved
+    if not resolved and isinstance(asset_url_or_path, str) and asset_url_or_path.startswith(("data:image/png;base64,", "data:image/jpeg;base64,")):
+        try:
+            content = base64.b64decode(asset_url_or_path.split(",", 1)[1], validate=True)
+            if len(content) > 2_000_000 or not content.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+                return None
+            image_source = io.BytesIO(content)
+        except (ValueError, base64.binascii.Error):
+            return None
+    if image_source is None:
         return None
     try:
-        reader = ImageReader(resolved)
+        reader = ImageReader(image_source)
         iw, ih = reader.getSize()
         if iw <= 0 or ih <= 0:
             return None
         scale = min(max_width / float(iw), max_height / float(ih), 1.0)
-        return Image(resolved, width=iw * scale, height=ih * scale)
+        if hasattr(image_source, "seek"):
+            image_source.seek(0)
+        return Image(image_source, width=iw * scale, height=ih * scale)
     except Exception as exc:
         logger.warning("Skipping unreadable local image asset %s: %s", asset_url_or_path, exc)
         return None

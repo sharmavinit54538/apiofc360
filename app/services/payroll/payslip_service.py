@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import calendar
 import hashlib
 import hmac
@@ -24,6 +25,7 @@ from sqlalchemy.orm import selectinload
 from app.core.config import settings as app_settings
 from app.models.calendar.holiday import HolidayCalendar
 from app.models.company import Company, LegalEntity
+from app.services.company_branding_storage import branding_bytes
 from app.models.employee import Employee
 from app.models.employee_bank_account import EmployeeBankAccount
 from app.models.leave import LeaveRequest
@@ -811,6 +813,19 @@ class PayslipService:
         sal = ctx.get("sal_structs", {}).get(ps.salary_structure_id) if ps.salary_structure_id else None
 
         eff = PayslipSettingsService.resolve_effective_settings(company, config, legal_entity)
+        profile = company.company_profile if company and isinstance(company.company_profile, dict) else {}
+
+        def issued_asset(kind: str, fallback: str | None) -> str | None:
+            # Embed the tenant's actual uploaded image in the immutable issued snapshot.
+            # Authenticated /files/company-branding URLs cannot be read by ReportLab.
+            content = branding_bytes(profile, kind)
+            if content and len(content) <= 2_000_000:
+                mime = "image/png" if content.startswith(b"\x89PNG\r\n\x1a\n") else (
+                    "image/jpeg" if content.startswith(b"\xff\xd8\xff") else None
+                )
+                if mime:
+                    return f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}"
+            return fallback
 
         # Period boundaries & month display
         last_dom = calendar.monthrange(ps.period_year, ps.period_month)[1]
@@ -920,7 +935,7 @@ class PayslipService:
                 "gstin": eff.get("gstin"),
                 "pf_establishment_code": eff.get("pf_establishment_code"),
                 "esic_registration_number": eff.get("esic_registration_number"),
-                "logo_url": eff.get("company_logo_url"),
+                "logo_url": issued_asset("logo", eff.get("company_logo_url")),
                 "primary_color": eff.get("primary_color"),
                 "secondary_color": eff.get("secondary_color"),
                 "accent_color": eff.get("accent_color"),
@@ -987,7 +1002,7 @@ class PayslipService:
                 "signatory_designation": eff.get("signatory_designation"),
                 "signatory_department": eff.get("signatory_department"),
                 "signature_image_url": eff.get("signature_image_url"),
-                "company_seal_url": eff.get("company_seal_url"),
+                "company_seal_url": issued_asset("stamp", eff.get("company_seal_url")),
                 "unsigned_declaration": eff.get("unsigned_declaration"),
                 "issue_date_display": generated_at.strftime("%d %b %Y"),
             },

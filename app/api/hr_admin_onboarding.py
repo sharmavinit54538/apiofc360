@@ -674,6 +674,18 @@ ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".svg"}
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB
 
 
+def _get_authenticated_url(category: str) -> str:
+    """Map upload category to authenticated download endpoint."""
+    if category == "company_logo":
+        return "/api/v1/files/company-branding/logo"
+    elif category == "company_stamp":
+        return "/api/v1/files/company-branding/stamp"
+    else:
+        # For other categories (e.g., profile_photo), return the direct URL
+        # as they may not have authenticated endpoints yet
+        return ""
+
+
 @router.post("/upload", response_model=APIResponse[FileUploadResponse], summary="Upload Onboarding Asset File")
 async def upload_onboarding_asset(
     file: UploadFile = File(...),
@@ -727,13 +739,15 @@ async def upload_onboarding_asset(
     with open(file_path, "wb") as f:
         f.write(contents)
 
-    relative_url = f"/uploads/onboarding/{safe_category}/{unique_name}".replace("\\", "/")
+    # Return authenticated URL for company branding assets, direct URL for others
+    authenticated_url = _get_authenticated_url(safe_category)
+    return_url = authenticated_url if authenticated_url else f"/uploads/onboarding/{safe_category}/{unique_name}".replace("\\", "/")
 
     return APIResponse(
         success=True,
         message="File uploaded successfully.",
         data=FileUploadResponse(
-            url=relative_url,
+            url=return_url,
             filename=clean_filename,
             size=file_size,
             category=safe_category,

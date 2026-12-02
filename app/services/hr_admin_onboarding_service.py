@@ -563,6 +563,11 @@ class HRAdminOnboardingService:
         prof = company.company_profile or {}
         canonical_name = company.name or prof.get("company_name") or prof.get("name") or "Organization"
 
+        # Check if branding files exist to return authenticated URLs
+        from app.services.company_branding_storage import branding_reference
+        has_logo = branding_reference(prof, "logo") is not None
+        has_stamp = branding_reference(prof, "stamp") is not None
+
         org_data = {
             "id": str(company.id),
             "name": canonical_name,
@@ -578,8 +583,8 @@ class HRAdminOnboardingService:
             "zip_code": prof.get("zip_code") or prof.get("zipCode"),
             "cin": prof.get("cin"),
             "gst_number": prof.get("gst_number") or prof.get("gstNumber"),
-            "company_logo_url": prof.get("company_logo_url") or prof.get("company_logo") or prof.get("logo"),
-            "company_stamp_url": prof.get("company_stamp_url") or prof.get("company_stamp") or prof.get("stamp"),
+            "company_logo_url": "/api/v1/files/company-branding/logo" if has_logo else None,
+            "company_stamp_url": "/api/v1/files/company-branding/stamp" if has_stamp else None,
             "timezone": company.timezone or prof.get("timezone") or "Asia/Kolkata",
             "currency": company.currency or prof.get("currency") or "INR",
             "status": company.status or "PENDING",

@@ -309,19 +309,19 @@ async def get_company_settings(
     if not company:
         raise HTTPException(status_code=404, detail="Company not found.")
         
-    profile = company.company_profile or {}
-    defaults = {
-        "email": "contact@aurix.ai",
-        "phone": "+91 98765 43210",
-        "website": "https://aurix.ai",
-        "city": "Bengaluru",
-        "country": "India",
-        "taxId": "29ABCDE1234F1Z5",
-        "registrationNumber": "CIN-U72200KA2024PTC123456"
+    # Never fill missing tenant registration/contact fields with demo values.
+    profile = dict(company.company_profile or {})
+    # Older demo values were saved into company_profile by previous settings flows.
+    # Hide only those exact known samples; leave genuine tenant values untouched.
+    demo_values = {
+        "contact@nexa.com", "contact@aurix.ai", "https://aurix.ai",
+        "+91 98765 43210", "+91 9876543210", "9876543210",
+        "29ABCDE1234F1Z5", "CIN-U72200KA2024PTC123456",
     }
-    for k, v in defaults.items():
-        if k not in profile:
-            profile[k] = v
+    for key in ("email", "phone", "website", "taxId", "registrationNumber"):
+        value = profile.get(key)
+        if isinstance(value, str) and value.strip() in demo_values:
+            profile.pop(key)
             
     response_data = {
         "id": str(company.id),
