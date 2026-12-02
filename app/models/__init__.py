@@ -16,6 +16,7 @@ from app.models.security_setting import (
 from app.models.department import Department
 from app.models.company import Company, LegalEntity, Branch, EntityPayrollCalendar, EmployeeEntityTransfer
 from app.models.subscription import Subscription
+from app.models.subscription_plan import SubscriptionPlan
 from app.models.payment import PaymentTransaction, PaymentStatus
 from app.models.user_mfa import UserMFA
 from app.models.onboarding import CompanySettings, Designation, LeavePolicy, OnboardingProgress
@@ -714,6 +715,7 @@ __all__ = [
     "UserMFA",
     "PaymentTransaction",
     "PaymentStatus",
+    "SubscriptionPlan",
     "PayrollPeriod",
     "PayrollRunEmployee",
     "PayComponent",

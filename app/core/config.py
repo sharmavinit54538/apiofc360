@@ -208,7 +208,27 @@ class Settings(BaseSettings):
     RAZORPAY_KEY_ID: str = Field(default="", description="Razorpay Key ID")
     RAZORPAY_KEY_SECRET: SecretStr = Field(default=SecretStr(""), description="Razorpay Key Secret")
     RAZORPAY_WEBHOOK_SECRET: SecretStr = Field(default=SecretStr(""), description="Razorpay Webhook Secret")
+    RAZORPAY_MODE: str = Field(
+        default="auto",
+        description="Razorpay operating mode: 'auto' (infer from key prefix), 'test', or 'live'",
+    )
     RAZORPAY_CURRENCY: str = Field(default="INR", description="Default Razorpay Currency")
+    RAZORPAY_API_BASE_URL: str = Field(
+        default="https://api.razorpay.com/v1",
+        description="Razorpay REST API base URL",
+    )
+    RAZORPAY_CONNECT_TIMEOUT_SECONDS: float = Field(
+        default=3.0,
+        ge=0.5,
+        le=15.0,
+        description="TCP/TLS connect timeout in seconds for Razorpay API calls",
+    )
+    RAZORPAY_TIMEOUT_SECONDS: float = Field(
+        default=8.0,
+        ge=1.0,
+        le=30.0,
+        description="Total/read timeout in seconds for Razorpay API calls",
+    )
 
 
 
@@ -515,6 +535,57 @@ class Settings(BaseSettings):
             val = value.strip().strip('"').strip("'")
             return val
         return value
+
+    @field_validator("RAZORPAY_KEY_ID", "RAZORPAY_CURRENCY", "RAZORPAY_API_BASE_URL", mode="before")
+    @classmethod
+    def sanitize_razorpay_strings(cls, value: Any) -> str:
+        """Strip whitespace and accidental surrounding quotes from Razorpay string settings."""
+        if isinstance(value, str):
+            return value.strip().strip('"').strip("'")
+        return value
+
+    @field_validator("RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET", mode="before")
+    @classmethod
+    def sanitize_razorpay_secrets(cls, value: Any) -> Any:
+        """Strip whitespace and accidental quotes from Razorpay secrets."""
+        if isinstance(value, str):
+            return value.strip().strip('"').strip("'")
+        return value
+
+    @field_validator("RAZORPAY_MODE", mode="before")
+    @classmethod
+    def validate_razorpay_mode(cls, value: Any) -> str:
+        """Validate RAZORPAY_MODE is one of auto, test, or live."""
+        if isinstance(value, str):
+            mode = value.strip().strip('"').strip("'").lower() or "auto"
+            if mode not in {"auto", "test", "live"}:
+                raise ValueError("RAZORPAY_MODE must be one of: 'auto', 'test', 'live'.")
+            return mode
+        return "auto"
+
+    @model_validator(mode="after")
+    def validate_razorpay_safety(self) -> "Settings":
+        """Warn on incomplete or mismatched Razorpay credentials without leaking secrets."""
+        import logging
+        cfg_logger = logging.getLogger(__name__)
+        key_id = (self.RAZORPAY_KEY_ID or "").strip()
+        key_secret = self.RAZORPAY_KEY_SECRET.get_secret_value().strip() if hasattr(self.RAZORPAY_KEY_SECRET, "get_secret_value") else str(self.RAZORPAY_KEY_SECRET or "").strip()
+        webhook_secret = self.RAZORPAY_WEBHOOK_SECRET.get_secret_value().strip() if hasattr(self.RAZORPAY_WEBHOOK_SECRET, "get_secret_value") else str(self.RAZORPAY_WEBHOOK_SECRET or "").strip()
+        mode = (self.RAZORPAY_MODE or "auto").lower()
+
+        if key_id and key_id.startswith("rzp_test_") and mode == "live":
+            cfg_logger.critical("Razorpay configuration mismatch: RAZORPAY_MODE=live but RAZORPAY_KEY_ID uses rzp_test_ prefix.")
+        elif key_id and key_id.startswith("rzp_live_") and mode == "test":
+            cfg_logger.critical("Razorpay configuration mismatch: RAZORPAY_MODE=test but RAZORPAY_KEY_ID uses rzp_live_ prefix.")
+
+        if self.is_production:
+            if not key_id or not key_secret:
+                cfg_logger.warning("Razorpay credentials (RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET) are not configured in production.")
+            if not webhook_secret:
+                cfg_logger.warning("RAZORPAY_WEBHOOK_SECRET is not configured in production; webhook verification will fail.")
+            if key_id.startswith("rzp_test_"):
+                cfg_logger.warning("Razorpay is configured with a TEST key prefix (rzp_test_) while ENVIRONMENT=%s.", self.ENVIRONMENT)
+        return self
 
     @model_validator(mode="after")
     def validate_production_safety(self) -> "Settings":
