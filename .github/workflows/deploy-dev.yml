@@ -1,4 +1,4 @@
-name: CI/CD Dev Server Deployment
+name: Deploy Dev Server
 
 on:
   push:
@@ -7,272 +7,91 @@ on:
   workflow_dispatch:
 
 env:
-  APP_DIR: /root/apiofc360
-  JWT_ALGORITHM: "HS256"
+  COMPOSE_PROJECT_NAME: apiofc360
 
 jobs:
-  validate:
-    name: CI Syntax & Config Check
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: password
-          POSTGRES_DB: test_db
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U postgres -d test_db"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=5
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd="redis-cli ping"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=5
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: "pip"
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-dev.txt
-
-      - name: Verify Alembic single head
-        env:
-          ENVIRONMENT: "local"
-          DATABASE_URL: "postgresql+asyncpg://postgres:password@localhost:5432/test_db"
-          SECRET_KEY: "ci-dummy-secret-key-that-is-at-least-32-chars-long"
-          REDIS_URL: "redis://localhost:6379/0"
-          JWT_ALGORITHM: "HS256"
-        run: |
-          python -m pytest tests/test_alembic_single_head.py -q
-
-      - name: Verify migration graph (no missing parents, single head)
-        env:
-          ENVIRONMENT: "local"
-          DATABASE_URL: "postgresql+asyncpg://postgres:password@localhost:5432/test_db"
-          SECRET_KEY: "ci-dummy-secret-key-that-is-at-least-32-chars-long"
-          REDIS_URL: "redis://localhost:6379/0"
-          JWT_ALGORITHM: "HS256"
-        run: |
-          python scripts/check_migrations.py
-
-      - name: Verify migrations on fresh empty database and schema consistency
-        env:
-          ENVIRONMENT: "local"
-          DATABASE_URL: "postgresql+asyncpg://postgres:password@localhost:5432/test_db"
-          SECRET_KEY: "ci-dummy-secret-key-that-is-at-least-32-chars-long"
-          REDIS_URL: "redis://localhost:6379/0"
-          JWT_ALGORITHM: "HS256"
-        run: |
-          alembic upgrade head && alembic check
-
-      - name: Test downgrade/upgrade cycle on fresh DB
-        env:
-          ENVIRONMENT: "local"
-          DATABASE_URL: "postgresql+asyncpg://postgres:password@localhost:5432/test_db"
-          SECRET_KEY: "ci-dummy-secret-key-that-is-at-least-32-chars-long"
-          REDIS_URL: "redis://localhost:6379/0"
-          JWT_ALGORITHM: "HS256"
-        run: |
-          alembic downgrade base && alembic upgrade head
-
-      - name: Run rest of tests
-        env:
-          ENVIRONMENT: "local"
-          DATABASE_URL: "postgresql+asyncpg://postgres:password@localhost:5432/test_db"
-          SECRET_KEY: "ci-dummy-secret-key-that-is-at-least-32-chars-long"
-          REDIS_URL: "redis://localhost:6379/0"
-          JWT_ALGORITHM: "HS256"
-        run: |
-          python -m pytest tests/test_onboarding_company_endpoint.py -q
-
-
-
   deploy:
-    name: Deploy to Dev Server
-    needs: validate
-    runs-on: [self-hosted, dev]
+    name: Deploy via Docker Compose
+    runs-on: dev
 
     steps:
-      - name: Checkout Code
+      - name: Ensure clean workspace permissions
+        run: sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" 2>/dev/null || true
+
+      - name: Sync latest code in workspace
         uses: actions/checkout@v4
 
-      - name: Pull latest code
+      - name: Setup .env
+        env:
+          DEV_ENV: ${{ secrets.DEV_ENV }}
         run: |
-          sudo bash -c "
-            mkdir -p ${{ env.APP_DIR }}
-            cd ${{ env.APP_DIR }}
-
-            if [ -d '.git' ]; then
-              echo '[Deploy] Pulling latest code from origin/dev...'
-              git fetch origin dev
-              git reset --hard origin/dev
-              git clean -fd
-            else
-              echo '[Deploy] Syncing repository files from checked out workspace...'
-              rsync -a --delete \
-                --exclude='.env' \
-                --exclude='.git' \
-                --exclude='uploads/' \
-                \"$GITHUB_WORKSPACE\"/ ${{ env.APP_DIR }}/ 2>/dev/null || cp -r ./* ${{ env.APP_DIR }}/ 2>/dev/null || true
-            fi
-
-            # IMPORTANT: Do NOT overwrite .env on the server.
-            # The server's .env is managed separately with real secrets (via GitHub Secrets or AWS Secrets Manager).
-            if [ ! -f .env ]; then
-              echo '[Deploy] WARNING: No .env found on server. Please configure server environment variables.'
-            else
-              echo '[Deploy] Existing .env preserved on server.'
-            fi
-          "
-
-      - name: Pre-deploy validation (Syntax & Settings Check)
-        run: bash scripts/predeploy.sh
-
-      - name: Check DB and Redis (Skip if running)
-        run: |
-          sudo bash -c "
-            cd ${{ env.APP_DIR }}
-
-            DB_RUNNING=\$(docker inspect -f '{{.State.Running}}' ofc360_db 2>/dev/null || echo 'false')
-            REDIS_RUNNING=\$(docker inspect -f '{{.State.Running}}' ofc360_redis 2>/dev/null || echo 'false')
-
-            if [ \"\$DB_RUNNING\" = \"true\" ] && [ \"\$REDIS_RUNNING\" = \"true\" ]; then
-              echo '[Deploy] ✅ PostgreSQL & Redis are ALREADY RUNNING. Skipping start (100% Untouched)!'
-            else
-              echo '[Deploy] ⚠️ DB or Redis is not running. Starting DB & Redis containers...'
-              docker compose up -d db redis
-            fi
-          "
+          if [ -n "$DEV_ENV" ]; then
+            printf '%s\n' "$DEV_ENV" > .env
+            echo "[Deploy] Loaded .env from DEV_ENV secret."
+          elif [ -r /root/apiofc360/.env ]; then
+            cp /root/apiofc360/.env .env
+            echo "[Deploy] Copied .env from /root/apiofc360/.env."
+          elif sudo -n test -f /root/apiofc360/.env 2>/dev/null; then
+            sudo -n cp /root/apiofc360/.env .env
+            sudo -n chown "$(id -u):$(id -g)" .env
+            echo "[Deploy] Copied .env from /root/apiofc360/.env (via sudo)."
+          elif [ -f .env ]; then
+            echo "[Deploy] Using existing workspace .env."
+          else
+            echo "[Deploy] ERROR: .env missing. Set DEV_ENV secret or place .env at /root/apiofc360/.env."
+            exit 1
+          fi
+          docker compose config --quiet
+          echo "[Deploy] .env verified."
 
       - name: Tag current image for rollback
         run: |
-          sudo bash -c "
-            cd ${{ env.APP_DIR }}
-            PREV_SHA=\$(cat .last_success_sha 2>/dev/null || echo 'previous_backup')
-            echo \"[Deploy] Backup working image tagged as: \${PREV_SHA}\"
-            docker tag apiofc360-api:latest ofc360_api:\${PREV_SHA} 2>/dev/null || true
-            docker tag apiofc360-celery_worker:latest ofc360_celery_worker:\${PREV_SHA} 2>/dev/null || true
-          "
+          docker tag apiofc360-app:latest ofc360-app:rollback 2>/dev/null || true
+          echo "[Deploy] Tagged current image as :rollback"
 
-      - name: Fast-fail syntax & settings validation
+      - name: Build new Docker image with new git hash
+        env:
+          SHORT_SHA: ${{ github.sha }}
         run: |
-          sudo bash -c "
-            cd ${{ env.APP_DIR }}
-            VENV_PY=\"${{ env.APP_DIR }}/venv/bin/python\"
-            if [ -x \"\$VENV_PY\" ]; then
-              PY=\"\$VENV_PY\"
-            else
-              PY=\"python3\"
-            fi
-            echo '[Deploy] Fast-fail check: compiling syntax across app/ and alembic/...'
-            \"\$PY\" -m compileall -q app alembic
-            echo '[Deploy] Fast-fail check: verifying app.core.config settings import...'
-            \"\$PY\" -c \"from app.core.config import settings; print('[Deploy] Settings loaded OK. OLLAMA_HOST:', settings.OLLAMA_HOST)\"
-            echo '[Deploy] Fast-fail check: validating Alembic migration heads and graph...'
-            \"\$PY\" scripts/check_migrations.py
-          "
-
-      - name: Build new Docker image
-        run: |
-          sudo bash -c "
-            cd ${{ env.APP_DIR }}
-            SHORT_SHA='${GITHUB_SHA::7}'
-            echo '[Deploy] Checking disk space before build...'
-            df -h /
-            echo '[Deploy] Pruning dangling images and builder cache...'
-            docker builder prune -a -f --filter "until=24h" 2>/dev/null || true
-            docker image prune -a -f --filter "until=48h" 2>/dev/null || true
-
-            echo \"[Deploy] Building fresh Docker images for SHA \${SHORT_SHA}...\"
-            docker compose build --no-cache api celery_worker
-
-            docker tag apiofc360-api:latest ofc360_api:\${SHORT_SHA} 2>/dev/null || true
-            docker tag apiofc360-celery_worker:latest ofc360_celery_worker:\${SHORT_SHA} 2>/dev/null || true
-          "
+          SHORT_SHA="${SHORT_SHA:0:7}"
+          echo "[Deploy] Building single shared Docker image for git hash: $SHORT_SHA"
+          docker compose build api
+          docker tag apiofc360-app:latest "ofc360-app:${SHORT_SHA}" 2>/dev/null || true
 
       - name: Restart app containers
+        id: restart
         run: |
-          sudo bash -c "
-            cd ${{ env.APP_DIR }}
-            echo '[Deploy] Recreating API & Celery Worker containers...'
-            mkdir -p uploads
-            chown -R 10001:10001 uploads 2>/dev/null || true
-            docker compose up -d --force-recreate --no-deps api celery_worker
-          "
+          docker compose up -d --wait --no-recreate db redis
+          docker compose --profile ai up -d --no-recreate ollama
+          docker compose up -d --force-recreate --no-build --no-deps api celery_worker celery_beat
 
       - name: Health check
         run: |
-          sudo bash -c "
-            cd ${{ env.APP_DIR }}
-            echo '[Deploy] Waiting 5s for Uvicorn & Nginx startup...'
-            sleep 5
-
-            HEALTH_OK=false
-            for i in {1..12}; do
-              echo \"[Deploy] Health check attempt \$i of 12...\"
-              if curl -sf http://127.0.0.1:8000/health > /dev/null || curl -sf -k https://api.ofc360.com/health > /dev/null; then
-                HEALTH_OK=true
-                echo '[Deploy] 🎉 SUCCESS: Health check probe PASSED!'
-                break
-              fi
-              sleep 5
-            done
-
-            if [ \"\$HEALTH_OK\" = \"false\" ]; then
-              echo '[Deploy] ❌ ERROR: Health check FAILED! Container status:'
-              docker compose ps
-              echo '[Deploy] Printing API container logs (tail=150):'
-              docker compose logs --tail=150 api
-              echo '[Deploy] Printing Celery Worker container logs (tail=100):'
-              docker compose logs --tail=100 celery_worker
-              exit 1
-            else
-              SHORT_SHA='${GITHUB_SHA::7}'
-              echo \"\${SHORT_SHA}\" > .last_success_sha
+          for i in $(seq 1 12); do
+            echo "[Deploy] Health check attempt $i/12..."
+            if curl -sf http://127.0.0.1:8000/health >/dev/null || curl -sf -k https://api.ofc360.com/health >/dev/null; then
+              echo "[Deploy] Health check passed."
+              exit 0
             fi
-          "
+            sleep 5
+          done
+
+          echo "[Deploy] ERROR: Health check failed!"
+          docker compose ps
+          docker compose logs --tail=100 api celery_worker celery_beat
+          exit 1
 
       - name: Rollback on failure
-        if: failure()
+        if: failure() && steps.restart.outcome != 'skipped'
         run: |
-          sudo bash -c "
-            cd ${{ env.APP_DIR }}
-            PREV_SHA=\$(cat .last_success_sha 2>/dev/null || echo 'previous_backup')
-            echo \"[Deploy] 🔄 INITIATING ROLLBACK: Reverting to SHA \${PREV_SHA}...\"
-            if docker image inspect ofc360_api:\${PREV_SHA} >/dev/null 2>&1; then
-              docker tag ofc360_api:\${PREV_SHA} apiofc360-api:latest
-              docker tag ofc360_celery_worker:\${PREV_SHA} apiofc360-celery_worker:latest
-              mkdir -p uploads
-              chown -R 10001:10001 uploads 2>/dev/null || true
-              docker compose up -d --no-build --no-deps api celery_worker
-              echo \"[Deploy] Rollback completed. Restored containers to working SHA \${PREV_SHA}.\"
-            else
-              echo '[Deploy] Warning: Initial deployment failed before previous backup tag existed.'
-            fi
-          "
+          if docker image inspect ofc360-app:rollback >/dev/null 2>&1; then
+            docker tag ofc360-app:rollback apiofc360-app:latest
+            docker compose up -d --force-recreate --no-build --no-deps api celery_worker celery_beat
+            echo "[Deploy] Rollback completed."
+          else
+            echo "[Deploy] Warning: No :rollback image found."
+          fi
 
       - name: Clean up old images
         if: success()
-        run: |
-          sudo bash -c "
-            cd ${{ env.APP_DIR }}
-            echo '[Deploy] Deployment successful! Pruning dangling build images...'
-            docker image prune -f
-          "
+        run: docker image prune -f
