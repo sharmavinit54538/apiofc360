@@ -164,9 +164,10 @@ class PayslipSettingsService:
         merged["company_name"] = (
             _configured(
                 legal_entity.name if legal_entity else None,
+                profile.get("company_name"),
                 company.name,
                 company.brand_display_name if company.whitelabel_enabled else None,
-                profile.get("company_name"), profile.get("companyName"),
+                profile.get("companyName"),
             )
         )
         merged["company_legal_name"] = (
@@ -231,12 +232,8 @@ class PayslipSettingsService:
             custom_ps.get("signature_image_url")
             or (config.digital_signature_url if config else None)
         )
-        merged["company_seal_url"] = (
-            custom_ps.get("company_seal_url")
-            or profile.get("company_stamp_url")
-            or profile.get("stamp_url")
-            or profile.get("company_stamp")
-        )
+        # A stored company stamp alone does not authorize its use on payslips.
+        merged["company_seal_url"] = custom_ps.get("company_seal_url")
 
         # Explicit HR contact & support (never pick personal emails or random HR users)
         hr_official = hr_cfg.get("hr_contact") if isinstance(hr_cfg.get("hr_contact"), dict) else {}

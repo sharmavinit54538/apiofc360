@@ -69,7 +69,7 @@ from app.services.payroll.payslip_pdf_renderer import (
     render_enterprise_payslip_pdf,
     validate_financial_reconciliation,
 )
-from app.services.payroll.payslip_settings_service import PayslipSettingsService
+from app.services.payroll.payslip_settings_service import PayslipSettingsService, resolve_safe_local_image_path
 from app.services.whatsapp_service import send_whatsapp_message
 
 logger = logging.getLogger(__name__)
@@ -818,7 +818,17 @@ class PayslipService:
         def issued_asset(kind: str, fallback: str | None) -> str | None:
             # Embed the tenant's actual uploaded image in the immutable issued snapshot.
             # Authenticated /files/company-branding URLs cannot be read by ReportLab.
-            content = branding_bytes(profile, kind)
+            if kind == "stamp" and not fallback:
+                return None
+            if kind == "stamp":
+                safe_path = resolve_safe_local_image_path(fallback)
+                if safe_path:
+                    with open(safe_path, "rb") as asset_file:
+                        content = asset_file.read(2_000_001)
+                else:
+                    content = None
+            else:
+                content = branding_bytes(profile, kind)
             if content and len(content) <= 2_000_000:
                 mime = "image/png" if content.startswith(b"\x89PNG\r\n\x1a\n") else (
                     "image/jpeg" if content.startswith(b"\xff\xd8\xff") else None

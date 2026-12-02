@@ -326,9 +326,9 @@ async def get_company_settings(
     response_data = {
         "id": str(company.id),
         **profile,
-        "name": company.name,
-        "company_name": company.name,
-        "companyName": company.name,
+        "name": profile.get("company_name") or company.name,
+        "company_name": profile.get("company_name") or company.name,
+        "companyName": profile.get("company_name") or company.name,
     }
     if branding_reference(profile, "logo"):
         response_data["logo_url"] = "/api/v1/files/company-branding/logo"

@@ -561,7 +561,7 @@ class HRAdminOnboardingService:
         """Retrieve organization details."""
         company = await self.get_company(company_id)
         prof = company.company_profile or {}
-        canonical_name = company.name or prof.get("company_name") or prof.get("name") or "Organization"
+        canonical_name = prof.get("company_name") or company.name or prof.get("name") or "Organization"
 
         # Check if branding files exist to return authenticated URLs
         from app.services.company_branding_storage import branding_reference
@@ -575,7 +575,7 @@ class HRAdminOnboardingService:
             "legal_name": prof.get("legal_name"),
             "industry": prof.get("industry"),
             "company_size": prof.get("company_size") or prof.get("companySize"),
-            "website": prof.get("website"),
+            "website": None if prof.get("website") == "https://aurix.ai" else prof.get("website"),
             "country": prof.get("country", "India"),
             "address": prof.get("address"),
             "city": prof.get("city"),
