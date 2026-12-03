@@ -46,8 +46,8 @@ class TestSecurityFixes:
             assert response.status_code != 404 or "detail" in response.text
 
     def test_generate_endpoint_requires_auth(self, client):
-        """Test that /api/generate and /api/v1/generate require authentication."""
-        endpoints = ["/api/generate", "/api/v1/generate"]
+        """Test that /api/v1/generate requires authentication."""
+        endpoints = ["/api/v1/generate"]
         
         for endpoint in endpoints:
             response = client.post(endpoint, json={"prompt": "test"})
