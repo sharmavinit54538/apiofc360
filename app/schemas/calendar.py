@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time
+from typing import Literal
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -27,9 +28,38 @@ EVENT_TYPE_VALUES = {
 
 VISIBILITY_VALUES = {"PUBLIC", "DEPARTMENT_ONLY", "PRIVATE"}
 STATUS_VALUES = {"DRAFT", "PUBLISHED", "CANCELLED", "COMPLETED"}
-HOLIDAY_TYPE_VALUES = {"NATIONAL", "REGIONAL", "COMPANY_HOLIDAY"}
+HOLIDAY_TYPE_VALUES = {
+    "NATIONAL",
+    "REGIONAL",
+    "COMPANY_HOLIDAY",
+    "COMPANY",
+    "OPTIONAL",
+    "RESTRICTED",
+    "FLOATING",
+    "STATUTORY",
+    "PUBLIC",
+}
+OPTIONAL_HOLIDAY_TYPES = {"OPTIONAL", "RESTRICTED", "FLOATING"}
 MEETING_MODE_VALUES = {"ONLINE", "OFFLINE", "HYBRID"}
 MEETING_STATUS_VALUES = {"SCHEDULED", "COMPLETED", "CANCELLED"}
+
+
+def _clean_optional_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if "\x00" in value:
+        raise ValueError("Input cannot contain null bytes.")
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _clean_required_text(value: str, field_name: str = "Value") -> str:
+    if "\x00" in value:
+        raise ValueError(f"{field_name} cannot contain null bytes.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} cannot be blank.")
+    return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -37,6 +67,8 @@ MEETING_STATUS_VALUES = {"SCHEDULED", "COMPLETED", "CANCELLED"}
 # ---------------------------------------------------------------------------
 
 class CalendarEventCreate(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
     title: str = Field(..., min_length=1, max_length=150)
     description: str = Field(..., min_length=1)
     event_type: str = Field(..., description="Event Type")
@@ -85,6 +117,8 @@ class CalendarEventCreate(BaseModel):
 
 
 class CalendarEventUpdate(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
     title: str | None = Field(None, min_length=1, max_length=150)
     description: str | None = None
     event_type: str | None = None
@@ -135,33 +169,254 @@ class CalendarEventResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class HolidayCreate(BaseModel):
-    holiday_name: str = Field(..., min_length=1, max_length=150)
-    holiday_date: date
-    holiday_type: str = Field(..., description="NATIONAL / REGIONAL / COMPANY_HOLIDAY")
-    branch: str | None = Field(None, max_length=100)
-    description: str | None = None
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    holiday_name: str = Field(
+        ...,
+        min_length=1,
+        max_length=150,
+        validation_alias=AliasChoices("holiday_name", "name", "title"),
+    )
+    holiday_date: date = Field(
+        ...,
+        validation_alias=AliasChoices("holiday_date", "date"),
+    )
+    holiday_type: str = Field(
+        default="COMPANY_HOLIDAY",
+        validation_alias=AliasChoices("holiday_type", "type"),
+        description="NATIONAL | REGIONAL | COMPANY_HOLIDAY | COMPANY | OPTIONAL | RESTRICTED | FLOATING",
+    )
+    branch_id: uuid.UUID | None = None
+    branch: str | None = Field(default=None, max_length=100)
+    country: str | None = Field(default=None, max_length=100)
+    state: str | None = Field(default=None, max_length=100)
+    department: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=1000)
     is_recurring: bool = False
+    is_optional: bool | None = None
+
+    @field_validator("holiday_name")
+    @classmethod
+    def validate_holiday_name(cls, v: str) -> str:
+        return _clean_required_text(v, "holiday_name")
 
     @field_validator("holiday_type")
     @classmethod
     def validate_holiday_type(cls, v: str) -> str:
-        v = v.upper()
-        if v not in HOLIDAY_TYPE_VALUES:
-            raise ValueError("holiday_type must be NATIONAL, REGIONAL, or COMPANY_HOLIDAY")
-        return v
+        cleaned = _clean_required_text(v, "holiday_type").upper().replace("-", "_").replace(" ", "_")
+        if cleaned == "COMPANY":
+            cleaned = "COMPANY_HOLIDAY"
+        if cleaned not in HOLIDAY_TYPE_VALUES:
+            raise ValueError(
+                "holiday_type must be one of: NATIONAL, REGIONAL, COMPANY_HOLIDAY, OPTIONAL, RESTRICTED, FLOATING"
+            )
+        return cleaned
+
+    @field_validator("branch", "country", "state", "department", "description")
+    @classmethod
+    def sanitize_optional_strings(cls, v: str | None) -> str | None:
+        return _clean_optional_text(v)
+
+    @model_validator(mode="after")
+    def finalize_optional_flag(self) -> HolidayCreate:
+        if self.is_optional is None:
+            self.is_optional = self.holiday_type in OPTIONAL_HOLIDAY_TYPES
+        elif self.is_optional is False and self.holiday_type in OPTIONAL_HOLIDAY_TYPES:
+            # Explicit contradiction safeguard: OPTIONAL holiday type implies optional behavior unless COMPANY/NATIONAL/REGIONAL
+            raise ValueError("holiday_type OPTIONAL/RESTRICTED/FLOATING requires is_optional=true.")
+        return self
+
+
+class HolidayUpdate(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    holiday_name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=150,
+        validation_alias=AliasChoices("holiday_name", "name", "title"),
+    )
+    holiday_date: date | None = Field(
+        default=None,
+        validation_alias=AliasChoices("holiday_date", "date"),
+    )
+    holiday_type: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("holiday_type", "type"),
+    )
+    branch_id: uuid.UUID | None = None
+    branch: str | None = Field(default=None, max_length=100)
+    country: str | None = Field(default=None, max_length=100)
+    state: str | None = Field(default=None, max_length=100)
+    department: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=1000)
+    is_recurring: bool | None = None
+    is_optional: bool | None = None
+
+    @field_validator("holiday_name")
+    @classmethod
+    def validate_holiday_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _clean_required_text(v, "holiday_name")
+
+    @field_validator("holiday_type")
+    @classmethod
+    def validate_holiday_type(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = _clean_required_text(v, "holiday_type").upper().replace("-", "_").replace(" ", "_")
+        if cleaned == "COMPANY":
+            cleaned = "COMPANY_HOLIDAY"
+        if cleaned not in HOLIDAY_TYPE_VALUES:
+            raise ValueError(
+                "holiday_type must be one of: NATIONAL, REGIONAL, COMPANY_HOLIDAY, OPTIONAL, RESTRICTED, FLOATING"
+            )
+        return cleaned
+
+    @field_validator("branch", "country", "state", "department", "description")
+    @classmethod
+    def sanitize_optional_strings(cls, v: str | None) -> str | None:
+        return _clean_optional_text(v)
 
 
 class HolidayResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    company_id: uuid.UUID
     holiday_name: str
     holiday_date: date
     holiday_type: str
-    branch: str | None
-    description: str | None
+    branch_id: uuid.UUID | None = None
+    branch: str | None = None
+    country: str | None = None
+    state: str | None = None
+    department: str | None = None
+    description: str | None = None
     is_recurring: bool
+    is_optional: bool = False
+    is_archived: bool = False
+    archived_at: datetime | None = None
+    archived_by: uuid.UUID | None = None
+    created_by: uuid.UUID | None = None
     created_at: datetime
+    updated_at: datetime | None = None
+    projected_date: date | None = None
+    selection_status: str | None = None
+
+
+class HolidayImportRow(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    holiday_date: date = Field(..., validation_alias=AliasChoices("holiday_date", "date"))
+    holiday_name: str = Field(
+        ...,
+        min_length=1,
+        max_length=150,
+        validation_alias=AliasChoices("holiday_name", "name", "title"),
+    )
+    holiday_type: str = Field(
+        default="COMPANY_HOLIDAY",
+        validation_alias=AliasChoices("holiday_type", "type"),
+    )
+    branch_id: uuid.UUID | None = None
+    branch: str | None = Field(default=None, max_length=100)
+    country: str | None = Field(default=None, max_length=100)
+    state: str | None = Field(default=None, max_length=100)
+    department: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+    is_recurring: bool = False
+    is_optional: bool | None = None
+
+    @field_validator("holiday_name")
+    @classmethod
+    def validate_name(cls, v: str) -> str:
+        return _clean_required_text(v, "holiday_name")
+
+    @field_validator("holiday_type")
+    @classmethod
+    def validate_type(cls, v: str) -> str:
+        cleaned = _clean_required_text(v, "holiday_type").upper().replace("-", "_").replace(" ", "_")
+        if cleaned == "COMPANY":
+            cleaned = "COMPANY_HOLIDAY"
+        if cleaned not in HOLIDAY_TYPE_VALUES:
+            raise ValueError(f"Unsupported holiday_type '{v}'.")
+        return cleaned
+
+    @field_validator("branch", "country", "state", "department", "description")
+    @classmethod
+    def sanitize_strings(cls, v: str | None) -> str | None:
+        return _clean_optional_text(v)
+
+    @model_validator(mode="after")
+    def finalize_optional_flag(self) -> HolidayImportRow:
+        if self.is_optional is None:
+            self.is_optional = self.holiday_type in OPTIONAL_HOLIDAY_TYPES
+        return self
+
+
+class HolidayImportRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    holidays: list[HolidayImportRow] = Field(..., min_length=1, max_length=2000)
+    mode: Literal["atomic", "partial"] = "atomic"
+    update_existing: bool = False
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class HolidayImportResult(BaseModel):
+    created: int
+    updated: int
+    skipped: int
+    failed: int = 0
+    rolled_back: bool = False
+    errors: list[dict] = Field(default_factory=list)
+
+
+class HolidayOptionalSelectRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    holiday_id: uuid.UUID | None = None
+    reason: str | None = Field(default=None, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def sanitize_reason(cls, v: str | None) -> str | None:
+        return _clean_optional_text(v)
+
+
+class HolidayOptionalReviewRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    status: Literal["APPROVED", "REJECTED"]
+    review_note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("review_note")
+    @classmethod
+    def sanitize_note(cls, v: str | None) -> str | None:
+        return _clean_optional_text(v)
+
+
+class HolidayOptionalSelectionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    company_id: uuid.UUID
+    employee_id: uuid.UUID
+    employee_name: str | None = None
+    holiday_id: uuid.UUID
+    holiday_name: str | None = None
+    holiday_date: date | None = None
+    holiday_year: int
+    status: str
+    reason: str | None = None
+    selected_by: uuid.UUID | None = None
+    reviewed_by: uuid.UUID | None = None
+    reviewed_at: datetime | None = None
+    review_note: str | None = None
+    created_at: datetime
+    updated_at: datetime
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +432,8 @@ class MeetingParticipantResponse(BaseModel):
 
 
 class MeetingCreate(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
     meeting_title: str = Field(..., min_length=1, max_length=150)
     agenda: str | None = None
     meeting_mode: str = "ONLINE"

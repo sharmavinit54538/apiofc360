@@ -52,6 +52,8 @@ class CommunicationService:
             ann_kwargs["company_id"] = company_id
             ann_kwargs["status"] = payload.status.upper()
             ann_kwargs["priority"] = payload.priority.upper()
+            if ann_kwargs.get("target_employee_ids") is not None:
+                ann_kwargs["target_employee_ids"] = [str(value) for value in ann_kwargs["target_employee_ids"]]
 
             ann = await self.repo.create_announcement(**ann_kwargs)
 
@@ -131,13 +133,13 @@ class CommunicationService:
             logger.exception("archive_announcement: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def get_announcement(self, user_id: uuid.UUID, company_id: uuid.UUID, ann_uuid: uuid.UUID, can_manage: bool = False) -> AnnouncementResponse:
+    async def get_announcement(self, user_id: uuid.UUID, company_id: uuid.UUID, ann_uuid: uuid.UUID, can_manage: bool = False, viewer_role: str = "") -> AnnouncementResponse:
         try:
             ann = await self.repo.get_announcement_by_id(ann_uuid, company_id)
             if ann and not can_manage:
                 visible = await self.repo.list_announcements(
                     company_id=company_id, viewer_id=user_id, active_only=True,
-                    ann_uuid=ann_uuid, limit=1,
+                    viewer_role=viewer_role, ann_uuid=ann_uuid, limit=1,
                 )
                 if not visible:
                     ann = None
@@ -161,6 +163,7 @@ class CommunicationService:
         user_id: uuid.UUID,
         company_id: uuid.UUID,
         can_manage: bool = False,
+        viewer_role: str = "",
         status: str | None = None,
         priority: str | None = None,
         department: str | None = None,
@@ -174,6 +177,7 @@ class CommunicationService:
             anns = await self.repo.list_announcements(
                 company_id=company_id,
                 viewer_id=None if can_manage else user_id,
+                viewer_role=viewer_role,
                 active_only=not can_manage,
                 status=status,
                 priority=priority,
@@ -199,6 +203,8 @@ class CommunicationService:
             # form defaults to DRAFT and must not silently unpublish an item.
             data.pop("status", None)
             data["priority"] = payload.priority.upper()
+            if data.get("target_employee_ids") is not None:
+                data["target_employee_ids"] = [str(value) for value in data["target_employee_ids"]]
 
             await self.repo.update_announcement(ann_uuid, **data)
 
@@ -647,15 +653,15 @@ class CommunicationService:
     # Communication Dashboard Aggregation
     # ------------------------------------------------------------------
 
-    async def get_dashboard(self, user_id: uuid.UUID, company_id: uuid.UUID) -> CommunicationDashboardView:
+    async def get_dashboard(self, user_id: uuid.UUID, company_id: uuid.UUID, viewer_role: str = "") -> CommunicationDashboardView:
         try:
             today = date.today()
 
             # Pinned announcements
-            pinned = await self.repo.list_announcements(company_id=company_id, viewer_id=user_id, active_only=True, is_pinned=True, limit=5)
+            pinned = await self.repo.list_announcements(company_id=company_id, viewer_id=user_id, viewer_role=viewer_role, active_only=True, is_pinned=True, limit=5)
             
             # Recent announcements
-            recent = await self.repo.list_announcements(company_id=company_id, viewer_id=user_id, active_only=True, is_pinned=False, limit=10)
+            recent = await self.repo.list_announcements(company_id=company_id, viewer_id=user_id, viewer_role=viewer_role, active_only=True, is_pinned=False, limit=10)
 
             # News articles
             news = await self.repo.list_news(status="PUBLISHED", limit=10)

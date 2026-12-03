@@ -69,6 +69,7 @@ async def list_announcements(
         user_id=uuid.UUID(claims["sub"]),
         company_id=_company_id(claims),
         can_manage=_can_manage(claims),
+        viewer_role=normalize_operational_role(claims),
         status=status_filter,
         priority=priority,
         department=department,
@@ -97,7 +98,7 @@ async def get_announcement(
 ) -> APIResponse[AnnouncementResponse]:
     """Get full details of announcement. Triggers read receipt."""
     user_id = uuid.UUID(claims["sub"])
-    res = await service.get_announcement(user_id, _company_id(claims), id, _can_manage(claims))
+    res = await service.get_announcement(user_id, _company_id(claims), id, _can_manage(claims), normalize_operational_role(claims))
     return APIResponse[AnnouncementResponse](
         success=True,
         message="Announcement details retrieved.",

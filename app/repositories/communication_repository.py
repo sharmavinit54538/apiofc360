@@ -118,7 +118,12 @@ class CommunicationRepository:
                                      Announcement.branch.in_((branch, str(branch_id)) if branch_id else (branch,))))
             elif branch_id:
                 audience.append(and_(Announcement.visibility.in_(("BRANCH", "LOCATION")), Announcement.branch == str(branch_id)))
-            # Unknown audience types fail closed until their targeting data exists.
+            if designation:
+                audience.append(and_(Announcement.visibility == "DESIGNATION", Announcement.target_designation == designation))
+            if viewer_role:
+                audience.append(and_(Announcement.visibility == "ROLE", func.lower(Announcement.target_role) == viewer_role.lower()))
+            audience.append(and_(Announcement.visibility == "CUSTOM",
+                                 Announcement.target_employee_ids.contains([str(viewer_id)])))
             stmt = stmt.where(or_(*audience))
 
         if status:

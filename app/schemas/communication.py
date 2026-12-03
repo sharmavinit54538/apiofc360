@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 ANNOUNCEMENT_PRIORITIES = {"LOW", "MEDIUM", "HIGH", "URGENT"}
 ANNOUNCEMENT_STATUSES = {"DRAFT", "PUBLISHED", "ARCHIVED"}
-ANNOUNCEMENT_VISIBILITIES = {"ALL_EMPLOYEES", "DEPARTMENT", "BRANCH", "LOCATION"}
+ANNOUNCEMENT_VISIBILITIES = {"ALL_EMPLOYEES", "DEPARTMENT", "BRANCH", "LOCATION", "ROLE", "DESIGNATION", "CUSTOM"}
 EVENT_TYPES = {
     "Town Hall", "Festival", "Training", "Workshop", "Sports", "CSR",
     "Celebration", "Meeting", "Other",
@@ -33,6 +33,9 @@ class AnnouncementCreate(BaseModel):
     department: str | None = Field(None, max_length=100)
     branch: str | None = Field(None, max_length=100)
     visibility: str = "ALL_EMPLOYEES"
+    target_role: str | None = Field(None, max_length=50)
+    target_designation: str | None = Field(None, max_length=100)
+    target_employee_ids: list[uuid.UUID] | None = None
     publish_date: date = Field(default_factory=date.today)
     expiry_date: date | None = None
     is_pinned: bool = False
@@ -66,6 +69,12 @@ class AnnouncementCreate(BaseModel):
             raise ValueError("department is required for department visibility")
         if self.visibility in {"BRANCH", "LOCATION"} and not self.branch:
             raise ValueError("branch is required for branch or location visibility")
+        if self.visibility == "ROLE" and not self.target_role:
+            raise ValueError("target_role is required for role visibility")
+        if self.visibility == "DESIGNATION" and not self.target_designation:
+            raise ValueError("target_designation is required for designation visibility")
+        if self.visibility == "CUSTOM" and not self.target_employee_ids:
+            raise ValueError("target_employee_ids is required for custom visibility")
         return self
 
     @field_validator("status")
@@ -88,6 +97,9 @@ class AnnouncementResponse(BaseModel):
     department: str | None
     branch: str | None
     visibility: str
+    target_role: str | None = None
+    target_designation: str | None = None
+    target_employee_ids: list[uuid.UUID] | None = None
     publish_date: date
     expiry_date: date | None
     is_pinned: bool
