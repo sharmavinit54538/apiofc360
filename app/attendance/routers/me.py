@@ -255,6 +255,42 @@ class ShiftChangeRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=1000, description="Reason for shift change request")
 
 
+@router.get("/shifts/change-requests/my", response_model=dict)
+async def list_my_shift_change_requests(
+    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    db: Annotated[AsyncSession, Depends(get_db_session)] = None,
+) -> dict:
+    """Return only shift requests created by the signed-in employee."""
+    company_id = _get_company_id(claims)
+    employee = (await db.execute(select(Employee).where(
+        Employee.user_id == _get_user_id(claims),
+        Employee.company_id == company_id,
+        Employee.is_deleted == False,
+    ))).scalar_one_or_none()
+    if employee is None:
+        return {"success": True, "data": {"items": []}}
+    entries = (await db.execute(select(ShiftPlanEntry).where(
+        ShiftPlanEntry.company_id == company_id,
+        ShiftPlanEntry.employee_id == employee.id,
+        ShiftPlanEntry.notes.like("SHIFT_CHANGE_REQUEST:%"),
+    ).order_by(ShiftPlanEntry.shift_date.desc()).limit(100))).scalars().all()
+    shift_ids = {entry.shift_id for entry in entries if entry.shift_id}
+    shifts = (await db.execute(select(Shift).where(
+        Shift.company_id == company_id, Shift.id.in_(shift_ids)
+    ))).scalars().all() if shift_ids else []
+    names = {shift.id: shift.name for shift in shifts}
+    return {"success": True, "data": {"items": [{
+        "id": str(entry.id), "requested_shift_id": str(entry.shift_id) if entry.shift_id else "",
+        "requested_shift_name": names.get(entry.shift_id, "Shift"),
+        "current_shift_name": employee.shift,
+        "effective_date": entry.shift_date.isoformat(),
+        "created_at": entry.shift_date.isoformat(),
+        "status": entry.approval_status.value.lower(),
+        "reason": (entry.notes or "").removeprefix("SHIFT_CHANGE_REQUEST: "),
+        "review_note": None,
+    } for entry in entries]}}
+
+
 @router.post(
     "/shifts/change-requests",
     status_code=status.HTTP_201_CREATED,

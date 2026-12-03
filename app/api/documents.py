@@ -77,6 +77,28 @@ def _extract_company_id(claims: dict) -> uuid.UUID:
         raise AppException(message="Invalid tenant context.", status_code=status.HTTP_403_FORBIDDEN) from exc
 
 
+@router.get("/my", response_model=APIResponse[list[EmployeeDocumentResponse]])
+async def list_my_employee_documents(
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    service: Annotated[DocumentService, Depends(get_document_service)],
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+) -> APIResponse[list[EmployeeDocumentResponse]]:
+    """List only the authenticated employee's documents within their tenant."""
+    company_id = _extract_company_id(claims)
+    employee = await EmployeeRepository(service.session).get_by_user_id(
+        uuid.UUID(str(claims["sub"])), company_id=company_id
+    )
+    if employee is None:
+        return APIResponse(success=True, message="My documents retrieved.", data=[], errors=None)
+    docs, total = await service.list_employee_documents(
+        company_id=company_id, employee_ids=[employee.id],
+        limit=limit, offset=(page - 1) * limit,
+    )
+    return APIResponse(success=True, message="My documents retrieved.", data=docs,
+                       meta={"total": total, "page": page, "limit": limit}, errors=None)
+
+
 # ---------------------------------------------------------------------------
 # Categories
 # ---------------------------------------------------------------------------

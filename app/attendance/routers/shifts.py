@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance.services.shift_management_service import ShiftManagementService
 from app.core.exceptions import AppException
+from app.middleware.auth import get_current_user_claims
 from app.core.rbac import require_tenant_admin as require_admin, require_tenant_admin_or_manager as require_admin_or_manager
 from app.db.database import get_db_session
 from app.models.employee import Employee
@@ -122,6 +123,25 @@ def _calculate_duration_hours(start_time: Any, end_time: Any) -> float:
 
 
 # Static routes MUST come before /{shift_id} to avoid path capture
+
+@router.get(
+    "/shifts/active-options",
+    response_model=APIResponse[dict],
+    summary="Active shift choices for authenticated employees",
+)
+async def get_employee_shift_options(
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> APIResponse[dict]:
+    company_id = _get_company_id(claims)
+    shifts = await ShiftManagementService(db).get_active_shifts_options(company_id)
+    return APIResponse(success=True, message="Active shifts retrieved.", data={
+        "options": [{"id": str(s.id), "name": s.name,
+                     "start_time": _format_time(s.start_time),
+                     "end_time": _format_time(s.end_time),
+                     "is_overnight": bool(s.is_overnight)} for s in shifts]
+    }, errors=None)
+
 
 @router.get(
     "/shifts/options",

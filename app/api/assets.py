@@ -29,6 +29,7 @@ from app.schemas.asset import (
     AssetDamageReportResponse,
     AssetLostRequest,
 )
+from app.repositories.employee_repository import EmployeeRepository
 from app.services.asset_service import AssetService, get_asset_service
 
 router = APIRouter(prefix="/assets", tags=["Asset Management"])
@@ -89,6 +90,28 @@ async def list_assets(
         data=result,
         errors=None,
     )
+
+
+@router.get(
+    "/my",
+    response_model=APIResponse[AssetListResponse],
+    summary="List assets assigned to the authenticated employee",
+)
+async def list_my_assets(
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    service: Annotated[AssetService, Depends(get_asset_service)],
+) -> APIResponse[AssetListResponse]:
+    company_id = _get_cid(claims)
+    employee = await EmployeeRepository(service.session).get_by_user_id(
+        uuid.UUID(str(claims["sub"])), company_id=company_id
+    )
+    if employee is None:
+        result = AssetListResponse(items=[], total=0, page=1, limit=100)
+    else:
+        result = await service.list_assets(
+            company_id=company_id, employee_id=employee.id, page=1, limit=100
+        )
+    return APIResponse(success=True, message="My assets retrieved.", data=result, errors=None)
 
 
 @router.get(
