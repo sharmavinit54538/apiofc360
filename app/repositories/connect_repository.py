@@ -121,6 +121,8 @@ class ConnectRepository:
             )
             colleagues.append({
                 "id": user.id,
+                "user_id": user.id,
+                "employee_id": emp.id if emp else None,
                 "name": user.name,
                 "email": user.email,
                 "phone": getattr(user, "phone", None),
@@ -1422,7 +1424,7 @@ class ConnectRepository:
         user_id: uuid.UUID,
         company_id: uuid.UUID,
     ) -> User | None:
-        """Fetch active non-deleted user belonging to company."""
+        """Fetch active non-deleted user belonging to company (resolves Employee ID -> User ID if needed)."""
         stmt = select(User).where(
             User.id == user_id,
             User.company_id == company_id,
@@ -1430,7 +1432,34 @@ class ConnectRepository:
             User.is_deleted.is_(False),
         )
         res = await self.session.execute(stmt)
-        return res.scalar_one_or_none()
+        user = res.scalar_one_or_none()
+        if user is not None:
+            return user
+
+        # Fallback: resolve Employee.id -> Employee.user_id within the same tenant
+        emp_stmt = (
+            select(Employee.user_id)
+            .where(
+                Employee.id == user_id,
+                Employee.company_id == company_id,
+                Employee.is_deleted.is_(False),
+                Employee.user_id.is_not(None),
+            )
+        )
+        emp_res = await self.session.execute(emp_stmt)
+        resolved_uid = emp_res.scalar_one_or_none()
+        if not resolved_uid:
+            return None
+
+        resolved_res = await self.session.execute(
+            select(User).where(
+                User.id == resolved_uid,
+                User.company_id == company_id,
+                User.is_active.is_(True),
+                User.is_deleted.is_(False),
+            )
+        )
+        return resolved_res.scalar_one_or_none()
 
 
     # =========================================================================

@@ -310,6 +310,28 @@ class Settings(BaseSettings):
     CELERY_TASK_TIME_LIMIT: int = 600
     USE_CELERY: bool = False  # Graceful sync fallback when False
 
+    # ── Connect WebRTC ICE / TURN settings ───────────────────────────────────
+    WEBRTC_STUN_URLS: str = Field(
+        default="stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302,stun:stun2.l.google.com:19302",
+        description="Comma-separated STUN server URLs for WebRTC ICE negotiation.",
+    )
+    WEBRTC_TURN_URLS: str = Field(
+        default="",
+        description="Comma-separated TURN/TURNS relay server URLs for NAT traversal.",
+    )
+    WEBRTC_TURN_USERNAME: str = Field(
+        default="",
+        description="TURN relay username (set via environment variables).",
+    )
+    WEBRTC_TURN_CREDENTIAL: SecretStr = Field(
+        default=SecretStr(""),
+        description="TURN relay credential/password (set via environment variables).",
+    )
+    WEBRTC_ICE_SERVERS_JSON: str = Field(
+        default="",
+        description="Optional JSON array overriding full iceServers entries.",
+    )
+
     # ── File upload settings ─────────────────────────────────────────────────
     UPLOAD_DIR: str = "uploads"
     RESUME_UPLOAD_DIR: str = "uploads/resumes"

@@ -545,6 +545,7 @@ class ChannelArchiveRequest(BaseModel):
 class CallInitiateRequest(BaseModel):
     targetUserId: uuid.UUID
     type: Literal["audio", "video"] = "audio"
+    sdpOffer: dict[str, Any] | str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -568,6 +569,16 @@ class CallInitiateRequest(BaseModel):
                 data["type"] = call_type
             else:
                 data["type"] = "audio"
+
+            raw_offer = (
+                data.get("sdpOffer")
+                if "sdpOffer" in data
+                else data.get("sdp_offer")
+                if "sdp_offer" in data
+                else data.get("offer")
+            )
+            if raw_offer is not None:
+                data["sdpOffer"] = raw_offer
         return data
 
 
@@ -635,7 +646,7 @@ class CallHistoryItemResponse(BaseModel):
 
 
 class CallSignalRequest(BaseModel):
-    type: Literal["offer", "answer", "ice-candidate"]
+    type: Literal["offer", "answer", "candidate", "ice-candidate"]
     payload: dict[str, Any] = {}
     targetUserId: uuid.UUID | None = None
 

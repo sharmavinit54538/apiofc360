@@ -41,12 +41,12 @@ from app.services.connect_ws_manager import ConnectWSManager
 from app.utils.jwt import create_access_token, create_refresh_token
 
 
-COMPANY_A_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
-COMPANY_B_ID = uuid.UUID("22222222-2222-2222-2222-222222222222")
-USER_A_ID = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
-USER_B_ID = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
-USER_OUTSIDER_ID = uuid.UUID("cccccccc-cccc-cccc-cccc-cccccccccccc")
-USER_COMPANY_B_ID = uuid.UUID("dddddddd-dddd-dddd-dddd-dddddddddddd")
+COMPANY_A_ID = uuid.UUID("a1111111-1111-4111-8111-111111111111")
+COMPANY_B_ID = uuid.UUID("b2222222-2222-4222-8222-222222222222")
+USER_A_ID = uuid.UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+USER_B_ID = uuid.UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+USER_OUTSIDER_ID = uuid.UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+USER_COMPANY_B_ID = uuid.UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
 
 
 class MockWebSocket:
@@ -66,7 +66,7 @@ class MockWebSocket:
 @pytest_asyncio.fixture
 async def sqlite_session():
     """Real async SQLite database with Connect tables, partial unique indexes, and seeded users."""
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", use_insertmanyvalues=False)
     tables = [
         Company.__table__,
         User.__table__,
@@ -202,6 +202,8 @@ async def test_after_cursor_chronological_and_tenant_scoped(sqlite_session: Asyn
     conv1, _ = await repo.get_or_create_dm_conversation(COMPANY_A_ID, USER_A_ID, USER_B_ID)
     conv2, _ = await repo.get_or_create_dm_conversation(COMPANY_A_ID, USER_A_ID, USER_OUTSIDER_ID)
 
+    from datetime import timedelta
+    base_time = datetime.now(timezone.utc) - timedelta(seconds=60)
     msgs = []
     for idx in range(1, 6):
         m = await repo.create_message(
@@ -211,6 +213,9 @@ async def test_after_cursor_chronological_and_tenant_scoped(sqlite_session: Asyn
             content=f"msg-{idx}",
             client_message_id=str(uuid.uuid4()),
         )
+        m.created_at = base_time + timedelta(seconds=idx)
+        sqlite_session.add(m)
+        await sqlite_session.commit()
         msgs.append(m)
 
     # Fetch 2 messages immediately after m2 -> MUST return [msg-3, msg-4], NOT [msg-4, msg-5]
