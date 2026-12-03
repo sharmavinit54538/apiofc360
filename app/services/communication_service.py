@@ -44,11 +44,12 @@ class CommunicationService:
     # Announcements Operations
     # ------------------------------------------------------------------
 
-    async def create_announcement(self, user_id: uuid.UUID, payload: AnnouncementCreate) -> AnnouncementResponse:
+    async def create_announcement(self, user_id: uuid.UUID, company_id: uuid.UUID, payload: AnnouncementCreate) -> AnnouncementResponse:
         logger.info("create_announcement | title=%s", payload.title)
         try:
             ann_kwargs = payload.model_dump()
             ann_kwargs["created_by"] = user_id
+            ann_kwargs["company_id"] = company_id
             ann_kwargs["status"] = payload.status.upper()
             ann_kwargs["priority"] = payload.priority.upper()
 
@@ -64,7 +65,7 @@ class CommunicationService:
             )
 
             await self.session.commit()
-            full_ann = await self.repo.get_announcement_by_id(ann.id)
+            full_ann = await self.repo.get_announcement_by_id(ann.id, company_id)
             return AnnouncementResponse.model_validate(full_ann)
 
         except SQLAlchemyError as exc:
@@ -72,14 +73,15 @@ class CommunicationService:
             logger.exception("create_announcement: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def publish_announcement(self, user_id: uuid.UUID, ann_uuid: uuid.UUID) -> AnnouncementResponse:
+    async def publish_announcement(self, user_id: uuid.UUID, company_id: uuid.UUID, ann_uuid: uuid.UUID) -> AnnouncementResponse:
         logger.info("publish_announcement | ann_id=%s", ann_uuid)
         try:
-            ann = await self.repo.get_announcement_by_id(ann_uuid)
+            ann = await self.repo.get_announcement_by_id(ann_uuid, company_id)
             if not ann:
                 raise AppException(message="Announcement not found.", status_code=status.HTTP_404_NOT_FOUND)
 
-            await self.repo.update_announcement(ann_uuid, status="PUBLISHED", publish_date=date.today())
+            # A future publish_date is a schedule, and must survive publication.
+            await self.repo.update_announcement(ann_uuid, status="PUBLISHED")
 
             await self.repo.create_audit_log(
                 user_id=user_id,
@@ -90,7 +92,7 @@ class CommunicationService:
             )
 
             await self.session.commit()
-            updated = await self.repo.get_announcement_by_id(ann_uuid)
+            updated = await self.repo.get_announcement_by_id(ann_uuid, company_id)
             return AnnouncementResponse.model_validate(updated)
 
         except AppException:
@@ -101,9 +103,9 @@ class CommunicationService:
             logger.exception("publish_announcement: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def archive_announcement(self, user_id: uuid.UUID, ann_uuid: uuid.UUID) -> AnnouncementResponse:
+    async def archive_announcement(self, user_id: uuid.UUID, company_id: uuid.UUID, ann_uuid: uuid.UUID) -> AnnouncementResponse:
         try:
-            ann = await self.repo.get_announcement_by_id(ann_uuid)
+            ann = await self.repo.get_announcement_by_id(ann_uuid, company_id)
             if not ann:
                 raise AppException(message="Announcement not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -118,7 +120,7 @@ class CommunicationService:
             )
 
             await self.session.commit()
-            updated = await self.repo.get_announcement_by_id(ann_uuid)
+            updated = await self.repo.get_announcement_by_id(ann_uuid, company_id)
             return AnnouncementResponse.model_validate(updated)
 
         except AppException:
@@ -129,9 +131,16 @@ class CommunicationService:
             logger.exception("archive_announcement: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def get_announcement(self, user_id: uuid.UUID, ann_uuid: uuid.UUID) -> AnnouncementResponse:
+    async def get_announcement(self, user_id: uuid.UUID, company_id: uuid.UUID, ann_uuid: uuid.UUID, can_manage: bool = False) -> AnnouncementResponse:
         try:
-            ann = await self.repo.get_announcement_by_id(ann_uuid)
+            ann = await self.repo.get_announcement_by_id(ann_uuid, company_id)
+            if ann and not can_manage:
+                visible = await self.repo.list_announcements(
+                    company_id=company_id, viewer_id=user_id, active_only=True,
+                    ann_uuid=ann_uuid, limit=1,
+                )
+                if not visible:
+                    ann = None
             if not ann:
                 raise AppException(message="Announcement not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -149,6 +158,9 @@ class CommunicationService:
 
     async def list_announcements(
         self,
+        user_id: uuid.UUID,
+        company_id: uuid.UUID,
+        can_manage: bool = False,
         status: str | None = None,
         priority: str | None = None,
         department: str | None = None,
@@ -160,6 +172,9 @@ class CommunicationService:
         try:
             offset = (page - 1) * limit
             anns = await self.repo.list_announcements(
+                company_id=company_id,
+                viewer_id=None if can_manage else user_id,
+                active_only=not can_manage,
                 status=status,
                 priority=priority,
                 department=department,
@@ -173,14 +188,16 @@ class CommunicationService:
             logger.exception("list_announcements: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def update_announcement(self, user_id: uuid.UUID, ann_uuid: uuid.UUID, payload: AnnouncementCreate) -> AnnouncementResponse:
+    async def update_announcement(self, user_id: uuid.UUID, company_id: uuid.UUID, ann_uuid: uuid.UUID, payload: AnnouncementCreate) -> AnnouncementResponse:
         try:
-            ann = await self.repo.get_announcement_by_id(ann_uuid)
+            ann = await self.repo.get_announcement_by_id(ann_uuid, company_id)
             if not ann:
                 raise AppException(message="Announcement not found.", status_code=status.HTTP_404_NOT_FOUND)
 
             data = payload.model_dump()
-            data["status"] = payload.status.upper()
+            # Status transitions belong to the publish/archive actions. The edit
+            # form defaults to DRAFT and must not silently unpublish an item.
+            data.pop("status", None)
             data["priority"] = payload.priority.upper()
 
             await self.repo.update_announcement(ann_uuid, **data)
@@ -194,7 +211,7 @@ class CommunicationService:
             )
 
             await self.session.commit()
-            updated = await self.repo.get_announcement_by_id(ann_uuid)
+            updated = await self.repo.get_announcement_by_id(ann_uuid, company_id)
             return AnnouncementResponse.model_validate(updated)
 
         except AppException:
@@ -205,9 +222,9 @@ class CommunicationService:
             logger.exception("update_announcement: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def delete_announcement(self, user_id: uuid.UUID, ann_uuid: uuid.UUID) -> None:
+    async def delete_announcement(self, user_id: uuid.UUID, company_id: uuid.UUID, ann_uuid: uuid.UUID) -> None:
         try:
-            ann = await self.repo.get_announcement_by_id(ann_uuid)
+            ann = await self.repo.get_announcement_by_id(ann_uuid, company_id)
             if not ann:
                 raise AppException(message="Announcement not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -630,15 +647,15 @@ class CommunicationService:
     # Communication Dashboard Aggregation
     # ------------------------------------------------------------------
 
-    async def get_dashboard(self) -> CommunicationDashboardView:
+    async def get_dashboard(self, user_id: uuid.UUID, company_id: uuid.UUID) -> CommunicationDashboardView:
         try:
             today = date.today()
 
             # Pinned announcements
-            pinned = await self.repo.list_announcements(status="PUBLISHED", is_pinned=True, limit=5)
+            pinned = await self.repo.list_announcements(company_id=company_id, viewer_id=user_id, active_only=True, is_pinned=True, limit=5)
             
             # Recent announcements
-            recent = await self.repo.list_announcements(status="PUBLISHED", is_pinned=False, limit=10)
+            recent = await self.repo.list_announcements(company_id=company_id, viewer_id=user_id, active_only=True, is_pinned=False, limit=10)
 
             # News articles
             news = await self.repo.list_news(status="PUBLISHED", limit=10)

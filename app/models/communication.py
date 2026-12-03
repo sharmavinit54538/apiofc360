@@ -10,7 +10,7 @@ from sqlalchemy import (
     Boolean, Date, DateTime, ForeignKey, Index, Integer,
     String, Text, Time, func, text,
 )
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -39,6 +39,9 @@ class Announcement(Base):
     department: Mapped[str | None] = mapped_column(String(100), nullable=True)
     branch: Mapped[str | None] = mapped_column(String(100), nullable=True)
     visibility: Mapped[str] = mapped_column(String(30), nullable=False, default="ALL_EMPLOYEES")  # ALL_EMPLOYEES, DEPARTMENT etc.
+    target_role: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    target_designation: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    target_employee_ids: Mapped[list | None] = mapped_column(JSONB, nullable=True)
 
     publish_date: Mapped[date] = mapped_column(Date, nullable=False, default=date.today)
     expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)

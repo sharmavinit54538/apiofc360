@@ -24,6 +24,8 @@ from app.models.communication import (
     CommunicationAuditLog,
 )
 from app.models.user import User
+from app.models.employee import Employee
+from app.models.manager import Manager
 
 logger = logging.getLogger(__name__)
 
@@ -48,10 +50,13 @@ class CommunicationRepository:
         await self.session.flush()
         return obj
 
-    async def get_announcement_by_id(self, ann_uuid: uuid.UUID) -> Announcement | None:
+    async def get_announcement_by_id(self, ann_uuid: uuid.UUID, company_id: uuid.UUID | None = None) -> Announcement | None:
+        if company_id is None:
+            return None
         result = await self.session.execute(
             select(Announcement)
-            .where(and_(Announcement.id == ann_uuid, self._announcement_active_filter()))
+            .where(and_(Announcement.id == ann_uuid, Announcement.company_id == company_id,
+                        self._announcement_active_filter()))
             .options(selectinload(Announcement.reads))
         )
         return result.scalar_one_or_none()
@@ -66,8 +71,55 @@ class CommunicationRepository:
         is_pinned: bool | None = None,
         limit: int = 20,
         offset: int = 0,
+        company_id: uuid.UUID | None = None,
+        viewer_id: uuid.UUID | None = None,
+        viewer_role: str | None = None,
+        active_only: bool = False,
+        ann_uuid: uuid.UUID | None = None,
     ) -> list[Announcement]:
         stmt = select(Announcement).where(self._announcement_active_filter())
+
+        if company_id is not None:
+            stmt = stmt.where(Announcement.company_id == company_id)
+        else:
+            return []
+        if ann_uuid is not None:
+            stmt = stmt.where(Announcement.id == ann_uuid)
+        if active_only:
+            today = date.today()
+            stmt = stmt.where(
+                Announcement.status == "PUBLISHED",
+                Announcement.publish_date <= today,
+                or_(Announcement.expiry_date.is_(None), Announcement.expiry_date >= today),
+            )
+        if viewer_id is not None:
+            profile = (await self.session.execute(
+                select(Employee.department, Employee.branch, Employee.designation,
+                       Employee.department_id, Employee.branch_id)
+                .where(Employee.user_id == viewer_id, Employee.company_id == company_id,
+                       Employee.is_deleted.is_(False))
+            )).first()
+            if profile is None:
+                profile = (await self.session.execute(
+                    select(Manager.department, Manager.branch, Manager.designation,
+                           Manager.department_id, Manager.branch_id)
+                    .where(Manager.user_id == viewer_id, Manager.company_id == company_id,
+                           Manager.is_deleted.is_(False))
+                )).first()
+            department, branch, designation, department_id, branch_id = profile if profile else (None, None, None, None, None)
+            audience = [Announcement.visibility == "ALL_EMPLOYEES"]
+            if department:
+                audience.append(and_(Announcement.visibility == "DEPARTMENT",
+                                     Announcement.department.in_((department, str(department_id)) if department_id else (department,))))
+            elif department_id:
+                audience.append(and_(Announcement.visibility == "DEPARTMENT", Announcement.department == str(department_id)))
+            if branch:
+                audience.append(and_(Announcement.visibility.in_(("BRANCH", "LOCATION")),
+                                     Announcement.branch.in_((branch, str(branch_id)) if branch_id else (branch,))))
+            elif branch_id:
+                audience.append(and_(Announcement.visibility.in_(("BRANCH", "LOCATION")), Announcement.branch == str(branch_id)))
+            # Unknown audience types fail closed until their targeting data exists.
+            stmt = stmt.where(or_(*audience))
 
         if status:
             stmt = stmt.where(Announcement.status == status.upper())
@@ -89,7 +141,7 @@ class CommunicationRepository:
             )
 
         # Order by Pinned first, then publish date
-        stmt = stmt.order_by(Announcement.is_pinned.desc(), Announcement.publish_date.desc()).limit(limit).offset(offset)
+        stmt = stmt.order_by(Announcement.is_pinned.desc(), Announcement.publish_date.desc(), Announcement.created_at.desc()).limit(limit).offset(offset)
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 

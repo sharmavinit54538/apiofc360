@@ -272,8 +272,9 @@ from app.models.org_map import OrgHierarchySnapshot
 from app.models.skill_gap import SkillGapAnalysis
 
 # AI Shift Planner
-from app.models.shift_plan import ShiftPlan, ShiftPlanEntry
-from app.models.shift import Shift, ShiftAllowancePolicy, EmployeeShiftAssignment, ShiftChangeRequest
+from app.models.shift_plan import ShiftPlan, ShiftPlanEntry, ShiftPlanRevision
+from app.models.shift import Shift, ShiftVersion, ShiftAllowancePolicy, EmployeeShiftAssignment, ShiftChangeRequest
+from app.models.calendar.holiday import EmployeeOptionalHolidaySelection
 
 # AI Employee Digital Twin
 from app.models.digital_twin import EmployeeDigitalTwin, OrgTwinSimulation
@@ -653,6 +654,11 @@ __all__ = [
     "SkillGapAnalysis",
     "ShiftPlan",
     "ShiftPlanEntry",
+    "ShiftPlanRevision",
+    "ShiftVersion",
+    "EmployeeShiftAssignment",
+    "ShiftChangeRequest",
+    "EmployeeOptionalHolidaySelection",
     "EmployeeDigitalTwin",
     "VoiceCommandLog",
     "MoodDetectionLog",

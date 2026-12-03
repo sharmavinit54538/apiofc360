@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 ANNOUNCEMENT_PRIORITIES = {"LOW", "MEDIUM", "HIGH", "URGENT"}
 ANNOUNCEMENT_STATUSES = {"DRAFT", "PUBLISHED", "ARCHIVED"}
+ANNOUNCEMENT_VISIBILITIES = {"ALL_EMPLOYEES", "DEPARTMENT", "BRANCH", "LOCATION"}
 EVENT_TYPES = {
     "Town Hall", "Festival", "Training", "Workshop", "Sports", "CSR",
     "Celebration", "Meeting", "Other",
@@ -37,6 +38,12 @@ class AnnouncementCreate(BaseModel):
     is_pinned: bool = False
     status: str = "DRAFT"
 
+    @model_validator(mode="after")
+    def validate_dates(self) -> AnnouncementCreate:
+        if self.expiry_date is not None and self.expiry_date < self.publish_date:
+            raise ValueError("expiry_date cannot be before publish_date")
+        return self
+
     @field_validator("priority")
     @classmethod
     def validate_priority(cls, v: str) -> str:
@@ -44,6 +51,22 @@ class AnnouncementCreate(BaseModel):
         if v not in ANNOUNCEMENT_PRIORITIES:
             raise ValueError("priority must be LOW, MEDIUM, HIGH, or URGENT")
         return v
+
+    @field_validator("visibility")
+    @classmethod
+    def validate_visibility(cls, v: str) -> str:
+        v = v.upper()
+        if v not in ANNOUNCEMENT_VISIBILITIES:
+            raise ValueError("visibility must be ALL_EMPLOYEES, DEPARTMENT, BRANCH, or LOCATION")
+        return v
+
+    @model_validator(mode="after")
+    def validate_audience(self) -> AnnouncementCreate:
+        if self.visibility == "DEPARTMENT" and not self.department:
+            raise ValueError("department is required for department visibility")
+        if self.visibility in {"BRANCH", "LOCATION"} and not self.branch:
+            raise ValueError("branch is required for branch or location visibility")
+        return self
 
     @field_validator("status")
     @classmethod

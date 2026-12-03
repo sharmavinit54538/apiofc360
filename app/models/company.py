@@ -153,6 +153,7 @@ class Branch(TenantMixin, TimestampMixin, Base):
     pt_reg_no: Mapped[str | None] = mapped_column(String(50), nullable=True)
     lwf_reg_no: Mapped[str | None] = mapped_column(String(50), nullable=True)
     state_code: Mapped[str | None] = mapped_column(String(2), nullable=True)
+    timezone: Mapped[str | None] = mapped_column(String(50), nullable=True)
     address: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
 

@@ -31,6 +31,7 @@ class OfficeLocation(Base):
     )
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     branch: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    timezone: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
 
     latitude: Mapped[float] = mapped_column(nullable=False)
     longitude: Mapped[float] = mapped_column(nullable=False)

@@ -5,7 +5,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, status
 
-from app.core.rbac import require_tenant_admin
+from app.core.rbac import require_tenant_admin, reject_super_admin_operational_access, normalize_operational_role
 from app.middleware.auth import get_current_user_claims
 from app.schemas.auth import APIResponse
 from app.schemas.communication import (
@@ -15,6 +15,15 @@ from app.schemas.communication import (
 from app.services.communication_service import CommunicationService, get_communication_service
 
 router = APIRouter(prefix="/announcements", tags=["Announcements Management"])
+
+
+def _company_id(claims: dict) -> uuid.UUID:
+    reject_super_admin_operational_access(claims)
+    return uuid.UUID(str(claims["company_id"]))
+
+
+def _can_manage(claims: dict) -> bool:
+    return normalize_operational_role(claims) in {"hr_admin", "it_admin"}
 
 
 @router.post(
@@ -30,7 +39,7 @@ async def create_announcement(
 ) -> APIResponse[AnnouncementResponse]:
     """Create a new announcement draft. Admin and HR only."""
     user_id = uuid.UUID(claims["sub"])
-    res = await service.create_announcement(user_id, payload)
+    res = await service.create_announcement(user_id, _company_id(claims), payload)
     return APIResponse[AnnouncementResponse](
         success=True,
         message="Announcement draft created successfully.",
@@ -57,6 +66,9 @@ async def list_announcements(
 ) -> APIResponse[list[AnnouncementResponse]]:
     """List announcements with pagination and filter options."""
     res = await service.list_announcements(
+        user_id=uuid.UUID(claims["sub"]),
+        company_id=_company_id(claims),
+        can_manage=_can_manage(claims),
         status=status_filter,
         priority=priority,
         department=department,
@@ -85,7 +97,7 @@ async def get_announcement(
 ) -> APIResponse[AnnouncementResponse]:
     """Get full details of announcement. Triggers read receipt."""
     user_id = uuid.UUID(claims["sub"])
-    res = await service.get_announcement(user_id, id)
+    res = await service.get_announcement(user_id, _company_id(claims), id, _can_manage(claims))
     return APIResponse[AnnouncementResponse](
         success=True,
         message="Announcement details retrieved.",
@@ -107,7 +119,7 @@ async def update_announcement(
 ) -> APIResponse[AnnouncementResponse]:
     """Update details of announcement draft. Admin and HR only."""
     user_id = uuid.UUID(claims["sub"])
-    res = await service.update_announcement(user_id, id, payload)
+    res = await service.update_announcement(user_id, _company_id(claims), id, payload)
     return APIResponse[AnnouncementResponse](
         success=True,
         message="Announcement updated successfully.",
@@ -128,7 +140,7 @@ async def delete_announcement(
 ) -> APIResponse[None]:
     """Soft delete announcement. Admin and HR only."""
     user_id = uuid.UUID(claims["sub"])
-    await service.delete_announcement(user_id, id)
+    await service.delete_announcement(user_id, _company_id(claims), id)
     return APIResponse[None](
         success=True,
         message="Announcement deleted successfully.",
@@ -149,7 +161,7 @@ async def publish_announcement(
 ) -> APIResponse[AnnouncementResponse]:
     """Publish announcement draft. Admin and HR only."""
     user_id = uuid.UUID(claims["sub"])
-    res = await service.publish_announcement(user_id, id)
+    res = await service.publish_announcement(user_id, _company_id(claims), id)
     return APIResponse[AnnouncementResponse](
         success=True,
         message="Announcement published successfully.",
@@ -170,7 +182,7 @@ async def archive_announcement(
 ) -> APIResponse[AnnouncementResponse]:
     """Archive announcement draft. Admin and HR only."""
     user_id = uuid.UUID(claims["sub"])
-    res = await service.archive_announcement(user_id, id)
+    res = await service.archive_announcement(user_id, _company_id(claims), id)
     return APIResponse[AnnouncementResponse](
         success=True,
         message="Announcement archived.",
