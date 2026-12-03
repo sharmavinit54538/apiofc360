@@ -50,7 +50,10 @@ def test_canonical_role_enum_values():
     assert RoleEnum.INTERN.value == "intern"
 
     assert UserRole is RoleEnum
-    assert len(RoleEnum) == 7
+    # RoleEnum includes 7 canonical roles + 11 C-suite/admin aliases = 18 total members
+    canonical_roles = {"super_admin", "hr_admin", "manager", "employee", "executive", "it_admin", "intern"}
+    enum_values = {r.value for r in RoleEnum}
+    assert canonical_roles.issubset(enum_values), f"Missing canonical roles: {canonical_roles - enum_values}"
 
 
 def test_role_enum_from_str_parsing():

@@ -52,6 +52,45 @@ def _build_test_app() -> FastAPI:
     return app
 
 
+def _mock_auth_overrides(app: FastAPI, user_id: uuid.UUID, role: str, company_id: uuid.UUID):
+    """Override auth dependencies for testing."""
+    from app.middleware.auth import get_current_user_claims, get_current_user, get_db_session
+    from app.models.user import User
+    from unittest.mock import AsyncMock, MagicMock
+    
+    mock_user = MagicMock(spec=User)
+    mock_user.id = user_id
+    mock_user.name = "Test User"
+    mock_user.email = "test@example.com"
+    mock_user.role = role
+    mock_user.company_id = company_id
+    mock_user.is_active = True
+    mock_user.is_deleted = False
+    mock_user.is_verified = True
+    mock_user.account_status = "ACTIVE"
+    
+    async def mock_get_db_session():
+        mock_session = AsyncMock()
+        mock_session.execute = AsyncMock()
+        mock_session.commit = AsyncMock()
+        mock_session.rollback = AsyncMock()
+        mock_session.close = AsyncMock()
+        mock_session.add = MagicMock()
+        mock_session.refresh = AsyncMock()
+        mock_session.delete = AsyncMock()
+        yield mock_session
+    
+    app.dependency_overrides[get_current_user_claims] = lambda: {
+        "sub": str(user_id),
+        "role": role,
+        "company_id": str(company_id),
+        "type": "access",
+        "email": "test@example.com",
+    }
+    app.dependency_overrides[get_current_user] = lambda: mock_user
+    app.dependency_overrides[get_db_session] = mock_get_db_session
+
+
 # ==============================================================================
 # 1. Department Pagination & Limit Contract
 # ==============================================================================
@@ -72,13 +111,11 @@ async def test_department_list_limit_100_returns_200():
     )
 
     company_id = uuid.uuid4()
-    token = create_access_token(
-        str(uuid.uuid4()),
-        claims={"type": "access", "role": "hr_admin", "company_id": str(company_id)},
-    )
+    user_id = uuid.uuid4()
+    _mock_auth_overrides(app, user_id, "hr_admin", company_id)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
-        res = await client.get("/api/v1/departments?limit=100", headers={"Authorization": f"Bearer {token}"})
+        res = await client.get("/api/v1/departments?limit=100")
         assert res.status_code == status.HTTP_200_OK
         data = res.json()["data"]
         assert data["limit"] == 100
@@ -89,15 +126,12 @@ async def test_department_list_limit_500_returns_422():
     """Verify GET /api/v1/departments?page=1&limit=500 returns HTTP 422 with validation error."""
     app = _build_test_app()
     company_id = uuid.uuid4()
-    token = create_access_token(
-        str(uuid.uuid4()),
-        claims={"type": "access", "role": "hr_admin", "company_id": str(company_id)},
-    )
+    user_id = uuid.uuid4()
+    _mock_auth_overrides(app, user_id, "hr_admin", company_id)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
         res = await client.get(
             "/api/v1/departments?page=1&limit=500",
-            headers={"Authorization": f"Bearer {token}"},
         )
         assert res.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
         raw_text = str(res.json()).lower()
@@ -110,15 +144,12 @@ async def test_department_list_invalid_page_returns_422():
     """Verify GET /api/v1/departments?page=0 returns HTTP 422 validation error."""
     app = _build_test_app()
     company_id = uuid.uuid4()
-    token = create_access_token(
-        str(uuid.uuid4()),
-        claims={"type": "access", "role": "hr_admin", "company_id": str(company_id)},
-    )
+    user_id = uuid.uuid4()
+    _mock_auth_overrides(app, user_id, "hr_admin", company_id)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
         res = await client.get(
             "/api/v1/departments?page=0&limit=20",
-            headers={"Authorization": f"Bearer {token}"},
         )
         assert res.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
 
@@ -135,6 +166,9 @@ async def test_department_summary_returns_200_and_expected_schema():
     app.dependency_overrides[get_department_service] = lambda: mock_service
 
     company_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    _mock_auth_overrides(app, user_id, "hr_admin", company_id)
+
     summary_data = {
         "total_departments": 5,
         "active_departments": 4,
@@ -147,16 +181,8 @@ async def test_department_summary_returns_200_and_expected_schema():
     }
     mock_service.get_departments_summary.return_value = summary_data
 
-    token = create_access_token(
-        str(uuid.uuid4()),
-        claims={"type": "access", "role": "hr_admin", "company_id": str(company_id)},
-    )
-
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
-        res = await client.get(
-            "/api/v1/departments/summary",
-            headers={"Authorization": f"Bearer {token}"},
-        )
+        res = await client.get("/api/v1/departments/summary")
         assert res.status_code == status.HTTP_200_OK
         body = res.json()
         assert body["success"] is True
@@ -187,6 +213,9 @@ async def test_department_detail_valid_uuid_returns_200():
 
     dept_id = uuid.uuid4()
     company_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    _mock_auth_overrides(app, user_id, "employee", company_id)
+
     dept_resp = DepartmentResponse(
         id=dept_id,
         department_code="DEP0001",
@@ -200,16 +229,8 @@ async def test_department_detail_valid_uuid_returns_200():
     )
     mock_service.get_department.return_value = dept_resp
 
-    token = create_access_token(
-        str(uuid.uuid4()),
-        claims={"type": "access", "role": "employee", "company_id": str(company_id)},
-    )
-
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
-        res = await client.get(
-            f"/api/v1/departments/{dept_id}",
-            headers={"Authorization": f"Bearer {token}"},
-        )
+        res = await client.get(f"/api/v1/departments/{dept_id}")
         assert res.status_code == status.HTTP_200_OK
         data = res.json()["data"]
         assert data["id"] == str(dept_id)
@@ -221,16 +242,11 @@ async def test_department_detail_invalid_uuid_returns_422():
     """Verify GET /api/v1/departments/{invalid_uuid} returns HTTP 422 validation response."""
     app = _build_test_app()
     company_id = uuid.uuid4()
-    token = create_access_token(
-        str(uuid.uuid4()),
-        claims={"type": "access", "role": "hr_admin", "company_id": str(company_id)},
-    )
+    user_id = uuid.uuid4()
+    _mock_auth_overrides(app, user_id, "hr_admin", company_id)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
-        res = await client.get(
-            "/api/v1/departments/not-a-valid-uuid",
-            headers={"Authorization": f"Bearer {token}"},
-        )
+        res = await client.get("/api/v1/departments/not-a-valid-uuid")
         assert res.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
 
 
@@ -350,17 +366,10 @@ async def test_sidebar_permissions_route_available_and_authenticated():
     app = _build_test_app()
     company_id = uuid.uuid4()
     user_id = uuid.uuid4()
-
-    token = create_access_token(
-        str(user_id),
-        claims={"type": "access", "role": "super_admin", "company_id": str(company_id)},
-    )
+    _mock_auth_overrides(app, user_id, "super_admin", company_id)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
-        res = await client.get(
-            "/api/v1/sidebar/permissions",
-            headers={"Authorization": f"Bearer {token}"},
-        )
+        res = await client.get("/api/v1/sidebar/permissions")
         assert res.status_code == status.HTTP_200_OK
         data = res.json()["data"]
         assert data["role"] == "super_admin"
@@ -397,17 +406,10 @@ async def test_sidebar_permissions_six_roles(role_name, expected_settings, expec
     app = _build_test_app()
     company_id = uuid.uuid4()
     user_id = uuid.uuid4()
-
-    token = create_access_token(
-        str(user_id),
-        claims={"type": "access", "role": role_name, "company_id": str(company_id)},
-    )
+    _mock_auth_overrides(app, user_id, role_name, company_id)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
-        res = await client.get(
-            "/api/v1/sidebar/permissions",
-            headers={"Authorization": f"Bearer {token}"},
-        )
+        res = await client.get("/api/v1/sidebar/permissions")
         assert res.status_code == status.HTTP_200_OK
         data = res.json()["data"]
         assert data["role"] == role_name

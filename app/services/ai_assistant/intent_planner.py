@@ -314,10 +314,98 @@ def _last_day_of_month(year: int, month: int) -> date:
     return date(year, month, calendar.monthrange(year, month)[1])
 
 
+_DEVANAGARI_TERMS: tuple[tuple[str, str], ...] = (
+    ("नोटिस पीरियड", " notice period "),
+    ("सैलरी स्लिप", " payslip "),
+    ("गैर हाजिर", " absent "),
+    ("बची हुई", " remaining "),
+    ("पिछले सप्ताह", " last week "),
+    ("अगले सप्ताह", " next week "),
+    ("इस सप्ताह", " this week "),
+    ("पिछले महीने", " last month "),
+    ("अगले महीने", " next month "),
+    ("इस महीने", " this month "),
+    ("पिछले साल", " last year "),
+    ("इस साल", " this year "),
+    ("छुट्टियाँ", " holidays "),
+    ("छुट्टियां", " holidays "),
+    ("छुट्टियों", " holidays "),
+    ("कर्मचारियों", " employees "),
+    ("कर्मचारी", " employee "),
+    ("एम्प्लॉई", " employee "),
+    ("अनुपस्थित", " absent "),
+    ("गैरहाजिर", " absent "),
+    ("अटेंडेंस", " attendance "),
+    ("उपस्थित", " attendance "),
+    ("हाजिरी", " attendance "),
+    ("छुट्टी", " leave "),
+    ("अवकाश", " leave "),
+    ("बैलेंस", " balance "),
+    ("सैलरी", " salary "),
+    ("वेतन", " salary "),
+    ("तनख्वाह", " salary "),
+    ("पेस्लिप", " payslip "),
+    ("पेरोल", " payroll "),
+    ("पेंडिंग", " pending "),
+    ("लंबित", " pending "),
+    ("बकाया", " pending "),
+    ("रुकी", " pending "),
+    ("इस्तीफा", " resignation "),
+    ("ऑफबोर्डिंग", " offboarding "),
+    ("ऑनबोर्डिंग", " onboarding "),
+    ("दस्तावेज़", " documents "),
+    ("दस्तावेज", " documents "),
+    ("डॉक्यूमेंट", " documents "),
+    ("संपत्ति", " assets "),
+    ("लैपटॉप", " laptop "),
+    ("विभाग", " department "),
+    ("टिकट", " tickets "),
+    ("दिखाओ", " show "),
+    ("दिखाइए", " show "),
+    ("बताओ", " show "),
+    ("बताइए", " show "),
+    ("कितने", " how many "),
+    ("कितनी", " how many "),
+    ("कौन", " who "),
+    ("किस", " which "),
+    ("मेरा", " my "),
+    ("मेरी", " my "),
+    ("मेरे", " my "),
+    ("अपना", " my "),
+    ("अपनी", " my "),
+    ("आज", " today "),
+    ("कल", " kal "),
+    ("परसों", " parso "),
+    ("पिछले", " last "),
+    ("अगले", " next "),
+    ("सप्ताह", " week "),
+    ("हफ्ते", " week "),
+    ("महीने", " month "),
+    ("महीना", " month "),
+    ("साल", " year "),
+    ("दिनों", " days "),
+    ("दिन", " days "),
+    ("मिली", " received "),
+    ("मिले", " received "),
+    ("शेष", " remaining "),
+)
+
+
+def _normalize_devanagari_text(text: str) -> str:
+    """Normalize common Devanagari HR/date terms into ASCII tokens while keeping word boundaries."""
+    if not text or not _DEVANAGARI_RE.search(text):
+        return text or ""
+    normalized = text
+    for src, dst in _DEVANAGARI_TERMS:
+        if src in normalized:
+            normalized = normalized.replace(src, dst)
+    return " ".join(normalized.split())
+
+
 def resolve_date_context(text: str, tz_name: Optional[str]) -> dict[str, Any]:
     """Extract relative or explicit dates, ranges, and payroll month/year in company timezone."""
     today = get_company_today(tz_name)
-    low = (text or "").lower()
+    low = _normalize_devanagari_text(text).lower()
     out: dict[str, Any] = {
         "today": today,
         "target_date": None,
@@ -635,9 +723,10 @@ class BilingualIntentPlanner:
         limit: int = 20,
     ) -> ToolPlan:
         """Deterministically route English/Hindi/Hinglish queries and resolve follow-up context."""
-        cleaned = " ".join((query or "").split())
+        cleaned_raw = " ".join((query or "").split())
+        lang = detect_language_hint(cleaned_raw)
+        cleaned = _normalize_devanagari_text(cleaned_raw)
         low = cleaned.lower()
-        lang = detect_language_hint(cleaned)
         date_ctx = resolve_date_context(cleaned, ctx.company_timezone)
         today: date = date_ctx["today"]
 
@@ -787,9 +876,9 @@ class BilingualIntentPlanner:
             return _make_plan("payroll.list_pending_payments", args, reason="Pending/unpaid salary payments")
 
         if re.search(
-            r"\b(?:payroll\s+status|pay\s+cycle|payroll\s+run|received\s+(?:their\s+)?salar|"
-            r"salary\s+disbursed|salary\s+mil\s+gayi|payroll\s+summary|payroll\s+processed|"
-            r"salary\s+release|kitne\s+employees\s+ko\s+salary)\b",
+            r"\b(?:payroll\s+status|pay\s+cycle|payroll\s+run|received\s+(?:their\s+)?salar(?:y|ies)|"
+            r"salar(?:y|ies)\s+received|salary\s+disbursed|salary\s+mil\s+gayi|payroll\s+summary|"
+            r"payroll\s+processed|salary\s+release|kitne\s+employees\s+ko\s+salar(?:y|ies)?)\b",
             low,
         ):
             args = {}
@@ -1322,7 +1411,7 @@ class BilingualIntentPlanner:
                 if not isinstance(raw_args, dict):
                     raw_args = {}
                 defn = self.registry.resolve_tool(str(raw_name or ""))
-                if defn is None or not defn.is_allowed(ctx):
+                if defn is None or not defn.access_check(ctx):
                     continue
                 planned_calls.append(
                     PlannedToolCall(

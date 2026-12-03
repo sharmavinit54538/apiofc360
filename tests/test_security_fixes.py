@@ -95,11 +95,11 @@ class TestSecurityFixes:
         offer_id = str(uuid.uuid4())
         
         # Without token
-        response = client.patch(f"/offers/{offer_id}/accept")
+        response = client.patch(f"/api/v1/offers/{offer_id}/accept")
         assert response.status_code == 422, "Should require token parameter"
         
         # With invalid token
-        response = client.patch(f"/offers/{offer_id}/accept", params={"token": "invalid"})
+        response = client.patch(f"/api/v1/offers/{offer_id}/accept", params={"token": "invalid"})
         assert response.status_code == 401, "Should reject invalid token"
 
     def test_offer_reject_requires_token(self, client):
@@ -107,23 +107,23 @@ class TestSecurityFixes:
         offer_id = str(uuid.uuid4())
         
         # Without token
-        response = client.patch(f"/offers/{offer_id}/reject")
+        response = client.patch(f"/api/v1/offers/{offer_id}/reject")
         assert response.status_code == 422, "Should require token parameter"
         
         # With invalid token
-        response = client.patch(f"/offers/{offer_id}/reject", params={"token": "invalid"})
+        response = client.patch(f"/api/v1/offers/{offer_id}/reject", params={"token": "invalid"})
         assert response.status_code == 401, "Should reject invalid token"
 
     def test_security_policy_tenant_isolation(self, client):
         """Test that security policy endpoints are tenant-scoped."""
         # This test verifies the API structure - actual tenant isolation
         # requires authenticated requests with company_id in claims
-        response = client.get("/api/v2/payroll/security/policies")
+        response = client.get("/api/v1/payroll/security/policies")
         assert response.status_code == 401, "Should require authentication"
 
     def test_ip_whitelist_tenant_isolation(self, client):
         """Test that IP whitelist endpoints are tenant-scoped."""
-        response = client.get("/api/v2/payroll/security/ip-whitelist")
+        response = client.get("/api/v1/payroll/security/ip-whitelist")
         assert response.status_code == 401, "Should require authentication"
 
 
@@ -288,15 +288,15 @@ class TestMiddlewareOrdering:
         
         app = create_app()
         
-        # Get the middleware stack
+        # Get the middleware stack (execution order: first = outermost)
         middleware_stack = [m.cls.__name__ for m in app.user_middleware]
         
-        # CORS should be last added (outermost)
+        # CORS should be first in execution order (outermost = handles request first)
         cors_index = middleware_stack.index("CORSMiddleware")
         tenant_index = middleware_stack.index("TenantContextMiddleware")
         
-        # CORS should be after TenantContext (added later = outermost)
-        assert cors_index > tenant_index, "CORS middleware should be outermost (added last)"
+        # CORS should be BEFORE TenantContext in execution order (lower index = outermost)
+        assert cors_index < tenant_index, "CORS middleware should be outermost (executes first)"
 
 
 if __name__ == "__main__":
