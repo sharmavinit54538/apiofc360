@@ -40,6 +40,7 @@ class LLMResponse:
     raw: dict[str, Any] = field(default_factory=dict)
     cost_usd: float = 0.0
     latency_ms: float = 0.0
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

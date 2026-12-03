@@ -261,6 +261,31 @@ class Settings(BaseSettings):
     AI_SQL_TIMEOUT_SECONDS: int = 30
     AI_AUTO_PULL_MODELS: bool = True
     AI_DB_READONLY_URL: str = ""
+    AI_HR_TOOLS_ENABLED: bool | None = Field(
+        default=None,
+        description=(
+            "Feature flag for modular read-only HR intelligence tool engine. "
+            "Defaults to True in local/dev/test and False in production/staging unless explicitly set."
+        ),
+    )
+    AI_MAX_PROMPT_CHARS: int = 4000
+    AI_MAX_RESPONSE_CHARS: int = 16000
+    AI_MAX_TOOL_CALLS_PER_TURN: int = 4
+    AI_MAX_TOOL_DEPTH: int = 3
+    AI_TOOL_QUERY_TIMEOUT_SECONDS: float = 8.0
+    AI_MAX_RESULTS_PER_TOOL: int = 50
+    AI_TENANT_RATE_LIMIT_PER_MINUTE: int = 120
+    AI_TENANT_RATE_LIMIT_PER_HOUR: int = 2000
+    AI_PROVIDER_CIRCUIT_BREAKER_THRESHOLD: int = 5
+    AI_PROVIDER_CIRCUIT_BREAKER_COOLDOWN_SECONDS: int = 60
+    AI_EXTERNAL_PROVIDER_TRANSFER_ENABLED: bool = False
+
+    @property
+    def is_ai_hr_tools_enabled(self) -> bool:
+        """Enable deterministic HR tool engine in non-production unless explicitly configured."""
+        if self.AI_HR_TOOLS_ENABLED is not None:
+            return bool(self.AI_HR_TOOLS_ENABLED)
+        return not self.is_production
 
     # ── OCR settings ────────────────────────────────────────────────────────
     OCR_ENGINE_PREFERENCE: str = "auto"      # auto | paddle | easyocr | tesseract
@@ -428,11 +453,13 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("DEBUG", "DEBUG_OTP", "FORCE_IPV4_DB", "DB_ECHO", "SMTP_USE_TLS", "SMTP_USE_SSL", "OCR_PREPROCESSING_ENABLED", "USE_CELERY", "RESET_SUPER_ADMIN_PASSWORD", "AI_AUTO_REJECT_ENABLED", mode="before")
+    @field_validator("DEBUG", "DEBUG_OTP", "FORCE_IPV4_DB", "DB_ECHO", "SMTP_USE_TLS", "SMTP_USE_SSL", "OCR_PREPROCESSING_ENABLED", "USE_CELERY", "RESET_SUPER_ADMIN_PASSWORD", "AI_AUTO_REJECT_ENABLED", "AI_EXTERNAL_PROVIDER_TRANSFER_ENABLED", mode="before")
     @classmethod
     def parse_bool(cls, value: Any) -> bool:
         """Parse booleans defensively when global env vars are present."""
 
+        if value is None:
+            return value
         if isinstance(value, bool):
             return value
         if isinstance(value, str):
@@ -442,6 +469,16 @@ class Settings(BaseSettings):
             if normalized in {"0", "false", "no", "off", "release", "prod", "production", ""}:
                 return False
         return value
+
+    @field_validator("AI_HR_TOOLS_ENABLED", mode="before")
+    @classmethod
+    def parse_optional_ai_hr_tools_enabled(cls, value: Any) -> bool | None:
+        """Parse optional AI_HR_TOOLS_ENABLED flag while preserving None/empty as unset."""
+        if value is None:
+            return None
+        if isinstance(value, str) and value.strip().lower() in {"", "none", "null"}:
+            return None
+        return cls.parse_bool(value)
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod

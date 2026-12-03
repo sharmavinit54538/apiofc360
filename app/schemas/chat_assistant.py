@@ -56,7 +56,29 @@ class TableData(BaseModel):
 
     title: str = Field(..., description="Table title")
     headers: list[str] = Field(default_factory=list, description="Column headers")
+    columns: Optional[list[str]] = Field(None, description="Column headers alias")
     rows: list[list[Any]] = Field(default_factory=list, description="Data rows")
+    total: Optional[int] = Field(None, description="Total rows available across pages")
+
+    model_config = ConfigDict(from_attributes=True)
+
+    def model_post_init(self, __context: Any) -> None:
+        if not self.headers and self.columns:
+            self.headers = list(self.columns)
+        elif self.columns is None:
+            self.columns = list(self.headers)
+        if self.total is None:
+            self.total = len(self.rows)
+
+
+class PaginationMeta(BaseModel):
+    """Deterministic pagination metadata for tabular AI tool responses."""
+
+    page: int = Field(1, ge=1)
+    limit: int = Field(20, ge=1, le=50)
+    total: int = Field(0, ge=0)
+    total_pages: int = Field(1, ge=1)
+    has_more: bool = False
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -79,6 +101,8 @@ class ChatAssistantRequest(BaseModel):
     client_message_id: Optional[str] = Field(None, alias="clientMessageId", description="Client-generated idempotency identifier")
     request_id: Optional[str] = Field(None, alias="requestId", description="Optional client tracing request ID")
     stream: bool = Field(False, description="Whether client prefers streaming response")
+    page: int = Field(1, ge=1, le=100, description="Optional pagination page for tabular HR queries")
+    limit: int = Field(20, ge=1, le=50, description="Optional page size for tabular HR queries")
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
@@ -163,6 +187,13 @@ class ChatMessageItem(BaseModel):
     tables: list[TableData] = Field(default_factory=list)
     suggestions: list[str] = Field(default_factory=list)
     metadata: Optional[dict[str, Any]] = None
+    response_type: Optional[str] = None
+    data_status: Optional[str] = None
+    as_of: Optional[str] = None
+    source: Optional[str] = None
+    tool_used: Optional[str] = None
+    pagination: Optional[PaginationMeta] = None
+    warnings: list[str] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
@@ -218,6 +249,13 @@ class ChatAssistantResponse(BaseModel):
     provider: Optional[str] = Field(None, description="Provider name used")
     ai_available: bool = Field(True, description="Whether AI/LLM service was available for this response")
     degraded: bool = Field(False, description="Whether response is degraded due to LLM unavailability")
+    response_type: Optional[str] = Field(None, description="Response type: answer | clarification | denial | empty | error")
+    data_status: Optional[str] = Field(None, description="Grounded data status: ok | empty | denied | ambiguous | partial | error")
+    as_of: Optional[str] = Field(None, description="ISO-8601 timestamp in company timezone")
+    source: Optional[str] = Field(None, description="Verified data provenance identifier")
+    tool_used: Optional[str] = Field(None, description="Allowlisted tool identifier used to answer the query")
+    pagination: Optional[PaginationMeta] = Field(None, description="Pagination metadata when tabular results are paged")
+    warnings: list[str] = Field(default_factory=list, description="Non-fatal scope or data warnings")
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 

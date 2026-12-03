@@ -117,15 +117,19 @@ class LLMRouter:
                     tools=tools,
                 )
 
-                if response.content:
+                if response.content or response.tool_calls:
                     logger.info(
-                        "Chat completed: provider=%s model=%s tokens=%d latency=%.0fms",
-                        response.provider, response.model, response.total_tokens, response.latency_ms,
+                        "Chat completed: provider=%s model=%s tokens=%d tool_calls=%d latency=%.0fms",
+                        response.provider,
+                        response.model,
+                        response.total_tokens,
+                        len(response.tool_calls or []),
+                        response.latency_ms,
                     )
                     return response
 
                 last_response = response
-                logger.warning("Provider '%s' returned empty content, trying next", prov.name)
+                logger.warning("Provider '%s' returned empty content and no tool_calls, trying next", prov.name)
 
             except Exception as exc:
                 logger.warning("Provider '%s' chat failed: %s", prov.name, exc)

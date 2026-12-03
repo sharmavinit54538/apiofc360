@@ -8,6 +8,8 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
 
+from app.schemas.chat_assistant import ChartData, PaginationMeta, SourceCitation, TableData
+
 
 AutopilotDomain = Literal[
     "attendance",
@@ -208,6 +210,17 @@ class AgentChatResponse(AutopilotBase):
     response: str
     proposed_actions: list[dict[str, Any]] = Field(default_factory=list)
     requires_approval: bool = False
+    tables: list[TableData] = Field(default_factory=list)
+    charts: list[ChartData] = Field(default_factory=list)
+    sources: list[SourceCitation] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
+    response_type: str | None = None
+    data_status: str | None = None
+    as_of: str | None = None
+    source: str | None = None
+    tool_used: str | None = None
+    pagination: PaginationMeta | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 class AgentActionProposal(AutopilotBase):

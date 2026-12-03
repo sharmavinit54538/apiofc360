@@ -333,7 +333,12 @@ async def autopilot_agent_chat(
     company_uuid = _tenant_id(claims)
     actor_uuid = _actor_id(claims)
     service = AutopilotService(db, company_uuid, actor_uuid)
-    result = await service.agent_chat(payload.message, payload.context, payload.conversation_id)
+    result = await service.agent_chat(
+        payload.message,
+        payload.context,
+        payload.conversation_id,
+        claims=claims,
+    )
     return APIResponse[AgentChatResponse](
         success=True,
         message="Agent response generated.",

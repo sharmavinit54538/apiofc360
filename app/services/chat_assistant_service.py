@@ -41,6 +41,7 @@ from app.schemas.chat_assistant import (
     ChatSuggestionsResponse,
     ConversationHistoryItem,
     MessageDeliveryStatusResponse,
+    PaginationMeta,
     RecommendationsPayload,
     ReportGeneratePayload,
     SourceCitation,
@@ -351,10 +352,12 @@ class ChatAssistantService:
         raw_tables = meta.get("tables") or []
         raw_sources = meta.get("sources") or []
         raw_suggestions = meta.get("suggestions") or []
+        raw_pagination = meta.get("pagination")
 
         charts = [ChartData(**c) if isinstance(c, dict) else c for c in raw_charts]
         tables = [TableData(**t) if isinstance(t, dict) else t for t in raw_tables]
         sources = [SourceCitation(**s) if isinstance(s, dict) else s for s in raw_sources]
+        pagination = PaginationMeta(**raw_pagination) if isinstance(raw_pagination, dict) else raw_pagination
 
         ts_val = getattr(msg, "created_at", None)
         ts_iso = ts_val.isoformat() if hasattr(ts_val, "isoformat") else datetime.now(timezone.utc).isoformat()
@@ -375,6 +378,13 @@ class ChatAssistantService:
             tables=tables,
             suggestions=[str(s) for s in raw_suggestions],
             metadata=meta,
+            response_type=meta.get("response_type"),
+            data_status=meta.get("data_status"),
+            as_of=meta.get("as_of"),
+            source=meta.get("source"),
+            tool_used=meta.get("tool_used"),
+            pagination=pagination,
+            warnings=list(meta.get("warnings") or []),
         )
 
     async def _prepare_chat_turn(
@@ -450,6 +460,7 @@ class ChatAssistantService:
             if existing_ai_msg and (existing_ai_msg.message or "").strip():
                 meta = getattr(existing_ai_msg, "message_metadata", None) or {}
                 if meta.get("status", "completed") == "completed":
+                    raw_pag = meta.get("pagination")
                     cached_resp = ChatAssistantResponse(
                         answer=existing_ai_msg.message,
                         confidence=float(meta.get("confidence", 0.9)),
@@ -458,6 +469,7 @@ class ChatAssistantService:
                         tables=[TableData(**t) for t in (meta.get("tables") or [])],
                         followUpQuestions=list(meta.get("suggestions") or []),
                         follow_up_questions=list(meta.get("suggestions") or []),
+                        suggestions=list(meta.get("suggestions") or []),
                         conversationId=conv_id,
                         conversation_id=conv_id,
                         messageId=str(existing_ai_msg.id),
@@ -468,6 +480,13 @@ class ChatAssistantService:
                         provider=meta.get("provider"),
                         ai_available=True,
                         degraded=False,
+                        response_type=meta.get("response_type"),
+                        data_status=meta.get("data_status"),
+                        as_of=meta.get("as_of"),
+                        source=meta.get("source"),
+                        tool_used=meta.get("tool_used"),
+                        pagination=PaginationMeta(**raw_pag) if isinstance(raw_pag, dict) else None,
+                        warnings=list(meta.get("warnings") or []),
                     )
                     _IDEMPOTENCY_CACHE[idem_key] = {"ts": now_mono, "response": cached_resp}
                     logger.info(
@@ -543,6 +562,7 @@ class ChatAssistantService:
             "conversation": conversation,
             "raw_text": raw_text,
             "is_greeting": is_greeting,
+            "history_messages": history_messages,
             "metrics": metrics,
             "enriched_context": enriched_context,
             "citations": citations,
@@ -553,13 +573,48 @@ class ChatAssistantService:
             "existing_ai_msg": existing_ai_msg,
         }
 
+    async def _maybe_run_hr_engine(
+        self,
+        *,
+        db: AsyncSession,
+        request: ChatAssistantRequest,
+        raw_text: str,
+        claims: Optional[dict[str, Any]],
+        company_id: Optional[uuid.UUID],
+        history_messages: list[AIMessage],
+        request_id: str,
+        is_greeting: bool,
+        allow_llm_synthesis: bool = False,
+    ) -> Optional[Any]:
+        """Run HRIntelligenceEngine when feature flag is enabled, claims are present, and query is non-greeting."""
+        if is_greeting or not claims or not getattr(settings, "is_ai_hr_tools_enabled", False):
+            return None
+
+        from app.services.ai_assistant.engine import get_hr_intelligence_engine
+
+        engine = get_hr_intelligence_engine()
+        result = await engine.run(
+            db,
+            query=raw_text,
+            claims=claims,
+            company_id=company_id,
+            history_messages=history_messages,
+            request_id=request_id,
+            page=getattr(request, "page", 1) or 1,
+            limit=getattr(request, "limit", 20) or 20,
+            allow_llm_refiner=True,
+            allow_llm_synthesis=allow_llm_synthesis,
+        )
+        return result
+
     async def process_chat(
         self,
         request: ChatAssistantRequest,
         company_id: Optional[uuid.UUID] = None,
         user_id: Optional[uuid.UUID] = None,
+        claims: Optional[dict[str, Any]] = None,
     ) -> ChatAssistantResponse:
-        """Process natural language user chat query with real DB data + LLM inference."""
+        """Process natural language user chat query with grounded HR tools + LLM inference."""
         prep = await self._prepare_chat_turn(request, company_id, user_id, db=self.session)
         if prep["cached_response"] is not None:
             return prep["cached_response"]
@@ -570,6 +625,7 @@ class ChatAssistantService:
         conv_id = prep["conv_id"]
         raw_text = prep["raw_text"]
         is_greeting = prep["is_greeting"]
+        history_messages = prep["history_messages"]
         metrics = prep["metrics"]
         enriched_context = prep["enriched_context"]
         citations = prep["citations"]
@@ -590,6 +646,90 @@ class ChatAssistantService:
                 },
                 session=self.session,
             )
+
+        # Grounded HR Intelligence Engine path when feature flag enabled and verified claims supplied
+        engine_result = await self._maybe_run_hr_engine(
+            db=self.session,
+            request=request,
+            raw_text=raw_text,
+            claims=claims,
+            company_id=company_id,
+            history_messages=history_messages,
+            request_id=request_id,
+            is_greeting=is_greeting,
+            allow_llm_synthesis=False,
+        )
+        if engine_result is not None and (
+            engine_result.tool_used is not None
+            or engine_result.status in {"denied", "ambiguous", "error"}
+        ):
+            total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+            if user_msg is not None:
+                user_msg.message_metadata = {
+                    **(getattr(user_msg, "message_metadata", None) or {}),
+                    "status": "completed",
+                }
+            assistant_meta = {
+                "charts": [c.model_dump() for c in engine_result.charts],
+                "tables": [t.model_dump() for t in engine_result.tables],
+                "sources": [s.model_dump() for s in engine_result.sources],
+                "suggestions": list(engine_result.suggestions),
+                "client_message_id": client_message_id,
+                "request_id": request_id,
+                "status": "completed",
+                "timing_ms": total_ms,
+                "model": engine_result.model or "deterministic-hr-tools",
+                "provider": engine_result.provider or "ofc360-tools",
+                "tool_context": engine_result.tool_context,
+                "tool_used": engine_result.tool_used,
+                "response_type": engine_result.response_type,
+                "data_status": engine_result.data_status,
+                "as_of": engine_result.as_of,
+                "source": engine_result.source,
+                "pagination": engine_result.pagination.model_dump() if engine_result.pagination else None,
+                "warnings": list(engine_result.warnings),
+                "confidence": engine_result.confidence,
+            }
+            ai_msg = await self._save_message(
+                conv_id,
+                "assistant",
+                engine_result.answer,
+                metadata=assistant_meta,
+                session=self.session,
+            )
+            await self._commit_if_supported(self.session)
+
+            response = ChatAssistantResponse(
+                answer=engine_result.answer,
+                confidence=round(float(engine_result.confidence), 2),
+                sources=engine_result.sources,
+                charts=engine_result.charts,
+                tables=engine_result.tables,
+                followUpQuestions=list(engine_result.suggestions),
+                follow_up_questions=list(engine_result.suggestions),
+                suggestions=list(engine_result.suggestions),
+                conversationId=conv_id,
+                conversation_id=conv_id,
+                title=getattr(prep["conversation"], "title", None),
+                messageId=str(ai_msg.id) if ai_msg else None,
+                clientMessageId=client_message_id,
+                status="completed",
+                requestId=request_id,
+                timingMs=total_ms,
+                model=assistant_meta["model"],
+                provider=assistant_meta["provider"],
+                ai_available=engine_result.ai_available,
+                degraded=engine_result.degraded,
+                response_type=engine_result.response_type,
+                data_status=engine_result.data_status,
+                as_of=engine_result.as_of,
+                source=engine_result.source,
+                tool_used=engine_result.tool_used,
+                pagination=engine_result.pagination,
+                warnings=list(engine_result.warnings),
+            )
+            _IDEMPOTENCY_CACHE[prep["idem_key"]] = {"ts": time.monotonic(), "response": response}
+            return response
 
         llm_error: Exception | None = None
         degraded = False
@@ -761,11 +901,13 @@ class ChatAssistantService:
         company_id: Optional[uuid.UUID] = None,
         user_id: Optional[uuid.UUID] = None,
         is_disconnected: Optional[Callable[[], Coroutine[Any, Any, bool]]] = None,
+        claims: Optional[dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
-        """Stream real LLM chunks over SSE without blocking the event loop or holding DB connections."""
+        """Stream grounded HR tool responses or real LLM chunks over SSE without blocking the event loop."""
         t_start = time.perf_counter()
         scope = _tenant_scope(company_id, user_id)
 
+        engine_result = None
         async with self._short_lived_session(company_id) as db:
             prep = await self._prepare_chat_turn(request, company_id, user_id, db=db)
             if prep["cached_response"] is not None:
@@ -805,6 +947,37 @@ class ChatAssistantService:
             await self._commit_if_supported(db)
             user_msg_id = str(user_msg.id) if user_msg else None
 
+            try:
+                engine_result = await self._maybe_run_hr_engine(
+                    db=db,
+                    request=request,
+                    raw_text=raw_text,
+                    claims=claims,
+                    company_id=company_id,
+                    history_messages=prep["history_messages"],
+                    request_id=request_id,
+                    is_greeting=prep["is_greeting"],
+                    allow_llm_synthesis=False,
+                )
+            except HTTPException as http_exc:
+                err_code = "rate_limited" if http_exc.status_code == 429 else f"http_{http_exc.status_code}"
+                yield _sse_event(
+                    "error",
+                    {
+                        "type": "error",
+                        "status": "failed",
+                        "statusCode": http_exc.status_code,
+                        "code": err_code,
+                        "message": str(http_exc.detail or "Request rejected."),
+                        "retryable": http_exc.status_code == 429,
+                        "partialContent": "",
+                        "conversationId": conv_id,
+                        "clientMessageId": client_message_id,
+                        "requestId": request_id,
+                    },
+                )
+                return
+
         active_key = (*scope, client_message_id)
         cancel_event = asyncio.Event()
         stream_record: dict[str, Any] = {
@@ -834,6 +1007,25 @@ class ChatAssistantService:
             else []
         )
 
+        # Determine whether to stream deterministic HR tool output directly vs LLM stream
+        use_deterministic_stream = False
+        is_analytical_llm_stream = False
+        if engine_result is not None and (
+            engine_result.tool_used is not None
+            or engine_result.status in {"denied", "ambiguous", "error"}
+        ):
+            charts = engine_result.charts
+            tables = engine_result.tables
+            citations = engine_result.sources
+            follow_ups = list(engine_result.suggestions)
+            if (
+                engine_result.tool_used == "analytics.workforce_summary"
+                and any(kw in raw_text.lower() for kw in ("analyze", "retention", "attrition"))
+            ):
+                is_analytical_llm_stream = True
+            else:
+                use_deterministic_stream = True
+
         yield _sse_event(
             "status",
             {
@@ -851,13 +1043,178 @@ class ChatAssistantService:
         )
         idle_timeout = min(45.0, overall_timeout)
         accumulated: list[str] = []
-        used_model = getattr(settings, "OLLAMA_DEFAULT_MODEL", getattr(settings, "OLLAMA_MODEL", "llama3.2:3b"))
-        used_provider = "ollama"
+        used_model = (
+            (engine_result.model or "deterministic-hr-tools")
+            if use_deterministic_stream and engine_result is not None
+            else getattr(settings, "OLLAMA_DEFAULT_MODEL", getattr(settings, "OLLAMA_MODEL", "llama3.2:3b"))
+        )
+        used_provider = (
+            (engine_result.provider or "ofc360-tools")
+            if use_deterministic_stream and engine_result is not None
+            else "ollama"
+        )
         final_status = "failed"
         error_payload: Optional[dict[str, Any]] = None
         first_chunk_logged = False
         prompt_tokens = 0
         completion_tokens = 0
+
+        if use_deterministic_stream and engine_result is not None:
+            try:
+                stream_record["status"] = "generating"
+                yield _sse_event(
+                    "status",
+                    {
+                        "type": "status",
+                        "status": "generating",
+                        "conversationId": conv_id,
+                        "clientMessageId": client_message_id,
+                        "requestId": request_id,
+                    },
+                )
+                text_to_stream = engine_result.answer
+                chunk_size = 160
+                stream_record["status"] = "streaming"
+                for idx in range(0, max(1, len(text_to_stream)), chunk_size):
+                    if cancel_event.is_set() or (is_disconnected and await is_disconnected()):
+                        final_status = "cancelled"
+                        cancel_event.set()
+                        break
+                    piece = text_to_stream[idx : idx + chunk_size]
+                    if not piece:
+                        continue
+                    accumulated.append(piece)
+                    current_text = "".join(accumulated)
+                    stream_record["partial_content"] = current_text
+                    stream_record["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    yield _sse_event(
+                        "chunk",
+                        {
+                            "type": "chunk",
+                            "delta": piece,
+                            "content": current_text,
+                            "status": "streaming",
+                            "conversationId": conv_id,
+                            "clientMessageId": client_message_id,
+                            "requestId": request_id,
+                            "model": used_model,
+                            "provider": used_provider,
+                        },
+                    )
+                if final_status == "cancelled":
+                    partial_str = "".join(accumulated)
+                    yield _sse_event(
+                        "cancelled",
+                        {
+                            "type": "cancelled",
+                            "status": "cancelled",
+                            "partialContent": partial_str,
+                            "conversationId": conv_id,
+                            "clientMessageId": client_message_id,
+                            "requestId": request_id,
+                        },
+                    )
+                else:
+                    final_status = "completed"
+            except asyncio.CancelledError:
+                final_status = "cancelled"
+                stream_record["status"] = "cancelled"
+            finally:
+                final_text = "".join(accumulated).strip()
+                total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+                stream_record["status"] = final_status
+                stream_record["partial_content"] = final_text
+                stream_record["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+                saved_ai_id: Optional[str] = None
+                try:
+                    async with self._short_lived_session(company_id) as persist_db:
+                        u_msg, _ = await self._find_messages_by_client_id(
+                            uuid.UUID(conv_id),
+                            client_message_id,
+                            session=persist_db,
+                        )
+                        if u_msg is not None:
+                            u_msg.message_metadata = {
+                                **(getattr(u_msg, "message_metadata", None) or {}),
+                                "status": final_status,
+                            }
+                        if final_text:
+                            assistant_meta = {
+                                "charts": [c.model_dump() for c in charts],
+                                "tables": [t.model_dump() for t in tables],
+                                "sources": [c.model_dump() for c in citations],
+                                "suggestions": follow_ups,
+                                "client_message_id": client_message_id,
+                                "request_id": request_id,
+                                "status": final_status,
+                                "is_partial": final_status == "cancelled",
+                                "timing_ms": total_ms,
+                                "model": used_model,
+                                "provider": used_provider,
+                                "tool_context": engine_result.tool_context,
+                                "tool_used": engine_result.tool_used,
+                                "response_type": engine_result.response_type,
+                                "data_status": engine_result.data_status,
+                                "as_of": engine_result.as_of,
+                                "source": engine_result.source,
+                                "pagination": engine_result.pagination.model_dump() if engine_result.pagination else None,
+                                "warnings": list(engine_result.warnings),
+                                "confidence": engine_result.confidence,
+                            }
+                            saved_msg = await self._save_message(
+                                conv_id,
+                                "assistant",
+                                final_text,
+                                metadata=assistant_meta,
+                                session=persist_db,
+                            )
+                            if saved_msg:
+                                saved_ai_id = str(saved_msg.id)
+                        await self._commit_if_supported(persist_db)
+                except Exception as persist_exc:
+                    logger.error(
+                        "chat.stream_persist_failed | request_id=%s | conversation_id=%s | error=%s",
+                        request_id,
+                        conv_id,
+                        persist_exc,
+                    )
+
+                _ACTIVE_STREAMS.pop(active_key, None)
+
+            if final_status == "completed":
+                response_obj = ChatAssistantResponse(
+                    answer=final_text,
+                    confidence=round(float(engine_result.confidence), 2),
+                    sources=citations,
+                    charts=charts,
+                    tables=tables,
+                    followUpQuestions=follow_ups,
+                    follow_up_questions=follow_ups,
+                    suggestions=follow_ups,
+                    conversationId=conv_id,
+                    conversation_id=conv_id,
+                    title=getattr(prep["conversation"], "title", None),
+                    messageId=saved_ai_id,
+                    clientMessageId=client_message_id,
+                    status="completed",
+                    requestId=request_id,
+                    timingMs=total_ms,
+                    model=used_model,
+                    provider=used_provider,
+                    ai_available=engine_result.ai_available,
+                    degraded=engine_result.degraded,
+                    response_type=engine_result.response_type,
+                    data_status=engine_result.data_status,
+                    as_of=engine_result.as_of,
+                    source=engine_result.source,
+                    tool_used=engine_result.tool_used,
+                    pagination=engine_result.pagination,
+                    warnings=list(engine_result.warnings),
+                )
+                _IDEMPOTENCY_CACHE[prep["idem_key"]] = {"ts": time.monotonic(), "response": response_obj}
+                yield _sse_event("complete", response_obj.model_dump())
+            return
 
         stream_gen = None
         try:
@@ -1012,29 +1369,56 @@ class ChatAssistantService:
         except Exception as exc:
             status_code, err_code, safe_msg, retryable = _safe_error_payload(exc)
             partial_str = "".join(accumulated)
-            final_status = "interrupted" if partial_str else "failed"
-            stream_record["status"] = final_status
-            stream_record["error"] = safe_msg
-            error_payload = {
-                "type": "error",
-                "status": final_status,
-                "statusCode": status_code,
-                "code": err_code,
-                "message": safe_msg,
-                "retryable": retryable,
-                "partialContent": partial_str,
-                "conversationId": conv_id,
-                "clientMessageId": client_message_id,
-                "requestId": request_id,
-            }
-            logger.warning(
-                "chat.stream_error | request_id=%s | client_message_id=%s | code=%s | partial_chars=%d",
-                request_id,
-                client_message_id,
-                err_code,
-                len(partial_str),
-            )
-            yield _sse_event("error", error_payload)
+            if (
+                is_analytical_llm_stream
+                and engine_result is not None
+                and not partial_str
+                and status_code in (503, 504)
+            ):
+                # Graceful fallback to grounded HR summary when Ollama is unavailable before first token
+                fallback_text = engine_result.answer
+                accumulated.append(fallback_text)
+                used_model = engine_result.model or "deterministic-hr-tools"
+                used_provider = engine_result.provider or "ofc360-tools"
+                final_status = "completed"
+                yield _sse_event(
+                    "chunk",
+                    {
+                        "type": "chunk",
+                        "delta": fallback_text,
+                        "content": fallback_text,
+                        "status": "streaming",
+                        "conversationId": conv_id,
+                        "clientMessageId": client_message_id,
+                        "requestId": request_id,
+                        "model": used_model,
+                        "provider": used_provider,
+                    },
+                )
+            else:
+                final_status = "interrupted" if partial_str else "failed"
+                stream_record["status"] = final_status
+                stream_record["error"] = safe_msg
+                error_payload = {
+                    "type": "error",
+                    "status": final_status,
+                    "statusCode": status_code,
+                    "code": err_code,
+                    "message": safe_msg,
+                    "retryable": retryable,
+                    "partialContent": partial_str,
+                    "conversationId": conv_id,
+                    "clientMessageId": client_message_id,
+                    "requestId": request_id,
+                }
+                logger.warning(
+                    "chat.stream_error | request_id=%s | client_message_id=%s | code=%s | partial_chars=%d",
+                    request_id,
+                    client_message_id,
+                    err_code,
+                    len(partial_str),
+                )
+                yield _sse_event("error", error_payload)
         finally:
             if stream_gen is not None:
                 try:
@@ -1077,6 +1461,21 @@ class ChatAssistantService:
                             "prompt_tokens": prompt_tokens,
                             "completion_tokens": completion_tokens,
                         }
+                        if engine_result is not None and (
+                            engine_result.tool_used is not None
+                            or engine_result.status in {"denied", "ambiguous", "error"}
+                        ):
+                            assistant_meta.update({
+                                "tool_context": engine_result.tool_context,
+                                "tool_used": engine_result.tool_used,
+                                "response_type": engine_result.response_type,
+                                "data_status": engine_result.data_status,
+                                "as_of": engine_result.as_of,
+                                "source": engine_result.source,
+                                "pagination": engine_result.pagination.model_dump() if engine_result.pagination else None,
+                                "warnings": list(engine_result.warnings),
+                                "confidence": engine_result.confidence,
+                            })
                         saved_msg = await self._save_message(
                             conv_id,
                             "assistant",
@@ -1145,12 +1544,12 @@ class ChatAssistantService:
             raise NotFoundException(message=f"Conversation '{conversation_id}' not found.")
 
         stmt = select(AIConversation).where(AIConversation.id == conv_uuid)
-        if company_id:
+        if company_id is not None:
             stmt = stmt.where(AIConversation.company_id == company_id)
         if user_id:
             stmt = stmt.where(AIConversation.user_id == user_id)
         conv = (await self.session.execute(stmt)).scalar_one_or_none()
-        if not conv:
+        if not conv or conv.company_id != company_id:
             raise NotFoundException(message=f"Conversation '{conversation_id}' not found.")
 
         scope = _tenant_scope(company_id, user_id)
@@ -1190,7 +1589,7 @@ class ChatAssistantService:
             if status_val == "completed":
                 resp_obj = ChatAssistantResponse(
                     answer=ai_msg.message,
-                    confidence=0.9,
+                    confidence=float(meta.get("confidence", 0.9)),
                     sources=msg_item.sources,
                     charts=msg_item.charts,
                     tables=msg_item.tables,
@@ -1202,6 +1601,13 @@ class ChatAssistantService:
                     messageId=str(ai_msg.id),
                     clientMessageId=client_message_id,
                     status=status_val,
+                    response_type=msg_item.response_type,
+                    data_status=msg_item.data_status,
+                    as_of=msg_item.as_of,
+                    source=msg_item.source,
+                    tool_used=msg_item.tool_used,
+                    pagination=msg_item.pagination,
+                    warnings=msg_item.warnings,
                 )
             return MessageDeliveryStatusResponse(
                 conversationId=str(conv.id),
@@ -1251,12 +1657,12 @@ class ChatAssistantService:
             raise NotFoundException(message=f"Conversation '{conversation_id}' not found.")
 
         stmt = select(AIConversation).where(AIConversation.id == conv_uuid)
-        if company_id:
+        if company_id is not None:
             stmt = stmt.where(AIConversation.company_id == company_id)
         if user_id:
             stmt = stmt.where(AIConversation.user_id == user_id)
         conv = (await self.session.execute(stmt)).scalar_one_or_none()
-        if not conv:
+        if not conv or conv.company_id != company_id:
             raise NotFoundException(message=f"Conversation '{conversation_id}' not found.")
 
         scope = _tenant_scope(company_id, user_id)
@@ -1367,7 +1773,7 @@ class ChatAssistantService:
         if conversation:
             if user_id and conversation.user_id != user_id:
                 raise NotFoundException(message=f"Conversation '{conv_id}' not found.")
-            if company_id and conversation.company_id != company_id:
+            if conversation.company_id != company_id:
                 raise NotFoundException(message=f"Conversation '{conv_id}' not found.")
             conversation.updated_at = datetime.now(timezone.utc)
             if first_message and (conversation.title or "New Conversation") == "New Conversation":
@@ -1468,7 +1874,9 @@ class ChatAssistantService:
 
             if user_role == "employee":
                 try:
-                    u_stmt = select(User.role).where(User.id == user_id).execution_options(bypass_tenant=True)
+                    u_stmt = select(User.role).where(User.id == user_id)
+                    if company_id is not None:
+                        u_stmt = u_stmt.where(User.company_id == company_id)
                     u_role = (await db.execute(u_stmt)).scalar_one_or_none()
                     if u_role:
                         role_val = u_role.value if hasattr(u_role, "value") else str(u_role)
@@ -1721,48 +2129,52 @@ class ChatAssistantService:
         request: ChatAssistantRequest,
         company_id: Optional[uuid.UUID] = None,
         user_id: Optional[uuid.UUID] = None,
+        claims: Optional[dict[str, Any]] = None,
     ) -> ChatAssistantResponse:
         """Process structured query endpoint."""
-        return await self.process_chat(request=request, company_id=company_id, user_id=user_id)
+        return await self.process_chat(request=request, company_id=company_id, user_id=user_id, claims=claims)
 
     async def generate_hr_report(
         self,
         payload: ReportGeneratePayload,
         company_id: Optional[uuid.UUID] = None,
         user_id: Optional[uuid.UUID] = None,
+        claims: Optional[dict[str, Any]] = None,
     ) -> ChatAssistantResponse:
         """Generate specialized export-ready HR report."""
         req = ChatAssistantRequest(
             query=f"Generate comprehensive {payload.report_type} report for date range {payload.date_range}",
             department_id=payload.department_id,
         )
-        return await self.process_chat(request=req, company_id=company_id, user_id=user_id)
+        return await self.process_chat(request=req, company_id=company_id, user_id=user_id, claims=claims)
 
     async def generate_analytics(
         self,
         payload: AnalyticsQueryPayload,
         company_id: Optional[uuid.UUID] = None,
         user_id: Optional[uuid.UUID] = None,
+        claims: Optional[dict[str, Any]] = None,
     ) -> ChatAssistantResponse:
         """Generate workforce analytics query response."""
         req = ChatAssistantRequest(
             query=f"Analyze workforce {payload.metric_type} metrics across departments",
             department_id=payload.department_id,
         )
-        return await self.process_chat(request=req, company_id=company_id, user_id=user_id)
+        return await self.process_chat(request=req, company_id=company_id, user_id=user_id, claims=claims)
 
     async def generate_recommendations(
         self,
         payload: RecommendationsPayload,
         company_id: Optional[uuid.UUID] = None,
         user_id: Optional[uuid.UUID] = None,
+        claims: Optional[dict[str, Any]] = None,
     ) -> ChatAssistantResponse:
         """Generate AI recommendations for promotion, retention, or hiring."""
         req = ChatAssistantRequest(
             query=f"Generate AI recommendations for {payload.domain}",
             department_id=payload.department_id,
         )
-        return await self.process_chat(request=req, company_id=company_id, user_id=user_id)
+        return await self.process_chat(request=req, company_id=company_id, user_id=user_id, claims=claims)
 
     async def get_history(
         self,
@@ -1771,8 +2183,10 @@ class ChatAssistantService:
     ) -> ChatHistoryResponse:
         """Fetch past chat conversations from DB filtered by company AND user."""
         stmt = select(AIConversation).order_by(desc(AIConversation.updated_at)).limit(50)
-        if company_id:
+        if company_id is not None:
             stmt = stmt.where(AIConversation.company_id == company_id)
+        else:
+            stmt = stmt.where(AIConversation.company_id.is_(None))
         if user_id:
             stmt = stmt.where(AIConversation.user_id == user_id)
 
@@ -1846,14 +2260,14 @@ class ChatAssistantService:
             raise NotFoundException(message=f"Conversation '{conversation_id}' not found.")
 
         stmt = select(AIConversation).where(AIConversation.id == conv_uuid)
-        if company_id:
+        if company_id is not None:
             stmt = stmt.where(AIConversation.company_id == company_id)
         if user_id:
             stmt = stmt.where(AIConversation.user_id == user_id)
 
         result = await self.session.execute(stmt)
         conversation = result.scalar_one_or_none()
-        if not conversation:
+        if not conversation or conversation.company_id != company_id:
             raise NotFoundException(message=f"Conversation '{conversation_id}' not found.")
 
         msg_stmt = (
@@ -1883,6 +2297,13 @@ class ChatAssistantService:
             messages=serialized,
             clientMessageId=primary.clientMessageId if primary else None,
             status=primary.status if primary else "completed",
+            response_type=primary.response_type if primary else None,
+            data_status=primary.data_status if primary else None,
+            as_of=primary.as_of if primary else None,
+            source=primary.source if primary else None,
+            tool_used=primary.tool_used if primary else None,
+            pagination=primary.pagination if primary else None,
+            warnings=primary.warnings if primary else [],
         )
 
     async def delete_history(
@@ -1900,13 +2321,13 @@ class ChatAssistantService:
             raise NotFoundException(message=f"Conversation '{conversation_id}' not found.")
 
         stmt = select(AIConversation).where(AIConversation.id == conv_uuid)
-        if company_id:
+        if company_id is not None:
             stmt = stmt.where(AIConversation.company_id == company_id)
         if user_id:
             stmt = stmt.where(AIConversation.user_id == user_id)
 
         conversation = (await self.session.execute(stmt)).scalar_one_or_none()
-        if not conversation:
+        if not conversation or conversation.company_id != company_id:
             raise NotFoundException(message=f"Conversation '{conversation_id}' not found.")
 
         await self.session.execute(delete(AIMessage).where(AIMessage.conversation_id == conv_uuid))
@@ -1920,43 +2341,141 @@ class ChatAssistantService:
         }
 
     async def get_suggestions(
-        self, company_id: Optional[uuid.UUID] = None
+        self,
+        company_id: Optional[uuid.UUID] = None,
+        user_id: Optional[uuid.UUID] = None,
+        claims: Optional[dict[str, Any]] = None,
     ) -> ChatSuggestionsResponse:
-        """Fetch fast contextual HR suggestions without blocking on LLM inference."""
-        cache_key = str(company_id or "global")
+        """Fetch fast role-aware & bilingual HR suggestions without blocking on LLM inference."""
+        from app.core.rbac import normalize_operational_role
+
+        role_key = normalize_operational_role(claims) if isinstance(claims, dict) else ""
+        if not role_key and isinstance(claims, dict) and claims.get("is_super_admin"):
+            role_key = "super_admin"
+        role_key = role_key or "default"
+
+        cache_key = f"{company_id or 'global'}:{role_key}"
         now = time.monotonic()
         cached = _SUGGESTIONS_CACHE.get(cache_key)
         if cached and (now - cached[0]) < _SUGGESTIONS_TTL_SECONDS:
             return cached[1]
 
+        if role_key == "super_admin":
+            result = ChatSuggestionsResponse(
+                suggested_prompts=[
+                    "Show platform summary",
+                    "How many companies and active subscriptions are on the platform?",
+                    "Show total platform users",
+                ],
+                popular_queries=[
+                    "Show platform summary",
+                    "Show subscription plan breakdown",
+                ],
+                role_based_prompts=[
+                    "Show active vs suspended companies",
+                ],
+            )
+            _SUGGESTIONS_CACHE[cache_key] = (now, result)
+            return result
+
         emp_count = 0
         open_pos = 0
         dept_count = 0
-        try:
-            metrics = _normalize_metrics(await self.repo.get_workforce_metrics(company_id=company_id))
-            emp_count = metrics["total_employees"]
-            open_pos = metrics["open_positions"]
-            dept_count = len(metrics["department_headcount"])
-        except Exception as exc:
-            logger.debug("Suggestions metrics lookup skipped: %s", exc)
+        if role_key in {"hr_admin", "executive", "manager", "it_admin", "recruiter", "default"}:
+            try:
+                metrics = _normalize_metrics(await self.repo.get_workforce_metrics(company_id=company_id))
+                emp_count = metrics["total_employees"]
+                open_pos = metrics["open_positions"]
+                dept_count = len(metrics["department_headcount"])
+            except Exception as exc:
+                logger.debug("Suggestions metrics lookup skipped: %s", exc)
 
-        suggested = [
-            f"Show workforce overview for {emp_count} active employees" if emp_count > 0 else "Show current workforce overview",
-            f"Break down employee distribution across {dept_count} departments" if dept_count > 0 else "Analyze employee distribution by department",
-            f"Review {open_pos} currently open positions" if open_pos > 0 else "What are the open positions?",
-            "Show recent hiring and attrition trends",
-        ]
+        if role_key in {"employee", "intern"}:
+            suggested = [
+                "Show my employee information",
+                "Show my remaining leave balance",
+                "Show my latest payslip",
+                "Show my attendance history for the last 7 days",
+            ]
+            popular = [
+                "Show upcoming holidays",
+                "Show leave policy",
+                "Show my assigned assets",
+            ]
+            role_prompts = [
+                "Meri remaining leave balance dikhao",
+                "Show my latest payslip",
+                "Show my open support tickets",
+            ]
+        elif role_key == "manager":
+            suggested = [
+                "Who is absent today?",
+                "Show pending leave requests",
+                "Show today's attendance summary",
+                "Who is serving notice period?",
+            ]
+            popular = [
+                "Aaj kaun absent hai?",
+                "Mere department mein kitne employees hain?",
+                "Show employees on leave next week",
+            ]
+            role_prompts = [
+                "Show pending performance reviews",
+                "Show active resignations in my team",
+                "Compare attendance across departments",
+            ]
+        elif role_key == "it_admin":
+            suggested = [
+                "Show assigned assets",
+                "Show employees with pending asset returns",
+                "Show open support tickets",
+                "Show pending onboarding",
+            ]
+            popular = [
+                "Show today's attendance summary",
+                "Show my remaining leave balance",
+            ]
+            role_prompts = [
+                "Show pending asset returns",
+                "Show open IT tickets",
+            ]
+        elif role_key == "recruiter":
+            suggested = [
+                "Open job positions",
+                "Show recruitment pipeline and interview schedules",
+                "Show pending onboarding",
+                "How many employees joined this month?",
+            ]
+            popular = [
+                "Show open job positions",
+                "Show department-wise employee distribution",
+            ]
+            role_prompts = [
+                "Show interview schedules",
+                "Show pending onboarding tasks",
+            ]
+        else:
+            suggested = [
+                f"Give me an organizational HR summary ({emp_count} active)" if emp_count > 0 else "Give me an organizational HR summary",
+                f"Show department-wise employee distribution ({dept_count} depts)" if dept_count > 0 else "Show department-wise employee distribution",
+                f"Open job positions ({open_pos} open)" if open_pos > 0 else "Open job positions",
+                "Who is absent today?",
+            ]
+            popular = [
+                "Which employees have pending salaries?",
+                "What is the payroll status?",
+                "Who is serving notice period?",
+            ]
+            role_prompts = [
+                "Kis employee ki salary pending hai?",
+                "Show terminations in progress",
+                "Show pending document verification",
+            ]
+
         result = ChatSuggestionsResponse(
             suggested_prompts=suggested,
-            popular_queries=[
-                "Generate attendance summary",
-                "Show payroll overview",
-                "List active job openings",
-            ],
-            role_based_prompts=[
-                "Show my team's workload",
-                "Review pending leave approvals",
-            ],
+            popular_queries=popular,
+            role_based_prompts=role_prompts,
         )
         _SUGGESTIONS_CACHE[cache_key] = (now, result)
         return result

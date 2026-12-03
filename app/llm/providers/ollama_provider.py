@@ -48,6 +48,7 @@ class OllamaProvider(LLMProviderBase):
                 ProviderCapability.CHAT,
                 ProviderCapability.COMPLETION,
                 ProviderCapability.EMBEDDING,
+                ProviderCapability.TOOL_CALLING,
                 ProviderCapability.JSON_MODE,
                 ProviderCapability.STREAMING,
             }
@@ -437,6 +438,8 @@ class OllamaProvider(LLMProviderBase):
         }
         if json_mode:
             payload["format"] = "json"
+        if tools:
+            payload["tools"] = tools
 
         max_retries = 3
         last_exc: Exception | None = None
@@ -456,16 +459,21 @@ class OllamaProvider(LLMProviderBase):
                             detail="Invalid response from Ollama server.",
                         )
 
-                    content = data.get("message", {}).get("content", "").strip()
+                    message_obj = data.get("message", {}) or {}
+                    content = (message_obj.get("content") or "").strip()
+                    tool_calls = message_obj.get("tool_calls") or []
+                    if not isinstance(tool_calls, list):
+                        tool_calls = []
                     latency_ms = (time.perf_counter() - t0) * 1000
                     prompt_tokens = data.get("prompt_eval_count", 0)
                     completion_tokens = data.get("eval_count", 0)
 
                     logger.info(
-                        "Ollama chat request | model=%s | prompt_tokens=%d | completion_tokens=%d | latency=%.2fms | retries=%d",
+                        "Ollama chat request | model=%s | prompt_tokens=%d | completion_tokens=%d | tool_calls=%d | latency=%.2fms | retries=%d",
                         verified_model,
                         prompt_tokens,
                         completion_tokens,
+                        len(tool_calls),
                         latency_ms,
                         attempt - 1,
                     )
@@ -481,6 +489,7 @@ class OllamaProvider(LLMProviderBase):
                         finish_reason=data.get("done_reason", "stop"),
                         raw=data,
                         latency_ms=latency_ms,
+                        tool_calls=tool_calls,
                     )
 
                 if res.status_code in (401, 403):
@@ -617,6 +626,8 @@ class OllamaProvider(LLMProviderBase):
             payload["system"] = system
         if json_mode:
             payload["format"] = "json"
+        if tools:
+            payload["tools"] = tools
 
         max_retries = 3
         last_exc: Exception | None = None

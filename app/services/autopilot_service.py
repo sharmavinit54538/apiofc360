@@ -340,9 +340,23 @@ class AutopilotService:
 
     # ── Agent (AI Copilot) ──────────────────────────────────────────────────────
 
-    async def agent_chat(self, message: str, context: dict[str, Any] | None = None, conversation_id: uuid.UUID | None = None) -> dict[str, Any]:
+    async def agent_chat(
+        self,
+        message: str,
+        context: dict[str, Any] | None = None,
+        conversation_id: uuid.UUID | None = None,
+        claims: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         from app.services.autopilot_chat import chat
-        return await chat(message, context, conversation_id)
+        return await chat(
+            message,
+            context,
+            conversation_id,
+            db=self.db,
+            claims=claims,
+            company_id=self.company_id,
+            user_id=self.actor_id,
+        )
 
     async def get_proposed_action(self, action_id: uuid.UUID) -> dict[str, Any] | None:
         """Get a proposed action by ID (from audit log)."""

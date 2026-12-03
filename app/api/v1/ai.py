@@ -27,6 +27,7 @@ from app.schemas.ai import (
 from app.services.ai_service import AIService, get_ai_service
 from app.services.ollama_client import ollama_client
 from app.core.config import settings
+from app.core.rbac import OFFICIAL_SUPER_ADMIN_EMAIL
 
 logger = logging.getLogger(__name__)
 
@@ -128,9 +129,39 @@ async def chat_message(
     service: Annotated[AIService, Depends(get_ai_service)],
 ) -> StreamingResponse:
     """Send a query to OFC HR AI, streaming database-grounded response details chunk by chunk."""
-    user_id = uuid.UUID(claims.get("sub"))
+    raw_sub = claims.get("sub") if isinstance(claims, dict) else None
+    try:
+        user_id = uuid.UUID(str(raw_sub))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid user identity in authentication token.",
+        ) from exc
+
+    role = str(claims.get("role") or "").strip().lower()
+    email = str(claims.get("email") or "").strip().lower()
+    is_super_admin = role == "super_admin" or (not role and bool(claims.get("is_super_admin")))
+    if is_super_admin and email and email != OFFICIAL_SUPER_ADMIN_EMAIL:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Super Admin access required.",
+        )
+
     co_id_str = claims.get("company_id")
-    company_id = uuid.UUID(co_id_str) if co_id_str else None
+    company_id: Optional[uuid.UUID] = None
+    if co_id_str:
+        try:
+            company_id = uuid.UUID(str(co_id_str))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid company_id in authentication token.",
+            ) from exc
+    elif not is_super_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User account is not associated with a company.",
+        )
 
     # Error Handling: Check if Ollama is running, else return 503
     is_healthy = await ollama_client.check_health()
@@ -145,6 +176,7 @@ async def chat_message(
         company_id=company_id,
         message=payload.message,
         conversation_id=payload.conversation_id,
+        claims=claims,
     )
     return StreamingResponse(generator, media_type="text/event-stream")
 
@@ -284,7 +316,13 @@ def _resolve_ai_dashboard_company_scope(
 ) -> Optional[uuid.UUID]:
     """Validate and scope company_id from JWT claims with strict tenant isolation."""
     role = str(claims.get("role") or "").strip().lower()
-    is_platform_admin = role == "super_admin" or bool(claims.get("is_super_admin"))
+    email = str(claims.get("email") or "").strip().lower()
+    is_platform_admin = role == "super_admin" or (not role and bool(claims.get("is_super_admin")))
+    if is_platform_admin and email and email != OFFICIAL_SUPER_ADMIN_EMAIL:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Super Admin access required.",
+        )
 
     token_cid: Optional[uuid.UUID] = None
     raw_cid = claims.get("company_id")
