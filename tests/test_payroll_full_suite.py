@@ -40,6 +40,7 @@ from app.utils.jwt import create_access_token
 from app.core.security import hash_password
 from app.models.company import Company
 from app.models.employee import Employee
+from app.models.employee_bank_account import EmployeeBankAccount
 from app.models.user import User, UserRole, UserAccountStatus
 from app.models.payroll import PayCycle, PayrollRun, Payslip
 from app.models.payroll_models import (
@@ -136,6 +137,9 @@ async def _seed_test_env(role: UserRole = UserRole.HR_ADMIN):
             is_active=True,
         )
         session.add(company_bank)
+        session.add(EmployeeBankAccount(employee_id=emp_id, bank_name="HDFC Bank",
+                                        account_holder_name="Ramesh Sharma", account_number="50200098765433",
+                                        ifsc_code="HDFC0001234", is_primary=True))
 
         await session.commit()
 

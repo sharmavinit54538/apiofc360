@@ -657,8 +657,9 @@ async def test_global_payroll_snapshots_country_calculators_and_compensation_rou
     with pytest.raises(HTTPException) as cross_tenant_error:
         await PayrollRunService.create_run(db, other_period.id, company_id=company.id, currency="USD", fx_rate_to_base="83.25")
     assert cross_tenant_error.value.status_code == 404
+    fx_period = await _period(db, company, month=2)
     with pytest.raises(HTTPException) as missing_fx_error:
-        await PayrollRunService.create_run(db, period.id, currency="EUR")
+        await PayrollRunService.create_run(db, fx_period.id, currency="EUR")
     assert missing_fx_error.value.status_code == 422
     assert SUPPORTED_CURRENCIES == {"INR", "USD", "GBP", "EUR", "AED", "SGD"}
     calculator = get_country_statutory_calculator("US")

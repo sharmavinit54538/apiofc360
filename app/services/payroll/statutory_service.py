@@ -1636,12 +1636,6 @@ class StatutoryService:
         component: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> dict[str, Any]:
-        comp = component.upper()
-        if comp not in {"PF", "ESI", "PT", "TDS"}:
-            raise HTTPException(status_code=400, detail="Unsupported statutory component.")
-        file_format = file_format.lower()
-        if file_format not in {"csv", "txt"} or (file_format == "txt" and comp != "PF"):
-            raise HTTPException(status_code=400, detail="Unsupported statutory report format.")
         p_stmt = select(PayrollPeriod).where(PayrollPeriod.id == period_id)
         if company_id:
             p_stmt = p_stmt.where(PayrollPeriod.company_id == company_id)
@@ -1704,6 +1698,12 @@ class StatutoryService:
         file_format: str = "csv",
         company_id: Optional[uuid.UUID] = None,
     ) -> dict[str, Any]:
+        comp = component.upper()
+        if comp not in {"PF", "ESI", "PT", "TDS"}:
+            raise HTTPException(status_code=400, detail="Unsupported statutory component.")
+        file_format = file_format.lower()
+        if file_format not in {"csv", "txt"} or (file_format == "txt" and comp != "PF"):
+            raise HTTPException(status_code=400, detail="Unsupported statutory report format.")
         p_stmt = select(PayrollPeriod).where(PayrollPeriod.id == period_id)
         if company_id is not None:
             p_stmt = p_stmt.where(PayrollPeriod.company_id == company_id)
