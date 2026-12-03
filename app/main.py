@@ -720,7 +720,6 @@ def create_app() -> FastAPI:
 
     # ── Public / unprefixed routers ────────────────────────────────────────────
     app.include_router(careers_router, prefix="/api")
-    app.include_router(generate_router, prefix="/api")
     app.include_router(intelligence_router, prefix="/api")
     app.include_router(settings_api_router)
     app.include_router(billing_router)

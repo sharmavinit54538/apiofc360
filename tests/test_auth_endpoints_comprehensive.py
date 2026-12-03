@@ -870,3 +870,59 @@ async def test_employee_cannot_create_users_returns_403():
     cache_module.async_cache_set = original_cache_set
     redis_client_module.redis_client.check_token_state = original_check_token_state
     app.dependency_overrides.clear()
+
+
+# =============================================================================
+# Regression Tests for _browser_session() fix (Safari/iOS/Incognito compatibility)
+# =============================================================================
+
+import pytest
+from unittest.mock import MagicMock
+from fastapi import Request
+from app.api.auth import _browser_session
+
+
+@pytest.mark.parametrize(
+    "headers,cookies,expected",
+    [
+        # Safari/iOS with Fetch Metadata headers
+        ({"sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document"}, {}, True),
+        ({"sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document"}, {}, True),
+        ({"sec-fetch-site": "same-site", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty"}, {}, True),
+        ({"sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document"}, {}, True),
+        
+        # Chrome/Edge/Firefox with traditional headers
+        ({"origin": "https://app.ofc360.com"}, {}, True),
+        ({"referer": "https://app.ofc360.com/dashboard"}, {}, True),
+        ({"origin": "http://localhost:3000", "referer": "http://localhost:3000/login"}, {}, True),
+        
+        # Cookie presence (strongest indicator)
+        ({}, {"ofc360_refresh_token": "existing_cookie_value"}, True),
+        ({}, {"refresh_token": "existing_cookie_value"}, True),
+        
+        # User-Agent fallback
+        ({"user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"}, {}, True),
+        ({"user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Safari/605.1.15"}, {}, True),
+        ({"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}, {}, True),
+        ({"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0"}, {}, True),
+        ({"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0"}, {}, True),
+        
+        # Incognito/Private mode simulation (no referer, but has sec-fetch headers)
+        ({"sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document"}, {}, True),
+        
+        # Non-browser clients (should return False)
+        ({"user-agent": "python-httpx/0.25.0"}, {}, False),
+        ({"user-agent": "curl/7.88.0"}, {}, False),
+        ({"user-agent": "PostmanRuntime/7.32.3"}, {}, False),
+        ({"authorization": "Bearer some_token"}, {}, False),
+        ({}, {}, False),
+    ],
+)
+def test_browser_session_detection(headers, cookies, expected):
+    """Test _browser_session() correctly identifies browser vs non-browser requests."""
+    mock_request = MagicMock(spec=Request)
+    mock_request.headers = headers
+    mock_request.cookies = cookies
+    
+    result = _browser_session(mock_request)
+    assert result == expected, f"Failed for headers={headers}, cookies={cookies}: expected {expected}, got {result}"

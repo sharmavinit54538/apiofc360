@@ -82,11 +82,6 @@ from app.api.v1.chat_assistant import router as chat_assistant_router
 from app.api.v1.analytics_center import router as analytics_center_router
 from app.api.v1.ai_brain import router as ai_brain_router
 from app.api.v1.intelligence import router as intelligence_router
-from app.api.v1.employee_health import router as employee_health_v1_router
-from app.api.v1.intelligence import router as intelligence_v1_router
-from app.api.v1.meeting_ai import router as meeting_ai_v1_router
-from app.api.v1.policy_ai import router as policy_ai_v1_router
-from app.api.v1.reports import router as reports_v1_router_alt
 from app.api.v1.digilocker import router as digilocker_router
 from app.api.v1.visitors import router as visitors_router
 from app.api.v1.offboarding import router as offboarding_router
@@ -303,16 +298,6 @@ def get_v1_router() -> APIRouter:
         ai_hub_recruiter_router,
         ai_hub_workforce_insights_router,
         ai_hub_workforce_planning_router,
-    ):
-        router.include_router(r)
-    
-    # Additional v1 routes from app/api/v1/
-    for r in (
-        employee_health_v1_router,
-        intelligence_v1_router,
-        meeting_ai_v1_router,
-        policy_ai_v1_router,
-        reports_v1_router,
     ):
         router.include_router(r)
     

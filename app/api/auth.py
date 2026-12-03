@@ -65,13 +65,51 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
 def _browser_session(request: Request) -> bool:
-    """Browsers recover sessions exclusively through the HttpOnly cookie."""
-    return bool(
-        request.headers.get("origin") or request.headers.get("referer")
-        or request.headers.get("sec-fetch-mode")
-        or "mozilla/" in request.headers.get("user-agent", "").lower()
-        or any(name in request.cookies for name in (settings.COOKIE_NAME, "ofc360_refresh_token", "refresh_token"))
+    """
+    Detect if the request originates from a browser session that can use HttpOnly cookies.
+    
+    Uses multiple reliable indicators:
+    - Sec-Fetch-Site: cross-site/same-site (modern browsers)
+    - Sec-Fetch-Mode: navigate (browser navigation)
+    - Sec-Fetch-Dest: document (top-level document load)
+    - Origin/Referer headers (traditional)
+    - Presence of existing refresh token cookie (strongest indicator)
+    - User-Agent fallback for known browsers
+    
+    Works reliably across Safari, iOS, Chrome, Firefox, Edge, and Incognito modes.
+    """
+    # Strongest indicator: existing refresh token cookie present
+    cookie_names = (settings.COOKIE_NAME, "ofc360_refresh_token", "refresh_token")
+    if any(name in request.cookies for name in cookie_names):
+        return True
+    
+    # Modern Fetch Metadata headers (most reliable for modern browsers including Safari/iOS)
+    sec_fetch_site = request.headers.get("sec-fetch-site", "").lower()
+    sec_fetch_mode = request.headers.get("sec-fetch-mode", "").lower()
+    sec_fetch_dest = request.headers.get("sec-fetch-dest", "").lower()
+    
+    # Browser navigation context
+    if sec_fetch_mode == "navigate" and sec_fetch_dest == "document":
+        return True
+    
+    # Cross-site or same-site requests from browser
+    if sec_fetch_site in ("cross-site", "same-site", "same-origin", "none"):
+        return True
+    
+    # Traditional headers
+    if request.headers.get("origin") or request.headers.get("referer"):
+        return True
+    
+    # User-Agent fallback for known browsers (covers older browsers and some edge cases)
+    user_agent = request.headers.get("user-agent", "").lower()
+    browser_indicators = (
+        "mozilla/", "chrome/", "safari/", "firefox/", "edge/", "opera/",
+        "webkit/", "trident/", "msie ", "applewebkit/"
     )
+    if any(indicator in user_agent for indicator in browser_indicators):
+        return True
+    
+    return False
 
 
 def set_auth_cookies(response: Response, refresh_token: str) -> None:

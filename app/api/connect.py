@@ -40,6 +40,7 @@ from app.schemas.connect import (
 )
 from app.services.connect_service import ConnectService
 from app.services.connect_ws_manager import get_connect_ws_manager
+from app.services.connect_ws_events import normalize_ws_event, get_canonical_signal_type
 from app.utils.jwt import decode_token
 
 logger = logging.getLogger(__name__)
@@ -1779,21 +1780,11 @@ async def connect_websocket(
                     logger.debug("Ignoring malformed typing event: %s", typing_err)
 
             elif event_str in ("call:start", "call:initiate", "start_call", "initiate_call", "call.start", "call.initiate"):
-                callee_id_raw = (
-                    payload.get("receiver_id")
-                    or payload.get("receiverId")
-                    or payload.get("callee_id")
-                    or payload.get("calleeId")
-                    or payload.get("target_user_id")
-                    or payload.get("targetUserId")
-                )
-                call_type = (
-                    payload.get("call_type")
-                    or payload.get("callType")
-                    or payload.get("type")
-                    or "audio"
-                )
-                sdp_offer = payload.get("sdp_offer") or payload.get("sdpOffer") or payload.get("offer")
+                # Use canonical normalizer for call invite
+                normalized = normalize_ws_event(event_str, payload)
+                callee_id_raw = normalized.payload.get("receiver_id") or payload.get("receiver_id") or payload.get("receiverId") or payload.get("callee_id") or payload.get("calleeId") or payload.get("target_user_id") or payload.get("targetUserId")
+                call_type = normalized.payload.get("call_type") or payload.get("call_type") or payload.get("callType") or payload.get("type") or "audio"
+                sdp_offer = normalized.payload.get("sdp_offer") or payload.get("sdp_offer") or payload.get("sdpOffer") or payload.get("offer")
                 if not callee_id_raw:
                     await websocket.send_json({
                         "type": "error",
@@ -1865,7 +1856,8 @@ async def connect_websocket(
                     })
 
             elif event_str in ("call:accept", "call:accepted", "call.accept", "call.accepted"):
-                call_id_raw = payload.get("call_id") or payload.get("callId") or payload.get("id")
+                normalized = normalize_ws_event(event_str, payload)
+                call_id_raw = normalized.payload.get("call_id") or payload.get("call_id") or payload.get("callId") or payload.get("id")
                 if not call_id_raw:
                     continue
                 try:
@@ -1902,7 +1894,8 @@ async def connect_websocket(
                     })
 
             elif event_str in ("call:reject", "call:rejected", "call.reject", "call.rejected"):
-                call_id_raw = payload.get("call_id") or payload.get("callId") or payload.get("id")
+                normalized = normalize_ws_event(event_str, payload)
+                call_id_raw = normalized.payload.get("call_id") or payload.get("call_id") or payload.get("callId") or payload.get("id")
                 if not call_id_raw:
                     continue
                 try:
@@ -1939,7 +1932,8 @@ async def connect_websocket(
                     })
 
             elif event_str in ("call:cancel", "call:cancelled", "call.cancel", "call.cancelled"):
-                call_id_raw = payload.get("call_id") or payload.get("callId") or payload.get("id")
+                normalized = normalize_ws_event(event_str, payload)
+                call_id_raw = normalized.payload.get("call_id") or payload.get("call_id") or payload.get("callId") or payload.get("id")
                 if not call_id_raw:
                     continue
                 try:
@@ -1976,7 +1970,8 @@ async def connect_websocket(
                     })
 
             elif event_str in ("call:end", "call:ended", "call.end", "call.ended"):
-                call_id_raw = payload.get("call_id") or payload.get("callId") or payload.get("id")
+                normalized = normalize_ws_event(event_str, payload)
+                call_id_raw = normalized.payload.get("call_id") or payload.get("call_id") or payload.get("callId") or payload.get("id")
                 if not call_id_raw:
                     continue
                 try:
@@ -2013,33 +2008,34 @@ async def connect_websocket(
                     })
 
             elif event_str in ("webrtc:signal", "call_signal", "signal", "call.signaling", "call.signal"):
-                call_id_raw = payload.get("call_id") or payload.get("callId") or payload.get("id")
+                # Use canonical normalizer for WebRTC signals
+                normalized = normalize_ws_event(event_str, payload)
+                sig_type = get_canonical_signal_type(normalized.payload.get("signal_type"))
+                if not sig_type:
+                    # Fallback to legacy detection
+                    sig_type = get_canonical_signal_type(payload.get("signal_type") or payload.get("signalType"))
+                    if not sig_type:
+                        raw_type = payload.get("type")
+                        if raw_type and str(raw_type) not in ("webrtc:signal", "call_signal", "signal", "call.signaling", "call.signal"):
+                            sig_type = get_canonical_signal_type(raw_type)
+                        if not sig_type and isinstance(payload.get("signal"), dict):
+                            sig_type = get_canonical_signal_type(payload["signal"].get("type"))
+                        if not sig_type and isinstance(payload.get("payload"), dict):
+                            sig_type = get_canonical_signal_type(payload["payload"].get("type"))
+                        if not sig_type:
+                            if "candidate" in payload:
+                                sig_type = "ice_candidate"
+                            elif isinstance(payload.get("sdp"), dict) and payload["sdp"].get("type"):
+                                sig_type = get_canonical_signal_type(payload["sdp"].get("type"))
+
+                call_id_raw = normalized.payload.get("call_id") or payload.get("call_id") or payload.get("callId") or payload.get("id")
                 if not call_id_raw:
                     continue
                 try:
                     call_uuid = uuid.UUID(str(call_id_raw))
-                    sig_type = payload.get("signal_type") or payload.get("signalType")
-                    if not sig_type:
-                        raw_type = payload.get("type")
-                        if raw_type and str(raw_type) not in ("webrtc:signal", "call_signal", "signal", "call.signaling", "call.signal"):
-                            sig_type = raw_type
-                    if not sig_type and isinstance(payload.get("signal"), dict):
-                        sig_type = payload["signal"].get("type")
-                    if not sig_type and isinstance(payload.get("payload"), dict):
-                        sig_type = payload["payload"].get("type")
-                    if not sig_type:
-                        if "candidate" in payload:
-                            sig_type = "ice-candidate"
-                        elif isinstance(payload.get("sdp"), dict) and payload["sdp"].get("type"):
-                            sig_type = payload["sdp"].get("type")
-
-                    signal_content = payload.get("payload") or payload.get("signal") or payload
-                    target_user_raw = (
-                        payload.get("targetUserId")
-                        or payload.get("target_user_id")
-                        or payload.get("recipientId")
-                        or payload.get("recipient_id")
-                    )
+                    
+                    signal_content = normalized.payload.get("signal_content") or payload.get("payload") or payload.get("signal") or payload
+                    target_user_raw = normalized.payload.get("target_user_id") or payload.get("targetUserId") or payload.get("target_user_id") or payload.get("recipientId") or payload.get("recipient_id")
                     target_uuid = uuid.UUID(str(target_user_raw)) if target_user_raw else None
 
                     async with AsyncSessionLocal() as session:
