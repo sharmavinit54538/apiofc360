@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Dict, List, Optional
 from uuid import UUID
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 
 class CompanyConfigSectionUpdate(BaseModel):
@@ -32,16 +32,29 @@ class DesignationCreateRequest(BaseModel):
 
 
 class HolidayCreateRequest(BaseModel):
-    # inferred field — confirm with product/spec owner
-    name: str = Field(..., description="Holiday title e.g. Diwali, Independence Day")
-    # inferred field — confirm with product/spec owner
-    holiday_date: date = Field(..., description="Date of the holiday")
-    # inferred field — confirm with product/spec owner
-    type: str = Field("national", description="national | optional | restricted")
-    # inferred field — confirm with product/spec owner
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    name: str = Field(
+        ...,
+        min_length=1,
+        max_length=150,
+        validation_alias=AliasChoices("name", "holiday_name", "title"),
+        description="Holiday title e.g. Diwali, Independence Day",
+    )
+    holiday_date: date = Field(..., validation_alias=AliasChoices("holiday_date", "date"))
+    type: str = Field(
+        "national",
+        validation_alias=AliasChoices("type", "holiday_type"),
+        description="NATIONAL | REGIONAL | COMPANY_HOLIDAY | OPTIONAL | RESTRICTED",
+    )
+    branch_id: Optional[UUID] = None
+    branch: Optional[str] = Field(None, max_length=100)
+    country: Optional[str] = Field(None, max_length=100)
+    state: Optional[str] = Field(None, max_length=100)
+    department: Optional[str] = Field(None, max_length=100)
     is_recurring: bool = Field(False, description="Whether this recurs annually")
-    # inferred field — confirm with product/spec owner
-    description: Optional[str] = None
+    is_optional: Optional[bool] = None
+    description: Optional[str] = Field(None, max_length=1000)
 
 
 class MasterItemResponse(BaseModel):

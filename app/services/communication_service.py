@@ -40,6 +40,15 @@ class CommunicationService:
         self.session = session
         self.repo = repo
 
+    @staticmethod
+    def _announcement_response(ann, user_id: uuid.UUID, include_targets: bool = False) -> AnnouncementResponse:
+        response = AnnouncementResponse.model_validate(ann)
+        return response.model_copy(update={
+            "author_name": ann.creator.name if ann.creator else None,
+            "is_read": any(read.user_id == user_id for read in ann.reads),
+            "target_employee_ids": response.target_employee_ids if include_targets else None,
+        })
+
     # ------------------------------------------------------------------
     # Announcements Operations
     # ------------------------------------------------------------------
@@ -68,7 +77,7 @@ class CommunicationService:
 
             await self.session.commit()
             full_ann = await self.repo.get_announcement_by_id(ann.id, company_id)
-            return AnnouncementResponse.model_validate(full_ann)
+            return self._announcement_response(full_ann, user_id)
 
         except SQLAlchemyError as exc:
             await self.session.rollback()
@@ -95,7 +104,7 @@ class CommunicationService:
 
             await self.session.commit()
             updated = await self.repo.get_announcement_by_id(ann_uuid, company_id)
-            return AnnouncementResponse.model_validate(updated)
+            return self._announcement_response(updated, user_id)
 
         except AppException:
             await self.session.rollback()
@@ -123,7 +132,7 @@ class CommunicationService:
 
             await self.session.commit()
             updated = await self.repo.get_announcement_by_id(ann_uuid, company_id)
-            return AnnouncementResponse.model_validate(updated)
+            return self._announcement_response(updated, user_id)
 
         except AppException:
             await self.session.rollback()
@@ -151,7 +160,8 @@ class CommunicationService:
                 await self.repo.mark_announcement_read(ann_uuid, user_id)
                 await self.session.commit()
 
-            return AnnouncementResponse.model_validate(ann)
+            response = self._announcement_response(ann, user_id, can_manage)
+            return response.model_copy(update={"is_read": True}) if ann.status == "PUBLISHED" else response
         except AppException:
             raise
         except SQLAlchemyError as exc:
@@ -187,9 +197,29 @@ class CommunicationService:
                 limit=limit,
                 offset=offset,
             )
-            return [AnnouncementResponse.model_validate(a) for a in anns]
+            return [self._announcement_response(a, user_id, can_manage) for a in anns]
         except SQLAlchemyError as exc:
             logger.exception("list_announcements: db error", exc_info=exc)
+            raise DatabaseException() from exc
+
+    async def mark_announcement_unread(
+        self, user_id: uuid.UUID, company_id: uuid.UUID, ann_uuid: uuid.UUID,
+        viewer_role: str,
+    ) -> AnnouncementResponse:
+        visible = await self.repo.list_announcements(
+            company_id=company_id, viewer_id=user_id, viewer_role=viewer_role,
+            active_only=True, ann_uuid=ann_uuid, limit=1,
+        )
+        if not visible:
+            raise AppException(message="Announcement not found.", status_code=status.HTTP_404_NOT_FOUND)
+        try:
+            await self.repo.mark_announcement_unread(ann_uuid, user_id)
+            await self.session.commit()
+            ann = await self.repo.get_announcement_by_id(ann_uuid, company_id)
+            return self._announcement_response(ann, user_id).model_copy(update={"is_read": False})
+        except SQLAlchemyError as exc:
+            await self.session.rollback()
+            logger.exception("mark_announcement_unread: db error", exc_info=exc)
             raise DatabaseException() from exc
 
     async def update_announcement(self, user_id: uuid.UUID, company_id: uuid.UUID, ann_uuid: uuid.UUID, payload: AnnouncementCreate) -> AnnouncementResponse:
@@ -218,7 +248,7 @@ class CommunicationService:
 
             await self.session.commit()
             updated = await self.repo.get_announcement_by_id(ann_uuid, company_id)
-            return AnnouncementResponse.model_validate(updated)
+            return self._announcement_response(updated, user_id)
 
         except AppException:
             await self.session.rollback()
@@ -674,8 +704,8 @@ class CommunicationService:
             active_polls = [p for p in all_polls if p.end_date >= today]
 
             return CommunicationDashboardView(
-                pinned_announcements=[AnnouncementResponse.model_validate(p) for p in pinned],
-                recent_announcements=[AnnouncementResponse.model_validate(r) for r in recent],
+                pinned_announcements=[self._announcement_response(p, user_id) for p in pinned],
+                recent_announcements=[self._announcement_response(r, user_id) for r in recent],
                 company_news=[CompanyNewsResponse.model_validate(n) for n in news],
                 upcoming_events=[CompanyEventResponse.model_validate(e) for e in events],
                 active_polls=[PollResponse.model_validate(p) for p in active_polls],

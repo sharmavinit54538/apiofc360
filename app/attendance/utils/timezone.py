@@ -1,7 +1,10 @@
-"""Timezone utilities for company-aware attendance operations.
+"""Timezone utilities for company-aware and work-location-aware attendance operations.
 
-Provides company timezone resolution with caching, and helpers for
-converting between UTC and company-local time.
+Provides:
+- Organization and work-location / branch IANA timezone resolution with TTL cache.
+- Safe UTC conversions and DST-proof elapsed-time calculations (always converting
+  aware datetimes to UTC before subtracting so spring-forward/fall-back transitions
+  produce exact elapsed durations).
 """
 
 from __future__ import annotations
@@ -9,94 +12,126 @@ from __future__ import annotations
 import logging
 import time as time_module
 from datetime import date, datetime, time, timedelta, timezone, UTC
-from typing import Optional
+from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.attendance.models.office_location import OfficeLocation
 from app.core.config import settings
+from app.models.company import Branch, Company
 from app.models.onboarding import CompanySettings
-from app.models.company import Company
 
 logger = logging.getLogger(__name__)
 
-# In-process TTL cache for company timezones
-# Format: {company_id: (ZoneInfo, expiry_timestamp)}
 _company_tz_cache: dict[str, tuple[ZoneInfo, float]] = {}
 _TZ_CACHE_TTL_SECONDS = 300  # 5 minutes
 
 
 def _cache_key(company_id: str) -> str:
-    """Generate cache key for company_id."""
     return str(company_id)
 
 
+def _safe_zoneinfo(tz_str: str | None, *, label: str = "company") -> ZoneInfo | None:
+    if not tz_str or not str(tz_str).strip():
+        return None
+    try:
+        return ZoneInfo(str(tz_str).strip())
+    except ZoneInfoNotFoundError:
+        logger.warning("Invalid %s timezone '%s'; falling back.", label, tz_str)
+        return None
+
+
 async def get_company_tz(db: AsyncSession, company_id: str) -> ZoneInfo:
-    """Get the company's configured timezone as a ZoneInfo object.
-
-    Uses a 5-minute in-process TTL cache. Falls back to
-    ATTENDANCE_DEFAULT_TIMEZONE with a warning if the configured
-    timezone is invalid or not set.
-
-    Args:
-        db: Database session
-        company_id: Company UUID string
-
-    Returns:
-        ZoneInfo object for the company's timezone
-    """
+    """Get the company's configured timezone as a ZoneInfo object."""
     cache_key = _cache_key(company_id)
     now = time_module.time()
 
-    # Check cache
     if cache_key in _company_tz_cache:
         tz, expiry = _company_tz_cache[cache_key]
         if now < expiry:
             return tz
 
-    # Fetch from database
     stmt = select(CompanySettings.timezone).where(CompanySettings.company_id == company_id)
-    result = await db.execute(stmt)
-    tz_str = result.scalar_one_or_none()
+    tz_str = (await db.execute(stmt)).scalar_one_or_none()
 
     if not tz_str:
         tz_str = (await db.execute(select(Company.timezone).where(Company.id == company_id))).scalar_one_or_none()
 
-    if not tz_str:
-        logger.warning(
-            "Company %s has no timezone configured, using default %s",
-            company_id,
-            settings.ATTENDANCE_DEFAULT_TIMEZONE,
-        )
+    tz = _safe_zoneinfo(tz_str, label=f"company {company_id}")
+    if tz is None:
         tz = ZoneInfo(settings.ATTENDANCE_DEFAULT_TIMEZONE)
-    else:
-        try:
-            tz = ZoneInfo(tz_str.strip())
-        except ZoneInfoNotFoundError:
-            logger.warning(
-                "Company %s has invalid timezone '%s', using default %s",
-                company_id,
-                tz_str,
-                settings.ATTENDANCE_DEFAULT_TIMEZONE,
-            )
-            tz = ZoneInfo(settings.ATTENDANCE_DEFAULT_TIMEZONE)
 
-    # Cache with TTL
     _company_tz_cache[cache_key] = (tz, now + _TZ_CACHE_TTL_SECONDS)
     return tz
 
 
-def invalidate_company_tz(company_id: str) -> None:
-    """Invalidate the cached timezone for a company.
+async def get_employee_tz(
+    db: AsyncSession,
+    employee: Any,
+    fallback_company_tz: Optional[ZoneInfo] = None,
+) -> ZoneInfo:
+    """Resolve authoritative IANA timezone for an employee.
 
-    Call this whenever company timezone settings are updated.
-
-    Args:
-        company_id: Company UUID string
+    Precedence:
+    1. Active `OfficeLocation.timezone` matching `employee.work_location` (company-scoped).
+    2. Active `Branch.timezone` matching `employee.branch_id` or `employee.branch` (company-scoped).
+    3. Organization timezone (`CompanySettings.timezone` -> `Company.timezone` -> default).
     """
-    cache_key = _cache_key(company_id)
-    _company_tz_cache.pop(cache_key, None)
+    company_id = getattr(employee, "company_id", None)
+    work_location = (getattr(employee, "work_location", None) or "").strip()
+    branch_id = getattr(employee, "branch_id", None)
+    branch_name = (getattr(employee, "branch", None) or "").strip()
+
+    if company_id and work_location:
+        loc_low = work_location.lower()
+        loc_tz = (
+            await db.execute(
+                select(OfficeLocation.timezone).where(
+                    and_(
+                        OfficeLocation.company_id == company_id,
+                        OfficeLocation.is_active == True,  # noqa: E712
+                        OfficeLocation.timezone.is_not(None),
+                        or_(
+                            func.lower(func.trim(OfficeLocation.name)) == loc_low,
+                            func.lower(func.trim(OfficeLocation.branch)) == loc_low,
+                        ),
+                    )
+                )
+            )
+        ).scalars().first()
+        parsed_loc_tz = _safe_zoneinfo(loc_tz, label=f"work_location '{work_location}'")
+        if parsed_loc_tz is not None:
+            return parsed_loc_tz
+
+    if company_id and (branch_id is not None or branch_name):
+        branch_conds = [Branch.company_id == company_id, Branch.is_active == True, Branch.timezone.is_not(None)]  # noqa: E712
+        if branch_id is not None:
+            branch_conds.append(Branch.id == branch_id)
+        else:
+            b_low = branch_name.lower()
+            branch_conds.append(
+                or_(
+                    func.lower(func.trim(Branch.name)) == b_low,
+                    func.lower(func.trim(Branch.code)) == b_low,
+                )
+            )
+        br_tz = (await db.execute(select(Branch.timezone).where(and_(*branch_conds)))).scalars().first()
+        parsed_br_tz = _safe_zoneinfo(br_tz, label=f"branch '{branch_name or branch_id}'")
+        if parsed_br_tz is not None:
+            return parsed_br_tz
+
+    if fallback_company_tz is not None:
+        return fallback_company_tz
+    if company_id is not None:
+        return await get_company_tz(db, str(company_id))
+    return ZoneInfo(settings.ATTENDANCE_DEFAULT_TIMEZONE)
+
+
+def invalidate_company_tz(company_id: str) -> None:
+    """Invalidate the cached timezone for a company."""
+    _company_tz_cache.pop(_cache_key(company_id), None)
 
 
 def now_utc() -> datetime:
@@ -104,121 +139,62 @@ def now_utc() -> datetime:
     return datetime.now(UTC)
 
 
+def to_utc(dt: datetime) -> datetime:
+    """Normalize an aware or naive datetime to UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def elapsed_seconds(start_dt: datetime, end_dt: datetime) -> float:
+    """Compute true elapsed seconds across DST boundaries by subtracting in UTC."""
+    return (to_utc(end_dt) - to_utc(start_dt)).total_seconds()
+
+
 def to_company_local(dt_utc: datetime, tz: ZoneInfo) -> datetime:
-    """Convert a UTC datetime to company local time.
-
-    Args:
-        dt_utc: Timezone-aware UTC datetime
-        tz: Company timezone
-
-    Returns:
-        Timezone-aware datetime in company timezone
-    """
-    if dt_utc.tzinfo is None:
-        # Assume UTC if naive
-        dt_utc = dt_utc.replace(tzinfo=timezone.utc)
-    return dt_utc.astimezone(tz)
+    """Convert a UTC datetime to company/location local time."""
+    return to_utc(dt_utc).astimezone(tz)
 
 
 def combine_local(d: date, t: time, tz: ZoneInfo) -> datetime:
-    """Combine a date and time in company timezone to an aware datetime.
+    """Combine a date and naive time in `tz`, handling DST gaps cleanly.
 
-    Args:
-        d: Date component
-        t: Time component (naive, interpreted in company timezone)
-        tz: Company timezone
-
-    Returns:
-        Timezone-aware datetime in company timezone
+    If wall time `t` falls inside a spring-forward gap, advances forward to the
+    exact UTC instant corresponding to post-transition local time so round-trips remain valid.
     """
-    return datetime.combine(d, t).replace(tzinfo=tz)
+    naive = datetime.combine(d, t)
+    candidate = naive.replace(tzinfo=tz, fold=0)
+    # Detect spring-forward nonexistent wall-clock time via UTC round-trip
+    rt = candidate.astimezone(timezone.utc).astimezone(tz)
+    if rt.replace(tzinfo=None) != naive:
+        return rt
+    return candidate
 
 
 def company_today(tz: ZoneInfo) -> date:
-    """Get today's date in the company's timezone.
-
-    Args:
-        tz: Company timezone
-
-    Returns:
-        Date in company timezone
-    """
+    """Get today's date in the given company/location timezone."""
     return now_utc().astimezone(tz).date()
 
 
 def shift_start_datetime(business_date: date, start_time: time, tz: ZoneInfo) -> datetime:
-    """Get shift start as aware datetime in company timezone.
-
-    Args:
-        business_date: The business date (date of shift start)
-        start_time: Shift start time (naive)
-        tz: Company timezone
-
-    Returns:
-        Timezone-aware shift start datetime
-    """
     return combine_local(business_date, start_time, tz)
 
 
 def shift_end_datetime(
     business_date: date, start_time: time, end_time: time, is_overnight: bool, tz: ZoneInfo
 ) -> datetime:
-    """Get shift end as aware datetime in company timezone.
-
-    Args:
-        business_date: The business date (date of shift start)
-        start_time: Shift start time (naive)
-        end_time: Shift end time (naive)
-        is_overnight: Whether shift crosses midnight
-        tz: Company timezone
-
-    Returns:
-        Timezone-aware shift end datetime
-    """
     if is_overnight:
         return combine_local(business_date + timedelta(days=1), end_time, tz)
     return combine_local(business_date, end_time, tz)
 
 
-def checkin_window_start(
-    shift_start: datetime, early_window_mins: int
-) -> datetime:
-    """Get the earliest allowed check-in time (shift start - early window).
-
-    Args:
-        shift_start: Shift start datetime (aware)
-        early_window_mins: Minutes before shift start to allow check-in
-
-    Returns:
-        Earliest allowed check-in datetime (aware)
-    """
-    return shift_start - timedelta(minutes=early_window_mins)
+def checkin_window_start(shift_start: datetime, early_window_mins: int) -> datetime:
+    return (to_utc(shift_start) - timedelta(minutes=early_window_mins)).astimezone(shift_start.tzinfo or timezone.utc)
 
 
-def checkout_window_end(
-    shift_end: datetime, post_shift_window_mins: int
-) -> datetime:
-    """Get the latest allowed check-out time (shift end + post window).
-
-    Args:
-        shift_end: Shift end datetime (aware)
-        post_shift_window_mins: Minutes after shift end to allow check-out
-
-    Returns:
-        Latest allowed check-out datetime (aware)
-    """
-    return shift_end + timedelta(minutes=post_shift_window_mins)
+def checkout_window_end(shift_end: datetime, post_shift_window_mins: int) -> datetime:
+    return (to_utc(shift_end) + timedelta(minutes=post_shift_window_mins)).astimezone(shift_end.tzinfo or timezone.utc)
 
 
 def is_time_in_window(check_time: datetime, window_start: datetime, window_end: datetime) -> bool:
-    """Check if a time falls within a window [window_start, window_end].
-
-    Args:
-        check_time: Time to check (aware)
-        window_start: Window start (aware)
-        window_end: Window end (aware)
-
-    Returns:
-        True if check_time is within window (inclusive)
-    """
-    return window_start <= check_time <= window_end
+    return to_utc(window_start) <= to_utc(check_time) <= to_utc(window_end)

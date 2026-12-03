@@ -57,7 +57,7 @@ class CommunicationRepository:
             select(Announcement)
             .where(and_(Announcement.id == ann_uuid, Announcement.company_id == company_id,
                         self._announcement_active_filter()))
-            .options(selectinload(Announcement.reads))
+            .options(selectinload(Announcement.reads), selectinload(Announcement.creator))
         )
         return result.scalar_one_or_none()
 
@@ -77,7 +77,9 @@ class CommunicationRepository:
         active_only: bool = False,
         ann_uuid: uuid.UUID | None = None,
     ) -> list[Announcement]:
-        stmt = select(Announcement).where(self._announcement_active_filter())
+        stmt = select(Announcement).options(
+            selectinload(Announcement.reads), selectinload(Announcement.creator)
+        ).where(self._announcement_active_filter())
 
         if company_id is not None:
             stmt = stmt.where(Announcement.company_id == company_id)
@@ -208,6 +210,14 @@ class CommunicationRepository:
         self.session.add(obj)
         await self.session.flush()
         return obj
+
+    async def mark_announcement_unread(self, ann_uuid: uuid.UUID, user_uuid: uuid.UUID) -> None:
+        await self.session.execute(
+            delete(AnnouncementRead).where(
+                AnnouncementRead.announcement_id == ann_uuid,
+                AnnouncementRead.user_id == user_uuid,
+            )
+        )
 
     # ------------------------------------------------------------------
     # CompanyNews CRUD

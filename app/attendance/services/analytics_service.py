@@ -11,10 +11,12 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance.models.attendance import Attendance
+from app.attendance.utils.timezone import company_today, get_company_tz
 from app.models.calendar.holiday import HolidayCalendar
 from app.models.core_modules import Holiday
 from app.models.employee import Employee
 from app.models.leave import LeaveRequest
+from app.services.calendar_service import project_holiday_date
 
 
 class AttendanceAnalyticsService:
@@ -89,7 +91,8 @@ class AttendanceAnalyticsService:
 
     async def get_company_analytics(self, company_id: uuid.UUID) -> dict[str, Any]:
         """Fetch today's statistics, checked-in count, absent count, and presence rates."""
-        today = date.today()
+        tz = await get_company_tz(self.db, str(company_id))
+        today = company_today(tz)
         total_active = await self._get_total_active_employees(company_id)
         holidays = await self._get_holiday_dates(company_id, today, today)
         leave_counts = await self._get_leave_counts_by_date(company_id, today, today)
@@ -168,9 +171,15 @@ class AttendanceAnalyticsService:
         emp_res = await self.db.execute(emp_stmt)
         return int(emp_res.scalar() or 0)
 
-    def _resolve_date_range(self, start_date: date | None, end_date: date | None, view_mode: str) -> tuple[date, date]:
+    def _resolve_date_range(
+        self,
+        start_date: date | None,
+        end_date: date | None,
+        view_mode: str,
+        today: date | None = None,
+    ) -> tuple[date, date]:
         """Resolve date range with defaults based on view_mode."""
-        today = date.today()
+        today = today or date.today()
         if start_date and end_date:
             if start_date > end_date:
                 start_date, end_date = end_date, start_date
@@ -190,29 +199,41 @@ class AttendanceAnalyticsService:
         return monday, sunday
 
     async def _get_holiday_dates(self, company_id: uuid.UUID, start_date: date, end_date: date) -> set[date]:
-        """Fetch holiday dates from both Holiday and HolidayCalendar tables."""
+        """Fetch non-archived mandatory company holiday dates (projecting recurring dates)."""
         holidays: set[date] = set()
         res_h = await self.db.execute(
             select(Holiday.holiday_date).where(
                 and_(
+                    Holiday.company_id == company_id,
                     Holiday.holiday_date >= start_date,
                     Holiday.holiday_date <= end_date,
-                    or_(Holiday.company_id == company_id, Holiday.company_id.is_(None)),
                 )
             )
         )
         holidays.update(d for d in res_h.scalars().all() if d is not None)
 
         res_hc = await self.db.execute(
-            select(HolidayCalendar.holiday_date).where(
+            select(HolidayCalendar.holiday_date, HolidayCalendar.is_recurring).where(
                 and_(
                     HolidayCalendar.company_id == company_id,
-                    HolidayCalendar.holiday_date >= start_date,
-                    HolidayCalendar.holiday_date <= end_date,
+                    HolidayCalendar.is_archived == False,  # noqa: E712
+                    HolidayCalendar.is_optional == False,  # noqa: E712
                 )
             )
         )
-        holidays.update(d for d in res_hc.scalars().all() if d is not None)
+        years = range(start_date.year, end_date.year + 1)
+        for h_date, is_recurring in res_hc.all():
+            if not h_date:
+                continue
+            if start_date <= h_date <= end_date:
+                holidays.add(h_date)
+            if is_recurring:
+                for y in years:
+                    if y < h_date.year:
+                        continue
+                    proj = project_holiday_date(h_date, y)
+                    if start_date <= proj <= end_date:
+                        holidays.add(proj)
         return holidays
 
     async def _get_leave_counts_by_date(
@@ -315,7 +336,7 @@ class AttendanceAnalyticsService:
                 and_(
                     Attendance.date >= start_date,
                     Attendance.date <= end_date,
-                    or_(Attendance.company_id == company_id, Attendance.company_id.is_(None)),
+                    Attendance.company_id == company_id,
                     *emp_conds,
                 )
             )

@@ -190,3 +190,25 @@ async def archive_announcement(
         data=res,
         errors=None,
     )
+
+
+@router.patch("/{id}/read", response_model=APIResponse[AnnouncementResponse])
+async def mark_announcement_read(
+    id: uuid.UUID,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    service: Annotated[CommunicationService, Depends(get_communication_service)],
+) -> APIResponse[AnnouncementResponse]:
+    user_id = uuid.UUID(claims["sub"])
+    res = await service.get_announcement(user_id, _company_id(claims), id, False, normalize_operational_role(claims))
+    return APIResponse[AnnouncementResponse](success=True, message="Announcement marked as read.", data=res, errors=None)
+
+
+@router.patch("/{id}/unread", response_model=APIResponse[AnnouncementResponse])
+async def mark_announcement_unread(
+    id: uuid.UUID,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    service: Annotated[CommunicationService, Depends(get_communication_service)],
+) -> APIResponse[AnnouncementResponse]:
+    user_id = uuid.UUID(claims["sub"])
+    res = await service.mark_announcement_unread(user_id, _company_id(claims), id, normalize_operational_role(claims))
+    return APIResponse[AnnouncementResponse](success=True, message="Announcement marked as unread.", data=res, errors=None)

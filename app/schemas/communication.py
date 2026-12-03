@@ -106,6 +106,8 @@ class AnnouncementResponse(BaseModel):
     status: str
     created_by: uuid.UUID
     created_at: datetime
+    author_name: str | None = None
+    is_read: bool | None = None
 
 
 # ---------------------------------------------------------------------------

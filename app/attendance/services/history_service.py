@@ -14,7 +14,7 @@ from app.attendance.repositories.history_repository import AttendanceHistoryRepo
 from app.attendance.schemas.response import AttendanceResponse
 from app.attendance.services.break_service import BreakService
 from app.attendance.services.shift_service import ResolvedShift, ShiftService
-from app.attendance.utils.timezone import get_company_tz
+from app.attendance.utils.timezone import company_today, get_company_tz, get_employee_tz
 from app.core.exceptions import AppException
 
 
@@ -34,14 +34,14 @@ class AttendanceHistoryService:
         if not employee:
             raise AppException("Employee record not found.", status_code=404)
 
-        tz = await get_company_tz(self.db, str(employee.company_id))
-        company_today = date.today()  # This will be replaced with company_today(tz) when needed
+        company_tz = await get_company_tz(self.db, str(employee.company_id))
+        tz = await get_employee_tz(self.db, employee, fallback_company_tz=company_tz)
+        today = company_today(tz)
 
         # Get active session first (might be from previous day for overnight shifts)
         active_session = await self.repo.get_active_session(employee.id)
 
         # Resolve shift for today
-        today = date.today()
         shift_info = await self.shift_service.resolve_for_date(employee, today, tz)
         is_enrolled = bool(getattr(employee, "is_face_enrolled", False) and getattr(employee, "face_embedding", None))
         enrolled_at = getattr(employee, "face_enrolled_at", None)

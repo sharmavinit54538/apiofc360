@@ -26,6 +26,7 @@ from app.attendance.services.face_service import FaceRecognitionService, MATCH_D
 from app.attendance.services.geofence_service import GeofenceService
 from app.attendance.services.validation_service import AttendanceValidationService
 from app.attendance.utils.helpers import save_base64_image, write_audit_log
+from app.attendance.utils.timezone import company_today, elapsed_seconds, get_company_tz, get_employee_tz
 from app.models.employee import Employee
 
 logger = logging.getLogger(__name__)
@@ -56,8 +57,13 @@ class BreakService:
         employee = self.validator.validate_employee(employee, company_id)
 
         # 2. Existing business-rule checks run BEFORE expensive face processing
-        today = date.today()
-        record = await self.repo.get_record_by_date(employee.id, today)
+        # Prefer active open session (supports overnight shift breaks past midnight)
+        record = await self.repo.get_active_session(employee.id)
+        if not record:
+            company_tz = await get_company_tz(self.db, str(company_id))
+            tz = await get_employee_tz(self.db, employee, fallback_company_tz=company_tz)
+            today = company_today(tz)
+            record = await self.repo.get_record_by_date(employee.id, today)
         if not record:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -191,8 +197,13 @@ class BreakService:
         employee = self.validator.validate_employee(employee, company_id)
 
         # 2. Existing business-rule checks run BEFORE expensive face processing
-        today = date.today()
-        record = await self.repo.get_record_by_date(employee.id, today)
+        # Prefer active open session (supports overnight shift breaks past midnight)
+        record = await self.repo.get_active_session(employee.id)
+        if not record:
+            company_tz = await get_company_tz(self.db, str(company_id))
+            tz = await get_employee_tz(self.db, employee, fallback_company_tz=company_tz)
+            today = company_today(tz)
+            record = await self.repo.get_record_by_date(employee.id, today)
         if not record:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -267,10 +278,9 @@ class BreakService:
             except Exception as geo_exc:
                 logger.warning("Break End Geofence check warning: %s", geo_exc)
 
-        # 5. Calculate break duration
+        # 5. Calculate break duration (DST-safe UTC elapsed time)
         now = datetime.now(timezone.utc)
-        delta = now - active_break.break_start
-        duration_minutes = round(max(0.0, delta.total_seconds() / 60.0), 2)
+        duration_minutes = round(max(0.0, elapsed_seconds(active_break.break_start, now) / 60.0), 2)
 
         active_break.break_end = now
         active_break.duration_minutes = duration_minutes
@@ -346,7 +356,7 @@ class BreakService:
 
         total_mins = sum(b.duration_minutes or 0.0 for b in breaks if b.duration_minutes is not None)
         if active_break:
-            current_elapsed = (datetime.now(timezone.utc) - active_break.break_start).total_seconds() / 60.0
+            current_elapsed = elapsed_seconds(active_break.break_start, datetime.now(timezone.utc)) / 60.0
             total_mins += max(0.0, current_elapsed)
 
         return {

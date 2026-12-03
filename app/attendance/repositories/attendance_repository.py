@@ -29,6 +29,7 @@ _ATTENDANCE_EMPLOYEE_COLUMNS = (
     Employee.branch,
     Employee.branch_id,
     Employee.work_location,
+    Employee.state_code,
     Employee.work_mode,
     Employee.shift,
     Employee.shift_id,

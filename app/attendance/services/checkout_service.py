@@ -19,7 +19,7 @@ from app.attendance.services.geofence_service import GeofenceService
 from app.attendance.services.shift_service import CheckoutEval, ShiftService
 from app.attendance.services.validation_service import AttendanceValidationService
 from app.attendance.utils.helpers import save_base64_image, write_audit_log
-from app.attendance.utils.timezone import get_company_tz, now_utc
+from app.attendance.utils.timezone import elapsed_seconds, get_company_tz, get_employee_tz, now_utc
 
 logger = logging.getLogger(__name__)
 
@@ -129,9 +129,8 @@ class AttendanceCheckOutService:
         now_dt = now_utc()
         active_break = await self.break_service.get_active_break_for_attendance(record.id)
         if active_break:
-            delta_break = now_dt - active_break.break_start
             active_break.break_end = now_dt
-            active_break.duration_minutes = round(max(0.0, delta_break.total_seconds() / 60.0), 2)
+            active_break.duration_minutes = round(max(0.0, elapsed_seconds(active_break.break_start, now_dt) / 60.0), 2)
             active_break.status = "COMPLETED"
             active_break.notes = (
                 f"{active_break.notes} | Auto-ended at checkout"
@@ -145,11 +144,13 @@ class AttendanceCheckOutService:
 
         # 8. Shift engine checkout evaluation using stored shift snapshot
         logged_break_hours = record.break_duration or 0.0
-        tz = await get_company_tz(self.db, str(company_id))
+        company_tz = await get_company_tz(self.db, str(company_id))
+        tz = await get_employee_tz(self.db, employee, fallback_company_tz=company_tz)
 
         # Build resolved shift from stored snapshot for accurate evaluation
         if record.scheduled_start and record.scheduled_end:
             from app.attendance.services.shift_service import ResolvedShift
+            sched_hours = elapsed_seconds(record.scheduled_start, record.scheduled_end) / 3600.0
             resolved = ResolvedShift(
                 shift_id=record.shift_id,
                 shift_name=record.shift_name or "Unknown",
@@ -160,8 +161,8 @@ class AttendanceCheckOutService:
                 is_overnight=record.scheduled_end.date() > record.scheduled_start.date(),
                 grace_period_mins=15,  # not used in checkout
                 break_duration_mins=int((record.break_duration or 0) * 60),
-                scheduled_gross_hours=round((record.scheduled_end - record.scheduled_start).total_seconds() / 3600.0, 2),
-                scheduled_net_hours=round(max(0, ((record.scheduled_end - record.scheduled_start).total_seconds() / 3600.0) - (record.break_duration or 0)), 2),
+                scheduled_gross_hours=round(sched_hours, 2),
+                scheduled_net_hours=round(max(0, sched_hours - (record.break_duration or 0)), 2),
                 is_off=record.is_off_day_work,
                 off_reason=None,
                 is_holiday=record.is_holiday_work,
@@ -203,7 +204,7 @@ class AttendanceCheckOutService:
         details = (
             f"Face Check-Out Verified: Date={record.date} | Dist={distance:.3f} | "
             f"Liveness={liveness_score:.2f} | NetHours={eval_result.working_hours} "
-            f"(Gross={round((now_dt - record.check_in_time).total_seconds() / 3600.0, 2)}h, Break={logged_break_hours:.2f}h) | "
+            f"(Gross={round(elapsed_seconds(record.check_in_time, now_dt) / 3600.0, 2)}h, Break={logged_break_hours:.2f}h) | "
             f"Overtime={eval_result.overtime_hours}h | Early={eval_result.is_early_checkout} ({eval_result.early_minutes}m) | "
             f"GPS={lat_val},{lng_val}"
         )

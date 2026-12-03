@@ -369,7 +369,7 @@ class ScheduleShiftInfo(BaseModel):
     start_time: str
     end_time: str
     is_overnight: bool
-    source: Literal["roster", "assignment", "company_default", "fallback"]
+    source: Literal["roster", "assignment", "company_shifts", "company_default", "fallback", "historical_attendance"]
 
 
 class ScheduleToday(BaseModel):
@@ -382,7 +382,7 @@ class ScheduleToday(BaseModel):
     is_off: bool
     is_holiday: bool
     holiday_name: Optional[str] = None
-    source: Literal["roster", "assignment", "company_default", "fallback"]
+    source: Literal["roster", "assignment", "company_shifts", "company_default", "fallback", "historical_attendance"]
     checked_in: bool
     checked_out: bool
     check_in_time: Optional[datetime] = None
@@ -402,7 +402,7 @@ class ScheduleUpcoming(BaseModel):
     is_off: bool
     is_holiday: bool
     holiday_name: Optional[str] = None
-    source: Literal["roster", "assignment", "company_default", "fallback"]
+    source: Literal["roster", "assignment", "company_shifts", "company_default", "fallback", "historical_attendance"]
     working_hours: float
 
 

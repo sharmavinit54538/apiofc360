@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.permissions import _require_admin
+from app.core.rbac import normalize_operational_role, require_tenant_admin, require_tenant_employee_or_above
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.schemas.core_modules.settings import (
@@ -291,26 +292,39 @@ async def create_canonical_designation(
 
 @router.get("/holidays")
 async def list_holidays(
-    claims: dict = Depends(get_current_user_claims),
+    claims: dict = Depends(require_tenant_employee_or_above),
     session: AsyncSession = Depends(get_db_session),
 ):
-    cid = _get_cid(claims)
+    cid = _get_valid_company_id(claims)
     srv = SettingsService(session)
     items = await srv.list_holidays(cid)
     return _ok(items)
 
 
-@router.post("/holidays")
+@router.post("/holidays", status_code=status.HTTP_201_CREATED)
 async def create_holiday(
     payload: HolidayCreateRequest,
-    claims: dict = Depends(get_current_user_claims),
+    claims: dict = Depends(require_tenant_admin),
     session: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin(claims)
-    cid = _get_cid(claims)
+    cid = _get_valid_company_id(claims)
+    uid = _get_uid(claims)
+    role = normalize_operational_role(claims)
     srv = SettingsService(session)
-    res = await srv.create_holiday(cid, payload)
-    return _ok({"id": str(res.id), "name": res.name, "holiday_date": res.holiday_date.isoformat()})
+    res = await srv.create_holiday(cid, payload, actor_id=uid, actor_role=role)
+    return _ok(
+        {
+            "id": str(res.id),
+            "name": res.holiday_name,
+            "holiday_name": res.holiday_name,
+            "holiday_date": res.holiday_date.isoformat(),
+            "holiday_type": res.holiday_type,
+            "branch": res.branch,
+            "is_optional": res.is_optional,
+            "is_recurring": res.is_recurring,
+        },
+        "Holiday created successfully.",
+    )
 
 
 # ── Enterprise Settings Management APIs (9 Target Endpoints) ───────────────

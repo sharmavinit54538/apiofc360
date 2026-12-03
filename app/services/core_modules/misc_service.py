@@ -11,14 +11,19 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance.models.attendance import Attendance
+from app.attendance.utils.timezone import company_today, get_company_tz
 from app.models.asset.asset import Asset
 from app.models.communication import NotificationCenter
+from app.models.calendar import HolidayCalendar
 from app.models.core_modules import Holiday
 from app.models.department import Department
 from app.models.document.company import CompanyDocument
 from app.models.employee import Employee
 from app.models.recruitment import Candidate, Job
+from app.repositories.calendar_repository import CalendarRepository
+from app.repositories.employee_repository import EmployeeRepository
 from app.schemas.core_modules.misc import JobPostingCreateRequest, ReportExportRequest
+from app.services.calendar_service import CalendarService
 
 logger = logging.getLogger(__name__)
 
@@ -297,37 +302,108 @@ class TopLevelMiscService:
             for a in items
         ]
 
-    async def list_holidays(self, company_id: Optional[uuid.UUID]) -> List[Dict[str, Any]]:
-        stmt = select(Holiday)
-        if company_id:
-            stmt = stmt.where(Holiday.company_id == company_id)
-        items = (await self.session.execute(stmt)).scalars().all()
-        return [
+    async def list_holidays(
+        self,
+        company_id: Optional[uuid.UUID],
+        *,
+        user_id: Optional[uuid.UUID] = None,
+        year: Optional[int] = None,
+        branch: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if not company_id:
+            return []
+
+        cal_srv = CalendarService(
+            session=self.session,
+            repo=CalendarRepository(self.session),
+            employee_repo=EmployeeRepository(self.session),
+        )
+        if user_id is not None:
+            hols = await cal_srv.list_employee_holidays(company_id, user_id, year=year)
+        else:
+            hols = await cal_srv.list_holidays(company_id, branch=branch, year=year, include_archived=False)
+
+        items: List[Dict[str, Any]] = [
             {
                 "id": str(h.id),
-                "name": h.name,
-                "holiday_date": h.holiday_date.isoformat(),
-                "type": h.type,
+                "name": h.holiday_name,
+                "holiday_name": h.holiday_name,
+                "holiday_date": (h.projected_date or h.holiday_date).isoformat(),
+                "type": h.holiday_type,
+                "holiday_type": h.holiday_type,
+                "branch": h.branch,
+                "branch_id": str(h.branch_id) if h.branch_id else None,
+                "country": h.country,
+                "state": h.state,
+                "department": h.department,
                 "is_recurring": h.is_recurring,
+                "is_optional": h.is_optional,
+                "selection_status": h.selection_status,
                 "description": h.description,
             }
-            for h in items
+            for h in hols
         ]
+        # Include any non-duplicated legacy company holidays strictly matching company_id
+        legacy_stmt = select(Holiday).where(Holiday.company_id == company_id)
+        legacy_rows = (await self.session.execute(legacy_stmt)).scalars().all()
+        seen_pairs = {(i["holiday_date"], i["name"].strip().lower()) for i in items}
+        for h in legacy_rows:
+            if year is not None and h.holiday_date.year != year and not h.is_recurring:
+                continue
+            d_iso = h.holiday_date.isoformat()
+            if (d_iso, h.name.strip().lower()) in seen_pairs:
+                continue
+            items.append(
+                {
+                    "id": str(h.id),
+                    "name": h.name,
+                    "holiday_name": h.name,
+                    "holiday_date": d_iso,
+                    "type": h.type,
+                    "holiday_type": str(h.type).upper(),
+                    "branch": None,
+                    "branch_id": None,
+                    "country": None,
+                    "state": None,
+                    "department": None,
+                    "is_recurring": h.is_recurring,
+                    "is_optional": str(h.type).lower() in {"optional", "restricted", "floating"},
+                    "selection_status": None,
+                    "description": h.description,
+                }
+            )
+        items.sort(key=lambda x: x["holiday_date"])
+        return items
 
     async def get_top_level_dashboard(
         self, user_id: uuid.UUID, company_id: Optional[uuid.UUID]
     ) -> Dict[str, Any]:
+        upcoming_holidays: List[Dict[str, Any]] = []
+        if company_id is not None:
+            tz = await get_company_tz(self.session, str(company_id))
+            today = company_today(tz)
+            end_window = date.fromordinal(today.toordinal() + 60)
+            cal_srv = CalendarService(
+                session=self.session,
+                repo=CalendarRepository(self.session),
+                employee_repo=EmployeeRepository(self.session),
+            )
+            hols = await cal_srv.list_employee_holidays(company_id, user_id, year=today.year)
+            if end_window.year != today.year:
+                hols.extend(await cal_srv.list_employee_holidays(company_id, user_id, year=end_window.year))
+            for h in hols:
+                eff_date = h.projected_date or h.holiday_date
+                if today <= eff_date <= end_window:
+                    upcoming_holidays.append(
+                        {
+                            "id": str(h.id),
+                            "name": h.holiday_name,
+                            "date": eff_date.isoformat(),
+                            "holiday_type": h.holiday_type,
+                            "is_optional": h.is_optional,
+                        }
+                    )
         return {
             "user_id": str(user_id),
-            "today_attendance": "Marked Present",
-            "leave_balance": {"casual": 8, "sick": 6, "privilege": 14},
-            "pending_tasks": 3,
-            "upcoming_holidays": [
-                {"name": "Gandhi Jayanti", "date": "2026-10-02"},
-                {"name": "Dussehra", "date": "2026-10-20"},
-            ],
-            "announcements": [
-                {"title": "Q4 Kickoff Meeting", "priority": "High"},
-                {"title": "New Health Insurance Benefits Policy", "priority": "Normal"},
-            ],
+            "upcoming_holidays": upcoming_holidays[:10],
         }

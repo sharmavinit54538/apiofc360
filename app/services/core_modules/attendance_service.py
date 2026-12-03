@@ -19,7 +19,7 @@ from app.attendance.services.shift_service import ShiftService
 from app.attendance.services.validation_service import (
     assert_attendance_period_editable, attendance_period_block_reason,
 )
-from app.attendance.utils.timezone import get_company_tz
+from app.attendance.utils.timezone import company_today, elapsed_seconds, get_company_tz, get_employee_tz
 from app.attendance.utils.helpers import write_audit_log
 from app.schemas.core_modules.attendance import (
     AttendanceCheckInRequest,
@@ -40,6 +40,11 @@ _ATTENDANCE_EMPLOYEE_COLUMNS = (
     Employee.last_name,
     Employee.reporting_manager_id,
     Employee.manager_id,
+    Employee.department,
+    Employee.branch,
+    Employee.branch_id,
+    Employee.work_location,
+    Employee.state_code,
     Employee.shift,
     Employee.shift_id,
     Employee.is_deleted,
@@ -121,7 +126,8 @@ class AttendanceCoreService:
         
         # Use shift service for proper shift handling (including night shifts)
         shift_service = ShiftService(self.session)
-        tz = await get_company_tz(self.session, str(actual_company_id))
+        company_tz = await get_company_tz(self.session, str(actual_company_id))
+        tz = await get_employee_tz(self.session, emp, fallback_company_tz=company_tz)
         resolved, business_date = await shift_service.resolve_for_timestamp(emp, now, tz)
         eval_result = shift_service.evaluate_checkin(resolved, now)
         
@@ -250,13 +256,22 @@ class AttendanceCoreService:
         if not actual_company_id:
             raise ValueError("Company context required")
         
-        # Find the active record (might be from previous day for night shifts)
-        # Check today and yesterday
-        tz = await get_company_tz(self.session, str(actual_company_id))
+        # Find the active open session first (handles cross-midnight night shifts cleanly),
+        # then fall back to today or yesterday in the employee's resolved timezone.
+        company_tz = await get_company_tz(self.session, str(actual_company_id))
+        tz = await get_employee_tz(self.session, emp, fallback_company_tz=company_tz)
         today = now.astimezone(tz).date()
         yesterday = today - timedelta(days=1)
-        
-        record = await self.get_today_record(employee_id, today)
+
+        open_stmt = (
+            select(Attendance)
+            .where(Attendance.employee_id == employee_id, Attendance.check_out_time.is_(None))
+            .order_by(Attendance.check_in_time.desc())
+            .limit(1)
+        )
+        record = (await self.session.execute(open_stmt)).scalar_one_or_none()
+        if not record:
+            record = await self.get_today_record(employee_id, today)
         if not record:
             record = await self.get_today_record(employee_id, yesterday)
         
@@ -308,8 +323,8 @@ class AttendanceCoreService:
                     is_overnight=record.scheduled_end.date() > record.scheduled_start.date(),
                     grace_period_mins=15,
                     break_duration_mins=int((record.break_duration or 0) * 60),
-                    scheduled_gross_hours=round((record.scheduled_end - record.scheduled_start).total_seconds() / 3600.0, 2),
-                    scheduled_net_hours=round(max(0, ((record.scheduled_end - record.scheduled_start).total_seconds() / 3600.0) - (record.break_duration or 0)), 2),
+                    scheduled_gross_hours=round(elapsed_seconds(record.scheduled_start, record.scheduled_end) / 3600.0, 2),
+                    scheduled_net_hours=round(max(0, (elapsed_seconds(record.scheduled_start, record.scheduled_end) / 3600.0) - (record.break_duration or 0)), 2),
                     is_off=record.is_off_day_work,
                     off_reason=None,
                     is_holiday=record.is_holiday_work,
@@ -813,7 +828,7 @@ class AttendanceCoreService:
         from app.models.shift import Shift
         from app.attendance.models.attendance import Attendance
         from app.attendance.services.shift_service import ShiftService
-        from app.attendance.utils.timezone import get_company_tz
+        from app.attendance.utils.timezone import company_today, elapsed_seconds, get_company_tz, get_employee_tz
         
         # Get company timezone
         tz = await get_company_tz(self.session, str(company_id))
@@ -823,18 +838,28 @@ class AttendanceCoreService:
         last_day_num = monthrange(year, month)[1]
         last_day = date(year, month, last_day_num)
         
-        # Get holidays for this company/month
+        from app.services.calendar_service import project_holiday_date
+        # Get mandatory non-archived holidays for this company/month (including recurring)
         holiday_stmt = select(HolidayCalendar).where(
             and_(
                 HolidayCalendar.company_id == company_id,
-                HolidayCalendar.holiday_date >= first_day,
-                HolidayCalendar.holiday_date <= last_day,
+                HolidayCalendar.is_archived == False,  # noqa: E712
+                HolidayCalendar.is_optional == False,  # noqa: E712
             )
         )
         holiday_res = await self.session.execute(holiday_stmt)
-        holidays = holiday_res.scalars().all()
-        holiday_dates = {h.holiday_date for h in holidays}
-        holiday_names = {h.holiday_date: h.holiday_name for h in holidays}
+        all_holidays = holiday_res.scalars().all()
+        holiday_dates: set[date] = set()
+        holiday_names: dict[date, str] = {}
+        for h in all_holidays:
+            eff_date = (
+                project_holiday_date(h.holiday_date, year)
+                if h.is_recurring and h.holiday_date.year <= year
+                else h.holiday_date
+            )
+            if first_day <= eff_date <= last_day:
+                holiday_dates.add(eff_date)
+                holiday_names.setdefault(eff_date, h.holiday_name)
         
         # Get default shift for company to determine working days
         shift_service = ShiftService(self.session)

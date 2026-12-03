@@ -21,7 +21,7 @@ from app.attendance.services.geofence_service import GeofenceService
 from app.attendance.services.shift_service import CheckinEval, ShiftService
 from app.attendance.services.validation_service import AttendanceValidationService
 from app.attendance.utils.helpers import save_base64_image, write_audit_log
-from app.attendance.utils.timezone import get_company_tz, now_utc
+from app.attendance.utils.timezone import get_company_tz, get_employee_tz, now_utc
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +71,8 @@ class AttendanceCheckInService:
         self.validator.validate_face_enrolled(employee)
 
         # 3. Check for active session - auto-close stale, return details for same-day
-        tz = await get_company_tz(self.db, str(company_id))
+        company_tz = await get_company_tz(self.db, str(company_id))
+        tz = await get_employee_tz(self.db, employee, fallback_company_tz=company_tz)
         now_dt = now_utc()
         active_session_info = await self.validator.assert_no_active_session_or_auto_close(
             employee.id, tz

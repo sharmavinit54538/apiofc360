@@ -1,16 +1,20 @@
 """Calendar Management API routes."""
 
+from __future__ import annotations
+
 import uuid
-from datetime import date, datetime, timezone
-from typing import Annotated, Optional
+from datetime import date
+from typing import Annotated, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile, status
 
-from app.core.rbac import require_tenant_admin
-from app.middleware.auth import get_current_user_claims
+from app.attendance.utils.timezone import company_today, get_company_tz
+from app.core.rbac import (
+    normalize_operational_role,
+    require_tenant_admin,
+    require_tenant_admin_or_manager,
+    require_tenant_employee_or_above,
+)
 from app.schemas.auth import APIResponse
 from app.schemas.calendar import (
     AnniversaryListItem,
@@ -20,23 +24,39 @@ from app.schemas.calendar import (
     CalendarEventResponse,
     CalendarEventUpdate,
     HolidayCreate,
+    HolidayImportRequest,
+    HolidayImportResult,
+    HolidayOptionalReviewRequest,
+    HolidayOptionalSelectRequest,
+    HolidayOptionalSelectionResponse,
     HolidayResponse,
+    HolidayUpdate,
     MeetingCreate,
     MeetingResponse,
 )
 from app.services.calendar_service import CalendarService, get_calendar_service
-from app.models.calendar import HolidayCalendar as Holiday
 
 router = APIRouter(prefix="/calendar", tags=["Calendar Management"])
 
 
-# Helper dependency to enforce Manager, HR or Admin role
-async def require_manager_or_hr_or_admin(claims: Annotated[dict, Depends(get_current_user_claims)]) -> dict:
-    role = claims.get("role")
-    if role not in {"super_admin", "hr_admin", "manager"}:
-        from app.core.exceptions import AppException
-        raise AppException(message="Access denied.", status_code=status.HTTP_403_FORBIDDEN)
-    return claims
+def _company_uuid(claims: dict) -> uuid.UUID:
+    raw = claims.get("company_id")
+    if not raw:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Company context missing.")
+    try:
+        return uuid.UUID(str(raw))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid company context.") from exc
+
+
+def _user_uuid(claims: dict) -> uuid.UUID:
+    raw = claims.get("sub")
+    if not raw:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User context missing.")
+    try:
+        return uuid.UUID(str(raw))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid user context.") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -55,14 +75,16 @@ async def create_event(
     service: Annotated[CalendarService, Depends(get_calendar_service)],
 ) -> APIResponse[CalendarEventResponse]:
     """Create a new calendar event. Admin and HR only."""
-    user_id = uuid.UUID(claims["sub"])
-    res = await service.create_event(user_id, payload)
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    res = await service.create_event(company_id, user_id, payload)
     return APIResponse[CalendarEventResponse](
         success=True,
         message="Calendar event created successfully.",
         data=res,
         errors=None,
     )
+
 
 @router.get(
     "/events",
@@ -71,7 +93,7 @@ async def create_event(
     summary="List calendar events",
 )
 async def list_events(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
     event_type: str | None = Query(None),
     department: str | None = Query(None),
@@ -82,8 +104,10 @@ async def list_events(
     end_date: Optional[date] = Query(None),
     search: str | None = Query(None),
 ) -> APIResponse[list[CalendarEventResponse]]:
-    """List calendar events with filters."""
+    """List tenant-scoped calendar events with filters."""
+    company_id = _company_uuid(claims)
     res = await service.list_events(
+        company_id,
         event_type=event_type,
         department=department,
         branch=branch,
@@ -100,6 +124,7 @@ async def list_events(
         errors=None,
     )
 
+
 @router.get(
     "/events/{id}",
     status_code=status.HTTP_200_OK,
@@ -108,17 +133,19 @@ async def list_events(
 )
 async def get_event(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
 ) -> APIResponse[CalendarEventResponse]:
-    """Retrieve full details of a calendar event."""
-    res = await service.get_event(id)
+    """Retrieve full details of a tenant calendar event."""
+    company_id = _company_uuid(claims)
+    res = await service.get_event(company_id, id)
     return APIResponse[CalendarEventResponse](
         success=True,
         message="Calendar event details retrieved successfully.",
         data=res,
         errors=None,
     )
+
 
 @router.put(
     "/events/{id}",
@@ -133,13 +160,15 @@ async def update_event(
     service: Annotated[CalendarService, Depends(get_calendar_service)],
 ) -> APIResponse[CalendarEventResponse]:
     """Update calendar event details. Admin and HR only."""
-    res = await service.update_event(id, payload)
+    company_id = _company_uuid(claims)
+    res = await service.update_event(company_id, id, payload)
     return APIResponse[CalendarEventResponse](
         success=True,
         message="Calendar event updated successfully.",
         data=res,
         errors=None,
     )
+
 
 @router.delete(
     "/events/{id}",
@@ -153,7 +182,8 @@ async def delete_event(
     service: Annotated[CalendarService, Depends(get_calendar_service)],
 ) -> APIResponse[None]:
     """Soft delete a calendar event. Admin and HR only."""
-    await service.delete_event(id)
+    company_id = _company_uuid(claims)
+    await service.delete_event(company_id, id)
     return APIResponse[None](
         success=True,
         message="Calendar event deleted successfully.",
@@ -163,7 +193,7 @@ async def delete_event(
 
 
 # ---------------------------------------------------------------------------
-# Holidays Endpoints
+# Holidays Endpoints (fixed literal paths placed BEFORE /{id})
 # ---------------------------------------------------------------------------
 
 @router.post(
@@ -177,8 +207,11 @@ async def create_holiday(
     claims: Annotated[dict, Depends(require_tenant_admin)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
 ) -> APIResponse[HolidayResponse]:
-    """Create a new holiday entry. Admin and HR only."""
-    res = await service.create_holiday(payload)
+    """Create a validated tenant holiday with branch/region/optional scope and payroll lock protection."""
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    role = normalize_operational_role(claims)
+    res = await service.create_holiday(company_id, payload, actor_id=user_id, actor_role=role)
     return APIResponse[HolidayResponse](
         success=True,
         message="Holiday created successfully.",
@@ -186,26 +219,309 @@ async def create_holiday(
         errors=None,
     )
 
+
 @router.get(
     "/holidays",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[list[HolidayResponse]],
-    summary="List holidays",
+    summary="List tenant holidays",
 )
 async def list_holidays(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
     branch: str | None = Query(None),
-    year: int | None = Query(None),
+    branch_id: uuid.UUID | None = Query(None),
+    country: str | None = Query(None),
+    state: str | None = Query(None),
+    department: str | None = Query(None),
+    year: int | None = Query(None, ge=1900, le=2200),
+    include_archived: bool = Query(False),
+    include_optional: bool = Query(True),
+    company_wide_only: bool = Query(False),
 ) -> APIResponse[list[HolidayResponse]]:
-    """List holidays with branch or year filters."""
-    res = await service.list_holidays(branch=branch, year=year)
+    """List holidays for caller's organization with branch/regional/year filters."""
+    company_id = _company_uuid(claims)
+    role = normalize_operational_role(claims)
+    if include_archived and role not in {"hr_admin", "it_admin"}:
+        include_archived = False
+
+    if role == "employee" or role == "intern":
+        # Non-admin employees receive only applicable holidays (never unrelated regional/branch holidays)
+        res = await service.list_employee_holidays(company_id, _user_uuid(claims), year=year)
+    else:
+        res = await service.list_holidays(
+            company_id,
+            branch=branch,
+            branch_id=branch_id,
+            country=country,
+            state=state,
+            department=department,
+            year=year,
+            include_archived=include_archived,
+            include_optional=include_optional,
+            company_wide_only=company_wide_only,
+        )
     return APIResponse[list[HolidayResponse]](
         success=True,
         message="Holidays list retrieved.",
         data=res,
         errors=None,
     )
+
+
+@router.get(
+    "/holidays/my",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[list[HolidayResponse]],
+    summary="Get holidays applicable to signed-in employee",
+)
+async def list_my_holidays(
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
+    service: Annotated[CalendarService, Depends(get_calendar_service)],
+    year: int | None = Query(None, ge=1900, le=2200),
+) -> APIResponse[list[HolidayResponse]]:
+    """Return company-wide and branch/department/state-matched holidays plus optional holiday selection state."""
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    res = await service.list_employee_holidays(company_id, user_id, year=year)
+    return APIResponse[list[HolidayResponse]](
+        success=True,
+        message="Applicable employee holidays retrieved.",
+        data=res,
+        errors=None,
+    )
+
+
+@router.get(
+    "/holidays/export",
+    status_code=status.HTTP_200_OK,
+    summary="Export holidays as formula-safe CSV",
+)
+async def export_holidays(
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
+    service: Annotated[CalendarService, Depends(get_calendar_service)],
+    year: int | None = Query(None, ge=1900, le=2200),
+    branch: str | None = Query(None),
+    include_archived: bool = Query(False),
+) -> Response:
+    company_id = _company_uuid(claims)
+    role = normalize_operational_role(claims)
+    if include_archived and role not in {"hr_admin", "it_admin"}:
+        include_archived = False
+    csv_text = await service.export_holidays_csv(
+        company_id, year=year, branch=branch, include_archived=include_archived
+    )
+    return Response(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="holidays.csv"'},
+    )
+
+
+@router.post(
+    "/holidays/import",
+    status_code=status.HTTP_201_CREATED,
+    response_model=APIResponse[HolidayImportResult],
+    summary="Import holidays from validated JSON payload",
+)
+async def import_holidays(
+    payload: HolidayImportRequest,
+    claims: Annotated[dict, Depends(require_tenant_admin)],
+    service: Annotated[CalendarService, Depends(get_calendar_service)],
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> APIResponse[HolidayImportResult]:
+    """Import holidays atomically (or in explicit partial mode) with duplicate and lock checks."""
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    role = normalize_operational_role(claims)
+    res = await service.import_holidays(
+        company_id,
+        payload,
+        actor_id=user_id,
+        actor_role=role,
+        header_idempotency_key=idempotency_key,
+    )
+    return APIResponse[HolidayImportResult](
+        success=True,
+        message=f"Holiday import completed: {res.created} created, {res.updated} updated, {res.skipped} skipped.",
+        data=res,
+        errors=None,
+    )
+
+
+@router.post(
+    "/holidays/import-file",
+    status_code=status.HTTP_201_CREATED,
+    response_model=APIResponse[HolidayImportResult],
+    summary="Import holidays from uploaded CSV or XLSX file",
+)
+async def import_holidays_file(
+    claims: Annotated[dict, Depends(require_tenant_admin)],
+    service: Annotated[CalendarService, Depends(get_calendar_service)],
+    file: UploadFile = File(...),
+    mode: Literal["atomic", "partial"] = Form("atomic"),
+    update_existing: bool = Form(False),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> APIResponse[HolidayImportResult]:
+    """Upload and validate .csv or .xlsx holiday sheet (<= 5 MB)."""
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    role = normalize_operational_role(claims)
+    res = await service.import_holidays_file(
+        company_id,
+        file,
+        mode=mode,
+        update_existing=update_existing,
+        actor_id=user_id,
+        actor_role=role,
+        header_idempotency_key=idempotency_key,
+    )
+    return APIResponse[HolidayImportResult](
+        success=True,
+        message=f"Holiday file import completed: {res.created} created, {res.updated} updated, {res.skipped} skipped.",
+        data=res,
+        errors=None,
+    )
+
+
+@router.get(
+    "/holidays/optional/selections",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[list[HolidayOptionalSelectionResponse]],
+    summary="List optional holiday selections (Admin/Manager view)",
+)
+async def list_optional_holiday_selections(
+    claims: Annotated[dict, Depends(require_tenant_admin_or_manager)],
+    service: Annotated[CalendarService, Depends(get_calendar_service)],
+    status_filter: str | None = Query(None, alias="status"),
+    year: int | None = Query(None, ge=1900, le=2200),
+    employee_id: uuid.UUID | None = Query(None),
+) -> APIResponse[list[HolidayOptionalSelectionResponse]]:
+    company_id = _company_uuid(claims)
+    res = await service.list_optional_selections(
+        company_id, status_filter=status_filter, year=year, employee_id=employee_id
+    )
+    return APIResponse[list[HolidayOptionalSelectionResponse]](
+        success=True,
+        message="Optional holiday selections retrieved.",
+        data=res,
+        errors=None,
+    )
+
+
+@router.post(
+    "/holidays/optional/selections/{selection_id}/review",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[HolidayOptionalSelectionResponse],
+    summary="Approve or reject an optional holiday selection",
+)
+async def review_optional_holiday_selection(
+    selection_id: uuid.UUID,
+    payload: HolidayOptionalReviewRequest,
+    claims: Annotated[dict, Depends(require_tenant_admin_or_manager)],
+    service: Annotated[CalendarService, Depends(get_calendar_service)],
+) -> APIResponse[HolidayOptionalSelectionResponse]:
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    role = normalize_operational_role(claims)
+    res = await service.review_optional_holiday(company_id, selection_id, user_id, role, payload)
+    return APIResponse[HolidayOptionalSelectionResponse](
+        success=True,
+        message=f"Optional holiday selection {res.status.lower()}.",
+        data=res,
+        errors=None,
+    )
+
+
+@router.get(
+    "/holidays/{id}",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[HolidayResponse],
+    summary="Get holiday detail by ID",
+)
+async def get_holiday(
+    id: uuid.UUID,
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
+    service: Annotated[CalendarService, Depends(get_calendar_service)],
+) -> APIResponse[HolidayResponse]:
+    company_id = _company_uuid(claims)
+    res = await service.get_holiday(company_id, id)
+    return APIResponse[HolidayResponse](
+        success=True,
+        message="Holiday retrieved successfully.",
+        data=res,
+        errors=None,
+    )
+
+
+@router.post(
+    "/holidays/{id}/select",
+    status_code=status.HTTP_201_CREATED,
+    response_model=APIResponse[HolidayOptionalSelectionResponse],
+    summary="Select an optional holiday (Employee)",
+)
+async def select_optional_holiday(
+    id: uuid.UUID,
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
+    service: Annotated[CalendarService, Depends(get_calendar_service)],
+    payload: HolidayOptionalSelectRequest | None = None,
+) -> APIResponse[HolidayOptionalSelectionResponse]:
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    res = await service.select_optional_holiday(company_id, user_id, id, payload)
+    return APIResponse[HolidayOptionalSelectionResponse](
+        success=True,
+        message="Optional holiday selection submitted for approval.",
+        data=res,
+        errors=None,
+    )
+
+
+@router.post(
+    "/holidays/{id}/archive",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[HolidayResponse],
+    summary="Archive a holiday",
+)
+async def archive_holiday(
+    id: uuid.UUID,
+    claims: Annotated[dict, Depends(require_tenant_admin)],
+    service: Annotated[CalendarService, Depends(get_calendar_service)],
+) -> APIResponse[HolidayResponse]:
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    role = normalize_operational_role(claims)
+    res = await service.archive_holiday(company_id, id, actor_id=user_id, actor_role=role)
+    return APIResponse[HolidayResponse](
+        success=True,
+        message="Holiday archived successfully.",
+        data=res,
+        errors=None,
+    )
+
+
+@router.post(
+    "/holidays/{id}/restore",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[HolidayResponse],
+    summary="Restore an archived holiday",
+)
+async def restore_holiday(
+    id: uuid.UUID,
+    claims: Annotated[dict, Depends(require_tenant_admin)],
+    service: Annotated[CalendarService, Depends(get_calendar_service)],
+) -> APIResponse[HolidayResponse]:
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    role = normalize_operational_role(claims)
+    res = await service.restore_holiday(company_id, id, actor_id=user_id, actor_role=role)
+    return APIResponse[HolidayResponse](
+        success=True,
+        message="Holiday restored successfully.",
+        data=res,
+        errors=None,
+    )
+
 
 @router.put(
     "/holidays/{id}",
@@ -215,12 +531,15 @@ async def list_holidays(
 )
 async def update_holiday(
     id: uuid.UUID,
-    payload: HolidayCreate,
+    payload: HolidayUpdate,
     claims: Annotated[dict, Depends(require_tenant_admin)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
 ) -> APIResponse[HolidayResponse]:
     """Update holiday parameters. Admin and HR only."""
-    res = await service.update_holiday(id, payload)
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    role = normalize_operational_role(claims)
+    res = await service.update_holiday(company_id, id, payload, actor_id=user_id, actor_role=role)
     return APIResponse[HolidayResponse](
         success=True,
         message="Holiday updated successfully.",
@@ -228,118 +547,57 @@ async def update_holiday(
         errors=None,
     )
 
+
+@router.patch(
+    "/holidays/{id}",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[HolidayResponse],
+    summary="Partially update holiday details",
+)
+async def patch_holiday(
+    id: uuid.UUID,
+    payload: HolidayUpdate,
+    claims: Annotated[dict, Depends(require_tenant_admin)],
+    service: Annotated[CalendarService, Depends(get_calendar_service)],
+) -> APIResponse[HolidayResponse]:
+    """Partially update holiday parameters. Admin and HR only."""
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    role = normalize_operational_role(claims)
+    res = await service.update_holiday(company_id, id, payload, actor_id=user_id, actor_role=role)
+    return APIResponse[HolidayResponse](
+        success=True,
+        message="Holiday updated successfully.",
+        data=res,
+        errors=None,
+    )
+
+
 @router.delete(
     "/holidays/{id}",
     status_code=status.HTTP_200_OK,
-    response_model=APIResponse[None],
+    response_model=APIResponse[dict | None],
     summary="Delete holiday entry",
 )
 async def delete_holiday(
     id: uuid.UUID,
     claims: Annotated[dict, Depends(require_tenant_admin)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
-) -> APIResponse[None]:
-    """Delete holiday record. Admin and HR only."""
-    await service.delete_holiday(id)
-    return APIResponse[None](
-        success=True,
-        message="Holiday deleted successfully.",
-        data=None,
-        errors=None,
+) -> APIResponse[dict | None]:
+    """Delete unreferenced holiday or archive if referenced by approved optional selections."""
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    role = normalize_operational_role(claims)
+    outcome = await service.delete_holiday(company_id, id, actor_id=user_id, actor_role=role)
+    msg = (
+        "Holiday archived to preserve historical selection records."
+        if outcome.get("archived")
+        else "Holiday deleted successfully."
     )
-
-
-# ---------------------------------------------------------------------------
-# Holiday Import Endpoint
-# ---------------------------------------------------------------------------
-
-class HolidayImportRow(BaseModel):
-    date: date
-    name: str = Field(min_length=1, max_length=200)
-    branch: str | None = Field(default=None, max_length=100)
-    description: str | None = Field(default=None, max_length=500)
-    is_recurring: bool = True
-
-
-class HolidayImportRequest(BaseModel):
-    holidays: list[HolidayImportRow]
-
-
-class HolidayImportResult(BaseModel):
-    created: int
-    updated: int
-    skipped: int
-    errors: list[dict]
-
-
-@router.post(
-    "/holidays/import",
-    status_code=status.HTTP_201_CREATED,
-    response_model=APIResponse[HolidayImportResult],
-    summary="Import holidays from CSV/JSON",
-)
-async def import_holidays(
-    payload: HolidayImportRequest,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
-    service: Annotated[CalendarService, Depends(get_calendar_service)],
-) -> APIResponse[HolidayImportResult]:
-    """Import holiday records from structured data. Admin and HR only."""
-    company_id_str = claims.get("company_id")
-    if not company_id_str:
-        raise HTTPException(status_code=403, detail="Company context missing")
-    company_id = uuid.UUID(company_id_str)
-
-    created = 0
-    updated = 0
-    skipped = 0
-    errors = []
-
-    for idx, holiday in enumerate(payload.holidays):
-        try:
-            # Check for existing holiday on same date and branch
-            existing_stmt = select(Holiday).where(
-                Holiday.company_id == company_id,
-                Holiday.date == holiday.date,
-                Holiday.branch == (holiday.branch or "default"),
-            )
-            existing_res = await service.session.execute(existing_stmt)
-            existing = existing_res.scalar_one_or_none()
-
-            if existing:
-                # Update existing
-                existing.name = holiday.name
-                existing.description = holiday.description
-                existing.is_recurring = holiday.is_recurring
-                existing.updated_at = datetime.now(timezone.utc)
-                updated += 1
-            else:
-                # Create new
-                new_holiday = Holiday(
-                    id=uuid.uuid4(),
-                    company_id=company_id,
-                    date=holiday.date,
-                    name=holiday.name,
-                    branch=holiday.branch or "default",
-                    description=holiday.description,
-                    is_recurring=holiday.is_recurring,
-                )
-                service.session.add(new_holiday)
-                created += 1
-        except Exception as e:
-            errors.append({"row": idx, "error": str(e)})
-            skipped += 1
-
-    await service.session.commit()
-
-    return APIResponse[HolidayImportResult](
+    return APIResponse[dict | None](
         success=True,
-        message=f"Holiday import completed: {created} created, {updated} updated, {skipped} skipped.",
-        data=HolidayImportResult(
-            created=created,
-            updated=updated,
-            skipped=skipped,
-            errors=errors,
-        ),
+        message=msg,
+        data=outcome,
         errors=None,
     )
 
@@ -356,18 +614,20 @@ async def import_holidays(
 )
 async def create_meeting(
     payload: MeetingCreate,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
 ) -> APIResponse[MeetingResponse]:
     """Schedule a meeting. Organizer double booking is automatically blocked."""
-    user_id = uuid.UUID(claims["sub"])
-    res = await service.create_meeting(user_id, payload)
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    res = await service.create_meeting(company_id, user_id, payload)
     return APIResponse[MeetingResponse](
         success=True,
         message="Meeting scheduled successfully.",
         data=res,
         errors=None,
     )
+
 
 @router.get(
     "/meetings",
@@ -376,14 +636,16 @@ async def create_meeting(
     summary="List scheduled meetings",
 )
 async def list_meetings(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
     organizer_id: uuid.UUID | None = Query(None),
     meeting_date: Optional[date] = Query(None),
     status_filter: str | None = Query(None, alias="status"),
 ) -> APIResponse[list[MeetingResponse]]:
-    """List scheduled meetings."""
+    """List scheduled tenant meetings."""
+    company_id = _company_uuid(claims)
     res = await service.list_meetings(
+        company_id,
         organizer_id=organizer_id,
         meeting_date=meeting_date,
         status=status_filter,
@@ -395,6 +657,7 @@ async def list_meetings(
         errors=None,
     )
 
+
 @router.get(
     "/meetings/{id}",
     status_code=status.HTTP_200_OK,
@@ -403,17 +666,19 @@ async def list_meetings(
 )
 async def get_meeting(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
 ) -> APIResponse[MeetingResponse]:
     """Get full details of meeting and invited participants."""
-    res = await service.get_meeting(id)
+    company_id = _company_uuid(claims)
+    res = await service.get_meeting(company_id, id)
     return APIResponse[MeetingResponse](
         success=True,
         message="Meeting details retrieved successfully.",
         data=res,
         errors=None,
     )
+
 
 @router.put(
     "/meetings/{id}",
@@ -424,17 +689,19 @@ async def get_meeting(
 async def update_meeting(
     id: uuid.UUID,
     payload: MeetingCreate,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
 ) -> APIResponse[MeetingResponse]:
     """Update meeting parameters. Validates organizer overlaps."""
-    res = await service.update_meeting(id, payload)
+    company_id = _company_uuid(claims)
+    res = await service.update_meeting(company_id, id, payload)
     return APIResponse[MeetingResponse](
         success=True,
         message="Meeting updated successfully.",
         data=res,
         errors=None,
     )
+
 
 @router.delete(
     "/meetings/{id}",
@@ -444,11 +711,12 @@ async def update_meeting(
 )
 async def delete_meeting(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
 ) -> APIResponse[None]:
     """Delete meeting schedule."""
-    await service.delete_meeting(id)
+    company_id = _company_uuid(claims)
+    await service.delete_meeting(company_id, id)
     return APIResponse[None](
         success=True,
         message="Meeting cancelled successfully.",
@@ -458,7 +726,7 @@ async def delete_meeting(
 
 
 # ---------------------------------------------------------------------------
-# Birthdays & Anniversaries Endpoints
+# Birthdays & Anniversaries Endpoints (company timezone aware)
 # ---------------------------------------------------------------------------
 
 @router.get(
@@ -468,19 +736,25 @@ async def delete_meeting(
     summary="Get today's employee birthdays",
 )
 async def list_birthdays(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
-    target_date: Optional[date] = Query(None, description="Query date (defaults to today)"),
+    target_date: Optional[date] = Query(None, description="Query date (defaults to company today)"),
 ) -> APIResponse[list[BirthdayListItem]]:
-    """List active employee birthdays today."""
-    query_date = target_date or date.today()
-    res = await service.get_birthdays(query_date)
+    """List active employee birthdays in company timezone."""
+    company_id = _company_uuid(claims)
+    if target_date is None:
+        tz = await get_company_tz(service.session, str(company_id))
+        query_date = company_today(tz)
+    else:
+        query_date = target_date
+    res = await service.get_birthdays(company_id, query_date)
     return APIResponse[list[BirthdayListItem]](
         success=True,
         message="Birthdays retrieved.",
         data=res,
         errors=None,
     )
+
 
 @router.get(
     "/anniversaries",
@@ -489,13 +763,18 @@ async def list_birthdays(
     summary="Get today's employee work joining anniversaries",
 )
 async def list_anniversaries(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
-    target_date: Optional[date] = Query(None, description="Query date (defaults to today)"),
+    target_date: Optional[date] = Query(None, description="Query date (defaults to company today)"),
 ) -> APIResponse[list[AnniversaryListItem]]:
-    """List active employee work anniversaries today."""
-    query_date = target_date or date.today()
-    res = await service.get_anniversaries(query_date)
+    """List active employee work anniversaries in company timezone."""
+    company_id = _company_uuid(claims)
+    if target_date is None:
+        tz = await get_company_tz(service.session, str(company_id))
+        query_date = company_today(tz)
+    else:
+        query_date = target_date
+    res = await service.get_anniversaries(company_id, query_date)
     return APIResponse[list[AnniversaryListItem]](
         success=True,
         message="Anniversaries retrieved.",
@@ -515,12 +794,13 @@ async def list_anniversaries(
     summary="Get calendar dashboard view",
 )
 async def get_dashboard(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     service: Annotated[CalendarService, Depends(get_calendar_service)],
 ) -> APIResponse[CalendarDashboardView]:
     """Retrieve full unified calendar dashboard view for the caller."""
-    user_id = uuid.UUID(claims["sub"])
-    res = await service.get_dashboard(user_id)
+    company_id = _company_uuid(claims)
+    user_id = _user_uuid(claims)
+    res = await service.get_dashboard(company_id, user_id)
     return APIResponse[CalendarDashboardView](
         success=True,
         message="Calendar dashboard retrieved successfully.",

@@ -10,15 +10,20 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.core_modules import EmploymentType, Holiday
+from app.core.exceptions import ValidationException
+from app.models.core_modules import EmploymentType
 from app.models.onboarding import CompanySettings
 from app.models.company import Company
+from app.repositories.calendar_repository import CalendarRepository
+from app.repositories.employee_repository import EmployeeRepository
+from app.schemas.calendar import HolidayCreate, HolidayResponse
 from app.schemas.core_modules.settings import (
     CompanyConfigSectionUpdate,
     DesignationCreateRequest,
     EmploymentTypeCreateRequest,
     HolidayCreateRequest,
 )
+from app.services.calendar_service import CalendarService
 
 logger = logging.getLogger(__name__)
 
@@ -262,36 +267,65 @@ class SettingsService:
             "created_at": item.created_at.isoformat() if item.created_at else None,
         }
 
-    # ── Master Data: Holidays ──────────────────────────────────────────────────
+    # ── Master Data: Holidays (Unified via CalendarService / HolidayCalendar) ───
 
     async def list_holidays(self, company_id: Optional[uuid.UUID]) -> List[Dict[str, Any]]:
-        stmt = select(Holiday)
-        if company_id:
-            stmt = stmt.where(Holiday.company_id == company_id)
-        holidays = (await self.session.execute(stmt)).scalars().all()
+        if not company_id:
+            return []
+        cal_srv = CalendarService(
+            session=self.session,
+            repo=CalendarRepository(self.session),
+            employee_repo=EmployeeRepository(self.session),
+        )
+        holidays = await cal_srv.list_holidays(company_id, include_archived=False)
         return [
             {
                 "id": str(h.id),
-                "name": h.name,
+                "name": h.holiday_name,
+                "holiday_name": h.holiday_name,
                 "holiday_date": h.holiday_date.isoformat(),
-                "type": h.type,
+                "type": h.holiday_type.lower(),
+                "holiday_type": h.holiday_type,
+                "branch_id": str(h.branch_id) if h.branch_id else None,
+                "branch": h.branch,
+                "country": h.country,
+                "state": h.state,
+                "department": h.department,
                 "is_recurring": h.is_recurring,
+                "is_optional": h.is_optional,
                 "description": h.description,
             }
             for h in holidays
         ]
 
-    async def create_holiday(self, company_id: Optional[uuid.UUID], payload: HolidayCreateRequest) -> Holiday:
-        item = Holiday(
-            id=uuid.uuid4(),
-            company_id=company_id,
-            name=payload.name,
+    async def create_holiday(
+        self,
+        company_id: Optional[uuid.UUID],
+        payload: HolidayCreateRequest,
+        *,
+        actor_id: Optional[uuid.UUID] = None,
+        actor_role: Optional[str] = None,
+    ) -> HolidayResponse:
+        if not company_id:
+            raise ValidationException(message="Company context is required to create holidays.")
+        cal_srv = CalendarService(
+            session=self.session,
+            repo=CalendarRepository(self.session),
+            employee_repo=EmployeeRepository(self.session),
+        )
+        cal_payload = HolidayCreate(
+            holiday_name=payload.name,
             holiday_date=payload.holiday_date,
-            type=payload.type,
+            holiday_type=payload.type,
+            branch_id=payload.branch_id,
+            branch=payload.branch,
+            country=payload.country,
+            state=payload.state,
+            department=payload.department,
             is_recurring=payload.is_recurring,
+            is_optional=payload.is_optional,
             description=payload.description,
         )
-        self.session.add(item)
-        await self.session.commit()
-        await self.session.refresh(item)
-        return item
+        return await cal_srv.create_holiday(
+            company_id, cal_payload, actor_id=actor_id, actor_role=actor_role
+        )
