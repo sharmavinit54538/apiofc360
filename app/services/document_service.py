@@ -157,6 +157,7 @@ class DocumentService:
             verified_by=doc.verified_by,
             verified_at=doc.verified_at,
             file_url=f"/documents/employees/{doc.id}/download",
+            preview_url=f"/documents/employees/{doc.id}/preview",
             document_type=doc.document_type,
             employee_name=emp_name,
             employee_code=emp_code,
@@ -188,6 +189,7 @@ class DocumentService:
             created_at=doc.created_at,
             updated_at=doc.updated_at,
             file_url=f"/documents/company/{doc.id}/download",
+            preview_url=f"/documents/company/{doc.id}/preview",
             category_name=cat_name,
             category_code=cat_code,
             uploaded_by_name=uploader_name,
@@ -316,6 +318,8 @@ class DocumentService:
         company_id: uuid.UUID | None = None,
         ip_address: str | None = None,
         action: str = "VIEW",
+        *,
+        log_access: bool = True,
     ) -> EmployeeDocumentResponse:
         """Fetch document with permission verification BEFORE audit logging (Rule 1.6)."""
         doc = await self.repo.get_employee_document_by_id(doc_uuid, company_id=company_id)
@@ -341,7 +345,48 @@ class DocumentService:
                 await self.session.rollback()
             raise AppException(message="Document not found.", status_code=status.HTTP_404_NOT_FOUND)
 
-        # Audit successful VIEW or DOWNLOAD
+        if log_access:
+            # Audit successful VIEW or DOWNLOAD
+            await self.repo.create_audit_log(
+                company_id=company_id,
+                user_id=user_id,
+                action=action.upper(),
+                target_type="EMPLOYEE_DOC",
+                target_id=doc_uuid,
+                details=f"{action.capitalize()} document: {doc.title}",
+                ip_address=ip_address,
+            )
+            await self.session.commit()
+
+        return self._enrich_employee_doc(doc)
+
+    async def prepare_employee_document_stream(
+        self,
+        user_id: uuid.UUID,
+        doc_uuid: uuid.UUID,
+        claims: dict,
+        company_id: uuid.UUID | None = None,
+        ip_address: str | None = None,
+        action: str = "DOWNLOAD",
+    ) -> tuple[Any, Any]:
+        """Authorize access, resolve a validated storage file, record audit log, and return (doc, Path)."""
+        await self.get_employee_document(
+            user_id=user_id,
+            doc_uuid=doc_uuid,
+            claims=claims,
+            company_id=company_id,
+            ip_address=ip_address,
+            action=action,
+            log_access=False,
+        )
+        doc = await self.repo.get_employee_document_by_id(doc_uuid, company_id=company_id)
+        if not doc:
+            raise AppException(message="Document not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+        safe_path = self.storage.resolve_existing_document_file(
+            doc.file_path,
+            document_url=getattr(doc, "document_url", None),
+        )
         await self.repo.create_audit_log(
             company_id=company_id,
             user_id=user_id,
@@ -352,8 +397,7 @@ class DocumentService:
             ip_address=ip_address,
         )
         await self.session.commit()
-
-        return self._enrich_employee_doc(doc)
+        return doc, safe_path
 
     async def update_employee_document(
         self,
@@ -386,8 +430,12 @@ class DocumentService:
             if payload.status is not None or payload.visibility is not None:
                 raise AppException(message="Employees cannot change document status or visibility.", status_code=status.HTTP_403_FORBIDDEN)
 
-        # Use exclude_unset=True so None values explicitly provided are not ignored (Rule 2.2)
-        update_data = payload.model_dump(exclude_unset=True)
+        # Only apply explicitly non-None metadata updates for non-nullable fields (Rules 2.2, 2.7)
+        update_data = {
+            k: v
+            for k, v in payload.model_dump(exclude_unset=True).items()
+            if not (k in {"visibility", "status", "is_verified"} and v is None)
+        }
 
         # Generic PUT may only set PENDING or REQUIRES_SIGNATURE (Rule 2.2)
         if "status" in update_data and update_data["status"] is not None:
@@ -408,13 +456,14 @@ class DocumentService:
             if file:
                 saved_info = await self.storage.save_file(file)
                 new_saved_path = saved_info["file_path"]
-                new_version = doc.version + 1
+                new_version = (doc.version or 1) + 1
 
                 # Changed file must reset status to PENDING and is_verified to False (Rule 2.2)
                 self._apply_status(doc, "PENDING", uploader_id)
 
                 update_data.update({
                     "file_path": new_saved_path,
+                    "document_url": f"/api/v1/documents/employees/{doc_uuid}/download",
                     "file_name": saved_info["original_filename"],
                     "file_size": saved_info["file_size"],
                     "document_hash": saved_info["document_hash"],
@@ -597,6 +646,7 @@ class DocumentService:
         company_id: uuid.UUID | None = None,
         ip_address: str | None = None,
         action: str = "VIEW",
+        log_access: bool = True,
     ) -> CompanyDocumentResponse:
         doc = await self.repo.get_company_document_by_id(doc_uuid, company_id=company_id)
         if not doc:
@@ -620,6 +670,44 @@ class DocumentService:
                 await self.session.rollback()
             raise AppException(message="Company document not found.", status_code=status.HTTP_404_NOT_FOUND)
 
+        if log_access:
+            await self.repo.create_audit_log(
+                company_id=company_id,
+                user_id=user_id,
+                action=action.upper(),
+                target_type="COMPANY_DOC",
+                target_id=doc_uuid,
+                details=f"{action.capitalize()} company document: {doc.title}",
+                ip_address=ip_address,
+            )
+            await self.session.commit()
+
+        return self._enrich_company_doc(doc)
+
+    async def prepare_company_document_stream(
+        self,
+        user_id: uuid.UUID,
+        doc_uuid: uuid.UUID,
+        claims: dict,
+        company_id: uuid.UUID | None = None,
+        ip_address: str | None = None,
+        action: str = "DOWNLOAD",
+    ) -> tuple[Any, Any]:
+        """Authorize access, resolve a validated storage file, record audit log, and return (doc, Path)."""
+        await self.get_company_document(
+            user_id=user_id,
+            doc_uuid=doc_uuid,
+            claims=claims,
+            company_id=company_id,
+            ip_address=ip_address,
+            action=action,
+            log_access=False,
+        )
+        doc = await self.repo.get_company_document_by_id(doc_uuid, company_id=company_id)
+        if not doc:
+            raise AppException(message="Company document not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+        safe_path = self.storage.resolve_existing_document_file(doc.file_path)
         await self.repo.create_audit_log(
             company_id=company_id,
             user_id=user_id,
@@ -630,8 +718,7 @@ class DocumentService:
             ip_address=ip_address,
         )
         await self.session.commit()
-
-        return self._enrich_company_doc(doc)
+        return doc, safe_path
 
     async def update_company_document(
         self,
@@ -1250,12 +1337,10 @@ class DocumentService:
         if not ver:
             raise AppException(message=f"Version {version_number} not found for this document.", status_code=status.HTTP_404_NOT_FOUND)
 
-        safe_path = self.storage.verify_safe_path(ver.file_path)
-        if not os.path.exists(safe_path):
-            raise AppException(message="File missing from storage.", status_code=status.HTTP_404_NOT_FOUND)
+        safe_path = self.storage.resolve_existing_document_file(ver.file_path)
 
         filename = f"v{version_number}_{doc.file_name or 'document.pdf'}"
-        return safe_path, filename
+        return str(safe_path), filename
 
     async def list_document_history(
         self,

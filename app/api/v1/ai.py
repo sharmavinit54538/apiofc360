@@ -2,12 +2,20 @@
 
 import logging
 import uuid
-from typing import Annotated
+from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, Depends, status, HTTPException
+from fastapi import APIRouter, Depends, Query, status, HTTPException
 from fastapi.responses import StreamingResponse
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
+from app.models.ai import AIConversation, AIMessage
+from app.models.ai_hub import AgentRun
+from app.models.ai_recruitment.resume import AIResumeDocument
+from app.models.core_modules import AIInteraction
+from app.models.employee_risk import EmployeeRiskAssessment
 from app.schemas.auth import APIResponse
 from app.schemas.ai import (
     ChatRequest,
@@ -266,5 +274,156 @@ async def get_suggestions(
         success=True,
         message="Dynamic query suggestions retrieved.",
         data=suggestions,
+        errors=None,
+    )
+
+
+def _resolve_ai_dashboard_company_scope(
+    claims: dict,
+    requested_company_id: Optional[uuid.UUID],
+) -> Optional[uuid.UUID]:
+    """Validate and scope company_id from JWT claims with strict tenant isolation."""
+    role = str(claims.get("role") or "").strip().lower()
+    is_platform_admin = role == "super_admin" or bool(claims.get("is_super_admin"))
+
+    token_cid: Optional[uuid.UUID] = None
+    raw_cid = claims.get("company_id")
+    if raw_cid:
+        try:
+            token_cid = uuid.UUID(str(raw_cid))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid company_id format in authentication token.",
+            ) from exc
+
+    if requested_company_id is not None:
+        if not is_platform_admin and requested_company_id != token_cid:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: Cross-company AI dashboard access is forbidden.",
+            )
+        return requested_company_id
+
+    if not is_platform_admin and token_cid is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User account is not associated with a company.",
+        )
+
+    return token_cid
+
+
+@router.get(
+    "/dashboard",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[dict[str, Any]],
+    summary="Get unified AI Command Center dashboard summary",
+)
+async def get_ai_dashboard_summary(
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    company_id: Optional[uuid.UUID] = Query(None, description="Optional company filter for super admins"),
+) -> APIResponse[dict[str, Any]]:
+    """Return real, tenant-scoped AI Command Center summary metrics and recent AI activity."""
+    scoped_cid = _resolve_ai_dashboard_company_scope(claims, company_id)
+
+    resume_stmt = select(func.count(AIResumeDocument.id)).where(
+        AIResumeDocument.parse_status == "COMPLETED"
+    )
+    policy_stmt = select(func.count(AIInteraction.id)).where(
+        AIInteraction.module == "policy_assistant"
+    )
+    chat_stmt = (
+        select(func.count(AIMessage.id))
+        .join(AIConversation, AIMessage.conversation_id == AIConversation.id)
+        .where(AIMessage.role == "user")
+    )
+    risk_stmt = select(func.count(EmployeeRiskAssessment.id)).where(
+        EmployeeRiskAssessment.overall_risk_level.in_(["HIGH", "CRITICAL"])
+    )
+    agent_runs_stmt = select(func.count(AgentRun.id)).where(AgentRun.status == "COMPLETED")
+
+    recent_resumes_stmt = (
+        select(AIResumeDocument.candidate_name, AIResumeDocument.file_name, AIResumeDocument.created_at)
+        .where(AIResumeDocument.parse_status == "COMPLETED")
+        .order_by(AIResumeDocument.created_at.desc())
+        .limit(5)
+    )
+    recent_interactions_stmt = (
+        select(AIInteraction.module, AIInteraction.prompt, AIInteraction.created_at)
+        .order_by(AIInteraction.created_at.desc())
+        .limit(5)
+    )
+    recent_agent_runs_stmt = (
+        select(AgentRun.agent_id, AgentRun.status, AgentRun.started_at)
+        .order_by(AgentRun.started_at.desc())
+        .limit(5)
+    )
+
+    if scoped_cid is not None:
+        resume_stmt = resume_stmt.where(AIResumeDocument.company_id == scoped_cid)
+        policy_stmt = policy_stmt.where(AIInteraction.company_id == scoped_cid)
+        chat_stmt = chat_stmt.where(AIConversation.company_id == scoped_cid)
+        risk_stmt = risk_stmt.where(EmployeeRiskAssessment.company_id == scoped_cid)
+        agent_runs_stmt = agent_runs_stmt.where(AgentRun.company_id == scoped_cid)
+        recent_resumes_stmt = recent_resumes_stmt.where(AIResumeDocument.company_id == scoped_cid)
+        recent_interactions_stmt = recent_interactions_stmt.where(AIInteraction.company_id == scoped_cid)
+        recent_agent_runs_stmt = recent_agent_runs_stmt.where(AgentRun.company_id == scoped_cid)
+
+    resumes_screened = int((await db.execute(resume_stmt)).scalar() or 0)
+    policy_queries = int((await db.execute(policy_stmt)).scalar() or 0)
+    chat_queries = int((await db.execute(chat_stmt)).scalar() or 0)
+    risk_alerts = int((await db.execute(risk_stmt)).scalar() or 0)
+    completed_agent_runs = int((await db.execute(agent_runs_stmt)).scalar() or 0)
+
+    total_queries = policy_queries + chat_queries
+    hours_saved = round(
+        (resumes_screened * 0.25) + (total_queries * 0.1) + (completed_agent_runs * 0.5),
+        1,
+    )
+
+    activity_entries: list[dict[str, str]] = []
+    for candidate_name, file_name, created_at in (await db.execute(recent_resumes_stmt)).all():
+        target = candidate_name or file_name or "Candidate resume"
+        activity_entries.append({
+            "action": "Resume Screening",
+            "detail": f"Parsed and scored {target}",
+            "timestamp": created_at.isoformat() if created_at else "",
+        })
+
+    for module_name, prompt_text, created_at in (await db.execute(recent_interactions_stmt)).all():
+        label = str(module_name or "ai_assistant").replace("_", " ").title()
+        snippet = (prompt_text or "").strip().splitlines()[0][:80] if prompt_text else "AI query processed"
+        activity_entries.append({
+            "action": label,
+            "detail": snippet,
+            "timestamp": created_at.isoformat() if created_at else "",
+        })
+
+    for agent_id, run_status, started_at in (await db.execute(recent_agent_runs_stmt)).all():
+        label = str(agent_id or "agent").replace("-", " ").replace("_", " ").title()
+        activity_entries.append({
+            "action": f"Agent: {label}",
+            "detail": f"Execution status: {run_status}",
+            "timestamp": started_at.isoformat() if started_at else "",
+        })
+
+    activity_entries.sort(key=lambda item: item.get("timestamp", ""), reverse=True)
+    recent_activity = activity_entries[:5]
+
+    return APIResponse[dict[str, Any]](
+        success=True,
+        message="AI dashboard summary retrieved successfully.",
+        data={
+            "resumes_screened": resumes_screened,
+            "policy_queries": policy_queries,
+            "chat_queries": chat_queries,
+            "risk_alerts": risk_alerts,
+            "hours_saved": hours_saved,
+            "completed_agent_runs": completed_agent_runs,
+            "recent_activity": recent_activity,
+            "has_data": any((resumes_screened, total_queries, risk_alerts, completed_agent_runs)),
+        },
         errors=None,
     )

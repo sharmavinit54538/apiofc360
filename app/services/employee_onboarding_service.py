@@ -373,8 +373,13 @@ class EmployeeOnboardingService:
                     "id": str(doc.id),
                     "title": doc.title,
                     "document_type": doc.document_type,
-                    "document_url": doc.document_url,
+                    "file_name": doc.file_name,
+                    "file_size": doc.file_size,
+                    "file_url": f"/documents/employees/{doc.id}/download",
+                    "preview_url": f"/documents/employees/{doc.id}/preview",
+                    "document_url": f"/api/v1/documents/employees/{doc.id}/download",
                     "status": doc.status,
+                    "is_verified": bool(doc.is_verified),
                     "created_at": doc.created_at.isoformat()
                 } for doc in employee.documents if not doc.is_deleted
             ],

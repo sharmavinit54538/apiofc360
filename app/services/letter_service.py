@@ -145,7 +145,7 @@ class LetterService:
         self.session.add(doc)
         try:
             await self.session.flush()
-            doc.document_url = f"/api/documents/{doc.id}/download"
+            doc.document_url = f"/api/v1/documents/employees/{doc.id}/download"
             if uploader_id is not None:
                 self.session.add(DocumentVersion(
                     employee_doc_id=doc.id, version_number=1, file_path=path,

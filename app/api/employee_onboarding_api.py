@@ -1,11 +1,14 @@
 """API endpoints for employee self-service onboarding wizard."""
 from __future__ import annotations
-import logging
-import uuid
-import os
+import hashlib
 import json
-from typing import Any, Dict, List, Optional
+import logging
+import os
+import re
+import uuid
 from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, Request
 from fastapi.responses import JSONResponse
@@ -17,6 +20,7 @@ from app.middleware.auth import get_current_user_claims
 from app.models.employee import Employee
 from app.models.employee_document import EmployeeDocument
 from app.services.employee_onboarding_service import EmployeeOnboardingService
+from app.services.storage_service import FILE_SIGNATURES, StorageService, get_upload_root
 from app.schemas.employee_onboarding import (
     EmployeeOnboardingAPIResponse,
     EmployeeOnboardingStatus,
@@ -37,7 +41,7 @@ router = APIRouter(prefix="/employee-onboarding", tags=["Employee Onboarding"])
 # Supported file configurations
 ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".docx"}
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
-UPLOAD_DIR = "uploads/onboarding_documents"
+UPLOAD_DIR = str(get_upload_root() / "onboarding_documents")
 
 async def get_current_employee(
     claims: dict = Depends(get_current_user_claims),
@@ -223,15 +227,30 @@ async def upload_document(
     db: AsyncSession = Depends(get_db_session)
 ):
     """Upload and OCR-validate onboarding proof before replacing a valid prior file."""
-    filename = file.filename or "upload"
-    _, ext = os.path.splitext(filename.lower())
+    storage_service = StorageService(target_dir=UPLOAD_DIR)
+    sanitized_filename = storage_service.sanitize_filename(file.filename)
+    _, ext = os.path.splitext(sanitized_filename.lower())
     if ext not in ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=400, detail=f"Unsupported file format. Supported: {', '.join(ALLOWED_EXTENSIONS)}")
+        raise HTTPException(status_code=400, detail=f"Unsupported file format. Supported: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
     file_bytes = await file.read()
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded document is empty.")
     if len(file_bytes) > MAX_FILE_SIZE:
         raise HTTPException(status_code=413, detail="File size exceeds maximum allowed limit of 10MB.")
+
+    expected_sigs = FILE_SIGNATURES.get(ext, [])
+    if expected_sigs:
+        valid_sig = any(file_bytes.startswith(sig) for sig in expected_sigs)
+        if not valid_sig and ext in (".jpg", ".jpeg") and (
+            file_bytes.startswith(b"\xff\xd8\xff\xe0") or file_bytes.startswith(b"\xff\xd8\xff\xe1")
+        ):
+            valid_sig = True
+        if not valid_sig:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File signature mismatch for extension '{ext}'.",
+            )
+
     try:
         extracted = json.loads(ocr_data) if ocr_data else None
     except json.JSONDecodeError as exc:
@@ -239,25 +258,39 @@ async def upload_document(
     if extracted is not None and not isinstance(extracted, dict):
         raise HTTPException(status_code=400, detail="ocr_data must be a JSON object.")
 
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-    stored_name = f"{emp.id}_{document_type}_{uuid.uuid4().hex}{ext}"
-    file_path = os.path.join(UPLOAD_DIR, stored_name)
-    with open(file_path, "wb") as handle:
-        handle.write(file_bytes)
-    safe_type = document_type[:30]
+    upload_dir = get_upload_root() / "onboarding_documents"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    safe_type = re.sub(r"[^A-Za-z0-9_-]+", "_", (document_type or "DOC").strip()).strip("_")[:30] or "DOC"
+    stored_name = f"{emp.id}_{safe_type}_{uuid.uuid4().hex}{ext}"
+    safe_path = Path(
+        StorageService(target_dir=str(upload_dir)).verify_safe_path(str(upload_dir / stored_name))
+    )
+    safe_path.write_bytes(file_bytes)
+
     doc = EmployeeDocument(
-        employee_id=emp.id, title=f"Doc: {safe_type}"[:30], document_type=safe_type,
-        document_url=f"/uploads/onboarding_documents/{stored_name}",
-        file_path=os.path.abspath(file_path), file_name=filename[:255], file_size=len(file_bytes),
-        status="PENDING", visibility="PRIVATE",
+        employee_id=emp.id,
+        uploaded_by=emp.user_id,
+        title=f"Doc: {safe_type}"[:30],
+        document_type=safe_type,
+        document_url=None,
+        file_path=str(safe_path),
+        file_name=sanitized_filename[:255],
+        file_size=len(file_bytes),
+        document_hash=hashlib.sha256(file_bytes).hexdigest(),
+        status="PENDING",
+        visibility="PRIVATE",
     )
     db.add(doc)
+    await db.flush()
+    doc.document_url = f"/api/v1/documents/employees/{doc.id}/download"
+
     svc = EmployeeOnboardingService(db)
     result = await svc.process_onboarding_document(doc, file_bytes=file_bytes, ocr_data=extracted, mime_type=file.content_type)
     if result.get("required") and not result["valid"]:
         await db.rollback()
         try:
-            os.remove(file_path)
+            if safe_path.is_file():
+                safe_path.unlink()
         except OSError:
             pass
         raise HTTPException(status_code=422, detail={"message": "Document OCR validation failed.", "validation": result})
@@ -276,8 +309,13 @@ async def upload_document(
     return EmployeeOnboardingAPIResponse(
         success=True, message="Document uploaded and OCR-validated successfully.",
         current_step=emp.employee_onboarding_step, onboarding_completed=emp.employee_onboarding_completed,
-        data={"document_id": str(doc.id), "url": doc.document_url,
-              "ocr_status": doc.ocr_status, "validation": result},
+        data={
+            "document_id": str(doc.id),
+            "url": doc.document_url,
+            "preview_url": f"/api/v1/documents/employees/{doc.id}/preview",
+            "ocr_status": doc.ocr_status,
+            "validation": result,
+        },
     )
 
 

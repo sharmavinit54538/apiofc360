@@ -3,6 +3,7 @@
 from datetime import date
 import logging
 import os
+from pathlib import Path
 from typing import Annotated, Any
 import uuid
 
@@ -278,6 +279,86 @@ async def get_employee_document(
     )
 
 
+def _stream_document_file(
+    safe_path: Path,
+    filename: str | None,
+    *,
+    download: bool,
+) -> FileResponse:
+    """Stream an authorized, path-validated document with safe MIME and Content-Disposition headers."""
+    if safe_path.is_dir() or not safe_path.is_file():
+        raise AppException(message="File missing from storage.", status_code=status.HTTP_404_NOT_FOUND)
+
+    ext = os.path.splitext(filename or "")[1].lower() or safe_path.suffix.lower()
+    media_type = StorageService.infer_mime_type(ext, file_path=safe_path)
+    is_inline = not download and StorageService.is_inline_preview_mime(media_type)
+    resolved_name = (filename or safe_path.name or f"document{ext or '.pdf'}").strip()
+    headers = {
+        "Content-Disposition": StorageService.build_content_disposition(resolved_name, inline=is_inline),
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+    }
+    try:
+        return FileResponse(
+            path=str(safe_path),
+            filename=resolved_name,
+            media_type=media_type,
+            headers=headers,
+        )
+    except OSError as exc:
+        logger.error("Failed to stream document %s: %s", safe_path, exc)
+        raise AppException(
+            message="Unable to read document from storage.",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        ) from exc
+
+
+async def _handle_employee_document_stream(
+    id: uuid.UUID,
+    request: Request,
+    claims: dict,
+    service: DocumentService,
+    *,
+    download: bool,
+    audit_action: str,
+) -> FileResponse:
+    company_id = _extract_company_id(claims)
+    user_id = uuid.UUID(claims["sub"])
+    ip_addr = request.client.host if request.client else None
+
+    doc, safe_path = await service.prepare_employee_document_stream(
+        user_id=user_id,
+        doc_uuid=id,
+        claims=claims,
+        company_id=company_id,
+        ip_address=ip_addr,
+        action=audit_action,
+    )
+    return _stream_document_file(safe_path, doc.file_name, download=download)
+
+
+@router.get(
+    "/employees/{id}/preview",
+    summary="Preview employee document inline securely",
+)
+async def preview_employee_document(
+    id: uuid.UUID,
+    request: Request,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    service: Annotated[DocumentService, Depends(get_document_service)],
+    download: bool = Query(False, description="Set to true to force attachment download"),
+) -> FileResponse:
+    """Stream private employee document for authorized inline preview (PDF/images) or attachment fallback (DOCX)."""
+    return await _handle_employee_document_stream(
+        id=id,
+        request=request,
+        claims=claims,
+        service=service,
+        download=download,
+        audit_action="DOWNLOAD" if download else "PREVIEW",
+    )
+
+
 @router.get(
     "/employees/{id}/download",
     summary="Download employee document file stream",
@@ -290,41 +371,13 @@ async def download_employee_document(
     download: bool = Query(False, description="Set to true to force attachment download"),
 ) -> FileResponse:
     """Download document file stream safely (Rule 3.3). Never exposes direct server paths."""
-    company_id = _extract_company_id(claims)
-    user_id = uuid.UUID(claims["sub"])
-    ip_addr = request.client.host if request.client else None
-
-    # Verifies access BEFORE download audit log, raises 404 if unauthorized (Rule 1.6)
-    await service.get_employee_document(
-        user_id=user_id,
-        doc_uuid=id,
+    return await _handle_employee_document_stream(
+        id=id,
+        request=request,
         claims=claims,
-        company_id=company_id,
-        ip_address=ip_addr,
-        action="DOWNLOAD",
-    )
-
-    doc = await service.repo.get_employee_document_by_id(id, company_id=company_id)
-    safe_path = service.storage.verify_safe_path(doc.file_path)
-    if not os.path.exists(safe_path):
-        logger.error("Download employee doc %s: file missing from storage at %s", id, doc.file_path)
-        raise AppException(message="File missing from storage.", status_code=status.HTTP_404_NOT_FOUND)
-
-    ext = os.path.splitext(doc.file_name or "")[1].lower()
-    media_type = StorageService.infer_mime_type(ext)
-    is_inline = not download and (media_type in ["application/pdf", "image/png", "image/jpeg"])
-    disposition = "inline" if is_inline else "attachment"
-    filename = doc.file_name or f"document{ext or '.pdf'}"
-
-    headers = {
-        "Content-Disposition": f'{disposition}; filename="{filename}"',
-        "X-Content-Type-Options": "nosniff",
-    }
-    return FileResponse(
-        path=safe_path,
-        filename=filename,
-        media_type=media_type,
-        headers=headers,
+        service=service,
+        download=download,
+        audit_action="DOWNLOAD",
     )
 
 
@@ -355,15 +408,16 @@ async def update_employee_document(
     if expiry_date and issue_date and expiry_date < issue_date:
         raise AppException(message="expiry_date cannot be earlier than issue_date.", status_code=status.HTTP_422_UNPROCESSABLE_ENTITY)
 
-    payload = EmployeeDocumentUpdate(
-        title=title,
-        description=description,
-        issue_date=issue_date,
-        expiry_date=expiry_date,
-        visibility=visibility,
-        status=status_field,
-        tags=tags,
-    )
+    raw_updates = {
+        "title": title,
+        "description": description,
+        "issue_date": issue_date,
+        "expiry_date": expiry_date,
+        "visibility": visibility,
+        "status": status_field,
+        "tags": tags,
+    }
+    payload = EmployeeDocumentUpdate(**{k: v for k, v in raw_updates.items() if v is not None})
 
     ip_addr = request.client.host if request.client else None
     res = await service.update_employee_document(
@@ -442,6 +496,28 @@ async def list_document_versions(
 
 
 @router.get(
+    "/employees/{id}/versions/{version_number}/preview",
+    summary="Preview specific version of an employee document",
+)
+async def preview_document_version(
+    id: uuid.UUID,
+    version_number: int,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    service: Annotated[DocumentService, Depends(get_document_service)],
+    download: bool = Query(False),
+) -> FileResponse:
+    """Preview historical version file stream safely."""
+    company_id = _extract_company_id(claims)
+    safe_path, filename = await service.get_document_version_file(
+        doc_uuid=id,
+        version_number=version_number,
+        claims=claims,
+        company_id=company_id,
+    )
+    return _stream_document_file(Path(safe_path), filename, download=download)
+
+
+@router.get(
     "/employees/{id}/versions/{version_number}/download",
     summary="Download specific version of an employee document",
 )
@@ -460,22 +536,7 @@ async def download_document_version(
         claims=claims,
         company_id=company_id,
     )
-
-    ext = os.path.splitext(filename)[1].lower()
-    media_type = StorageService.infer_mime_type(ext)
-    is_inline = not download and (media_type in ["application/pdf", "image/png", "image/jpeg"])
-    disposition = "inline" if is_inline else "attachment"
-
-    headers = {
-        "Content-Disposition": f'{disposition}; filename="{filename}"',
-        "X-Content-Type-Options": "nosniff",
-    }
-    return FileResponse(
-        path=safe_path,
-        filename=filename,
-        media_type=media_type,
-        headers=headers,
-    )
+    return _stream_document_file(Path(safe_path), filename, download=download)
 
 
 @router.get(
@@ -645,6 +706,52 @@ async def get_company_document(
     )
 
 
+async def _handle_company_document_stream(
+    id: uuid.UUID,
+    request: Request,
+    claims: dict,
+    service: DocumentService,
+    *,
+    download: bool,
+    audit_action: str,
+) -> FileResponse:
+    company_id = _extract_company_id(claims)
+    user_id = uuid.UUID(claims["sub"])
+    ip_addr = request.client.host if request.client else None
+
+    doc, safe_path = await service.prepare_company_document_stream(
+        user_id=user_id,
+        doc_uuid=id,
+        claims=claims,
+        company_id=company_id,
+        ip_address=ip_addr,
+        action=audit_action,
+    )
+    return _stream_document_file(safe_path, doc.file_name, download=download)
+
+
+@router.get(
+    "/company/{id}/preview",
+    summary="Preview company document file stream",
+)
+async def preview_company_document(
+    id: uuid.UUID,
+    request: Request,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    service: Annotated[DocumentService, Depends(get_document_service)],
+    download: bool = Query(False),
+) -> FileResponse:
+    """Preview company policy document file stream safely (Rules 1.5, 3.3)."""
+    return await _handle_company_document_stream(
+        id=id,
+        request=request,
+        claims=claims,
+        service=service,
+        download=download,
+        audit_action="DOWNLOAD" if download else "PREVIEW",
+    )
+
+
 @router.get(
     "/company/{id}/download",
     summary="Download company document file stream",
@@ -657,40 +764,13 @@ async def download_company_document(
     download: bool = Query(False),
 ) -> FileResponse:
     """Download company policy document file stream safely (Rules 1.5, 3.3)."""
-    company_id = _extract_company_id(claims)
-    user_id = uuid.UUID(claims["sub"])
-    ip_addr = request.client.host if request.client else None
-
-    await service.get_company_document(
-        user_id=user_id,
-        doc_uuid=id,
+    return await _handle_company_document_stream(
+        id=id,
+        request=request,
         claims=claims,
-        company_id=company_id,
-        ip_address=ip_addr,
-        action="DOWNLOAD",
-    )
-
-    doc = await service.repo.get_company_document_by_id(id, company_id=company_id)
-    safe_path = service.storage.verify_safe_path(doc.file_path)
-    if not os.path.exists(safe_path):
-        logger.error("Download company doc %s: file missing from storage at %s", id, doc.file_path)
-        raise AppException(message="File missing from storage.", status_code=status.HTTP_404_NOT_FOUND)
-
-    ext = os.path.splitext(doc.file_name or "")[1].lower()
-    media_type = StorageService.infer_mime_type(ext)
-    is_inline = not download and (media_type in ["application/pdf", "image/png", "image/jpeg"])
-    disposition = "inline" if is_inline else "attachment"
-    filename = doc.file_name or f"document{ext or '.pdf'}"
-
-    headers = {
-        "Content-Disposition": f'{disposition}; filename="{filename}"',
-        "X-Content-Type-Options": "nosniff",
-    }
-    return FileResponse(
-        path=safe_path,
-        filename=filename,
-        media_type=media_type,
-        headers=headers,
+        service=service,
+        download=download,
+        audit_action="DOWNLOAD",
     )
 
 
@@ -717,13 +797,14 @@ async def update_company_document(
     uploader_id = uuid.UUID(claims["sub"])
     ip_addr = request.client.host if request.client else None
 
-    payload = CompanyDocumentUpdate(
-        title=title,
-        description=description,
-        department=department,
-        branch=branch,
-        visibility=visibility,
-    )
+    raw_updates = {
+        "title": title,
+        "description": description,
+        "department": department,
+        "branch": branch,
+        "visibility": visibility,
+    }
+    payload = CompanyDocumentUpdate(**{k: v for k, v in raw_updates.items() if v is not None})
 
     res = await service.update_company_document(
         uploader_id=uploader_id,

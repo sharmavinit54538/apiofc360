@@ -62,6 +62,28 @@ server {
         proxy_read_timeout     180s;
     }
 
+    # ── WebSocket support (/api/v1/connect/ws and /ws) ───────────────────
+    # Must appear BEFORE `location /` (and match `/api/v1/connect/ws`) so Nginx
+    # preserves `Upgrade: websocket` + `Connection: upgrade` instead of clearing
+    # the Connection header via `location /` (`proxy_set_header Connection ""`),
+    # which otherwise makes Uvicorn treat it as plain HTTP GET and return 404.
+    location ~ ^(/api/v1/connect)?/ws$ {
+        proxy_pass http://fastapi_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade           $http_upgrade;
+        proxy_set_header Connection        "upgrade";
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host  $host;
+        proxy_set_header Origin            $http_origin;
+        proxy_buffering off;
+        proxy_connect_timeout  10s;
+        proxy_send_timeout     86400s;
+        proxy_read_timeout     86400s;
+    }
+
     # ── Proxy all requests (including OPTIONS) to FastAPI ─────────────────
     location / {
         # CRITICAL: Forward OPTIONS requests to the backend.
@@ -93,18 +115,6 @@ server {
         # Do NOT add any CORS headers here.
         # FastAPI CORSMiddleware handles them.
         # Adding them here causes DUPLICATE headers which browsers reject.
-    }
-
-    # ── WebSocket support (if needed for Connect/notifications) ──────────
-    location /ws {
-        proxy_pass http://fastapi_backend;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade    $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host       $host;
-        proxy_set_header X-Real-IP  $remote_addr;
-        proxy_set_header Origin     $http_origin;
-        proxy_read_timeout 86400s;
     }
 
     # ── Static uploads ───────────────────────────────────────────────────

@@ -155,6 +155,7 @@ class EmployeeDocumentResponse(BaseModel):
     verified_by: uuid.UUID | None = None
     verified_at: datetime | None = None
     file_url: str | None = None
+    preview_url: str | None = None
     document_type: str | None = None
     employee_name: str | None = None
     employee_code: str | None = None
@@ -224,6 +225,7 @@ class CompanyDocumentResponse(BaseModel):
 
     # Enriched fields
     file_url: str | None = None
+    preview_url: str | None = None
     category_name: str | None = None
     category_code: str | None = None
     uploaded_by_name: str | None = None

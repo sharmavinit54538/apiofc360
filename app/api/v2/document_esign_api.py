@@ -75,7 +75,7 @@ async def generate_letter(
     if not payload.save:
         result["pdf_base64"] = base64.b64encode(pdf_bytes).decode("ascii")
     else:
-        result["download_url"] = f"/api/documents/{result['document_id']}/download"
+        result["download_url"] = f"/api/v1/documents/employees/{result['document_id']}/download"
     return APIResponse(success=True, message="Letter rendered as PDF.", data=result, errors=None)
 
 

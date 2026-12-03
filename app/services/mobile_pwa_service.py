@@ -17,6 +17,7 @@ from app.attendance.services.checkin_service import AttendanceCheckInService
 from app.attendance.services.checkout_service import AttendanceCheckOutService
 from app.models.employee_document import EmployeeDocument
 from app.models.mobile_pwa import MobileIdempotencyRecord, PushSubscription
+from app.services.storage_service import PROJECT_ROOT, StorageService, get_upload_root
 
 
 class MobilePWAService:
@@ -177,17 +178,25 @@ class MobilePWAService:
         allowed = {"image/jpeg": ".jpg", "image/png": ".png", "application/pdf": ".pdf"}
         if content_type not in allowed:
             raise ValueError("Only JPEG, PNG and PDF camera documents are supported")
-        root = Path(os.getenv("MOBILE_UPLOAD_DIR", "uploads/mobile-documents")).resolve()
+        raw_root = (os.getenv("MOBILE_UPLOAD_DIR") or "").strip()
+        if raw_root:
+            cfg = Path(raw_root)
+            root = cfg.resolve() if cfg.is_absolute() else (PROJECT_ROOT / cfg).resolve()
+        else:
+            root = (get_upload_root() / "mobile-documents").resolve()
         root.mkdir(parents=True, exist_ok=True)
         stored_name = f"{uuid.uuid4().hex}{allowed[content_type]}"
-        destination = (root / stored_name).resolve()
+        destination = Path(StorageService(target_dir=str(root)).verify_safe_path(str(root / stored_name)))
         if destination.parent != root:
             raise ValueError("Invalid document destination")
         destination.write_bytes(content)
+        doc_id = uuid.uuid4()
         document = EmployeeDocument(
-            id=uuid.uuid4(), employee_id=employee_id, uploaded_by=user_id,
+            id=doc_id, employee_id=employee_id, uploaded_by=user_id,
             title=file_name[:150], description=f"Mobile camera capture: {captured_at or 'server receipt'}",
-            document_type=document_type.upper(), file_path=str(destination), file_name=stored_name,
+            document_type=document_type.upper(), file_path=str(destination),
+            document_url=f"/api/v1/documents/employees/{doc_id}/download",
+            file_name=stored_name,
             file_size=len(content), document_hash=hashlib.sha256(content).hexdigest(),
             status="PENDING", visibility="PRIVATE", tags="MOBILE_CAMERA",
         )
