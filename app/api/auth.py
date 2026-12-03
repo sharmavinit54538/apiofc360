@@ -240,7 +240,7 @@ async def _resolve_user_login_profile(session: AsyncSession, user: Any) -> UserL
         email_verified_at=verified_at,
         account_status=str(getattr(user, "account_status", "ACTIVE") or "ACTIVE"),
         must_change_password=bool(getattr(user, "must_change_password", False)),
-        onboarding_completed=onboarding_completed,
+        onboarding_completed=onboarding_completed if settings.ENABLE_ONBOARDING_FLOW else True,
         company_id=getattr(user, "company_id", None),
         company_name=company_name,
     )
@@ -630,7 +630,7 @@ async def google_auth(
         email_verified=bool(user.is_verified),
         account_status=str(getattr(user, "account_status", "ACTIVE") or "ACTIVE"),
         must_change_password=bool(getattr(user, "must_change_password", False)),
-        onboarding_completed=bool(getattr(user, "onboarding_completed", True)),
+        onboarding_completed=bool(getattr(user, "onboarding_completed", True)) if settings.ENABLE_ONBOARDING_FLOW else True,
         company_id=user.company_id,
         company_name=company_name,
     )
@@ -742,7 +742,7 @@ async def github_auth(
         email_verified=bool(user.is_verified),
         account_status=str(getattr(user, "account_status", "ACTIVE") or "ACTIVE"),
         must_change_password=bool(getattr(user, "must_change_password", False)),
-        onboarding_completed=bool(getattr(user, "onboarding_completed", True)),
+        onboarding_completed=bool(getattr(user, "onboarding_completed", True)) if settings.ENABLE_ONBOARDING_FLOW else True,
         company_id=user.company_id,
         company_name=company_name,
     )

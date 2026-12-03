@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppException, ConflictException, DatabaseException
+from app.core.config import settings
 from app.core.redis_client import redis_client
 from app.core.security import hash_password, verify_password, hash_password_async, verify_password_async
 from app.db.database import get_db_session
@@ -124,7 +125,7 @@ class AccountService:
                 is_email_verified=bool(user.is_verified),
                 email_verified_at=getattr(user, "email_verified_at", None),
                 account_status=str(getattr(user, "account_status", "ACTIVE") or "ACTIVE"),
-                onboarding_completed=bool(onboarding_completed),
+                onboarding_completed=bool(onboarding_completed) if settings.ENABLE_ONBOARDING_FLOW else True,
                 company_id=user.company_id,
                 company_name=company_name,
                 created_at=user.created_at or datetime.now(timezone.utc),

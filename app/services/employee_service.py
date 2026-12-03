@@ -2105,7 +2105,7 @@ class EmployeeService:
             employee.activation_token = None
             employee.activation_token_expires_at = None
             employee.is_active = True
-            employee.status = "ONBOARDING_PENDING"
+            employee.status = "ONBOARDING_PENDING" if settings.ENABLE_ONBOARDING_FLOW else "ACTIVE"
 
             # Sync linked Manager record if present
             from app.models.manager import Manager

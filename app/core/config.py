@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     API_V2_PREFIX: str = "/api/v2"
     ENVIRONMENT: str = "local"
     DEBUG: bool = False
+    ENABLE_ONBOARDING_FLOW: bool = False
     LOG_LEVEL: str = "INFO"
     DEBUG_OTP: bool = Field(
         default=False,
