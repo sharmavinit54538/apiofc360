@@ -6,7 +6,7 @@ import logging
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Optional
 
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,10 +44,18 @@ class ExitRepository:
         await self.session.flush()
         return obj
 
-    async def get_exit_by_id(self, exit_uuid: uuid.UUID) -> EmployeeExit | None:
+    async def get_exit_by_id(
+        self,
+        exit_uuid: uuid.UUID,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> EmployeeExit | None:
+        filters = [EmployeeExit.id == exit_uuid, self._active_filter()]
+        if company_id is not None:
+            filters.append(EmployeeExit.company_id == company_id)
+
         result = await self.session.execute(
             select(EmployeeExit)
-            .where(and_(EmployeeExit.id == exit_uuid, self._active_filter()))
+            .where(and_(*filters))
             .options(
                 selectinload(EmployeeExit.employee),
                 selectinload(EmployeeExit.knowledge_transfers),
@@ -89,11 +97,14 @@ class ExitRepository:
         search: str | None = None,
         limit: int = 20,
         offset: int = 0,
+        company_id: Optional[uuid.UUID] = None,
     ) -> list[EmployeeExit]:
         stmt = select(EmployeeExit).where(self._active_filter()).options(
             selectinload(EmployeeExit.employee),
         )
 
+        if company_id is not None:
+            stmt = stmt.where(EmployeeExit.company_id == company_id)
         if status:
             stmt = stmt.where(EmployeeExit.status == status.upper())
         if search:
@@ -116,9 +127,12 @@ class ExitRepository:
         self,
         status: str | None = None,
         search: str | None = None,
+        company_id: Optional[uuid.UUID] = None,
     ) -> int:
         stmt = select(func.count()).select_from(EmployeeExit).where(self._active_filter())
 
+        if company_id is not None:
+            stmt = stmt.where(EmployeeExit.company_id == company_id)
         if status:
             stmt = stmt.where(EmployeeExit.status == status.upper())
         if search:
@@ -375,40 +389,47 @@ class ExitRepository:
     # Dashboard Metrics
     # ------------------------------------------------------------------
 
-    async def get_dashboard_metrics(self) -> dict[str, int]:
+    async def get_dashboard_metrics(
+        self,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> dict[str, int]:
+        base_filters = [self._active_filter()]
+        if company_id is not None:
+            base_filters.append(EmployeeExit.company_id == company_id)
+
         # Count distinct exit requests per status - avoid double counting from joins
-        p_resign = await self.session.execute(select(func.count(EmployeeExit.id)).where(and_(EmployeeExit.status == "SUBMITTED", self._active_filter())))
-        p_mgr = await self.session.execute(select(func.count(EmployeeExit.id)).where(and_(EmployeeExit.status == "PENDING_MANAGER_APPROVAL", self._active_filter())))
-        p_hr = await self.session.execute(select(func.count(EmployeeExit.id)).where(and_(EmployeeExit.status == "PENDING_HR_APPROVAL", self._active_filter())))
-        notice = await self.session.execute(select(func.count(EmployeeExit.id)).where(and_(EmployeeExit.status == "NOTICE_PERIOD", self._active_filter())))
+        p_resign = await self.session.execute(select(func.count(EmployeeExit.id)).where(and_(EmployeeExit.status == "SUBMITTED", *base_filters)))
+        p_mgr = await self.session.execute(select(func.count(EmployeeExit.id)).where(and_(EmployeeExit.status == "PENDING_MANAGER_APPROVAL", *base_filters)))
+        p_hr = await self.session.execute(select(func.count(EmployeeExit.id)).where(and_(EmployeeExit.status == "PENDING_HR_APPROVAL", *base_filters)))
+        notice = await self.session.execute(select(func.count(EmployeeExit.id)).where(and_(EmployeeExit.status == "NOTICE_PERIOD", *base_filters)))
         
         # For joined metrics, use subqueries to count distinct exits
         p_kt = await self.session.execute(
             select(func.count(func.distinct(EmployeeExit.id))).select_from(EmployeeExit)
             .join(KnowledgeTransfer, EmployeeExit.id == KnowledgeTransfer.exit_id)
-            .where(and_(KnowledgeTransfer.is_completed == False, self._active_filter()))  # noqa: E712
+            .where(and_(KnowledgeTransfer.is_completed == False, *base_filters))  # noqa: E712
         )
         p_asset = await self.session.execute(
             select(func.count(func.distinct(EmployeeExit.id))).select_from(EmployeeExit)
             .join(AssetReturn, EmployeeExit.id == AssetReturn.exit_id)
-            .where(and_(AssetReturn.return_status == "PENDING", self._active_filter()))
+            .where(and_(AssetReturn.return_status == "PENDING", *base_filters))
         )
         p_clearance = await self.session.execute(
             select(func.count(func.distinct(EmployeeExit.id))).select_from(EmployeeExit)
             .join(ClearanceRequest, EmployeeExit.id == ClearanceRequest.exit_id)
-            .where(and_(ClearanceRequest.overall_status == "PENDING", self._active_filter()))
+            .where(and_(ClearanceRequest.overall_status == "PENDING", *base_filters))
         )
         p_interview = await self.session.execute(
             select(func.count(EmployeeExit.id)).where(
-                and_(EmployeeExit.status == "EXIT_INTERVIEW_PENDING", self._active_filter())
+                and_(EmployeeExit.status == "EXIT_INTERVIEW_PENDING", *base_filters)
             )
         )
         p_fnf = await self.session.execute(
             select(func.count(func.distinct(EmployeeExit.id))).select_from(EmployeeExit)
             .join(FnfSettlement, EmployeeExit.id == FnfSettlement.exit_id)
-            .where(and_(FnfSettlement.payment_status == "PENDING", self._active_filter()))
+            .where(and_(FnfSettlement.payment_status == "PENDING", *base_filters))
         )
-        completed = await self.session.execute(select(func.count(EmployeeExit.id)).where(and_(EmployeeExit.status == "COMPLETED", self._active_filter())))
+        completed = await self.session.execute(select(func.count(EmployeeExit.id)).where(and_(EmployeeExit.status == "COMPLETED", *base_filters)))
 
         return {
             "pending_resignations": p_resign.scalar() or 0,

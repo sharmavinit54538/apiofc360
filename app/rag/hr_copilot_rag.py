@@ -29,7 +29,8 @@ from typing import Any
 from app.llm.client import LLMClient, get_llm_client
 from app.llm.prompts import PromptLibrary
 from app.llm.response_parser import ResponseParser
-from app.rag.retriever import Retriever, get_retriever
+from app.rag.retriever import Retriever, RetrievedDocument, get_retriever
+from app.services.ai_assistant.redaction import detect_prompt_injection, sanitize_untrusted_text
 
 logger = logging.getLogger(__name__)
 
@@ -85,19 +86,22 @@ class HRCopilotRAG:
         top_k: int = 10,
         job_id: str | None = None,
         model: str | None = None,
+        company_id: uuid.UUID | str | None = None,
     ) -> HRCopilotResponse:
-        """Answer an HR natural language question using RAG.
+        """Answer an HR natural language question using tenant-scoped RAG.
 
         Args:
             question: Natural language HR query.
             top_k: Number of candidate documents to retrieve.
             job_id: Optional job ID to scope results to a specific role.
             model: Optional Ollama model override.
+            company_id: Required tenant company UUID to isolate vector retrieval.
         """
         # Sanitize input
         safe_question = ResponseParser.sanitize_user_input(question, max_length=500)
 
-        if ResponseParser.contains_injection(safe_question):
+        injected, _ = detect_prompt_injection(safe_question)
+        if injected or ResponseParser.contains_injection(safe_question):
             return HRCopilotResponse(
                 query=question,
                 answer="I'm sorry, I cannot process that query. Please ask a recruitment-related question.",
@@ -105,24 +109,36 @@ class HRCopilotRAG:
                 confidence=1.0,
             )
 
+        if not company_id:
+            logger.warning("HRCopilotRAG.query invoked without company_id; failing closed.")
+            return HRCopilotResponse(
+                query=question,
+                answer="Tenant company context is required to query candidate profiles.",
+                intent="REJECTED",
+                confidence=0.0,
+            )
+
+        company_str = str(company_id)
+
         # Step 1: Detect intent
         intent = self._classify_intent(safe_question)
 
         # Step 2: Build search query from the HR question
         search_query = self._build_search_query(safe_question, intent)
 
-        # Step 3: Retrieve relevant documents
-        filter_meta = None
+        # Step 3: Retrieve relevant tenant-scoped documents
+        filter_meta: dict[str, Any] = {"company_id": company_str}
         if job_id:
-            filter_meta = {"job_id": job_id}
+            filter_meta["job_id"] = str(job_id)
 
-        documents = []
+        documents: list[RetrievedDocument] = []
         try:
             if intent == "SKILL_SEARCH":
-                # Skill search: retrieve candidate profiles
-                documents = await self._retriever.retrieve_candidates(
+                skill_filter = {**filter_meta, "document_type": "resume"}
+                documents = await self._retriever.retrieve(
                     query=search_query,
                     top_k=top_k,
+                    filter_metadata=skill_filter,
                     score_threshold=0.2,
                 )
             else:
@@ -136,10 +152,30 @@ class HRCopilotRAG:
             logger.error("Vector retrieval failed: %s", exc)
             documents = []
 
-        # Step 4: Build context for LLM
+        # Defense-in-depth post-filtering to guarantee tenant isolation
+        documents = [
+            doc
+            for doc in documents
+            if str(doc.metadata.get("company_id") or "") == company_str
+            and (not job_id or str(doc.metadata.get("job_id") or "") == str(job_id))
+        ]
+
+        # Step 4: Build sanitized context for LLM
         if documents:
             try:
-                context = self._retriever.build_context(documents, max_chars=4000)
+                sanitized_docs = [
+                    RetrievedDocument(
+                        doc_id=doc.doc_id,
+                        score=doc.score,
+                        metadata={
+                            **doc.metadata,
+                            "candidate_name": sanitize_untrusted_text(doc.candidate_name, max_len=120),
+                            "content": sanitize_untrusted_text(doc.content, max_len=1500),
+                        },
+                    )
+                    for doc in documents
+                ]
+                context = self._retriever.build_context(sanitized_docs, max_chars=4000)
             except Exception as exc:
                 logger.error("Context building failed: %s", exc)
                 context = "No candidate profiles found in the database matching this query."
@@ -189,24 +225,31 @@ class HRCopilotRAG:
         skills: list[str],
         job_id: str | None = None,
         extra_metadata: dict | None = None,
+        company_id: uuid.UUID | str | None = None,
     ) -> bool:
-        """Index a candidate's resume in the vector store.
+        """Index a candidate's resume in the vector store with tenant scoping.
 
         Call this whenever a new resume is uploaded or parsed.
         """
+        resolved_company_id = company_id or (extra_metadata or {}).get("company_id")
         metadata: dict[str, Any] = {
             "document_type": "resume",
-            "candidate_id": candidate_id,
+            "candidate_id": str(candidate_id),
             "candidate_name": candidate_name,
             "skills": ", ".join(skills[:30]),
         }
+        if resolved_company_id:
+            metadata["company_id"] = str(resolved_company_id)
         if job_id:
-            metadata["job_id"] = job_id
+            metadata["job_id"] = str(job_id)
         if extra_metadata:
-            metadata.update(extra_metadata)
+            for k, v in extra_metadata.items():
+                if k != "company_id" or not resolved_company_id:
+                    metadata[k] = v
 
+        doc_id = f"{resolved_company_id}:{candidate_id}" if resolved_company_id else str(candidate_id)
         return await self._retriever.add_document(
-            doc_id=candidate_id,
+            doc_id=doc_id,
             text=resume_text,
             metadata=metadata,
         )
@@ -217,17 +260,22 @@ class HRCopilotRAG:
         job_title: str,
         jd_text: str,
         department: str,
+        company_id: uuid.UUID | str | None = None,
     ) -> bool:
-        """Index a job description for semantic search."""
+        """Index a job description for tenant-scoped semantic search."""
+        metadata: dict[str, Any] = {
+            "document_type": "job_description",
+            "job_id": str(job_id),
+            "job_title": job_title,
+            "department": department,
+        }
+        if company_id:
+            metadata["company_id"] = str(company_id)
+        doc_id = f"{company_id}:job_{job_id}" if company_id else f"job_{job_id}"
         return await self._retriever.add_document(
-            doc_id=f"job_{job_id}",
+            doc_id=doc_id,
             text=jd_text,
-            metadata={
-                "document_type": "job_description",
-                "job_id": job_id,
-                "job_title": job_title,
-                "department": department,
-            },
+            metadata=metadata,
         )
 
     async def ground_policy_query(
@@ -250,7 +298,8 @@ class HRCopilotRAG:
         import re
 
         safe_question = ResponseParser.sanitize_user_input(question, max_length=1000)
-        if ResponseParser.contains_injection(safe_question):
+        injected, _ = detect_prompt_injection(safe_question)
+        if injected or ResponseParser.contains_injection(safe_question):
             return {
                 "answer": "The policy request could not be processed.",
                 "citations": [], "confidence": 0.0,

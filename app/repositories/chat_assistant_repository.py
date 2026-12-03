@@ -7,23 +7,25 @@ import logging
 import time
 import uuid
 from datetime import date, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import selectinload
 
 from app.models.employee import Employee
 from app.models.exit import EmployeeExit
 from app.models.recruitment import Job
-from app.models.policy import CompanyPolicyDocument
+from app.models.policy import CompanyPolicyChunk, CompanyPolicyDocument
+from app.repositories.policy_ai_repository import lexical_relevance, tokenize_terms
 
 logger = logging.getLogger(__name__)
 
 _METRICS_TTL_SECONDS = 30.0
 _METRICS_CACHE: dict[str, tuple[float, Dict[str, Any]]] = {}
 _POLICY_TTL_SECONDS = 60.0
-_POLICY_CACHE: dict[str, tuple[float, List[Dict[str, Any]]]] = {}
+_POLICY_CACHE: dict[Tuple[str, str], tuple[float, List[Dict[str, Any]]]] = {}
 _MAX_CACHE_ENTRIES = 256
 
 
@@ -53,18 +55,6 @@ class ChatAssistantRepository:
         self, company_id: Optional[uuid.UUID] = None
     ) -> Dict[str, Any]:
         """Fetch workforce analytics metrics from real database queries with short tenant-scoped caching."""
-        cache_key = str(company_id) if company_id else "global"
-        now = time.monotonic()
-        # Only use cache on real AsyncSession (unit tests with mocks expect fresh calls)
-        if isinstance(self.session, AsyncSession):
-            cached = _METRICS_CACHE.get(cache_key)
-            if cached and (now - cached[0]) < _METRICS_TTL_SECONDS:
-                return dict(cached[1])
-
-        base_filters = [Employee.is_deleted == False]
-        if company_id:
-            base_filters.append(Employee.company_id == company_id)
-
         result: Dict[str, Any] = {
             "total_employees": 0,
             "attrition_rate": None,
@@ -75,6 +65,21 @@ class ChatAssistantRepository:
             "department_headcount": [],
             "new_hires_month": 0,
         }
+        if not company_id:
+            return result
+
+        cache_key = str(company_id)
+        now = time.monotonic()
+        # Only use cache on real AsyncSession (unit tests with mocks expect fresh calls)
+        if isinstance(self.session, AsyncSession):
+            cached = _METRICS_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < _METRICS_TTL_SECONDS:
+                return dict(cached[1])
+
+        base_filters = [
+            Employee.company_id == company_id,
+            Employee.is_deleted == False,  # noqa: E712
+        ]
         total_emp = 0
 
         try:
@@ -117,6 +122,7 @@ class ChatAssistantRepository:
                     twelve_months_ago = date.today() - timedelta(days=365)
                     exits_stmt = select(func.count(EmployeeExit.id)).where(
                         EmployeeExit.company_id == company_id,
+                        EmployeeExit.is_deleted == False,  # noqa: E712
                         EmployeeExit.last_working_date >= twelve_months_ago,
                     )
                     exits_res = await self.session.execute(exits_stmt)
@@ -159,42 +165,138 @@ class ChatAssistantRepository:
 
         return result
 
+    @staticmethod
+    def _extract_snippet(text: str, terms: List[str], max_len: int = 320) -> str:
+        """Extract a clean contextual snippet centered on the first matching term."""
+        clean = " ".join((text or "").split())
+        if not clean:
+            return ""
+        if len(clean) <= max_len:
+            return clean
+        lower = clean.lower()
+        hit_idx = -1
+        for term in terms:
+            pos = lower.find(term)
+            if pos != -1:
+                hit_idx = pos
+                break
+        if hit_idx == -1:
+            return clean[: max_len - 3].rstrip() + "..."
+        start = max(0, hit_idx - 80)
+        end = min(len(clean), start + max_len)
+        snippet = clean[start:end].strip()
+        if start > 0:
+            snippet = "..." + snippet
+        if end < len(clean):
+            snippet = snippet.rstrip() + "..."
+        return snippet
+
     async def get_policy_citations(
         self, query: str, company_id: Optional[uuid.UUID] = None
     ) -> List[Dict[str, Any]]:
-        """Fetch matching policy documents for RAG citations with short tenant-scoped caching."""
+        """Search published policy documents and chunks by keyword match with tenant-scoped caching."""
         if not company_id:
             return []
 
-        cache_key = str(company_id)
+        tokens = tokenize_terms(query or "")
+        if not tokens:
+            return []
+
+        unique_tokens = sorted(set(tokens))
+        normalized_query = " ".join(unique_tokens)
+        cache_key = (str(company_id), normalized_query)
         now = time.monotonic()
         if isinstance(self.session, AsyncSession):
             cached = _POLICY_CACHE.get(cache_key)
             if cached and (now - cached[0]) < _POLICY_TTL_SECONDS:
                 return list(cached[1])
 
+        items: List[Dict[str, Any]] = []
         try:
             async with _safe_nested(self.session):
-                stmt = select(CompanyPolicyDocument).where(
-                    CompanyPolicyDocument.company_id == company_id
-                ).limit(5)
-                res = await self.session.execute(stmt)
-                docs = res.scalars().all()
-                if docs:
-                    items = [
+                search_terms = unique_tokens[:8]
+                chunk_filters = [
+                    or_(
+                        CompanyPolicyChunk.chunk_text.ilike(f"%{term}%"),
+                        CompanyPolicyDocument.title.ilike(f"%{term}%"),
+                        CompanyPolicyDocument.category.ilike(f"%{term}%"),
+                    )
+                    for term in search_terms
+                ]
+                chunk_stmt = (
+                    select(CompanyPolicyChunk)
+                    .join(CompanyPolicyChunk.document)
+                    .options(selectinload(CompanyPolicyChunk.document))
+                    .where(
+                        CompanyPolicyDocument.company_id == company_id,
+                        func.upper(CompanyPolicyDocument.status) == "PUBLISHED",
+                        or_(*chunk_filters),
+                    )
+                    .order_by(CompanyPolicyDocument.created_at.desc(), CompanyPolicyChunk.chunk_order.asc())
+                    .limit(50)
+                )
+                chunks = list((await self.session.execute(chunk_stmt)).scalars().all())
+
+                scored_entries: list[tuple[float, CompanyPolicyDocument, Optional[CompanyPolicyChunk], str]] = []
+                for chunk in chunks:
+                    doc = chunk.document
+                    if not doc:
+                        continue
+                    score = lexical_relevance(query, unique_tokens, chunk.chunk_text, doc.title, doc.category)
+                    if score >= 0.25:
+                        snippet = self._extract_snippet(chunk.chunk_text, unique_tokens)
+                        scored_entries.append((score, doc, chunk, snippet))
+
+                if not scored_entries:
+                    doc_filters = [
+                        or_(
+                            CompanyPolicyDocument.title.ilike(f"%{term}%"),
+                            CompanyPolicyDocument.category.ilike(f"%{term}%"),
+                            CompanyPolicyDocument.raw_content.ilike(f"%{term}%"),
+                        )
+                        for term in search_terms
+                    ]
+                    doc_stmt = (
+                        select(CompanyPolicyDocument)
+                        .where(
+                            CompanyPolicyDocument.company_id == company_id,
+                            func.upper(CompanyPolicyDocument.status) == "PUBLISHED",
+                            or_(*doc_filters),
+                        )
+                        .order_by(CompanyPolicyDocument.created_at.desc())
+                        .limit(20)
+                    )
+                    docs = list((await self.session.execute(doc_stmt)).scalars().all())
+                    for doc in docs:
+                        score = lexical_relevance(query, unique_tokens, doc.raw_content, doc.title, doc.category)
+                        if score >= 0.25:
+                            snippet = self._extract_snippet(doc.raw_content, unique_tokens)
+                            scored_entries.append((score, doc, None, snippet))
+
+                scored_entries.sort(key=lambda entry: entry[0], reverse=True)
+                doc_counts: dict[uuid.UUID, int] = {}
+                for score, doc, chunk, snippet in scored_entries:
+                    if doc_counts.get(doc.id, 0) >= 2:
+                        continue
+                    doc_counts[doc.id] = doc_counts.get(doc.id, 0) + 1
+                    items.append(
                         {
                             "document": doc.title,
+                            "title": doc.title,
                             "section": doc.category or "General",
-                            "page": 1,
-                            "similarity": None,
+                            "snippet": snippet or doc.category or "General",
+                            "page": (chunk.chunk_order + 1) if chunk is not None else 1,
+                            "similarity": round(float(score), 3),
                         }
-                        for doc in docs
-                    ]
-                    if isinstance(self.session, AsyncSession):
-                        _evict_if_full(_POLICY_CACHE)
-                        _POLICY_CACHE[cache_key] = (now, items)
-                    return items
+                    )
+                    if len(items) >= 5:
+                        break
         except SQLAlchemyError as exc:
             logger.error("Error fetching policy citations: %s", exc)
+            return []
 
-        return []
+        if isinstance(self.session, AsyncSession):
+            _evict_if_full(_POLICY_CACHE)
+            _POLICY_CACHE[cache_key] = (now, items)
+
+        return items

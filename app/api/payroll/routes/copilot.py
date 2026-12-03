@@ -14,9 +14,11 @@ from fastapi import APIRouter, Body, Depends
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.payroll.exceptions import ForbiddenException, UnauthorizedException
+from app.api.payroll.permissions import _require_tenant_id, _uid
 from app.db.database import get_db_session
 from app.llm.client import get_llm_client
-from app.middleware.auth import get_current_user_claims_optional
+from app.middleware.auth import get_current_user_claims
 from app.models.department import Department
 from app.models.employee import Employee
 from app.models.payroll import (
@@ -27,6 +29,8 @@ from app.models.payroll import (
     StatutoryComplianceConfig,
 )
 from app.schemas.auth import APIResponse
+from app.services.ai_assistant.context import build_ai_security_context
+from app.services.ai_assistant.redaction import detect_prompt_injection, sanitize_untrusted_text
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +40,11 @@ router = APIRouter()
 _copilot_sessions: Dict[str, List[Dict[str, Any]]] = {}
 
 
-async def _get_payroll_context(session: AsyncSession) -> Dict[str, Any]:
-    """Gather real PostgreSQL payroll metrics for AI context safely."""
+async def _get_payroll_context(
+    session: AsyncSession,
+    company_id: uuid.UUID | None = None,
+) -> Dict[str, Any]:
+    """Gather tenant-scoped PostgreSQL payroll metrics for AI context safely."""
     ctx: Dict[str, Any] = {
         "total_employees": 0,
         "total_departments": 0,
@@ -50,32 +57,48 @@ async def _get_payroll_context(session: AsyncSession) -> Dict[str, Any]:
         "statutory": {"pf_rate": 0.12, "pf_ceiling": 15000.0, "esi_rate": 0.0075, "esi_ceiling": 21000.0, "tax_regime": "NEW"},
     }
 
+    if company_id is None:
+        return ctx
+
     try:
-        # Total active employees & department counts
-        emp_count_stmt = select(func.count(Employee.id))
+        # Total active employees & department counts (strictly tenant-scoped)
+        emp_count_stmt = select(func.count(Employee.id)).where(
+            Employee.company_id == company_id,
+            Employee.is_deleted == False,  # noqa: E712
+        )
         total_employees = (await session.execute(emp_count_stmt)).scalar() or 0
         ctx["total_employees"] = total_employees
 
-        dept_count_stmt = select(func.count(Department.id))
+        dept_count_stmt = select(func.count(Department.id)).where(
+            Department.company_id == company_id,
+            Department.is_deleted == False,  # noqa: E712
+        )
         total_departments = (await session.execute(dept_count_stmt)).scalar() or 0
         ctx["total_departments"] = total_departments
 
-        # Salary pool metrics from active employees
+        # Salary pool metrics from active tenant employees
         salary_stmt = select(
             func.sum(Employee.basic_salary),
             func.avg(Employee.basic_salary),
+        ).where(
+            Employee.company_id == company_id,
+            Employee.is_deleted == False,  # noqa: E712
         )
         sal_res = (await session.execute(salary_stmt)).fetchone()
         if sal_res:
             ctx["total_basic_salary"] = float(sal_res[0] or 0)
             ctx["avg_basic_salary"] = float(sal_res[1] or 0)
 
-        # Department-wise breakdown
+        # Department-wise breakdown (tenant-scoped)
         dept_salary_stmt = (
             select(
                 Employee.department,
                 func.count(Employee.id),
                 func.sum(Employee.basic_salary),
+            )
+            .where(
+                Employee.company_id == company_id,
+                Employee.is_deleted == False,  # noqa: E712
             )
             .group_by(Employee.department)
         )
@@ -96,8 +119,13 @@ async def _get_payroll_context(session: AsyncSession) -> Dict[str, Any]:
             )
         ctx["dept_breakdown"] = dept_breakdown
 
-        # Recent Payroll Runs
-        pr_stmt = select(PayrollRun).order_by(PayrollRun.created_at.desc()).limit(5)
+        # Recent Payroll Runs (tenant-scoped)
+        pr_stmt = (
+            select(PayrollRun)
+            .where(PayrollRun.company_id == company_id)
+            .order_by(PayrollRun.created_at.desc())
+            .limit(5)
+        )
         payroll_runs_res = (await session.execute(pr_stmt)).scalars().all()
         ctx["payroll_runs"] = [
             {
@@ -111,10 +139,11 @@ async def _get_payroll_context(session: AsyncSession) -> Dict[str, Any]:
             for pr in payroll_runs_res
         ]
 
-        # Pending Advances & Reimbursements
+        # Pending Advances & Reimbursements (tenant-scoped)
         try:
             adv_stmt = select(func.count(AdvanceLoan.id), func.sum(AdvanceLoan.principal_amount)).where(
-                AdvanceLoan.status == "PENDING"
+                AdvanceLoan.company_id == company_id,
+                AdvanceLoan.status == "PENDING",
             )
             adv_res = (await session.execute(adv_stmt)).fetchone()
             if adv_res:
@@ -124,7 +153,9 @@ async def _get_payroll_context(session: AsyncSession) -> Dict[str, Any]:
 
         try:
             reimb_stmt = select(func.count(ReimbursementClaim.id), func.sum(ReimbursementClaim.amount)).where(
-                ReimbursementClaim.status == "SUBMITTED"
+                ReimbursementClaim.company_id == company_id,
+                ReimbursementClaim.status == "SUBMITTED",
+                ReimbursementClaim.deleted_at.is_(None),
             )
             reimb_res = (await session.execute(reimb_stmt)).fetchone()
             if reimb_res:
@@ -132,9 +163,16 @@ async def _get_payroll_context(session: AsyncSession) -> Dict[str, Any]:
         except Exception:
             pass
 
-        # Statutory config check
+        # Statutory config check (tenant-scoped)
         try:
-            stat_stmt = select(StatutoryComplianceConfig).where(StatutoryComplianceConfig.is_active == True).limit(1)
+            stat_stmt = (
+                select(StatutoryComplianceConfig)
+                .where(
+                    StatutoryComplianceConfig.company_id == company_id,
+                    StatutoryComplianceConfig.is_active == True,  # noqa: E712
+                )
+                .limit(1)
+            )
             stat_cfg = (await session.execute(stat_stmt)).scalar_one_or_none()
             if stat_cfg:
                 ctx["statutory"] = {
@@ -148,7 +186,7 @@ async def _get_payroll_context(session: AsyncSession) -> Dict[str, Any]:
             pass
 
     except Exception as err:
-        logger.warning(f"Error fetching DB payroll context: {err}")
+        logger.warning("Error fetching DB payroll context: %s", err)
 
     return ctx
 
@@ -391,9 +429,10 @@ def _generate_copilot_answer(prompt: str, ctx: Dict[str, Any]) -> Dict[str, Any]
         }
 
     # Default / General Question Response
+    safe_prompt = sanitize_untrusted_text(prompt, max_len=200)
     content = (
         f"✨ Aurix AI Payroll Copilot\n\n"
-        f"I analyzed your request regarding: \"{prompt}\" against your active HR database ({total_emp} employees across {len(dept_breakdown)} departments).\n\n"
+        f"I analyzed your request regarding: \"{safe_prompt}\" against your active HR database ({total_emp} employees across {len(dept_breakdown)} departments).\n\n"
         f"Key System Stats:\n"
         f"• Active Staff: {total_emp}\n"
         f"• Total Monthly Basic: ₹{total_basic:,.2f}\n"
@@ -408,14 +447,27 @@ def _generate_copilot_answer(prompt: str, ctx: Dict[str, Any]) -> Dict[str, Any]
     }
 
 
+async def _authorize_payroll_copilot(session: AsyncSession, claims: dict | None) -> tuple[uuid.UUID, uuid.UUID, str]:
+    """Enforce authentication, tenant isolation, and payroll access authorization."""
+    company_id = _require_tenant_id(claims)
+    user_id = _uid(claims)
+    if user_id is None:
+        raise UnauthorizedException("Valid authenticated user ID is required.")
+    sec_ctx = await build_ai_security_context(session, claims)
+    if not sec_ctx.can_access_payroll_org():
+        raise ForbiddenException("You do not have permission to access organization payroll analytics.")
+    session_key = f"{company_id}:{user_id}"
+    return company_id, user_id, session_key
+
+
 @router.get("/copilot/chat", response_model=APIResponse[dict], summary="Get payroll copilot status & history")
 async def get_payroll_copilot_chat(
-    claims: dict = Depends(get_current_user_claims_optional),
+    claims: dict = Depends(get_current_user_claims),
     session: AsyncSession = Depends(get_db_session),
 ) -> APIResponse[dict]:
     """Retrieve current payroll copilot status and chat history for GET requests."""
-    user_id = str(claims.get("sub", "default_user")) if claims else "default_user"
-    messages = _copilot_sessions.get(user_id, [])
+    _, _, session_key = await _authorize_payroll_copilot(session, claims)
+    messages = _copilot_sessions.get(session_key, [])
 
     return APIResponse[dict](
         success=True,
@@ -426,31 +478,45 @@ async def get_payroll_copilot_chat(
 
 
 @router.post("/copilot/chat", response_model=APIResponse[dict], summary="Payroll AI copilot chat")
-
 async def payroll_copilot_chat(
     body: dict = Body(default={}),
-    claims: dict = Depends(get_current_user_claims_optional),
+    claims: dict = Depends(get_current_user_claims),
     session: AsyncSession = Depends(get_db_session),
 ) -> APIResponse[dict]:
-    """Process Payroll Copilot query and generate AI response using live PostgreSQL metrics."""
+    """Process Payroll Copilot query and generate AI response using live tenant-scoped PostgreSQL metrics."""
+    company_id, _, session_key = await _authorize_payroll_copilot(session, claims)
 
     prompt = (body.get("prompt") or body.get("message") or body.get("content") or "").strip()
     if not prompt:
         prompt = "Show me this month's payroll summary"
 
-    # Get real database metrics context
-    ctx = await _get_payroll_context(session)
+    timestamp_str = datetime.now().strftime("%I:%M %p")
+    injected, _ = detect_prompt_injection(prompt)
+    if injected:
+        refusal_msg = {
+            "id": f"bot-{uuid.uuid4()}",
+            "role": "assistant",
+            "content": "I cannot process that request. Please ask an authorized payroll or statutory compliance question for your organization.",
+            "timestamp": timestamp_str,
+            "metadata": {"type": "rejected"},
+        }
+        return APIResponse[dict](
+            success=True,
+            message="Copilot request rejected.",
+            data=refusal_msg,
+            errors=None,
+        )
+
+    # Get real tenant-scoped database metrics context
+    ctx = await _get_payroll_context(session, company_id=company_id)
 
     # Generate dynamic response
     ai_res = _generate_copilot_answer(prompt, ctx)
 
-    user_id = str(claims.get("sub", "default_user")) if claims else "default_user"
-    if user_id not in _copilot_sessions:
-        _copilot_sessions[user_id] = []
+    if session_key not in _copilot_sessions:
+        _copilot_sessions[session_key] = []
 
-    timestamp_str = datetime.now().strftime("%I:%M %p")
-
-    user_msg = {"id": f"user-{uuid.uuid4()}", "role": "user", "content": prompt, "timestamp": timestamp_str}
+    user_msg = {"id": f"user-{uuid.uuid4()}", "role": "user", "content": sanitize_untrusted_text(prompt, max_len=500), "timestamp": timestamp_str}
     bot_msg = {
         "id": f"bot-{uuid.uuid4()}",
         "role": "assistant",
@@ -459,12 +525,12 @@ async def payroll_copilot_chat(
         "metadata": ai_res.get("metadata"),
     }
 
-    _copilot_sessions[user_id].append(user_msg)
-    _copilot_sessions[user_id].append(bot_msg)
+    _copilot_sessions[session_key].append(user_msg)
+    _copilot_sessions[session_key].append(bot_msg)
 
     # Maintain last 50 messages in session
-    if len(_copilot_sessions[user_id]) > 50:
-        _copilot_sessions[user_id] = _copilot_sessions[user_id][-50:]
+    if len(_copilot_sessions[session_key]) > 50:
+        _copilot_sessions[session_key] = _copilot_sessions[session_key][-50:]
 
     return APIResponse[dict](
         success=True,
@@ -476,12 +542,12 @@ async def payroll_copilot_chat(
 
 @router.get("/copilot/history", response_model=APIResponse[dict], summary="Get payroll copilot chat history")
 async def get_payroll_copilot_history(
-    claims: dict = Depends(get_current_user_claims_optional),
+    claims: dict = Depends(get_current_user_claims),
     session: AsyncSession = Depends(get_db_session),
 ) -> APIResponse[dict]:
     """Retrieve chat history for current user session."""
-    user_id = str(claims.get("sub", "default_user")) if claims else "default_user"
-    messages = _copilot_sessions.get(user_id, [])
+    _, _, session_key = await _authorize_payroll_copilot(session, claims)
+    messages = _copilot_sessions.get(session_key, [])
 
     return APIResponse[dict](
         success=True,
@@ -494,12 +560,12 @@ async def get_payroll_copilot_history(
 @router.post("/copilot/clear", response_model=APIResponse[dict], summary="Clear payroll copilot chat history")
 async def clear_payroll_copilot_history(
     body: dict = Body(default={}),
-    claims: dict = Depends(get_current_user_claims_optional),
+    claims: dict = Depends(get_current_user_claims),
     session: AsyncSession = Depends(get_db_session),
 ) -> APIResponse[dict]:
     """Clear chat history for current user session."""
-    user_id = str(claims.get("sub", "default_user")) if claims else "default_user"
-    _copilot_sessions[user_id] = []
+    _, _, session_key = await _authorize_payroll_copilot(session, claims)
+    _copilot_sessions[session_key] = []
 
     return APIResponse[dict](
         success=True,

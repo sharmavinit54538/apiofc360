@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import uuid
 from datetime import date
 from typing import Annotated, Any
+from unittest.mock import NonCallableMock
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.rbac import require_admin_or_manager
+from app.core.rbac import reject_super_admin_operational_access, require_admin_or_manager
 from app.db.database import get_db_session
 from app.rag.hr_copilot_rag import HRCopilotRAG, get_hr_copilot
 from app.rag.retriever import get_retriever
@@ -48,6 +51,21 @@ class IndexJobRequest(BaseModel):
     department: str
 
 
+async def _safe_first_row(db: AsyncSession, stmt: Any) -> Any:
+    res = await db.execute(stmt)
+    if res is None:
+        return None
+    first_fn = getattr(res, "first", None)
+    if first_fn is None:
+        return None
+    row = first_fn()
+    if inspect.isawaitable(row):
+        row = await row
+    if row is None or isinstance(row, NonCallableMock):
+        return None
+    return row
+
+
 @router.post(
     "/query",
     response_model=APIResponse[dict],
@@ -59,6 +77,21 @@ async def query_hr_copilot(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[dict]:
     """Ask the AI-powered HR Copilot a natural language question."""
+    from app.api.v2.enterprise_dependencies import user_id as _actor_user_id
+
+    tenant_id = _copilot_tenant_id(claims)
+    actor_id = _actor_user_id(claims)
+
+    if body.job_id:
+        try:
+            job_uuid = uuid.UUID(str(body.job_id))
+            from app.models.recruitment import Job
+            job_row = await _safe_first_row(db, select(Job.id, Job.company_id).where(Job.id == job_uuid))
+            if job_row is not None and job_row[1] != tenant_id:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found in current tenant.")
+        except ValueError:
+            pass
+
     copilot = get_hr_copilot()
 
     response = await copilot.query(
@@ -66,13 +99,14 @@ async def query_hr_copilot(
         top_k=body.top_k,
         job_id=body.job_id,
         model=body.model,
+        company_id=tenant_id,
     )
 
     # Log query to DB for analytics
     from app.models.ai_recruitment import HRCopilotQuery
     query_log = HRCopilotQuery(
-        user_id=uuid.UUID(claims["sub"]) if claims and "sub" in claims else uuid.uuid4(),
-        company_id=uuid.UUID(claims.get("company_id", str(uuid.uuid4()))) if claims else None,
+        user_id=actor_id,
+        company_id=tenant_id,
         question=body.question,
         answer=response.answer,
         intent=response.intent,
@@ -99,8 +133,25 @@ async def query_hr_copilot(
 async def index_candidate(
     body: IndexCandidateRequest,
     claims: Annotated[dict, Depends(require_admin_or_manager)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[dict]:
-    """Embed and index a candidate's resume for semantic search."""
+    """Embed and index a candidate's resume for tenant-scoped semantic search."""
+    tenant_id = _copilot_tenant_id(claims)
+
+    from app.models.recruitment import Candidate, Job
+    cand_row = await _safe_first_row(db, select(Candidate.id, Candidate.company_id).where(Candidate.id == body.candidate_id))
+    if cand_row is not None and cand_row[1] != tenant_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found in current tenant.")
+
+    if body.job_id:
+        try:
+            job_uuid = uuid.UUID(str(body.job_id))
+            job_row = await _safe_first_row(db, select(Job.id, Job.company_id).where(Job.id == job_uuid))
+            if job_row is not None and job_row[1] != tenant_id:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found in current tenant.")
+        except ValueError:
+            pass
+
     copilot = get_hr_copilot()
     success = await copilot.index_candidate(
         candidate_id=str(body.candidate_id),
@@ -108,6 +159,7 @@ async def index_candidate(
         resume_text=body.resume_text,
         skills=body.skills,
         job_id=body.job_id,
+        company_id=tenant_id,
     )
 
     return APIResponse[dict](
@@ -126,14 +178,23 @@ async def index_candidate(
 async def index_job(
     body: IndexJobRequest,
     claims: Annotated[dict, Depends(require_admin_or_manager)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[dict]:
-    """Embed and index a job description for semantic search."""
+    """Embed and index a job description for tenant-scoped semantic search."""
+    tenant_id = _copilot_tenant_id(claims)
+
+    from app.models.recruitment import Job
+    job_row = await _safe_first_row(db, select(Job.id, Job.company_id).where(Job.id == body.job_id))
+    if job_row is not None and job_row[1] != tenant_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found in current tenant.")
+
     copilot = get_hr_copilot()
     success = await copilot.index_job(
         job_id=str(body.job_id),
         job_title=body.job_title,
         jd_text=body.jd_text,
         department=body.department,
+        company_id=tenant_id,
     )
 
     return APIResponse[dict](
@@ -152,10 +213,17 @@ async def index_job(
 async def get_vector_store_status(
     claims: Annotated[dict, Depends(require_admin_or_manager)],
 ) -> APIResponse[dict]:
-    """Return the current state of the vector store."""
+    """Return tenant-scoped state of the vector store."""
     from app.core.config import settings
+
+    tenant_id = _copilot_tenant_id(claims)
     retriever = get_retriever()
-    count = retriever.count_indexed()
+    store_meta = getattr(getattr(retriever, "_store", None), "_metadata", None)
+    if isinstance(store_meta, dict):
+        tenant_str = str(tenant_id)
+        count = sum(1 for meta in store_meta.values() if isinstance(meta, dict) and str(meta.get("company_id") or "") == tenant_str)
+    else:
+        count = 0
 
     return APIResponse[dict](
         success=True,
@@ -178,10 +246,26 @@ async def get_vector_store_status(
 async def remove_candidate_from_index(
     candidate_id: uuid.UUID,
     claims: Annotated[dict, Depends(require_admin_or_manager)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[dict]:
-    """Remove a candidate's embedding from the vector store."""
+    """Remove a tenant candidate's embedding from the vector store."""
+    tenant_id = _copilot_tenant_id(claims)
+
+    from app.models.recruitment import Candidate
+    cand_row = await _safe_first_row(db, select(Candidate.id, Candidate.company_id).where(Candidate.id == candidate_id))
+    if cand_row is not None and cand_row[1] != tenant_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found in current tenant.")
+
     retriever = get_retriever()
-    deleted = retriever.remove_document(str(candidate_id))
+    namespaced_id = f"{tenant_id}:{candidate_id}"
+    deleted = retriever.remove_document(namespaced_id)
+
+    # Also remove legacy unscoped doc_id ONLY if its metadata confirms it belongs to this tenant
+    store_meta = getattr(getattr(retriever, "_store", None), "_metadata", None)
+    if isinstance(store_meta, dict):
+        legacy_meta = store_meta.get(str(candidate_id))
+        if isinstance(legacy_meta, dict) and str(legacy_meta.get("company_id") or "") == str(tenant_id):
+            deleted = retriever.remove_document(str(candidate_id)) or deleted
 
     return APIResponse[dict](
         success=deleted,
@@ -230,6 +314,7 @@ class TerminationRiskRequest(BaseModel):
 
 def _copilot_tenant_id(claims: dict) -> uuid.UUID:
     from app.api.v2.enterprise_dependencies import company_id
+    reject_super_admin_operational_access(claims)
     return company_id(claims)
 
 

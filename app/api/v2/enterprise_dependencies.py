@@ -28,6 +28,18 @@ async def get_autopilot_claims(claims: Claims) -> dict:
 AutopilotClaims = Annotated[dict, Depends(get_autopilot_claims)]
 
 
+async def get_autopilot_agent_claims(claims: Claims) -> dict:
+    """Allow authenticated tenant employees, managers, and admins (not Super Admin) to chat with Autopilot Agent."""
+    from app.core.rbac import require_tenant_employee_or_above
+    require_tenant_employee_or_above(claims)
+    company_id(claims)
+    user_id(claims)
+    return claims
+
+
+AutopilotAgentClaims = Annotated[dict, Depends(get_autopilot_agent_claims)]
+
+
 def company_id(claims: dict) -> uuid.UUID:
     value = claims.get("company_id")
     if not value:

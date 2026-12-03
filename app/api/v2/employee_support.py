@@ -10,13 +10,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.rbac import require_employee_or_above
+from app.core.rbac import reject_super_admin_operational_access, require_employee_or_above
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.schemas.auth import APIResponse
 from app.agents.support_router import SupportRouter
 from app.agents.ticket_agent import TicketAgent
 from app.core.config import settings
+from app.services.ai_assistant.redaction import detect_prompt_injection
 
 import logging
 
@@ -44,6 +45,20 @@ class UpdateTicketRequest(BaseModel):
     status: Optional[str] = Field(None, description="IN_PROGRESS | CLOSED | ESCALATED")
 
 
+def _require_tenant_context(claims: dict | None) -> tuple[uuid.UUID, uuid.UUID, str]:
+    """Reject Super Admin and missing/invalid tenant claims; return (company_id, user_id, role)."""
+    role = reject_super_admin_operational_access(claims)
+    try:
+        user_id = uuid.UUID(str(claims["sub"]))
+        tenant_id = uuid.UUID(str(claims["company_id"]))
+    except (KeyError, ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials.",
+        ) from exc
+    return tenant_id, user_id, role
+
+
 @router.post(
     "/chat",
     response_model=APIResponse[dict],
@@ -55,13 +70,30 @@ async def chat_employee_support(
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Conversational support endpoint. Routes query, handles database transactions, returns resolved state."""
-    user_id = uuid.UUID(claims["sub"]) if claims else None
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Authentication credentials not found.")
+    tenant_id, user_id, _ = _require_tenant_context(claims)
 
-    # Load Employee linked to current User account
+    injected, _ = detect_prompt_injection(body.message)
+    if injected:
+        return APIResponse[dict](
+            success=True,
+            message="Employee Support request rejected.",
+            data={
+                "intent": "REJECTED",
+                "answer": "I cannot process that request. Please ask an HR, leave, attendance, payroll, or IT support question.",
+                "data": {},
+            },
+            errors=None,
+        )
+
+    # Load Employee linked to current User account within the verified tenant
     from app.models.employee import Employee
-    emp_res = await db.execute(select(Employee).where(Employee.user_id == user_id, Employee.is_deleted == False))
+    emp_res = await db.execute(
+        select(Employee).where(
+            Employee.user_id == user_id,
+            Employee.company_id == tenant_id,
+            Employee.is_deleted == False,  # noqa: E712
+        )
+    )
     emp = emp_res.scalar_one_or_none()
     if not emp:
         raise HTTPException(
@@ -98,10 +130,16 @@ async def create_ticket(
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Manually raise support ticket."""
-    user_id = uuid.UUID(claims["sub"]) if claims else None
-    
+    tenant_id, user_id, _ = _require_tenant_context(claims)
+
     from app.models.employee import Employee
-    emp_res = await db.execute(select(Employee).where(Employee.user_id == user_id, Employee.is_deleted == False))
+    emp_res = await db.execute(
+        select(Employee).where(
+            Employee.user_id == user_id,
+            Employee.company_id == tenant_id,
+            Employee.is_deleted == False,  # noqa: E712
+        )
+    )
     emp = emp_res.scalar_one_or_none()
     if not emp:
         raise HTTPException(status_code=404, detail="Employee record not found.")
@@ -113,7 +151,7 @@ async def create_ticket(
         priority=body.priority,
         title=body.title,
         description=body.description,
-        company_id=emp.company_id
+        company_id=tenant_id,
     )
 
     return APIResponse[dict](
@@ -141,16 +179,23 @@ async def get_my_tickets(
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """List all support tickets raised by the authenticated employee."""
-    user_id = uuid.UUID(claims["sub"]) if claims else None
-    
+    tenant_id, user_id, _ = _require_tenant_context(claims)
+
     from app.models.employee import Employee
-    emp_res = await db.execute(select(Employee).where(Employee.user_id == user_id, Employee.is_deleted == False))
+    emp_res = await db.execute(
+        select(Employee).where(
+            Employee.user_id == user_id,
+            Employee.company_id == tenant_id,
+            Employee.is_deleted == False,  # noqa: E712
+        )
+    )
     emp = emp_res.scalar_one_or_none()
     if not emp:
         raise HTTPException(status_code=404, detail="Employee record not found.")
 
     agent = TicketAgent(db)
     tickets = await agent.get_tickets_by_employee(emp.id)
+    tenant_tickets = [t for t in tickets if t.company_id in (None, tenant_id)]
 
     formatted = [
         {
@@ -163,7 +208,7 @@ async def get_my_tickets(
             "created_at": t.created_at.isoformat(),
             "updated_at": t.updated_at.isoformat(),
         }
-        for t in tickets
+        for t in tenant_tickets
     ]
 
     return APIResponse[dict](
@@ -186,14 +231,49 @@ async def update_ticket(
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Appends comments or modifies ticket status (CLOSE/ESCALATE)."""
-    user_id = uuid.UUID(claims["sub"]) if claims else None
-    
+    tenant_id, user_id, role = _require_tenant_context(claims)
+
     agent = TicketAgent(db)
+    ticket = await agent.get_ticket_details(ticket_id)
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Support ticket not found.")
+
+    # Verify tenant ownership (fail closed if cross-tenant)
+    from app.models.employee import Employee
+    ticket_company_id = ticket.company_id
+    if ticket_company_id is None and ticket.employee_id is not None:
+        ticket_company_id = (
+            await db.execute(select(Employee.company_id).where(Employee.id == ticket.employee_id))
+        ).scalar_one_or_none()
+    if ticket_company_id != tenant_id:
+        raise HTTPException(status_code=404, detail="Support ticket not found.")
+
+    # Verify caller is requester, assigned owner, or tenant HR/IT admin
+    is_authorized = role in ("hr_admin", "it_admin") or ticket.assigned_to == user_id
+    if not is_authorized:
+        caller_emp = (
+            await db.execute(
+                select(Employee).where(
+                    Employee.user_id == user_id,
+                    Employee.company_id == tenant_id,
+                    Employee.is_deleted == False,  # noqa: E712
+                )
+            )
+        ).scalar_one_or_none()
+        if caller_emp is not None and ticket.employee_id == caller_emp.id:
+            is_authorized = True
+
+    if not is_authorized:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to modify this support ticket.",
+        )
+
     success = await agent.update_ticket(
         ticket_id=ticket_id,
         update_text=body.update_text,
         new_status=body.status,
-        updater_uuid=user_id
+        updater_uuid=user_id,
     )
 
     if not success:
@@ -216,38 +296,52 @@ async def hr_copilot_stats(
     claims: Annotated[dict, Depends(get_current_user_claims)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
-    """Dashboard aggregator overview for HR managers."""
-    # Strict RBAC verification check
-    role = claims.get("role", "employee") if claims else "employee"
-    if role not in ("super_admin", "hr_admin", "manager"):
+    """Tenant-scoped dashboard aggregator overview for HR admins and managers."""
+    tenant_id, _, role = _require_tenant_context(claims)
+    if role not in ("hr_admin", "manager"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="RBAC authorization failed. Access restricted to HR administrators."
+            detail="RBAC authorization failed. Access restricted to HR administrators and managers."
         )
 
-    # 1. Total unresolved support tickets
+    # 1. Total unresolved support tickets (tenant-scoped)
     from app.models.ai_employee_support import SupportTicket
+    from app.models.employee import Employee
     open_res = await db.execute(
-        select(func.count(SupportTicket.id)).where(SupportTicket.status.in_(["OPEN", "IN_PROGRESS", "ESCALATED"]))
+        select(func.count(SupportTicket.id)).where(
+            SupportTicket.company_id == tenant_id,
+            SupportTicket.status.in_(["OPEN", "IN_PROGRESS", "ESCALATED"]),
+        )
     )
     unresolved_count = open_res.scalar() or 0
 
-    # 2. Tickets category distribution
+    # 2. Tickets category distribution (tenant-scoped)
     cat_res = await db.execute(
-        select(SupportTicket.category, func.count(SupportTicket.id)).group_by(SupportTicket.category)
+        select(SupportTicket.category, func.count(SupportTicket.id))
+        .where(SupportTicket.company_id == tenant_id)
+        .group_by(SupportTicket.category)
     )
     categories = {row[0]: row[1] for row in cat_res.all()}
 
-    # 3. Escalated tickets list count
+    # 3. Escalated tickets list count (tenant-scoped)
     esc_res = await db.execute(
-        select(func.count(SupportTicket.id)).where(SupportTicket.status == "ESCALATED")
+        select(func.count(SupportTicket.id)).where(
+            SupportTicket.company_id == tenant_id,
+            SupportTicket.status == "ESCALATED",
+        )
     )
     escalated_count = esc_res.scalar() or 0
 
-    # 4. Total employees on leave (used_days > 0 in leave policies)
+    # 4. Total tenant employees on leave (used_days > 0 in leave policies)
     from app.models.employee_leave_policy import EmployeeLeavePolicy
     leave_res = await db.execute(
-        select(func.count(func.distinct(EmployeeLeavePolicy.employee_id))).where(EmployeeLeavePolicy.used_days > 0)
+        select(func.count(func.distinct(EmployeeLeavePolicy.employee_id)))
+        .join(Employee, EmployeeLeavePolicy.employee_id == Employee.id)
+        .where(
+            Employee.company_id == tenant_id,
+            Employee.is_deleted == False,  # noqa: E712
+            EmployeeLeavePolicy.used_days > 0,
+        )
     )
     on_leave_count = leave_res.scalar() or 0
 

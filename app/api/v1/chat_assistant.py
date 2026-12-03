@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import inspect
 import uuid
-from typing import Annotated, Optional
+from typing import Annotated, Any, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.rbac import OFFICIAL_SUPER_ADMIN_EMAIL, require_employee_or_above
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.schemas.auth import APIResponse
@@ -25,7 +27,6 @@ from app.schemas.chat_assistant import (
     ReportGeneratePayload,
 )
 from app.services.chat_assistant_service import ChatAssistantService
-from app.core.rbac import require_employee_or_above
 
 router = APIRouter(tags=["AI Chat Assistant"])
 
@@ -38,24 +39,33 @@ async def get_chat_service(
 
 def get_company_id_from_claims(claims: dict) -> Optional[uuid.UUID]:
     """Extract and validate company_id from JWT claims enforcing tenant isolation.
-    
-    Returns None for SUPER_ADMIN, CTO, CEO and other executive roles that don't require
-    company_id association, allowing them to access AI chat without a company_id.
+
+    Only an authentic Super Admin without a tenant company_id returns None.
+    All tenant users including executives (executive, ceo, cto, cfo, coo, cmo, clo,
+    cio, chro, cpo) MUST supply a valid company_id UUID or receive HTTP 403.
     """
     if not isinstance(claims, dict):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authentication claims.",
         )
-    
+
     role = (claims.get("role") or "").lower().strip()
+    email = (claims.get("email") or "").lower().strip()
     raw = claims.get("company_id")
-    
-    # Allow super admin and executive roles to access without company_id
-    executive_roles = {"super_admin", "ceo", "cto", "cfo", "coo", "cmo", "clo", "cisco", "cio", "chro", "cpo", "executive"}
-    if role in executive_roles or claims.get("is_super_admin"):
-        return None
-    
+
+    is_super_admin_claim = (
+        role == "super_admin" or (not role and bool(claims.get("is_super_admin")))
+    )
+    if is_super_admin_claim:
+        if email and email != OFFICIAL_SUPER_ADMIN_EMAIL:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Super Admin access required.",
+            )
+        if not raw:
+            return None
+
     if not raw:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -68,6 +78,30 @@ def get_company_id_from_claims(claims: dict) -> Optional[uuid.UUID]:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid company_id in authentication token.",
         )
+
+
+def _get_user_uuid_from_claims(claims: dict) -> Optional[uuid.UUID]:
+    user_id = claims.get("sub")
+    if not user_id:
+        return None
+    try:
+        return uuid.UUID(str(user_id))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid user ID in authentication token.",
+        ) from exc
+
+
+def _accepts_claims_arg(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (ValueError, TypeError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == "claims" or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
 
 
 @router.post(
@@ -89,8 +123,15 @@ async def chat_with_assistant(
 ) -> APIResponse[ChatAssistantResponse]:
     """Process enterprise HRMS natural language user queries with RAG knowledge search, SQL analytics, markdown answers, citations, charts, tables, and follow-up prompts."""
     company_id = get_company_id_from_claims(claims)
-    user_id = claims.get("sub")
-    data = await service.process_chat(request=request, company_id=company_id, user_id=uuid.UUID(user_id) if user_id else None)
+    user_uuid = _get_user_uuid_from_claims(claims)
+    kwargs: dict[str, Any] = {
+        "request": request,
+        "company_id": company_id,
+        "user_id": user_uuid,
+    }
+    if _accepts_claims_arg(service.process_chat):
+        kwargs["claims"] = claims
+    data = await service.process_chat(**kwargs)
     return APIResponse[ChatAssistantResponse](
         success=True,
         message="AI chat response generated successfully.",
@@ -112,16 +153,18 @@ async def stream_chat_with_assistant(
 ) -> StreamingResponse:
     """Stream real AI response chunks in real time using Server-Sent Events (SSE)."""
     company_id = get_company_id_from_claims(claims)
-    user_id = claims.get("sub")
-    user_uuid = uuid.UUID(user_id) if user_id else None
+    user_uuid = _get_user_uuid_from_claims(claims)
+    stream_kwargs: dict[str, Any] = {
+        "request": request,
+        "company_id": company_id,
+        "user_id": user_uuid,
+        "is_disconnected": http_request.is_disconnected,
+    }
+    if _accepts_claims_arg(service.process_chat_stream):
+        stream_kwargs["claims"] = claims
 
     return StreamingResponse(
-        service.process_chat_stream(
-            request=request,
-            company_id=company_id,
-            user_id=user_uuid,
-            is_disconnected=http_request.is_disconnected,
-        ),
+        service.process_chat_stream(**stream_kwargs),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
@@ -215,8 +258,12 @@ async def create_chat_conversation(
 ) -> APIResponse[ChatAssistantResponse]:
     """Start a new chat conversation with an optional initial prompt or title."""
     company_id = get_company_id_from_claims(claims)
-    user_id = claims.get("sub")
-    user_uuid = uuid.UUID(user_id) if user_id else None
+    user_uuid = _get_user_uuid_from_claims(claims)
+    if user_uuid is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing user identity in authentication token.",
+        )
     conv_id = str(uuid.uuid4())
 
     init_msg = None
@@ -231,12 +278,24 @@ async def create_chat_conversation(
             conversation_id=conv_id,
             department_id=payload.department_id if payload else None,
         )
-        data = await service.process_chat(request=req, company_id=company_id, user_id=user_uuid)
+        conv_kwargs: dict[str, Any] = {
+            "request": req,
+            "company_id": company_id,
+            "user_id": user_uuid,
+        }
+        if _accepts_claims_arg(service.process_chat):
+            conv_kwargs["claims"] = claims
+        data = await service.process_chat(**conv_kwargs)
         if payload and payload.title:
             # Update conversation title in DB
             from app.models.ai import AIConversation
             from sqlalchemy import select
-            stmt = select(AIConversation).where(AIConversation.id == uuid.UUID(conv_id))
+            stmt = select(AIConversation).where(
+                AIConversation.id == uuid.UUID(conv_id),
+                AIConversation.company_id == company_id,
+            )
+            if user_uuid is not None:
+                stmt = stmt.where(AIConversation.user_id == user_uuid)
             result = await service.session.execute(stmt)
             conv = result.scalar_one_or_none()
             if conv:
@@ -247,7 +306,7 @@ async def create_chat_conversation(
         from app.models.ai import AIConversation
         conversation = AIConversation(
             id=uuid.UUID(conv_id),
-            user_id=user_uuid or uuid.uuid4(),
+            user_id=user_uuid,
             company_id=company_id,
             title=title,
         )
@@ -309,8 +368,11 @@ async def generate_hr_report(
 ) -> APIResponse[ChatAssistantResponse]:
     """Generate specialized export-ready HR reports (Attendance, Payroll, Leave, Performance, Recruitment, Compliance)."""
     company_id = get_company_id_from_claims(claims)
-    user_id = claims.get("sub")
-    data = await service.generate_hr_report(payload=payload, company_id=company_id, user_id=uuid.UUID(user_id) if user_id else None)
+    user_uuid = _get_user_uuid_from_claims(claims)
+    kwargs: dict[str, Any] = {"payload": payload, "company_id": company_id, "user_id": user_uuid}
+    if _accepts_claims_arg(service.generate_hr_report):
+        kwargs["claims"] = claims
+    data = await service.generate_hr_report(**kwargs)
     return APIResponse[ChatAssistantResponse](
         success=True,
         message="HR report generated successfully.",
@@ -332,8 +394,11 @@ async def run_workforce_analytics(
 ) -> APIResponse[ChatAssistantResponse]:
     """Analyze headcount, attrition, hiring, productivity, utilization, and overtime metrics."""
     company_id = get_company_id_from_claims(claims)
-    user_id = claims.get("sub")
-    data = await service.generate_analytics(payload=payload, company_id=company_id, user_id=uuid.UUID(user_id) if user_id else None)
+    user_uuid = _get_user_uuid_from_claims(claims)
+    kwargs: dict[str, Any] = {"payload": payload, "company_id": company_id, "user_id": user_uuid}
+    if _accepts_claims_arg(service.generate_analytics):
+        kwargs["claims"] = claims
+    data = await service.generate_analytics(**kwargs)
     return APIResponse[ChatAssistantResponse](
         success=True,
         message="Workforce analytics query completed successfully.",
@@ -355,8 +420,11 @@ async def generate_ai_recommendations(
 ) -> APIResponse[ChatAssistantResponse]:
     """Generate promotion, retention, hiring, training, and cost optimization recommendations."""
     company_id = get_company_id_from_claims(claims)
-    user_id = claims.get("sub")
-    data = await service.generate_recommendations(payload=payload, company_id=company_id, user_id=uuid.UUID(user_id) if user_id else None)
+    user_uuid = _get_user_uuid_from_claims(claims)
+    kwargs: dict[str, Any] = {"payload": payload, "company_id": company_id, "user_id": user_uuid}
+    if _accepts_claims_arg(service.generate_recommendations):
+        kwargs["claims"] = claims
+    data = await service.generate_recommendations(**kwargs)
     return APIResponse[ChatAssistantResponse](
         success=True,
         message="AI recommendations generated successfully.",
@@ -471,7 +539,10 @@ async def get_chat_suggestions(
 ) -> APIResponse[ChatSuggestionsResponse]:
     """Retrieve suggested starter prompts, popular queries, and role-based questions."""
     company_id = get_company_id_from_claims(claims)
-    data = await service.get_suggestions(company_id=company_id)
+    kwargs: dict[str, Any] = {"company_id": company_id}
+    if _accepts_claims_arg(service.get_suggestions):
+        kwargs["claims"] = claims
+    data = await service.get_suggestions(**kwargs)
     return APIResponse[ChatSuggestionsResponse](
         success=True,
         message="Chat suggestions fetched successfully.",
