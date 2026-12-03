@@ -19,7 +19,7 @@ from app.main import create_app
 from app.models.company import Company
 from app.models.employee import Employee
 from app.models.employee_bank_account import EmployeeBankAccount
-from app.models.payroll import PayCycle, PayrollAuditLog, PayrollRun, Payslip
+from app.models.payroll import PayCycle, PayrollAuditLog, PayrollRun, Payslip, StatutoryComplianceConfig
 from app.models.payroll_models import (
     CompanyBankAccount,
     PaymentBatch,
@@ -48,6 +48,7 @@ async def _seed_payment_fixture():
     other_company_id = uuid.uuid4()
     maker_id = uuid.uuid4()
     checker_id = uuid.uuid4()
+    other_user_id = uuid.uuid4()
     super_admin_id = uuid.uuid4()
     emp1_id = uuid.uuid4()
     emp2_id = uuid.uuid4()
@@ -59,6 +60,11 @@ async def _seed_payment_fixture():
     async with AsyncSessionLocal() as db:
         db.add(Company(id=company_id, name=f"PayTest Co {company_id.hex[:6]}"))
         db.add(Company(id=other_company_id, name=f"Other Co {other_company_id.hex[:6]}"))
+        db.add(User(id=other_user_id, company_id=other_company_id, name="Other Payroll Admin",
+                    email=f"other_{other_user_id.hex[:8]}@example.com", phone=f"96{other_user_id.int % 100000000:08d}",
+                    password_hash=hash_password("Pass@1234"), role=UserRole.HR_ADMIN,
+                    account_status=UserAccountStatus.ACTIVE.value, is_active=True))
+        db.add(StatutoryComplianceConfig(company_id=company_id, payroll_maker_checker_enforced=True))
 
         maker = User(
             id=maker_id,
@@ -185,7 +191,6 @@ async def _seed_payment_fixture():
             PayrollPeriod(
                 id=period_id,
                 company_id=company_id,
-                pay_cycle_id=cycle_id,
                 name="November 2026",
                 start_date=date(2026, 11, 1),
                 end_date=date(2026, 11, 30),
@@ -201,7 +206,6 @@ async def _seed_payment_fixture():
                 id=run_id,
                 company_id=company_id,
                 period_id=period_id,
-                pay_cycle_id=cycle_id,
                 run_number=f"PR-202611-{run_id.hex[:4].upper()}",
                 period_month=11,
                 period_year=2026,
@@ -220,8 +224,8 @@ async def _seed_payment_fixture():
                 company_id=company_id,
                 run_id=run_id,
                 employee_id=emp1_id,
-                gross_pay_paise=15000000,
-                deductions_paise=2000000,
+                gross_earnings_paise=15000000,
+                total_deductions_paise=2000000,
                 net_pay_paise=13000000,
                 status="FINALIZED",
             ),
@@ -230,8 +234,8 @@ async def _seed_payment_fixture():
                 company_id=company_id,
                 run_id=run_id,
                 employee_id=emp2_id,
-                gross_pay_paise=10000000,
-                deductions_paise=1000000,
+                gross_earnings_paise=10000000,
+                total_deductions_paise=1000000,
                 net_pay_paise=9000000,
                 status="FINALIZED",
             ),
@@ -245,7 +249,7 @@ async def _seed_payment_fixture():
         user_id=checker_id, role=UserRole.EXECUTIVE.value, company_id=company_id, email=f"checker_{checker_id.hex[:6]}@example.com"
     )
     other_token = create_access_token(
-        user_id=uuid.uuid4(), role=UserRole.HR_ADMIN.value, company_id=other_company_id, email="other@example.com"
+        user_id=other_user_id, role=UserRole.HR_ADMIN.value, company_id=other_company_id, email=f"other_{other_user_id.hex[:8]}@example.com"
     )
     sa_token = create_access_token(
         user_id=sa_id, role=UserRole.SUPER_ADMIN.value, company_id=None, email=sa_email
@@ -280,7 +284,9 @@ async def _cleanup_company_data(company_ids: list[uuid.UUID], created_sa_id: uui
             await db.execute(delete(PayrollPeriod).where(PayrollPeriod.company_id == cid))
             await db.execute(delete(PayCycle).where(PayCycle.company_id == cid))
             await db.execute(delete(CompanyBankAccount).where(CompanyBankAccount.company_id == cid))
-            await db.execute(delete(EmployeeBankAccount).where(EmployeeBankAccount.company_id == cid))
+            employee_ids = select(Employee.id).where(Employee.company_id == cid)
+            await db.execute(delete(EmployeeBankAccount).where(EmployeeBankAccount.employee_id.in_(employee_ids)))
+            await db.execute(delete(StatutoryComplianceConfig).where(StatutoryComplianceConfig.company_id == cid))
             await db.execute(delete(Employee).where(Employee.company_id == cid))
             await db.execute(delete(User).where(User.company_id == cid))
             await db.execute(delete(Company).where(Company.id == cid))

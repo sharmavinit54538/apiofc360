@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
@@ -17,6 +18,9 @@ from app.schemas.overtime_setting import (
     CalculateOvertimeSchema,
 )
 from app.services.overtime_setting_service import OvertimeSettingService
+from app.models.employee import Employee
+from app.models.payroll import OvertimeEntry
+from sqlalchemy import select
 
 router = APIRouter()
 
@@ -114,15 +118,35 @@ async def create_overtime_request(
     db: DB = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    _require_tenant_id(claims)
-    res = {
-        "id": str(uuid.uuid4()),
-        "status": "PENDING",
-        "employee_id": payload.get("employee_id"),
-        "overtime_hours": payload.get("overtime_hours", 2.0),
-        "reason": payload.get("reason", "Project overtime request"),
-        "created_at": datetime.utcnow().isoformat()
-    }
+    company_id = _require_tenant_id(claims)
+    try:
+        employee_id = uuid.UUID(str(payload.get("employee_id") or payload.get("employeeId")))
+        hours = Decimal(str(payload.get("overtime_hours", payload.get("overtimeHours"))))
+        month = int(payload.get("period_month", payload.get("periodMonth")))
+        year = int(payload.get("period_year", payload.get("periodYear")))
+    except (ValueError, TypeError, InvalidOperation):
+        raise HTTPException(status_code=422, detail="Valid employee_id, overtime_hours, period_month and period_year are required.")
+    if not hours.is_finite() or hours <= 0 or not 1 <= month <= 12 or not 2000 <= year <= 2200:
+        raise HTTPException(status_code=422, detail="Invalid overtime hours or period.")
+    owned = (await db.execute(select(Employee.id).where(Employee.id == employee_id, Employee.company_id == company_id))).scalar_one_or_none()
+    if owned is None:
+        raise HTTPException(status_code=404, detail="Employee not found.")
+    existing = (await db.execute(select(OvertimeEntry).where(
+        OvertimeEntry.employee_id == employee_id, OvertimeEntry.company_id == company_id,
+        OvertimeEntry.period_month == month, OvertimeEntry.period_year == year,
+    ))).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="Overtime request already exists for this employee and period.")
+    entry = OvertimeEntry(company_id=company_id, employee_id=employee_id,
+                          period_month=month, period_year=year, ot_hours=hours,
+                          status="PENDING", remarks=payload.get("reason"))
+    db.add(entry)
+    await db.commit()
+    await db.refresh(entry)
+    res = {"id": str(entry.id), "status": entry.status, "employee_id": str(entry.employee_id),
+           "overtime_hours": float(entry.ot_hours), "reason": entry.remarks,
+           "period_month": entry.period_month, "period_year": entry.period_year,
+           "created_at": entry.created_at.isoformat()}
     return success_response(res, "Overtime request submitted for manager approval.")
 
 

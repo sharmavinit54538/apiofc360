@@ -900,6 +900,7 @@ async def initiate_call(
         user=user,
         target_user_id=payload.targetUserId,
         call_type=payload.type,
+        sdp_offer=payload.sdpOffer,
     )
     return {
         "success": True,
@@ -1777,7 +1778,7 @@ async def connect_websocket(
                 except Exception as typing_err:
                     logger.debug("Ignoring malformed typing event: %s", typing_err)
 
-            elif event_str in ("call:start", "call:initiate", "start_call", "initiate_call"):
+            elif event_str in ("call:start", "call:initiate", "start_call", "initiate_call", "call.start", "call.initiate"):
                 callee_id_raw = (
                     payload.get("receiver_id")
                     or payload.get("receiverId")
@@ -1792,6 +1793,7 @@ async def connect_websocket(
                     or payload.get("type")
                     or "audio"
                 )
+                sdp_offer = payload.get("sdp_offer") or payload.get("sdpOffer") or payload.get("offer")
                 if not callee_id_raw:
                     await websocket.send_json({
                         "type": "error",
@@ -1814,7 +1816,8 @@ async def connect_websocket(
                     })
                     continue
 
-                if not ws_manager.is_online(callee_uuid):
+                from app.core.redis_client import redis_client
+                if not ws_manager.is_online(callee_uuid) and not getattr(redis_client, "is_connected", False):
                     logger.info("CALL_INCOMING_DELIVERY_FAILED | receiver_offline | caller_id=%s receiver_id=%s", user_id, callee_uuid)
                     await websocket.send_json({
                         "type": "error",
@@ -1837,6 +1840,7 @@ async def connect_websocket(
                             user=user_obj,
                             target_user_id=callee_uuid,
                             call_type=str(call_type).lower(),
+                            sdp_offer=sdp_offer,
                         )
                         await websocket.send_json({
                             "type": "call:started",
@@ -1860,7 +1864,7 @@ async def connect_websocket(
                         "success": False,
                     })
 
-            elif event_str in ("call:accept", "call:accepted"):
+            elif event_str in ("call:accept", "call:accepted", "call.accept", "call.accepted"):
                 call_id_raw = payload.get("call_id") or payload.get("callId") or payload.get("id")
                 if not call_id_raw:
                     continue
@@ -1897,7 +1901,7 @@ async def connect_websocket(
                         "success": False,
                     })
 
-            elif event_str in ("call:reject", "call:rejected"):
+            elif event_str in ("call:reject", "call:rejected", "call.reject", "call.rejected"):
                 call_id_raw = payload.get("call_id") or payload.get("callId") or payload.get("id")
                 if not call_id_raw:
                     continue
@@ -1934,7 +1938,7 @@ async def connect_websocket(
                         "success": False,
                     })
 
-            elif event_str in ("call:cancel", "call:cancelled"):
+            elif event_str in ("call:cancel", "call:cancelled", "call.cancel", "call.cancelled"):
                 call_id_raw = payload.get("call_id") or payload.get("callId") or payload.get("id")
                 if not call_id_raw:
                     continue
@@ -1971,7 +1975,7 @@ async def connect_websocket(
                         "success": False,
                     })
 
-            elif event_str in ("call:end", "call:ended"):
+            elif event_str in ("call:end", "call:ended", "call.end", "call.ended"):
                 call_id_raw = payload.get("call_id") or payload.get("callId") or payload.get("id")
                 if not call_id_raw:
                     continue
@@ -2008,17 +2012,26 @@ async def connect_websocket(
                         "success": False,
                     })
 
-            elif event_str in ("webrtc:signal", "call_signal", "signal"):
+            elif event_str in ("webrtc:signal", "call_signal", "signal", "call.signaling", "call.signal"):
                 call_id_raw = payload.get("call_id") or payload.get("callId") or payload.get("id")
                 if not call_id_raw:
                     continue
                 try:
                     call_uuid = uuid.UUID(str(call_id_raw))
-                    sig_type = payload.get("type")
+                    sig_type = payload.get("signal_type") or payload.get("signalType")
+                    if not sig_type:
+                        raw_type = payload.get("type")
+                        if raw_type and str(raw_type) not in ("webrtc:signal", "call_signal", "signal", "call.signaling", "call.signal"):
+                            sig_type = raw_type
                     if not sig_type and isinstance(payload.get("signal"), dict):
                         sig_type = payload["signal"].get("type")
                     if not sig_type and isinstance(payload.get("payload"), dict):
                         sig_type = payload["payload"].get("type")
+                    if not sig_type:
+                        if "candidate" in payload:
+                            sig_type = "ice-candidate"
+                        elif isinstance(payload.get("sdp"), dict) and payload["sdp"].get("type"):
+                            sig_type = payload["sdp"].get("type")
 
                     signal_content = payload.get("payload") or payload.get("signal") or payload
                     target_user_raw = (

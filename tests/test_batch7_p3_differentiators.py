@@ -36,7 +36,8 @@ from app.models.engagement import EngagementAnswer, EngagementQuestion, Engageme
 from app.models.grievance_posh import GrievanceCase
 from app.models.marketplace import MarketplaceIntegration
 from app.models.payroll import OvertimeEntry, PayrollRun, Payslip, SalaryStructure
-from app.models.payroll_models import Compensation, PayrollPeriod, PayrollRunEmployee
+from app.models.payroll_models import Compensation, CompensationRevision, PayrollPeriod, PayrollRunEmployee
+from app.models.payroll_models import VariableInput
 from app.models.policy import CompanyPolicyChunk, CompanyPolicyDocument
 from app.models.recruitment import Application, Candidate, Job
 from app.models.user import User
@@ -47,6 +48,81 @@ from app.services.hr_differentiator_analytics import HRDifferentiatorAnalytics
 from app.services.marketplace_service import CONNECTOR_CATALOG, MarketplaceService
 from app.services.org_intelligence_services import OrgTwinSimulationService
 from app.services.payroll.compensation_service import CompensationService as PayrollCompensationService
+from app.services.payroll.variable_input_service import VariableInputService
+from app.api.payroll.routes.salary_structure import create_salary_structure, update_salary_structure, assign_salary_structure
+from app.api.payroll.routes.overtime_settings import create_overtime_request
+
+
+@pytest.mark.asyncio
+async def test_compensation_and_variable_input_reject_cross_tenant_ids(db, monkeypatch):
+    owner = await _company(db, "Owner")
+    outsider = await _company(db, "Outsider")
+    employee = await _employee(db, owner)
+    with pytest.raises(HTTPException) as missing:
+        await PayrollCompensationService.get_employee_compensation(db, employee.id, owner.id)
+    assert missing.value.status_code == 404
+    assert (await db.execute(select(Compensation).where(Compensation.employee_id == employee.id))).scalar_one_or_none() is None
+    with pytest.raises(HTTPException) as denied:
+        await PayrollCompensationService.assign_or_update_compensation(db, employee.id, 1_200_000, company_id=outsider.id)
+    assert denied.value.status_code == 404
+    item = VariableInput(id=uuid.uuid4(), company_id=owner.id, employee_id=employee.id,
+                         type="bonus", amount_paise=10000, description="Cross tenant test", status="PENDING")
+    db.add(item)
+    await db.commit()
+    with pytest.raises(HTTPException) as denied_input:
+        await VariableInputService.approve_input(db, item.id, company_id=outsider.id)
+    assert denied_input.value.status_code == 404
+    with pytest.raises(HTTPException) as denied_reject:
+        await VariableInputService.reject_input(db, item.id, company_id=outsider.id, reason="No")
+    assert denied_reject.value.status_code == 404
+    await db.refresh(item)
+    assert item.status == "PENDING"
+    revision = CompensationRevision(id=uuid.uuid4(), company_id=owner.id, employee_id=employee.id,
+                                    new_ctc_annual_paise=2_000_000, effective_date=date.today(), reason="Raise")
+    db.add(revision)
+    await db.commit()
+    with pytest.raises(HTTPException) as denied_revision:
+        await PayrollCompensationService.approve_compensation_revision(db, revision.id, company_id=outsider.id)
+    assert denied_revision.value.status_code == 404
+    with pytest.raises(HTTPException) as denied_revision_reject:
+        await PayrollCompensationService.reject_compensation_revision(db, revision.id, company_id=outsider.id, reason="No")
+    assert denied_revision_reject.value.status_code == 404
+    async def cached(_key):
+        return __import__("json").dumps({"company_id": str(outsider.id), "valid_rows": [{"employee_id": str(employee.id), "ctc_annual_paise": 2_000_000}],
+                                          "rows": [{"employee_id": str(employee.id), "period_id": str(uuid.uuid4()), "type": "bonus", "amount_paise": 1000, "description": "Bonus"}]})
+    monkeypatch.setattr("app.services.payroll.compensation_service.redis_client.get", cached)
+    monkeypatch.setattr("app.services.payroll.variable_input_service.redis_client.get", cached)
+    with pytest.raises(HTTPException) as denied_bulk:
+        await PayrollCompensationService.apply_bulk_import(db, "token", company_id=outsider.id)
+    assert denied_bulk.value.status_code == 404
+    with pytest.raises(HTTPException) as denied_variable_bulk:
+        await VariableInputService.apply_bulk_inputs(db, "token", company_id=outsider.id)
+    assert denied_variable_bulk.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_v1_salary_structure_and_overtime_requests_persist(db):
+    company = await _company(db, "Payroll persistence")
+    first = await _employee(db, company)
+    second = await _employee(db, company)
+    outsider = await _company(db, "Another tenant")
+    foreign = await _employee(db, outsider)
+    claims = {"role": "hr_admin", "company_id": str(company.id), "sub": str(uuid.uuid4())}
+    created = await create_salary_structure(claims, db, {"employee_id": str(first.id), "annual_ctc": 600000, "basic_monthly": 25000})
+    structure_id = uuid.UUID(created.data["id"])
+    assert (await db.get(SalaryStructure, structure_id)).annual_ctc == 600000
+    await update_salary_structure(structure_id, claims, db, {"annual_ctc": 700000})
+    assert (await db.get(SalaryStructure, structure_id)).annual_ctc == 700000
+    assigned = await assign_salary_structure(structure_id, claims, db, {"employeeIds": [str(second.id)]})
+    assert assigned.data["totalAssigned"] == 1
+    assert (await db.execute(select(SalaryStructure).where(SalaryStructure.employee_id == second.id,
+                                                            SalaryStructure.company_id == company.id))).scalar_one().annual_ctc == 700000
+    with pytest.raises(HTTPException) as denied:
+        await assign_salary_structure(structure_id, claims, db, {"employeeIds": [str(foreign.id)]})
+    assert denied.value.status_code == 404
+    overtime = await create_overtime_request({"employee_id": str(first.id), "overtime_hours": 2,
+                                               "period_month": 11, "period_year": 2026, "reason": "Close"}, claims, db)
+    assert (await db.get(OvertimeEntry, uuid.UUID(overtime.data["id"]))).ot_hours == 2
 from app.services.payroll.global_payroll import (
     CountryStatutoryInput, SUPPORTED_CURRENCIES, convert_minor_units,
     get_country_statutory_calculator,
@@ -63,7 +139,7 @@ def _jsonb_sqlite(type_, compiler, **kwargs):
 
 TEST_TABLES = [
     "companies", "users", "legal_entities", "branches", "departments", "shifts", "employees",
-    "salary_structures", "compensations", "compensation_bands", "employee_compensation_bands",
+    "salary_structures", "compensations", "compensation_revisions", "compensation_bands", "employee_compensation_bands",
     "payroll_periods", "pay_cycles", "payroll_runs", "payroll_run_employees", "payslips", "payroll_audit_logs",
     "employee_bank_accounts", "payroll_attendance_inputs", "advance_loans", "advance_loan_installments",
     "variable_inputs", "arrear_ledgers", "statutory_compliance_configs", "employee_investment_declarations",
@@ -596,7 +672,7 @@ async def test_global_payroll_snapshots_country_calculators_and_compensation_rou
     assert convert_minor_units(101, "0.5") == 51
     employee = await _employee(db, company)
     comp = await PayrollCompensationService.assign_or_update_compensation(
-        db, employee.id, 1_000_001, currency="USD", fx_rate_to_inr="83.25", effective_date=date(2026, 1, 1),
+        db, employee.id, 1_000_001, company_id=company.id, currency="USD", fx_rate_to_inr="83.25", effective_date=date(2026, 1, 1),
     )
     assert comp.currency == "USD" and comp.fx_rate_to_inr == Decimal("83.25000000")
     assert convert_minor_units(comp.ctc_annual_paise, comp.fx_rate_to_inr) == 83_250_083

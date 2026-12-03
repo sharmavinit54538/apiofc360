@@ -584,3 +584,143 @@ def test_ws_endpoint_valid_token_and_ping_pong():
             resp = ws.receive_json()
             assert resp.get("type") == "pong" or resp.get("event") == "pong"
 
+
+@pytest.mark.asyncio
+async def test_initiate_call_forwards_sdp_offer_and_resolves_employee_id():
+    """Verify initiate_call resolves Employee.id -> canonical User.id, forwards sdp_offer, and emits call.incoming."""
+    manager = ConnectWSManager()
+    ws_b = MockWebSocket()
+    ws_c = MockWebSocket()
+    await manager.connect(ws_b, USER_B_ID, COMPANY_A_ID)
+    await manager.connect(ws_c, USER_C_ID, COMPANY_A_ID)
+
+    user_a = create_user(USER_A_ID, "Alice", COMPANY_A_ID)
+    user_b = create_user(USER_B_ID, "Bob", COMPANY_A_ID)
+    employee_b_id = uuid.uuid4()
+    call_id = uuid.uuid4()
+
+    mock_call = MagicMock(spec=ConnectCallLog)
+    mock_call.id = call_id
+    mock_call.company_id = COMPANY_A_ID
+    mock_call.caller_id = USER_A_ID
+    mock_call.callee_id = USER_B_ID
+    mock_call.call_type = "video"
+    mock_call.status = "ringing"
+    mock_call.room_id = "call_sdp_room"
+    mock_call.started_at = datetime.utcnow()
+
+    mock_repo = AsyncMock()
+    mock_repo.get_active_user_in_company.return_value = user_b
+    mock_repo.create_call_log.return_value = mock_call
+    mock_repo.create_notification = AsyncMock()
+
+    service = ConnectService(AsyncMock(), ws_manager=manager)
+    service.repo = mock_repo
+
+    sdp_offer = {"type": "offer", "sdp": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"}
+    result = await service.initiate_call(
+        company_id=COMPANY_A_ID,
+        user=user_a,
+        target_user_id=employee_b_id,
+        call_type="video",
+        sdp_offer=sdp_offer,
+    )
+
+    assert result["callee_id"] == str(USER_B_ID)
+    assert result["sdp_offer"] == sdp_offer
+    mock_repo.create_call_log.assert_awaited_once()
+    assert mock_repo.create_call_log.call_args.kwargs["callee_id"] == USER_B_ID
+
+    sent_types = {m.get("type") for m in ws_b.sent_messages}
+    assert {"call:incoming", "incoming_call", "call.incoming"}.issubset(sent_types)
+    dot_msg = next(m for m in ws_b.sent_messages if m.get("type") == "call.incoming")
+    assert dot_msg["data"]["sdp_offer"] == sdp_offer
+    assert len(ws_c.sent_messages) == 0
+
+
+@pytest.mark.asyncio
+async def test_webrtc_signal_and_call_status_emit_dot_events():
+    """Verify ICE candidates and call status updates also emit canonical call.signaling and call.status frames."""
+    manager = ConnectWSManager()
+    ws_a = MockWebSocket()
+    ws_b = MockWebSocket()
+    await manager.connect(ws_a, USER_A_ID, COMPANY_A_ID)
+    await manager.connect(ws_b, USER_B_ID, COMPANY_A_ID)
+
+    user_a = create_user(USER_A_ID, "Alice", COMPANY_A_ID)
+    user_b = create_user(USER_B_ID, "Bob", COMPANY_A_ID)
+    call_id = uuid.uuid4()
+
+    mock_call = MagicMock(spec=ConnectCallLog)
+    mock_call.id = call_id
+    mock_call.company_id = COMPANY_A_ID
+    mock_call.caller_id = USER_A_ID
+    mock_call.callee_id = USER_B_ID
+    mock_call.call_type = "audio"
+    mock_call.status = "ringing"
+    mock_call.duration_seconds = 0
+    mock_call.connected_at = None
+    mock_call.ended_at = None
+
+    mock_updated = MagicMock(spec=ConnectCallLog)
+    mock_updated.id = call_id
+    mock_updated.status = "connected"
+    mock_updated.duration_seconds = 0
+    mock_updated.connected_at = datetime.utcnow()
+    mock_updated.ended_at = None
+
+    mock_repo = AsyncMock()
+    mock_repo.get_call_by_id.return_value = mock_call
+    mock_repo.update_call_status.return_value = mock_updated
+
+    service = ConnectService(AsyncMock(), ws_manager=manager)
+    service.repo = mock_repo
+
+    cand = {"candidate": "candidate:1 1 UDP 2122252543 192.0.2.1 54321 typ host", "sdpMid": "0", "sdpMLineIndex": 0}
+    await service.handle_call_signal(
+        company_id=COMPANY_A_ID,
+        user=user_a,
+        call_id=call_id,
+        signal_type="ice-candidate",
+        payload={"candidate": cand},
+    )
+
+    bob_signal_types = {m.get("type") for m in ws_b.sent_messages}
+    assert {"webrtc:signal", "call_signal", "call.signaling"}.issubset(bob_signal_types)
+    dot_sig = next(m for m in ws_b.sent_messages if m.get("type") == "call.signaling")
+    assert dot_sig["data"]["signal_type"] == "ice-candidate"
+    assert dot_sig["data"]["candidate"] == cand
+
+    await service.update_call_status(
+        company_id=COMPANY_A_ID,
+        user=user_b,
+        call_id=call_id,
+        new_status="connected",
+    )
+    alice_dot_status = [m for m in ws_a.sent_messages if m.get("type") == "call.status"]
+    assert len(alice_dot_status) == 1
+    assert alice_dot_status[0]["data"]["status"] == "connected"
+
+
+def test_get_ice_servers_includes_env_turn_relay(monkeypatch):
+    """Verify get_ice_servers includes configured TURN relay servers alongside STUN servers."""
+    from pydantic import SecretStr
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "WEBRTC_ICE_SERVERS_JSON", "")
+    monkeypatch.setattr(settings, "WEBRTC_STUN_URLS", "stun:stun.l.google.com:19302")
+    monkeypatch.setattr(settings, "WEBRTC_TURN_URLS", "turn:turn.ofc360.com:3478,turns:turns.ofc360.com:5349")
+    monkeypatch.setattr(settings, "WEBRTC_TURN_USERNAME", "webrtc-user")
+    monkeypatch.setattr(settings, "WEBRTC_TURN_CREDENTIAL", SecretStr("webrtc-pass"))
+
+    service = ConnectService(AsyncMock())
+    ice = service.get_ice_servers()
+    servers = ice["iceServers"]
+    assert len(servers) == 2
+    assert servers[0]["urls"] == ["stun:stun.l.google.com:19302"]
+    assert servers[1] == {
+        "urls": ["turn:turn.ofc360.com:3478", "turns:turns.ofc360.com:5349"],
+        "username": "webrtc-user",
+        "credential": "webrtc-pass",
+    }
+

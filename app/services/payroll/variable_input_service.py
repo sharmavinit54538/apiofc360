@@ -30,8 +30,10 @@ class VariableInputService:
     PREVIEW_PREFIX = "payroll:var_preview:"
 
     @classmethod
-    async def get_input(cls, session: AsyncSession, input_id: uuid.UUID) -> VariableInput:
-        stmt = select(VariableInput).where(VariableInput.id == input_id)
+    async def get_input(cls, session: AsyncSession, input_id: uuid.UUID, company_id: uuid.UUID) -> VariableInput:
+        stmt = select(VariableInput).join(Employee, VariableInput.employee_id == Employee.id).where(
+            VariableInput.id == input_id, VariableInput.company_id == company_id, Employee.company_id == company_id,
+        )
         res = await session.execute(stmt)
         item = res.scalar_one_or_none()
         if not item:
@@ -56,7 +58,7 @@ class VariableInputService:
             .join(Employee, VariableInput.employee_id == Employee.id)
         )
         if company_id:
-            stmt = stmt.where(VariableInput.company_id == company_id)
+            stmt = stmt.where(VariableInput.company_id == company_id, Employee.company_id == company_id)
         if period_id:
             try:
                 p_uuid = period_id if isinstance(period_id, uuid.UUID) else uuid.UUID(str(period_id))
@@ -113,14 +115,18 @@ class VariableInputService:
         ).scalar_one_or_none()
         if not emp_exists:
             raise HTTPException(status_code=404, detail="Employee not found.")
+        if company_id is None or emp_exists.company_id != company_id:
+            raise HTTPException(status_code=404, detail="Employee not found.")
 
         target_company_id = company_id or emp_exists.company_id
 
         if p_id is not None:
-            period_exists = (
-                await session.execute(select(PayrollPeriod.id).where(PayrollPeriod.id == p_id))
+            period_owner = (
+                await session.execute(select(PayrollPeriod.company_id).where(PayrollPeriod.id == p_id))
             ).scalar_one_or_none()
-            if not period_exists:
+            if period_owner is not None and period_owner != company_id:
+                raise HTTPException(status_code=404, detail="Payroll period not found.")
+            if period_owner is None:
                 logger.warning(
                     "Variable input %s recorded against payroll period %s which does not exist yet.",
                     payload.type,
@@ -162,11 +168,12 @@ class VariableInputService:
         cls,
         session: AsyncSession,
         input_id: uuid.UUID,
+        company_id: uuid.UUID,
         remarks: Optional[str] = None,
         user_id: Optional[uuid.UUID] = None,
         user_role: Optional[str] = None,
     ) -> VariableInput:
-        item = await cls.get_input(session, input_id)
+        item = await cls.get_input(session, input_id, company_id)
         if getattr(item, "is_locked", False):
             raise HTTPException(status_code=409, detail="Attendance-generated variable inputs are locked; unlock attendance and synchronise again.")
         old_status = item.status
@@ -196,11 +203,12 @@ class VariableInputService:
         cls,
         session: AsyncSession,
         input_id: uuid.UUID,
+        company_id: uuid.UUID,
         reason: str,
         user_id: Optional[uuid.UUID] = None,
         user_role: Optional[str] = None,
     ) -> VariableInput:
-        item = await cls.get_input(session, input_id)
+        item = await cls.get_input(session, input_id, company_id)
         if getattr(item, "is_locked", False):
             raise HTTPException(status_code=409, detail="Attendance-generated variable inputs are locked; unlock attendance and synchronise again.")
         old_status = item.status
@@ -312,7 +320,24 @@ class VariableInputService:
             raise HTTPException(status_code=400, detail="Preview token has expired or is invalid.")
 
         data = json.loads(cached)
+        if company_id is None or data.get("company_id") != str(company_id):
+            raise HTTPException(status_code=404, detail="Preview token not found.")
         valid_rows = data.get("rows", [])
+
+        employee_ids = {uuid.UUID(item["employee_id"]) for item in valid_rows}
+        if employee_ids:
+            owned_ids = set((await session.execute(select(Employee.id).where(
+                Employee.id.in_(employee_ids), Employee.company_id == company_id,
+            ))).scalars().all())
+            if owned_ids != employee_ids:
+                raise HTTPException(status_code=404, detail="Employee not found.")
+        period_ids = {uuid.UUID(item["period_id"]) for item in valid_rows if item.get("period_id")}
+        if period_ids:
+            known_periods = (await session.execute(select(PayrollPeriod.id, PayrollPeriod.company_id).where(
+                PayrollPeriod.id.in_(period_ids),
+            ))).all()
+            if any(owner != company_id for _, owner in known_periods):
+                raise HTTPException(status_code=404, detail="Payroll period not found.")
 
         applied = 0
         for item in valid_rows:

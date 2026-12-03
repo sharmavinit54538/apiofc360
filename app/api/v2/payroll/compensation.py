@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _role, _uid
+from app.api.payroll.permissions import _require_admin_or_manager, _require_tenant_id, _role, _uid
 from app.db.database import get_db_session
 from app.schemas.payroll_v2.compensation import (
     CompensationBulkImportApplyRequest,
@@ -38,8 +38,7 @@ async def list_compensations(
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    c_uuid = _require_tenant_id(claims)
     res = await CompensationService.list_compensations(
         session=db,
         company_id=c_uuid,
@@ -92,7 +91,7 @@ async def get_employee_compensation(
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_admin_or_manager(claims)
-    comp = await CompensationService.get_employee_compensation(db, employee_id=employeeId)
+    comp = await CompensationService.get_employee_compensation(db, employee_id=employeeId, company_id=_require_tenant_id(claims))
     return _ok(_comp_detail(comp), "Employee compensation retrieved successfully")
 
 
@@ -119,6 +118,7 @@ async def update_employee_compensation(
     comp = await CompensationService.assign_or_update_compensation(
         session=db,
         employee_id=employeeId,
+        company_id=_require_tenant_id(claims),
         ctc_annual_paise=payload.ctc_annual_paise,
         basic_monthly_paise=payload.basic_monthly_paise,
         hra_monthly_paise=payload.hra_monthly_paise,
@@ -139,8 +139,7 @@ async def preview_compensation_bulk_import(
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    c_uuid = _require_tenant_id(claims)
     res = await CompensationService.preview_bulk_import(session=db, file=file, company_id=c_uuid)
     return _ok(res, "Bulk import preview generated successfully")
 
@@ -155,8 +154,7 @@ async def apply_compensation_bulk_import(
     _require_admin_or_manager(claims)
     user_id = _uid(claims)
     user_role = _role(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    c_uuid = _require_tenant_id(claims)
     res = await CompensationService.apply_bulk_import(
         session=db,
         preview_token=payload.preview_token,
@@ -182,6 +180,7 @@ async def approve_compensation_revision(
     rev = await CompensationService.approve_compensation_revision(
         session=db,
         revision_id=revisionId,
+        company_id=_require_tenant_id(claims),
         user_id=user_id,
         user_role=user_role,
         remarks=remarks,
@@ -211,6 +210,7 @@ async def reject_compensation_revision(
     rev = await CompensationService.reject_compensation_revision(
         session=db,
         revision_id=revisionId,
+        company_id=_require_tenant_id(claims),
         user_id=user_id,
         user_role=user_role,
         reason=payload.reason,

@@ -154,7 +154,7 @@ async def get_employee_compensation(
     db: AsyncSession = Depends(get_db_session),
 ):
     await _authorize_employee_scope(db, employeeId, claims, action_label="compensation details")
-    comp = await CompensationService.get_employee_compensation(db, employee_id=employeeId)
+    comp = await CompensationService.get_employee_compensation(db, employee_id=employeeId, company_id=uuid.UUID(str(claims["company_id"])))
     return _ok({
         "id": str(comp.id),
         "employee_id": str(comp.employee_id),
@@ -187,6 +187,7 @@ async def create_employee_compensation_revision(
     rev = await CompensationService.create_compensation_revision(
         session=db,
         employee_id=employeeId,
+        company_id=uuid.UUID(str(claims["company_id"])),
         new_ctc_annual_paise=payload.new_ctc_annual_paise,
         effective_date=payload.effective_date,
         reason=payload.reason,

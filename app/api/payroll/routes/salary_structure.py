@@ -2,21 +2,60 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import select, func
 from datetime import datetime, timedelta
 
 from app.api.payroll.dependencies import DB, Claims, OptionalClaims
-from app.api.payroll.permissions import _require_admin_or_manager, _is_admin_or_manager
+from app.api.payroll.permissions import _require_admin_or_manager, _is_admin_or_manager, _require_tenant_id
 from app.api.payroll.responses import success_response
 from app.api.payroll.serializers import _salary_dict
 from app.api.payroll.services.salary_service import SalaryService
 from app.models.payroll import SalaryStructure
+from app.models.employee import Employee
 from app.models.audit_log import AuditLog
 from app.schemas.auth import APIResponse
 
 router = APIRouter()
+
+
+def _structure_values(payload: dict, *, partial: bool = False) -> dict:
+    aliases = {"annualCtc": "annual_ctc", "basicMonthly": "basic_monthly", "hraMonthly": "hra_monthly",
+               "conveyanceMonthly": "conveyance_monthly", "specialAllowanceMonthly": "special_allowance_monthly",
+               "annualBonus": "annual_bonus", "effectiveFrom": "effective_from", "otherAllowances": "other_allowances"}
+    normalized = {aliases.get(k, k): v for k, v in payload.items()}
+    money = ("annual_ctc", "basic_monthly", "hra_monthly", "conveyance_monthly", "special_allowance_monthly", "annual_bonus")
+    values = {}
+    for key in money:
+        if key in normalized:
+            try:
+                values[key] = Decimal(str(normalized[key]))
+            except (InvalidOperation, TypeError):
+                raise HTTPException(status_code=422, detail=f"Invalid {key}.")
+            if not values[key].is_finite() or values[key] < 0:
+                raise HTTPException(status_code=422, detail=f"Invalid {key}.")
+    if "effective_from" in normalized:
+        try:
+            values["effective_from"] = date.fromisoformat(str(normalized["effective_from"]))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid effective_from.")
+    for key in ("other_allowances", "is_metro_city", "rent_paid_monthly", "tax_regime", "currency", "fx_rate_to_inr"):
+        if key in normalized:
+            values[key] = normalized[key]
+    if not partial:
+        if "annual_ctc" not in values or "basic_monthly" not in values:
+            raise HTTPException(status_code=422, detail="annual_ctc and basic_monthly are required.")
+        values.setdefault("effective_from", date.today())
+    return values
+
+
+async def _owned_employee(db: DB, employee_id: uuid.UUID, company_id: uuid.UUID) -> None:
+    found = (await db.execute(select(Employee.id).where(Employee.id == employee_id, Employee.company_id == company_id))).scalar_one_or_none()
+    if found is None:
+        raise HTTPException(status_code=404, detail="Employee not found.")
 
 
 @router.get("/employees/{employee_id}/salary-structure", response_model=APIResponse[dict], summary="Get employee salary structure")
@@ -230,11 +269,26 @@ async def create_salary_structure(
     body: dict = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    new_id = str(uuid.uuid4())
+    company_id = _require_tenant_id(claims)
     payload = body or {}
-    payload["id"] = new_id
-    payload["status"] = payload.get("status", "ACTIVE")
-    return success_response(payload, "Salary structure created.")
+    try:
+        employee_id = uuid.UUID(str(payload.get("employee_id") or payload.get("employeeId")))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=422, detail="Valid employee_id is required.")
+    await _owned_employee(db, employee_id, company_id)
+    values = _structure_values(payload)
+    previous = (await db.execute(select(SalaryStructure).where(
+        SalaryStructure.employee_id == employee_id, SalaryStructure.company_id == company_id,
+        SalaryStructure.is_active.is_(True),
+    ))).scalars().all()
+    for row in previous:
+        row.is_active = False
+        row.effective_to = values["effective_from"]
+    structure = SalaryStructure(company_id=company_id, employee_id=employee_id, **values)
+    db.add(structure)
+    await db.commit()
+    await db.refresh(structure)
+    return success_response(_salary_dict(structure), "Salary structure created.")
 
 
 @router.put("/salary-structures/{structure_id}", response_model=APIResponse[dict], summary="Update salary structure")
@@ -245,9 +299,17 @@ async def update_salary_structure(
     body: dict = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    payload = body or {}
-    payload["id"] = str(structure_id)
-    return success_response(payload, "Salary structure updated.")
+    company_id = _require_tenant_id(claims)
+    structure = (await db.execute(select(SalaryStructure).where(
+        SalaryStructure.id == structure_id, SalaryStructure.company_id == company_id,
+    ))).scalar_one_or_none()
+    if structure is None:
+        raise HTTPException(status_code=404, detail="Salary structure not found.")
+    for key, value in _structure_values(body or {}, partial=True).items():
+        setattr(structure, key, value)
+    await db.commit()
+    await db.refresh(structure)
+    return success_response(_salary_dict(structure), "Salary structure updated.")
 
 
 @router.post("/salary-structures/{structure_id}/clone", response_model=APIResponse[dict], summary="Clone salary structure")
@@ -271,8 +333,33 @@ async def assign_salary_structure(
     body: dict = None,
 ) -> APIResponse[dict]:
     _require_admin_or_manager(claims)
-    emp_ids = (body or {}).get("employeeIds", [])
-    return success_response({"success": True, "totalAssigned": len(emp_ids)}, "Salary structure assigned.")
+    company_id = _require_tenant_id(claims)
+    source = (await db.execute(select(SalaryStructure).where(
+        SalaryStructure.id == structure_id, SalaryStructure.company_id == company_id,
+    ))).scalar_one_or_none()
+    if source is None:
+        raise HTTPException(status_code=404, detail="Salary structure not found.")
+    try:
+        employee_ids = [uuid.UUID(str(value)) for value in (body or {}).get("employeeIds", [])]
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=422, detail="Invalid employee ID.")
+    for employee_id in employee_ids:
+        await _owned_employee(db, employee_id, company_id)
+    fields = ("annual_ctc", "basic_monthly", "hra_monthly", "conveyance_monthly", "special_allowance_monthly",
+              "other_allowances", "annual_bonus", "currency", "fx_rate_to_inr", "is_metro_city",
+              "rent_paid_monthly", "tax_regime", "effective_from")
+    for employee_id in set(employee_ids):
+        existing = (await db.execute(select(SalaryStructure).where(
+            SalaryStructure.employee_id == employee_id, SalaryStructure.company_id == company_id,
+            SalaryStructure.is_active.is_(True),
+        ))).scalars().all()
+        for row in existing:
+            row.is_active = False
+            row.effective_to = source.effective_from
+        db.add(SalaryStructure(company_id=company_id, employee_id=employee_id,
+                               **{key: getattr(source, key) for key in fields}))
+    await db.commit()
+    return success_response({"success": True, "totalAssigned": len(set(employee_ids))}, "Salary structure assigned.")
 
 
 @router.post("/salary-structures/{structure_id}/approve", response_model=APIResponse[dict], summary="Approve salary structure")

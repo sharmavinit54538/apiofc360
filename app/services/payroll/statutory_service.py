@@ -1504,12 +1504,12 @@ class StatutoryService:
         effective_date: Optional[date] = None,
     ) -> dict[str, Any]:
         """Simulate end-to-end Gross-to-Net Indian Statutory Calculation."""
-        day_ratio = max(0.0, min(1.0, paid_days / total_days)) if total_days > 0 else 1.0
+        day_ratio = max(Decimal("0"), min(Decimal("1"), Decimal(str(paid_days)) / Decimal(str(total_days)))) if total_days > 0 else Decimal("1")
 
         # Pro-rated earnings
-        pro_basic = int(basic_monthly_paise * day_ratio)
-        pro_hra = int(hra_monthly_paise * day_ratio)
-        pro_special = int(special_allowance_monthly_paise * day_ratio)
+        pro_basic = int((Decimal(basic_monthly_paise) * day_ratio).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        pro_hra = int((Decimal(hra_monthly_paise) * day_ratio).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        pro_special = int((Decimal(special_allowance_monthly_paise) * day_ratio).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
         earned_gross_paise = pro_basic + pro_hra + pro_special + other_earnings_paise
 
         # 1. PF
@@ -1546,7 +1546,7 @@ class StatutoryService:
             annual_gross_paise=projected_annual_gross,
             tax_regime=tax_regime,
             declarations=declarations,
-            remaining_months=12 - month + 1 if month >= 4 else 4 - month,
+            remaining_months=(16 - month) if month >= 4 else (4 - month),
         )
 
         # 6. Gratuity
@@ -1636,6 +1636,12 @@ class StatutoryService:
         component: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> dict[str, Any]:
+        comp = component.upper()
+        if comp not in {"PF", "ESI", "PT", "TDS"}:
+            raise HTTPException(status_code=400, detail="Unsupported statutory component.")
+        file_format = file_format.lower()
+        if file_format not in {"csv", "txt"} or (file_format == "txt" and comp != "PF"):
+            raise HTTPException(status_code=400, detail="Unsupported statutory report format.")
         p_stmt = select(PayrollPeriod).where(PayrollPeriod.id == period_id)
         if company_id:
             p_stmt = p_stmt.where(PayrollPeriod.company_id == company_id)
@@ -1708,6 +1714,7 @@ class StatutoryService:
         ps_stmt = (
             select(Payslip)
             .join(Employee, Payslip.employee_id == Employee.id)
+            .join(PayrollRun, PayrollRun.id == Payslip.payroll_run_id)
             .where(
                 Payslip.period_month == period.period_month,
                 Payslip.period_year == period.period_year,
@@ -1715,15 +1722,15 @@ class StatutoryService:
         )
         effective_cid = company_id or period.company_id
         if effective_cid is not None:
-            ps_stmt = ps_stmt.where(Payslip.company_id == effective_cid, Employee.company_id == effective_cid)
+            ps_stmt = ps_stmt.where(Payslip.company_id == effective_cid, Employee.company_id == effective_cid, PayrollRun.company_id == effective_cid)
+        if period.legal_entity_id is not None:
+            ps_stmt = ps_stmt.where(PayrollRun.legal_entity_id == period.legal_entity_id)
         payslips = (await session.execute(ps_stmt)).scalars().all()
 
         output = io.StringIO()
-        comp = component.upper()
-
         if file_format == "txt" and comp == "PF":
             # EPFO Electronic Challan Return (ECR) v2.0 format (#|~|# delimiter)
-            ecr_res = await cls.generate_pf_ecr(session, period_id=period_id, delimiter="#|~|#", include_invalid=True, apply_admin_minimum=True)
+            ecr_res = await cls.generate_pf_ecr(session, period_id=period_id, company_id=effective_cid, delimiter="#|~|#", include_invalid=True, apply_admin_minimum=True)
             return {
                 "component": comp,
                 "period_id": str(period_id),
@@ -1741,8 +1748,10 @@ class StatutoryService:
                 ).scalar_one_or_none()
                 name = f"{emp_info.first_name} {emp_info.last_name}".strip() if emp_info else "Employee"
                 emp_code = emp_info.employee_id if emp_info else str(ps.employee_id)
-                emp_s = ps.employee_pf if comp == "PF" else ps.employee_esi
-                empr_s = ps.employer_pf if comp == "PF" else ps.employer_esi
+                employee_fields = {"PF": "employee_pf", "ESI": "employee_esi", "PT": "professional_tax", "TDS": "tds"}
+                employer_fields = {"PF": "employer_pf", "ESI": "employer_esi"}
+                emp_s = Decimal(getattr(ps, employee_fields[comp]) or 0)
+                empr_s = Decimal(getattr(ps, employer_fields[comp]) or 0) if comp in employer_fields else Decimal("0")
                 writer.writerow([emp_code, name, comp, f"{emp_s:.2f}", f"{empr_s:.2f}", f"{(emp_s + empr_s):.2f}"])
 
         file_name = f"Statutory_{comp}_{period.period_year}_{period.period_month:02d}.{file_format}"

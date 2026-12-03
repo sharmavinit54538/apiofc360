@@ -105,6 +105,24 @@ async def _seed_payroll(db_session):
     return company, employee, period, run, payslip
 
 
+@pytest.mark.asyncio
+async def test_statutory_csv_uses_pt_and_tds_payslip_fields(db_session):
+    company, _, period, _, _ = await _seed_payroll(db_session)
+    pt = await StatutoryService.generate_report_file(db_session, "PT", period.id, company_id=company.id)
+    tds = await StatutoryService.generate_report_file(db_session, "TDS", period.id, company_id=company.id)
+    assert "EMP-STAT-001,Vikram Singh,PT,200.00,0.00,200.00" in pt["content"]
+    assert "EMP-STAT-001,Vikram Singh,TDS,1000.00,0.00,1000.00" in tds["content"]
+
+
+@pytest.mark.parametrize(("month", "remaining"), [(4, 12), (12, 4), (3, 1)])
+def test_statutory_simulator_fy_months_and_half_up_proration(month, remaining):
+    result = StatutoryService.simulate_statutory_calculation(
+        basic_monthly_paise=101, paid_days=1, total_days=2, month=month,
+    )
+    assert result["earnings"]["earned_basic_paise"] == 51
+    assert result["deductions"]["tds"]["remaining_months"] == remaining
+
+
 def test_pf_vpf_higher_wage_and_uan_membership():
     result = StatutoryService.calculate_pf(
         basic_paise=3_000_000, vpf_rate=Decimal("0.05"), uan_number="101234567890", require_uan=True,

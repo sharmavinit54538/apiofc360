@@ -30,6 +30,15 @@ class CompensationService:
 
     PREVIEW_PREFIX = "payroll:comp_preview:"
 
+    @staticmethod
+    async def _require_employee(session: AsyncSession, employee_id: uuid.UUID, company_id: uuid.UUID) -> Employee:
+        employee = (await session.execute(select(Employee).where(
+            Employee.id == employee_id, Employee.company_id == company_id,
+        ))).scalar_one_or_none()
+        if employee is None:
+            raise HTTPException(status_code=404, detail="Employee not found.")
+        return employee
+
     @classmethod
     async def list_compensations(
         cls,
@@ -46,7 +55,7 @@ class CompensationService:
             .where(Compensation.status == "ACTIVE")
         )
         if company_id:
-            stmt = stmt.where(Compensation.company_id == company_id)
+            stmt = stmt.where(Compensation.company_id == company_id, Employee.company_id == company_id)
         if department:
             stmt = stmt.where(Employee.department == department)
         if search:
@@ -74,41 +83,17 @@ class CompensationService:
 
     @classmethod
     async def get_employee_compensation(
-        cls, session: AsyncSession, employee_id: uuid.UUID
+        cls, session: AsyncSession, employee_id: uuid.UUID, company_id: uuid.UUID
     ) -> Compensation:
+        await cls._require_employee(session, employee_id, company_id)
         stmt = select(Compensation).where(
             Compensation.employee_id == employee_id,
+            Compensation.company_id == company_id,
             Compensation.status == "ACTIVE",
         )
         comp = (await session.execute(stmt)).scalar_one_or_none()
         if not comp:
-            # Check if employee exists
-            emp_stmt = (
-                select(Employee)
-                .options(load_only(Employee.id, Employee.company_id))
-                .where(Employee.id == employee_id)
-            )
-            emp = (await session.execute(emp_stmt)).scalar_one_or_none()
-            if not emp:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Employee '{employee_id}' not found.",
-                )
-            # Create default baseline compensation
-            comp = Compensation(
-                id=uuid.uuid4(),
-                employee_id=employee_id,
-                company_id=emp.company_id,
-                ctc_annual_paise=600000 * 100,
-                basic_monthly_paise=25000 * 100,
-                hra_monthly_paise=10000 * 100,
-                special_allowance_monthly_paise=15000 * 100,
-                effective_date=date.today(),
-                status="ACTIVE",
-            )
-            session.add(comp)
-            await session.commit()
-            await session.refresh(comp)
+            raise HTTPException(status_code=404, detail="Active compensation not found.")
         return comp
 
     @classmethod
@@ -117,6 +102,7 @@ class CompensationService:
         session: AsyncSession,
         employee_id: uuid.UUID,
         ctc_annual_paise: int,
+        company_id: uuid.UUID,
         basic_monthly_paise: Optional[int] = None,
         hra_monthly_paise: Optional[int] = None,
         special_allowance_monthly_paise: Optional[int] = None,
@@ -126,8 +112,10 @@ class CompensationService:
         fx_rate_to_inr: Optional[Decimal | str | float] = None,
     ) -> Compensation:
         from app.services.payroll.global_payroll import normalize_currency, positive_fx_rate
+        emp = await cls._require_employee(session, employee_id, company_id)
         stmt = select(Compensation).where(
             Compensation.employee_id == employee_id,
+            Compensation.company_id == company_id,
             Compensation.status == "ACTIVE",
         )
         comp = (await session.execute(stmt)).scalar_one_or_none()
@@ -157,17 +145,10 @@ class CompensationService:
         eff_date = effective_date or date.today()
 
         if not comp:
-            emp = (
-                await session.execute(
-                    select(Employee)
-                    .options(load_only(Employee.id, Employee.company_id))
-                    .where(Employee.id == employee_id)
-                )
-            ).scalar_one_or_none()
             comp = Compensation(
                 id=uuid.uuid4(),
                 employee_id=employee_id,
-                company_id=emp.company_id if emp else None,
+                company_id=emp.company_id,
                 ctc_annual_paise=ctc_annual_paise,
                 basic_monthly_paise=basic,
                 hra_monthly_paise=hra,
@@ -201,17 +182,21 @@ class CompensationService:
         new_ctc_annual_paise: int,
         effective_date: date,
         reason: str,
+        company_id: uuid.UUID,
         notes: Optional[str] = None,
         user_id: Optional[uuid.UUID] = None,
     ) -> CompensationRevision:
-        # Fetch current CTC
-        curr_comp = await cls.get_employee_compensation(session, employee_id)
+        await cls._require_employee(session, employee_id, company_id)
+        curr_comp = (await session.execute(select(Compensation).where(
+            Compensation.employee_id == employee_id, Compensation.company_id == company_id,
+            Compensation.status == "ACTIVE",
+        ))).scalar_one_or_none()
         current_ctc = curr_comp.ctc_annual_paise if curr_comp else 0
 
         revision = CompensationRevision(
             id=uuid.uuid4(),
             employee_id=employee_id,
-            company_id=curr_comp.company_id if curr_comp else None,
+            company_id=company_id,
             current_ctc_annual_paise=current_ctc,
             new_ctc_annual_paise=new_ctc_annual_paise,
             effective_date=effective_date,
@@ -241,17 +226,19 @@ class CompensationService:
         cls,
         session: AsyncSession,
         revision_id: uuid.UUID,
+        company_id: uuid.UUID,
         remarks: Optional[str] = None,
         user_id: Optional[uuid.UUID] = None,
         user_role: Optional[str] = None,
     ) -> CompensationRevision:
-        stmt = select(CompensationRevision).where(CompensationRevision.id == revision_id)
+        stmt = select(CompensationRevision).where(CompensationRevision.id == revision_id, CompensationRevision.company_id == company_id)
         revision = (await session.execute(stmt)).scalar_one_or_none()
         if not revision:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Compensation revision '{revision_id}' not found.",
             )
+        await cls._require_employee(session, revision.employee_id, company_id)
         if revision.status != "PENDING":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -267,6 +254,7 @@ class CompensationService:
         # Supersede existing active compensation
         curr_stmt = select(Compensation).where(
             Compensation.employee_id == revision.employee_id,
+            Compensation.company_id == company_id,
             Compensation.status == "ACTIVE",
         )
         curr = (await session.execute(curr_stmt)).scalar_one_or_none()
@@ -313,17 +301,19 @@ class CompensationService:
         cls,
         session: AsyncSession,
         revision_id: uuid.UUID,
+        company_id: uuid.UUID,
         reason: str,
         user_id: Optional[uuid.UUID] = None,
         user_role: Optional[str] = None,
     ) -> CompensationRevision:
-        stmt = select(CompensationRevision).where(CompensationRevision.id == revision_id)
+        stmt = select(CompensationRevision).where(CompensationRevision.id == revision_id, CompensationRevision.company_id == company_id)
         revision = (await session.execute(stmt)).scalar_one_or_none()
         if not revision:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Compensation revision '{revision_id}' not found.",
             )
+        await cls._require_employee(session, revision.employee_id, company_id)
         if revision.status != "PENDING":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -378,7 +368,7 @@ class CompensationService:
                         await session.execute(
                             select(Employee)
                             .options(load_only(Employee.id, Employee.company_id))
-                            .where(Employee.id == parsed_emp_id)
+                            .where(Employee.id == parsed_emp_id, Employee.company_id == company_id)
                         )
                     ).scalar_one_or_none()
                     if not emp_exists:
@@ -452,7 +442,13 @@ class CompensationService:
             )
 
         data = json.loads(cached)
+        if company_id is None or data.get("company_id") != str(company_id):
+            raise HTTPException(status_code=404, detail="Preview token not found.")
         valid_rows = data.get("valid_rows", [])
+
+        # Validate every row before changing any existing compensation.
+        for item in valid_rows:
+            await cls._require_employee(session, uuid.UUID(item["employee_id"]), company_id)
 
         applied_count = 0
         for item in valid_rows:
@@ -461,7 +457,7 @@ class CompensationService:
 
             # Supersede current
             curr_stmt = select(Compensation).where(
-                Compensation.employee_id == emp_id, Compensation.status == "ACTIVE"
+                Compensation.employee_id == emp_id, Compensation.company_id == company_id, Compensation.status == "ACTIVE"
             )
             curr = (await session.execute(curr_stmt)).scalar_one_or_none()
             if curr:

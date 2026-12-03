@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import secrets
@@ -1087,12 +1088,48 @@ class ConnectService:
     # =========================================================================
 
     def get_ice_servers(self) -> dict[str, Any]:
-        """Return WebRTC STUN/TURN server configuration."""
-        return {
-            "iceServers": [
-                {"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302", "stun:stun2.l.google.com:19302"]}
-            ]
-        }
+        """Return WebRTC STUN/TURN server configuration loaded from settings."""
+        if getattr(settings, "WEBRTC_ICE_SERVERS_JSON", "").strip():
+            try:
+                parsed = json.loads(settings.WEBRTC_ICE_SERVERS_JSON)
+                if isinstance(parsed, list) and parsed:
+                    valid_entries = [
+                        entry for entry in parsed
+                        if isinstance(entry, dict) and entry.get("urls")
+                    ]
+                    if valid_entries:
+                        return {"iceServers": valid_entries}
+            except Exception as exc:
+                logger.warning("Invalid WEBRTC_ICE_SERVERS_JSON configuration; falling back to STUN/TURN vars: %s", exc)
+
+        default_stun = [
+            "stun:stun.l.google.com:19302",
+            "stun:stun1.l.google.com:19302",
+            "stun:stun2.l.google.com:19302",
+        ]
+        raw_stun = getattr(settings, "WEBRTC_STUN_URLS", "") or ""
+        stun_urls = [u.strip() for u in raw_stun.split(",") if u.strip()] or default_stun
+
+        ice_servers: list[dict[str, Any]] = [{"urls": stun_urls}]
+
+        raw_turn = getattr(settings, "WEBRTC_TURN_URLS", "") or ""
+        turn_urls = [u.strip() for u in raw_turn.split(",") if u.strip()]
+        if turn_urls:
+            turn_entry: dict[str, Any] = {"urls": turn_urls}
+            turn_user = (getattr(settings, "WEBRTC_TURN_USERNAME", "") or "").strip()
+            turn_cred_obj = getattr(settings, "WEBRTC_TURN_CREDENTIAL", None)
+            turn_cred = (
+                turn_cred_obj.get_secret_value().strip()
+                if hasattr(turn_cred_obj, "get_secret_value")
+                else str(turn_cred_obj or "").strip()
+            )
+            if turn_user:
+                turn_entry["username"] = turn_user
+            if turn_cred:
+                turn_entry["credential"] = turn_cred
+            ice_servers.append(turn_entry)
+
+        return {"iceServers": ice_servers}
 
     async def get_call_history(
         self,
@@ -1228,23 +1265,29 @@ class ConnectService:
         user: User,
         target_user_id: uuid.UUID,
         call_type: str = "audio",
+        sdp_offer: dict[str, Any] | str | None = None,
     ) -> dict[str, Any]:
-        """Initiate call and send real-time call:incoming and incoming_call events to target user."""
+        """Initiate call and send real-time call:incoming / call.incoming events to target user."""
         if user.id == target_user_id:
             raise AppException(message="Cannot call yourself.", status_code=status.HTTP_400_BAD_REQUEST)
 
         # 1. Validate target user exists, is active, and belongs to caller's company
+        # Also resolves Employee.id -> canonical User.id when callers supply employee IDs.
         target_user = await self.repo.get_active_user_in_company(target_user_id, company_id)
         if not target_user:
             raise ForbiddenException("Recipient colleague not found or does not belong to your company.")
 
-        is_callee_online = self.ws_manager.is_online(target_user_id)
+        resolved_target_user_id = target_user.id
+        if user.id == resolved_target_user_id:
+            raise AppException(message="Cannot call yourself.", status_code=status.HTTP_400_BAD_REQUEST)
+
+        is_callee_online = self.ws_manager.is_online(resolved_target_user_id)
         room_id = f"call_{uuid.uuid4().hex[:12]}"
 
         call = await self.repo.create_call_log(
             company_id=company_id,
             caller_id=user.id,
-            callee_id=target_user_id,
+            callee_id=resolved_target_user_id,
             call_type=call_type,
             room_id=room_id,
             status="ringing",
@@ -1260,14 +1303,14 @@ class ConnectService:
         }
         callee_avatar = getattr(target_user, "profile_photo", None)
         callee_dict = {
-            "id": str(target_user_id),
+            "id": str(resolved_target_user_id),
             "name": target_user.name,
             "email": target_user.email,
             "avatar": callee_avatar,
             "profile_photo": callee_avatar,
         }
 
-        call_data = {
+        call_data: dict[str, Any] = {
             "id": str(call.id),
             "callId": str(call.id),
             "call_id": str(call.id),
@@ -1276,12 +1319,12 @@ class ConnectService:
             "caller_name": user.name,
             "caller_avatar": caller_avatar,
             "caller": caller_dict,
-            "receiver_id": str(target_user_id),
-            "receiverId": str(target_user_id),
-            "callee_id": str(target_user_id),
-            "calleeId": str(target_user_id),
-            "target_user_id": str(target_user_id),
-            "targetUserId": str(target_user_id),
+            "receiver_id": str(resolved_target_user_id),
+            "receiverId": str(resolved_target_user_id),
+            "callee_id": str(resolved_target_user_id),
+            "calleeId": str(resolved_target_user_id),
+            "target_user_id": str(resolved_target_user_id),
+            "targetUserId": str(resolved_target_user_id),
             "callee_name": target_user.name,
             "callee_avatar": callee_avatar,
             "callee": callee_dict,
@@ -1295,45 +1338,59 @@ class ConnectService:
             "startedAt": call.started_at.isoformat() if call.started_at else None,
             "is_receiver_online": is_callee_online,
         }
+        if sdp_offer is not None:
+            call_data["sdp_offer"] = sdp_offer
+            call_data["sdpOffer"] = sdp_offer
+            call_data["offer"] = sdp_offer
 
         logger.info(
             "CALL_STARTED | call_id=%s caller_id=%s receiver_id=%s call_type=%s receiver_online=%s",
-            call.id, user.id, target_user_id, call_type, is_callee_online,
+            call.id, user.id, resolved_target_user_id, call_type, is_callee_online,
         )
 
-        # Send dual real-time call invitation to target:
-        # 1. call:incoming (frontend canonical expectation)
+        # Send multi-contract real-time call invitation to target:
+        # 1. call:incoming (backend legacy canonical)
         delivered_1 = await self.ws_manager.send_to_user(
-            target_user_id,
+            resolved_target_user_id,
             company_id,
             "call:incoming",
             call_data,
         )
-        # 2. incoming_call (legacy / backend alternative expectation)
+        # 2. incoming_call (legacy alternative)
         await self.ws_manager.send_to_user(
-            target_user_id,
+            resolved_target_user_id,
             company_id,
             "incoming_call",
             call_data,
         )
+        # 3. call.incoming (CONNECT_WS_PROTOCOL dot-event contract)
+        try:
+            await self.ws_manager.send_to_user(
+                resolved_target_user_id,
+                company_id,
+                "call.incoming",
+                call_data,
+            )
+        except Exception as exc:
+            logger.debug("Optional call.incoming WS dispatch failed: %s", exc)
 
         is_delivered = (delivered_1 > 0) if isinstance(delivered_1, int) else bool(delivered_1)
         if is_delivered:
             logger.info(
                 "CALL_INCOMING_DELIVERED | call_id=%s receiver_id=%s",
-                call.id, target_user_id,
+                call.id, resolved_target_user_id,
             )
         else:
             logger.warning(
                 "CALL_INCOMING_DELIVERY_FAILED | call_id=%s receiver_id=%s reason=no_active_sockets",
-                call.id, target_user_id,
+                call.id, resolved_target_user_id,
             )
 
         # Create persistent notification record for callee
         try:
             await self.repo.create_notification(
                 company_id=company_id,
-                recipient_id=target_user_id,
+                recipient_id=resolved_target_user_id,
                 sender_id=user.id,
                 notification_type="call",
                 title=f"Incoming {call_type.capitalize()} Call",
@@ -1460,7 +1517,7 @@ class ConnectService:
                 status_payload,
             )
 
-        # Also emit standard legacy call_status_changed event to both
+        # Also emit standard legacy call_status_changed + dot-contract call.status events to both
         await self.ws_manager.send_to_user(
             call.caller_id,
             company_id,
@@ -1473,6 +1530,21 @@ class ConnectService:
             "call_status_changed",
             status_payload,
         )
+        try:
+            await self.ws_manager.send_to_user(
+                call.caller_id,
+                company_id,
+                "call.status",
+                status_payload,
+            )
+            await self.ws_manager.send_to_user(
+                call.callee_id,
+                company_id,
+                "call.status",
+                status_payload,
+            )
+        except Exception as exc:
+            logger.debug("Optional call.status WS dispatch failed: %s", exc)
 
         # Create missed call notification if callee missed it
         if target_status == "missed":
@@ -1539,6 +1611,8 @@ class ConnectService:
             "receiver_id": str(recipient_id),
             "receiverId": str(recipient_id),
             "type": signal_type,
+            "signal_type": signal_type,
+            "signalType": signal_type,
             "payload": payload,
             "signal": payload,
         }
@@ -1547,15 +1621,19 @@ class ConnectService:
         if isinstance(payload, dict):
             if "sdp" in payload:
                 signal_data["sdp"] = payload["sdp"]
+            elif isinstance(payload.get("signal"), dict) and "sdp" in payload["signal"]:
+                signal_data["sdp"] = payload["signal"]["sdp"]
             if "candidate" in payload:
                 signal_data["candidate"] = payload["candidate"]
+            elif isinstance(payload.get("signal"), dict) and "candidate" in payload["signal"]:
+                signal_data["candidate"] = payload["signal"]["candidate"]
 
         logger.debug(
             "WEBRTC_SIGNAL_FORWARDED | call_id=%s from_user=%s to_user=%s signal_type=%s",
             call_id, user.id, recipient_id, signal_type,
         )
 
-        # Dual WebSocket event emission: webrtc:signal (frontend canonical) & call_signal (backend alternative)
+        # Multi-contract WebSocket event emission: webrtc:signal, call_signal, and call.signaling
         await self.ws_manager.send_to_user(
             recipient_id,
             company_id,
@@ -1568,6 +1646,15 @@ class ConnectService:
             "call_signal",
             signal_data,
         )
+        try:
+            await self.ws_manager.send_to_user(
+                recipient_id,
+                company_id,
+                "call.signaling",
+                signal_data,
+            )
+        except Exception as exc:
+            logger.debug("Optional call.signaling WS dispatch failed: %s", exc)
 
         return {"relayed": True, "type": signal_type, "recipient_id": str(recipient_id)}
 

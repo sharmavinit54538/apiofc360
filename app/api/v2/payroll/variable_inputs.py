@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _role, _uid
+from app.api.payroll.permissions import _require_admin_or_manager, _require_tenant_id, _role, _uid
 from app.db.database import get_db_session
 from app.schemas.payroll_v2.variable_inputs import (
     VariableInputApproveRequest,
@@ -60,8 +60,7 @@ async def list_variable_inputs(
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    c_uuid = _require_tenant_id(claims)
     res = await VariableInputService.list_inputs(
         session=db,
         company_id=c_uuid,
@@ -91,8 +90,7 @@ async def create_variable_input(
     _require_admin_or_manager(claims)
     user_id = _uid(claims)
     user_role = _role(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    c_uuid = _require_tenant_id(claims)
     item = await VariableInputService.create_input(
         session=db,
         payload=payload,
@@ -111,8 +109,7 @@ async def preview_variable_inputs_bulk(
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    c_uuid = _require_tenant_id(claims)
     preview = await VariableInputService.preview_bulk_inputs(
         session=db, file=file, company_id=c_uuid
     )
@@ -129,8 +126,7 @@ async def apply_variable_inputs_bulk(
     _require_admin_or_manager(claims)
     user_id = _uid(claims)
     user_role = _role(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    c_uuid = _require_tenant_id(claims)
     res = await VariableInputService.apply_bulk_inputs(
         session=db,
         preview_token=payload.preview_token,
@@ -156,6 +152,7 @@ async def approve_variable_input(
     item = await VariableInputService.approve_input(
         session=db,
         input_id=id,
+        company_id=_require_tenant_id(claims),
         user_id=user_id,
         user_role=user_role,
         remarks=remarks,
@@ -177,6 +174,7 @@ async def reject_variable_input(
     item = await VariableInputService.reject_input(
         session=db,
         input_id=id,
+        company_id=_require_tenant_id(claims),
         user_id=user_id,
         user_role=user_role,
         reason=payload.reason,
