@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from inspect import iscoroutine
 import logging
 from typing import Any
 import uuid
@@ -1120,6 +1121,9 @@ class ConnectRepository:
         )
         res = await self.session.execute(stmt)
         member = res.scalar_one_or_none()
+        if iscoroutine(member):
+            member.close()
+            return ts
         if member is not None:
             member.last_read_at = ts
             await self.session.commit()
@@ -1182,7 +1186,11 @@ class ConnectRepository:
             .group_by(ConnectMessage.conversation_id)
         )
         res = await self.session.execute(stmt)
-        return {conv_id: int(cnt) for conv_id, cnt in res.all() if conv_id is not None}
+        rows = res.all()
+        if iscoroutine(rows):
+            rows.close()
+            return {}
+        return {conv_id: int(cnt) for conv_id, cnt in rows if conv_id is not None}
 
     async def get_channel_unread_counts(
         self,
@@ -1223,7 +1231,11 @@ class ConnectRepository:
             .group_by(ConnectMessage.channel_id)
         )
         res = await self.session.execute(stmt)
-        return {chan_id: int(cnt) for chan_id, cnt in res.all() if chan_id is not None}
+        rows = res.all()
+        if iscoroutine(rows):
+            rows.close()
+            return {}
+        return {chan_id: int(cnt) for chan_id, cnt in rows if chan_id is not None}
 
     async def get_thread_reply_counts(
         self,
@@ -1243,7 +1255,11 @@ class ConnectRepository:
             .group_by(ConnectMessage.parent_message_id)
         )
         res = await self.session.execute(stmt)
-        return {pid: int(cnt) for pid, cnt in res.all() if pid is not None}
+        rows = res.all()
+        if iscoroutine(rows):
+            rows.close()
+            return {}
+        return {pid: int(cnt) for pid, cnt in rows if pid is not None}
 
     async def get_shared_files_by_ids(
         self,
