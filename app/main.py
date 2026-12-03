@@ -276,9 +276,12 @@ async def lifespan(app: FastAPI):
         # Connect to Redis and wrap with instrumentation
         try:
             from app.core.redis_client import redis_client
+            from app.services.connect_ws_manager import get_connect_ws_manager
+
             await redis_client.connect()
             # Wrap Redis client with instrumentation for dev/staging
             app.state.redis_client = wrap_redis_client(redis_client)
+            await get_connect_ws_manager().start_redis_listener()
         except Exception as redis_err:
             logger.warning("Redis connection notice: %s", str(redis_err))
 
@@ -388,6 +391,14 @@ async def lifespan(app: FastAPI):
             logger.info("Database engine shut down cleanly.")
         except Exception as e:
             logger.error("Error shutting down database engine: %s", str(e))
+
+        # Graceful shutdown of Connect WS Redis Pub/Sub listener
+        try:
+            from app.services.connect_ws_manager import get_connect_ws_manager
+
+            await get_connect_ws_manager().stop_redis_listener()
+        except Exception as e:
+            logger.error("Error shutting down Connect WS Pub/Sub listener: %s", str(e))
 
         # Graceful shutdown of Redis connection
         try:

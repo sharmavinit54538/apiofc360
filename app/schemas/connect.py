@@ -60,6 +60,8 @@ class MessageSearchItem(BaseModel):
     id: uuid.UUID
     conversation_id: uuid.UUID | None = None
     channel_id: uuid.UUID | None = None
+    conversation_type: Literal["dm", "channel"] | None = None
+    client_message_id: str | None = None
     sender_id: uuid.UUID
     sender_name: str
     content: str | None = None
@@ -155,6 +157,8 @@ class MessageResponse(BaseModel):
     id: uuid.UUID
     conversation_id: uuid.UUID | None = None
     channel_id: uuid.UUID | None = None
+    conversation_type: Literal["dm", "channel"] | None = None
+    client_message_id: str | None = None
     sender_id: uuid.UUID
     sender_name: str
     sender_avatar: str | None = None
@@ -175,6 +179,7 @@ class MessageResponse(BaseModel):
 
 
 class AttachmentInput(BaseModel):
+    fileId: uuid.UUID | None = None
     fileName: str
     fileUrl: str
     fileType: str = "application/octet-stream"
@@ -183,22 +188,42 @@ class AttachmentInput(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def normalize_attachment(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            file_name = data.get("fileName") or data.get("file_name") or data.get("name") or "attachment"
-            file_url = data.get("fileUrl") or data.get("file_url") or data.get("url") or ""
-            file_type = data.get("fileType") or data.get("file_type") or data.get("type") or "application/octet-stream"
-            file_size = data.get("fileSize") or data.get("file_size") or data.get("size") or 0
+        if isinstance(data, str):
+            raw_id = data.strip()
             return {
+                "fileId": raw_id,
+                "fileName": "attachment",
+                "fileUrl": f"/api/v1/connect/files/{raw_id}/download",
+                "fileType": "application/octet-stream",
+                "fileSize": 0,
+            }
+        if isinstance(data, dict):
+            file_id = data.get("fileId") or data.get("file_id") or data.get("id")
+            if isinstance(file_id, str):
+                file_id = file_id.strip() or None
+            file_name = data.get("fileName") or data.get("file_name") or data.get("name") or "attachment"
+            file_url = data.get("fileUrl") or data.get("file_url") or data.get("url") or (
+                f"/api/v1/connect/files/{file_id}/download" if file_id else ""
+            )
+            file_type = data.get("fileType") or data.get("file_type") or data.get("type") or "application/octet-stream"
+            raw_size = data.get("fileSize") or data.get("file_size") or data.get("size") or 0
+            try:
+                parsed_size = int(raw_size)
+            except (TypeError, ValueError):
+                parsed_size = 0
+            return {
+                "fileId": file_id,
                 "fileName": str(file_name),
                 "fileUrl": str(file_url),
                 "fileType": str(file_type),
-                "fileSize": int(file_size) if str(file_size).isdigit() else 0,
+                "fileSize": max(0, parsed_size),
             }
         return data
 
 
 class SendMessageRequest(BaseModel):
     text: str | None = None
+    clientMessageId: str | None = Field(None, max_length=64)
     attachments: list[AttachmentInput] = []
     voiceUrl: str | None = None
     voiceDuration: int | None = None
@@ -213,6 +238,17 @@ class SendMessageRequest(BaseModel):
             if text_val is None:
                 text_val = data.get("content") or data.get("message") or data.get("body")
             data["text"] = text_val
+
+            # Resolve clientMessageId / client_message_id
+            raw_client_id = data.get("clientMessageId")
+            if raw_client_id is None:
+                raw_client_id = data.get("client_message_id")
+            if isinstance(raw_client_id, str) and raw_client_id.strip():
+                data["clientMessageId"] = raw_client_id.strip()[:64]
+            elif raw_client_id is not None and str(raw_client_id).strip():
+                data["clientMessageId"] = str(raw_client_id).strip()[:64]
+            else:
+                data["clientMessageId"] = None
 
             # Resolve voiceUrl / voice_url / audioUrl / audio_url
             voice_url = data.get("voiceUrl") or data.get("voice_url") or data.get("audioUrl") or data.get("audio_url")
@@ -285,6 +321,7 @@ class MessagePinRequest(BaseModel):
 
 class ThreadReplyRequest(BaseModel):
     text: str | None = None
+    clientMessageId: str | None = Field(None, max_length=64)
     attachments: list[AttachmentInput] = []
     voiceUrl: str | None = None
     voiceDuration: int | None = None
@@ -297,6 +334,16 @@ class ThreadReplyRequest(BaseModel):
             if text_val is None:
                 text_val = data.get("content") or data.get("message") or data.get("body")
             data["text"] = text_val
+
+            raw_client_id = data.get("clientMessageId")
+            if raw_client_id is None:
+                raw_client_id = data.get("client_message_id")
+            if isinstance(raw_client_id, str) and raw_client_id.strip():
+                data["clientMessageId"] = raw_client_id.strip()[:64]
+            elif raw_client_id is not None and str(raw_client_id).strip():
+                data["clientMessageId"] = str(raw_client_id).strip()[:64]
+            else:
+                data["clientMessageId"] = None
 
             voice_url = data.get("voiceUrl") or data.get("voice_url") or data.get("audioUrl") or data.get("audio_url")
             data["voiceUrl"] = voice_url
@@ -469,6 +516,8 @@ class ChannelItemResponse(BaseModel):
     members_count: int = 0
     unread_count: int = 0
     is_member: bool = False
+    last_message_preview: str | None = None
+    last_message_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 

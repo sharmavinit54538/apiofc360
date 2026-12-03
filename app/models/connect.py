@@ -163,6 +163,36 @@ class ConnectMessage(Base):
         Index("ix_connect_messages_created_at", "created_at"),
         Index("ix_connect_messages_is_deleted", "is_deleted"),
         Index("ix_connect_messages_is_pinned", "is_pinned"),
+        Index(
+            "ix_connect_messages_conv_client_msg_id",
+            "company_id",
+            "sender_id",
+            "conversation_id",
+            "client_message_id",
+            unique=True,
+            postgresql_where=text("client_message_id IS NOT NULL AND conversation_id IS NOT NULL AND parent_message_id IS NULL"),
+            sqlite_where=text("client_message_id IS NOT NULL AND conversation_id IS NOT NULL AND parent_message_id IS NULL"),
+        ),
+        Index(
+            "ix_connect_messages_chan_client_msg_id",
+            "company_id",
+            "sender_id",
+            "channel_id",
+            "client_message_id",
+            unique=True,
+            postgresql_where=text("client_message_id IS NOT NULL AND channel_id IS NOT NULL AND parent_message_id IS NULL"),
+            sqlite_where=text("client_message_id IS NOT NULL AND channel_id IS NOT NULL AND parent_message_id IS NULL"),
+        ),
+        Index(
+            "ix_connect_messages_thread_client_msg_id",
+            "company_id",
+            "sender_id",
+            "parent_message_id",
+            "client_message_id",
+            unique=True,
+            postgresql_where=text("client_message_id IS NOT NULL AND parent_message_id IS NOT NULL"),
+            sqlite_where=text("client_message_id IS NOT NULL AND parent_message_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -171,6 +201,7 @@ class ConnectMessage(Base):
     conversation_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("connect_conversations.id", ondelete="CASCADE"), nullable=True)
     channel_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("connect_channels.id", ondelete="CASCADE"), nullable=True)
     sender_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    client_message_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     reply_to_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("connect_messages.id", ondelete="SET NULL"), nullable=True)
     parent_message_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("connect_messages.id", ondelete="CASCADE"), nullable=True)

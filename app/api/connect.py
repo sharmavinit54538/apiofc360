@@ -262,10 +262,38 @@ async def send_conversation_message(
         voice_url=payload.voiceUrl,
         voice_duration=payload.voiceDuration,
         reply_to_id=payload.replyToMessageId,
+        client_message_id=payload.clientMessageId,
     )
     return {
         "success": True,
         "message": "Message sent successfully",
+        "data": result,
+        "errors": None,
+    }
+
+
+@router.post(
+    "/conversations/{conversationId}/read",
+    summary="6b. Mark Conversation Read",
+    description="Update the current user's read cursor for a direct conversation.",
+)
+async def mark_conversation_read(
+    conversationId: uuid.UUID,
+    user: User = Depends(get_current_user),
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+    x_company_id: str | None = Header(None, alias="X-Company-ID"),
+):
+    company_id = resolve_tenant_id(claims, user, x_company_id)
+    service = ConnectService(db)
+    result = await service.mark_conversation_read(
+        company_id=company_id,
+        user=user,
+        conversation_id=conversationId,
+    )
+    return {
+        "success": True,
+        "message": "Conversation marked as read",
         "data": result,
         "errors": None,
     }
@@ -408,6 +436,7 @@ async def post_thread_reply(
         attachments=attachments_data,
         voice_url=payload.voiceUrl,
         voice_duration=payload.voiceDuration,
+        client_message_id=payload.clientMessageId,
     )
     return {
         "success": True,
@@ -682,10 +711,38 @@ async def send_channel_message(
         voice_url=payload.voiceUrl,
         voice_duration=payload.voiceDuration,
         reply_to_id=payload.replyToMessageId,
+        client_message_id=payload.clientMessageId,
     )
     return {
         "success": True,
         "message": "Channel message sent successfully",
+        "data": result,
+        "errors": None,
+    }
+
+
+@router.post(
+    "/channels/{channelId}/read",
+    summary="16b. Mark Channel Read",
+    description="Update the current user's read cursor for a team channel.",
+)
+async def mark_channel_read(
+    channelId: uuid.UUID,
+    user: User = Depends(get_current_user),
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+    x_company_id: str | None = Header(None, alias="X-Company-ID"),
+):
+    company_id = resolve_tenant_id(claims, user, x_company_id)
+    service = ConnectService(db)
+    result = await service.mark_channel_read(
+        company_id=company_id,
+        user=user,
+        channel_id=channelId,
+    )
+    return {
+        "success": True,
+        "message": "Channel marked as read",
         "data": result,
         "errors": None,
     }
@@ -1457,6 +1514,45 @@ async def mail_dispatch(
 # REAL-TIME WEBSOCKET ENDPOINT
 # =========================================================================
 
+async def _authorize_ws_room_access(
+    room_id: str,
+    user_id: uuid.UUID,
+    company_id: uuid.UUID,
+    role_hint: str = "",
+) -> bool:
+    """Validate that the connected user is authorized for the requested room within their tenant."""
+    raw_room = str(room_id or "").strip()
+    if ":" not in raw_room:
+        return False
+    prefix, target_raw = raw_room.split(":", 1)
+    try:
+        target_uuid = uuid.UUID(target_raw.strip())
+    except ValueError:
+        return False
+
+    from app.repositories.connect_repository import ConnectRepository
+
+    is_admin = role_hint.lower() in {"super_admin", "hr_admin", "it_admin"}
+    async with AsyncSessionLocal() as session:
+        repo = ConnectRepository(session)
+        if prefix == "channel":
+            ch = await repo.get_channel_by_id(target_uuid, company_id)
+            if not ch:
+                return False
+            if not ch.is_private:
+                return True
+            if any(getattr(m, "user_id", None) == user_id for m in (ch.members or [])):
+                return True
+            return is_admin
+        if prefix in ("conversation", "dm"):
+            is_member = await repo.is_user_in_conversation(target_uuid, user_id, company_id)
+            return bool(is_member or is_admin)
+        if prefix == "meeting":
+            meeting = await repo.get_meeting_by_id(target_uuid, company_id)
+            return bool(meeting)
+    return False
+
+
 @router.websocket("/ws")
 async def connect_websocket(
     websocket: WebSocket,
@@ -1466,23 +1562,29 @@ async def connect_websocket(
     
     Authentication priority:
     1. Authorization: Bearer <token> header (recommended)
-    2. Sec-WebSocket-Protocol: Bearer <token> header (for browser WebSocket API compatibility)
+    2. Sec-WebSocket-Protocol: bearer, <token> (browser WebSocket API) or Bearer <token>
     3. Query parameter ?token=... (deprecated, not recommended for production)
     """
-    # Authenticate token - prefer headers over query parameter for security
     auth_token = None
-    
+    selected_subprotocol: str | None = None
+
     # 1. Check Authorization header (standard approach)
     auth_header = websocket.headers.get("authorization") or websocket.headers.get("Authorization")
     if auth_header and auth_header.strip().lower().startswith("bearer "):
         auth_token = auth_header.strip().split(" ", 1)[1].strip()
-    
+
     # 2. Check Sec-WebSocket-Protocol header (browser WebSocket API)
     if not auth_token:
         protocol_header = websocket.headers.get("sec-websocket-protocol") or websocket.headers.get("Sec-WebSocket-Protocol")
-        if protocol_header and "bearer " in protocol_header.lower():
-            auth_token = protocol_header.strip().split(" ", 1)[1].strip()
-    
+        if protocol_header:
+            protocols = [p.strip() for p in protocol_header.split(",") if p.strip()]
+            if len(protocols) >= 2 and protocols[0].lower() == "bearer":
+                auth_token = protocols[1]
+                selected_subprotocol = protocols[0]
+            elif len(protocols) == 1 and protocols[0].lower().startswith("bearer "):
+                auth_token = protocols[0].split(" ", 1)[1].strip()
+                selected_subprotocol = protocols[0]
+
     # 3. Fallback to query parameter (deprecated, log warning in production)
     if not auth_token and token:
         from app.core.config import settings
@@ -1496,16 +1598,39 @@ async def connect_websocket(
 
     try:
         claims = decode_token(auth_token)
+        if str(claims.get("type") or "").lower() != "access":
+            raise ValueError("Invalid token type")
         user_id = uuid.UUID(str(claims.get("sub")))
         company_id = uuid.UUID(str(claims.get("company_id")))
     except Exception as e:
-        # Don't log the token, only the error type
         logger.warning("WebSocket token verification failed: %s", type(e).__name__)
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token.")
         return
 
+    # Verify token has not been blacklisted or user-revoked
+    try:
+        from app.core.redis_client import redis_client
+
+        is_blacklisted, revoked_before = await redis_client.check_token_state(auth_token, str(user_id))
+        if is_blacklisted:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token has been revoked.")
+            return
+        if revoked_before is not None:
+            token_iat = int(claims.get("iat") or 0)
+            if token_iat < revoked_before:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Session expired.")
+                return
+    except Exception as rev_err:
+        logger.debug("WebSocket token revocation check notice: %s", rev_err)
+
+    user_role_claim = str(claims.get("role") or "")
+    user_display_name = str(claims.get("name") or "")
+
     ws_manager = get_connect_ws_manager()
-    await websocket.accept()
+    if selected_subprotocol:
+        await websocket.accept(subprotocol=selected_subprotocol)
+    else:
+        await websocket.accept()
     await ws_manager.connect(websocket, user_id, company_id)
 
     try:
@@ -1543,30 +1668,114 @@ async def connect_websocket(
                 await websocket.send_json({"type": "pong", "event": "pong", "timestamp": data.get("timestamp")})
 
             elif event_str == "join_room":
-                room_id = payload.get("room_id")
+                room_id = payload.get("room_id") or payload.get("roomId")
                 if room_id:
-                    await ws_manager.join_room(user_id, room_id)
-                    await websocket.send_json({"type": "room_joined", "event": "room_joined", "data": {"room_id": room_id}})
+                    allowed = False
+                    try:
+                        allowed = await _authorize_ws_room_access(
+                            str(room_id),
+                            user_id,
+                            company_id,
+                            role_hint=user_role_claim,
+                        )
+                    except Exception as auth_err:
+                        logger.warning("WS join_room auth check error for %s: %s", room_id, auth_err)
+                    if not allowed:
+                        await websocket.send_json({
+                            "type": "error",
+                            "event": "error",
+                            "code": "FORBIDDEN_ROOM",
+                            "message": "You do not have permission to join this room.",
+                            "room_id": str(room_id),
+                            "success": False,
+                        })
+                        continue
+                    await ws_manager.join_room(user_id, str(room_id))
+                    await websocket.send_json({"type": "room_joined", "event": "room_joined", "data": {"room_id": str(room_id)}})
 
             elif event_str == "leave_room":
-                room_id = payload.get("room_id")
+                room_id = payload.get("room_id") or payload.get("roomId")
                 if room_id:
-                    await ws_manager.leave_room(user_id, room_id)
-                    await websocket.send_json({"type": "room_left", "event": "room_left", "data": {"room_id": room_id}})
+                    await ws_manager.leave_room(user_id, str(room_id))
+                    await websocket.send_json({"type": "room_left", "event": "room_left", "data": {"room_id": str(room_id)}})
 
             elif event_str == "typing":
-                target_room = payload.get("room_id")
+                target_room = payload.get("room_id") or payload.get("roomId")
+                channel_raw = payload.get("channel_id") or payload.get("channelId")
+                conv_raw = payload.get("conversation_id") or payload.get("conversationId")
                 target_user = payload.get("target_user_id") or payload.get("targetUserId")
-                typing_data = {"user_id": str(user_id), "is_typing": payload.get("is_typing", True)}
+                is_typing = bool(payload.get("is_typing") if "is_typing" in payload else payload.get("isTyping", True))
 
-                if target_room:
-                    await ws_manager.send_to_room(target_room, company_id, "typing", typing_data, exclude_user_id=user_id)
-                elif target_user:
+                if not user_display_name:
                     try:
-                        target_uuid = uuid.UUID(str(target_user))
-                        await ws_manager.send_to_user(target_uuid, company_id, "typing", typing_data)
-                    except ValueError:
+                        async with AsyncSessionLocal() as session:
+                            db_user = await session.get(User, user_id)
+                            if db_user and getattr(db_user, "name", None):
+                                user_display_name = str(db_user.name)
+                    except Exception:
                         pass
+
+                typing_data: dict[str, Any] = {
+                    "user_id": str(user_id),
+                    "user_name": user_display_name or "Colleague",
+                    "is_typing": is_typing,
+                }
+                if channel_raw:
+                    typing_data["channel_id"] = str(channel_raw)
+                if conv_raw:
+                    typing_data["conversation_id"] = str(conv_raw)
+
+                try:
+                    if channel_raw:
+                        chan_uuid = uuid.UUID(str(channel_raw))
+                        async with AsyncSessionLocal() as session:
+                            service = ConnectService(session, ws_manager=ws_manager)
+                            ch = await service.repo.get_channel_by_id(chan_uuid, company_id)
+                            if ch and (not ch.is_private or any(m.user_id == user_id for m in (ch.members or [])) or user_role_claim.lower() in {"super_admin", "hr_admin", "it_admin"}):
+                                m_ids = [m.user_id for m in (ch.members or []) if getattr(m, "user_id", None)]
+                                await ws_manager.send_to_channel_recipients(
+                                    channel_id=chan_uuid,
+                                    company_id=company_id,
+                                    event="typing.indicator",
+                                    data=typing_data,
+                                    is_private=bool(ch.is_private),
+                                    member_user_ids=m_ids,
+                                    exclude_user_id=user_id,
+                                )
+                    elif conv_raw:
+                        conv_uuid = uuid.UUID(str(conv_raw))
+                        async with AsyncSessionLocal() as session:
+                            service = ConnectService(session, ws_manager=ws_manager)
+                            conv = await service.repo.get_conversation_by_id(conv_uuid, company_id)
+                            if conv and any(p.user_id == user_id for p in (conv.participants or [])):
+                                p_ids = [p.user_id for p in conv.participants if getattr(p, "user_id", None)]
+                                await ws_manager.send_to_users(
+                                    user_ids=p_ids,
+                                    company_id=company_id,
+                                    event="typing.indicator",
+                                    data=typing_data,
+                                    exclude_user_id=user_id,
+                                )
+                    elif target_room:
+                        allowed = await _authorize_ws_room_access(
+                            str(target_room),
+                            user_id,
+                            company_id,
+                            role_hint=user_role_claim,
+                        )
+                        if allowed:
+                            await ws_manager.send_to_room(
+                                str(target_room),
+                                company_id,
+                                "typing.indicator",
+                                typing_data,
+                                exclude_user_id=user_id,
+                            )
+                    elif target_user:
+                        target_uuid = uuid.UUID(str(target_user))
+                        await ws_manager.send_to_user(target_uuid, company_id, "typing.indicator", typing_data)
+                except Exception as typing_err:
+                    logger.debug("Ignoring malformed typing event: %s", typing_err)
 
             elif event_str in ("call:start", "call:initiate", "start_call", "initiate_call"):
                 callee_id_raw = (

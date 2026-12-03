@@ -64,6 +64,108 @@ class ConnectService:
         user_role = getattr(user.role, "value", str(user.role)).lower() if user.role else ""
         return user_role in ("super_admin", "hr_admin", "it_admin")
 
+    @staticmethod
+    def _is_reused_idempotent_message(msg: ConnectMessage) -> bool:
+        return getattr(msg, "_idempotent_reused", False) is True
+
+    async def _safe_conv_unread_counts(
+        self,
+        company_id: uuid.UUID,
+        user_id: uuid.UUID,
+        conversation_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, int]:
+        valid_ids = [cid for cid in conversation_ids if isinstance(cid, uuid.UUID)]
+        if not valid_ids:
+            return {}
+        try:
+            counts = await self.repo.get_conversation_unread_counts(company_id, user_id, valid_ids)
+            return counts if isinstance(counts, dict) else {}
+        except Exception as exc:
+            logger.debug("Skipping conversation unread count lookup: %s", exc)
+            return {}
+
+    async def _safe_chan_unread_counts(
+        self,
+        company_id: uuid.UUID,
+        user_id: uuid.UUID,
+        channel_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, int]:
+        valid_ids = [cid for cid in channel_ids if isinstance(cid, uuid.UUID)]
+        if not valid_ids:
+            return {}
+        try:
+            counts = await self.repo.get_channel_unread_counts(company_id, user_id, valid_ids)
+            return counts if isinstance(counts, dict) else {}
+        except Exception as exc:
+            logger.debug("Skipping channel unread count lookup: %s", exc)
+            return {}
+
+    async def _safe_thread_reply_counts(
+        self,
+        company_id: uuid.UUID,
+        messages: list[ConnectMessage],
+    ) -> dict[uuid.UUID, int]:
+        msg_ids = [m.id for m in messages if isinstance(getattr(m, "id", None), uuid.UUID)]
+        if not msg_ids:
+            return {}
+        try:
+            counts = await self.repo.get_thread_reply_counts(company_id, msg_ids)
+            return counts if isinstance(counts, dict) else {}
+        except Exception as exc:
+            logger.debug("Skipping thread count lookup: %s", exc)
+            return {}
+
+    async def _resolve_attachment_inputs(
+        self,
+        company_id: uuid.UUID,
+        attachments: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        if not attachments:
+            return []
+        file_ids: list[uuid.UUID] = []
+        for att in attachments:
+            raw_fid = att.get("fileId") or att.get("file_id")
+            if isinstance(raw_fid, uuid.UUID):
+                file_ids.append(raw_fid)
+            elif isinstance(raw_fid, str) and raw_fid.strip():
+                try:
+                    file_ids.append(uuid.UUID(raw_fid.strip()))
+                except ValueError:
+                    pass
+        file_map: dict[uuid.UUID, ConnectSharedFile] = {}
+        if file_ids:
+            try:
+                loaded = await self.repo.get_shared_files_by_ids(company_id, file_ids)
+                if isinstance(loaded, dict):
+                    file_map = loaded
+            except Exception as exc:
+                logger.debug("Skipping shared file metadata lookup: %s", exc)
+
+        resolved: list[dict[str, Any]] = []
+        for att in attachments:
+            item = dict(att)
+            raw_fid = item.get("fileId") or item.get("file_id")
+            fid_uuid: uuid.UUID | None = None
+            if isinstance(raw_fid, uuid.UUID):
+                fid_uuid = raw_fid
+            elif isinstance(raw_fid, str) and raw_fid.strip():
+                try:
+                    fid_uuid = uuid.UUID(raw_fid.strip())
+                except ValueError:
+                    fid_uuid = None
+            if fid_uuid and fid_uuid in file_map:
+                sf = file_map[fid_uuid]
+                if not item.get("fileName") or item.get("fileName") == "attachment":
+                    item["fileName"] = sf.file_name
+                if not item.get("fileUrl"):
+                    item["fileUrl"] = sf.file_url
+                if not item.get("fileType") or item.get("fileType") == "application/octet-stream":
+                    item["fileType"] = sf.file_type
+                if not item.get("fileSize"):
+                    item["fileSize"] = sf.file_size
+            resolved.append(item)
+        return resolved
+
     # =========================================================================
     # A. User Discovery & Directory
     # =========================================================================
@@ -129,6 +231,7 @@ class ConnectService:
         all_user_ids = list({p.user_id for c in convs for p in c.participants if p.user_id})
         presences = await self.repo.get_batch_presence(all_user_ids, company_id) if all_user_ids else []
         presence_map = {pr.user_id: pr.status for pr in presences}
+        unread_map = await self._safe_conv_unread_counts(company_id, user_id, [c.id for c in convs])
 
         results = []
         for c in convs:
@@ -158,7 +261,7 @@ class ConnectService:
                 "participants": participant_items,
                 "last_message_preview": c.last_message_preview,
                 "last_message_at": c.last_message_at,
-                "unread_count": 0,
+                "unread_count": unread_map.get(c.id, 0),
                 "created_at": c.created_at,
                 "updated_at": c.updated_at,
             })
@@ -203,13 +306,15 @@ class ConnectService:
                 "last_read_at": p.last_read_at,
             })
 
+        unread_map = await self._safe_conv_unread_counts(company_id, user.id, [conv.id])
+
         return {
             "id": conv.id,
             "company_id": conv.company_id,
             "participants": participant_items,
             "last_message_preview": conv.last_message_preview,
             "last_message_at": conv.last_message_at,
-            "unread_count": 0,
+            "unread_count": unread_map.get(conv.id, 0),
             "created_at": conv.created_at,
             "updated_at": conv.updated_at,
         }
@@ -237,8 +342,43 @@ class ConnectService:
             after_id=after_id,
             limit=limit,
         )
+        thread_counts = await self._safe_thread_reply_counts(company_id, messages)
+        return [
+            self._format_message(m, user.id, thread_count_override=thread_counts.get(getattr(m, "id", None)))
+            for m in messages
+        ]
 
-        return [self._format_message(m, user.id) for m in messages]
+    async def mark_conversation_read(
+        self,
+        company_id: uuid.UUID,
+        user: User,
+        conversation_id: uuid.UUID,
+    ) -> dict[str, Any]:
+        """Mark a direct conversation as read for the current user."""
+        is_participant = await self.repo.is_user_in_conversation(conversation_id, user.id, company_id)
+        if not is_participant and not self._is_admin(user):
+            raise ForbiddenException("You are not a participant in this conversation.")
+
+        read_at = await self.repo.mark_conversation_read(conversation_id, user.id, company_id)
+        try:
+            await self.ws_manager.send_to_user(
+                user_id=user.id,
+                company_id=company_id,
+                event="conversation.read",
+                data={
+                    "conversation_id": str(conversation_id),
+                    "last_read_at": read_at,
+                    "unread_count": 0,
+                },
+            )
+        except Exception as ws_err:
+            logger.warning("Failed to broadcast conversation.read for %s: %s", conversation_id, ws_err)
+
+        return {
+            "conversation_id": conversation_id,
+            "last_read_at": read_at,
+            "unread_count": 0,
+        }
 
     async def send_conversation_message(
         self,
@@ -250,11 +390,14 @@ class ConnectService:
         voice_url: str | None = None,
         voice_duration: int | None = None,
         reply_to_id: uuid.UUID | None = None,
+        client_message_id: str | None = None,
     ) -> dict[str, Any]:
-        """Send message in a direct conversation and broadcast real-time event."""
+        """Send message in a direct conversation and broadcast real-time event after commit."""
         is_participant = await self.repo.is_user_in_conversation(conversation_id, user.id, company_id)
         if not is_participant:
             raise ForbiddenException("You are not a participant in this conversation.")
+
+        resolved_attachments = await self._resolve_attachment_inputs(company_id, attachments)
 
         msg = await self.repo.create_message(
             company_id=company_id,
@@ -264,33 +407,53 @@ class ConnectService:
             voice_url=voice_url,
             voice_duration=voice_duration,
             reply_to_id=reply_to_id,
-            attachments=attachments,
+            attachments=resolved_attachments,
+            client_message_id=client_message_id,
         )
 
         formatted = self._format_message(msg, user.id)
 
-        # Broadcast real-time event to conversation participants
-        conv = await self.repo.get_conversation_by_id(conversation_id, company_id)
-        if conv:
-            for p in conv.participants:
-                await self.ws_manager.send_to_user(
-                    user_id=p.user_id,
-                    company_id=company_id,
-                    event="new_message",
-                    data={"conversation_id": conversation_id, "message": formatted},
-                )
-                if p.user_id != user.id:
-                    # Create notification
-                    await self.repo.create_notification(
+        # Update sender's own read cursor best-effort after commit
+        try:
+            await self.repo.mark_conversation_read(conversation_id, user.id, company_id)
+        except Exception:
+            pass
+
+        # Broadcast real-time event ONLY after commit and only on initial creation (not idempotent replay)
+        if not self._is_reused_idempotent_message(msg):
+            try:
+                conv = await self.repo.get_conversation_by_id(conversation_id, company_id)
+                if conv:
+                    participant_ids = [p.user_id for p in conv.participants if getattr(p, "user_id", None)]
+                    ws_payload = {
+                        **formatted,
+                        "conversation_type": "dm",
+                        "conversation_id": str(conversation_id),
+                        "message": formatted,
+                    }
+                    await self.ws_manager.send_to_users(
+                        user_ids=participant_ids,
                         company_id=company_id,
-                        recipient_id=p.user_id,
-                        sender_id=user.id,
-                        notification_type="message",
-                        title=f"New message from {user.name}",
-                        body=text[:100] if text else "Sent an attachment/audio message.",
-                        resource_type="conversation",
-                        resource_id=str(conversation_id),
+                        event="message.created",
+                        data=ws_payload,
                     )
+                    for uid in participant_ids:
+                        if uid != user.id:
+                            try:
+                                await self.repo.create_notification(
+                                    company_id=company_id,
+                                    recipient_id=uid,
+                                    sender_id=user.id,
+                                    notification_type="message",
+                                    title=f"New message from {user.name}",
+                                    body=text[:100] if text else "Sent an attachment/audio message.",
+                                    resource_type="conversation",
+                                    resource_id=str(conversation_id),
+                                )
+                            except Exception as notif_err:
+                                logger.warning("Failed to create DM notification for user %s: %s", uid, notif_err)
+            except Exception as ws_err:
+                logger.warning("DM real-time broadcast failed after DB commit (conversation=%s): %s", conversation_id, ws_err)
 
         return formatted
 
@@ -311,23 +474,44 @@ class ConnectService:
         formatted = self._format_message(reloaded, user.id)
 
         # Broadcast reaction change
-        if msg.conversation_id:
-            conv = await self.repo.get_conversation_by_id(msg.conversation_id, company_id)
-            if conv:
-                for p in conv.participants:
-                    await self.ws_manager.send_to_user(
-                        p.user_id,
+        try:
+            reaction_payload = {
+                "message_id": str(message_id),
+                "conversation_id": str(msg.conversation_id) if msg.conversation_id else None,
+                "channel_id": str(msg.channel_id) if msg.channel_id else None,
+                "reactions": formatted["reactions"],
+            }
+            if msg.conversation_id:
+                conv = await self.repo.get_conversation_by_id(msg.conversation_id, company_id)
+                if conv:
+                    p_ids = [p.user_id for p in conv.participants if getattr(p, "user_id", None)]
+                    await self.ws_manager.send_to_users(
+                        p_ids,
                         company_id,
-                        "message_reaction",
-                        {"message_id": message_id, "reactions": formatted["reactions"]},
+                        "message.reaction",
+                        reaction_payload,
                     )
-        elif msg.channel_id:
-            await self.ws_manager.send_to_room(
-                f"channel:{msg.channel_id}",
-                company_id,
-                "message_reaction",
-                {"message_id": message_id, "reactions": formatted["reactions"]},
-            )
+            elif msg.channel_id:
+                ch = await self.repo.get_channel_by_id(msg.channel_id, company_id)
+                if ch:
+                    m_ids = [m.user_id for m in (ch.members or []) if getattr(m, "user_id", None)]
+                    await self.ws_manager.send_to_channel_recipients(
+                        channel_id=msg.channel_id,
+                        company_id=company_id,
+                        event="message.reaction",
+                        data=reaction_payload,
+                        is_private=bool(ch.is_private),
+                        member_user_ids=m_ids,
+                    )
+                else:
+                    await self.ws_manager.send_to_room(
+                        f"channel:{msg.channel_id}",
+                        company_id,
+                        "message.reaction",
+                        reaction_payload,
+                    )
+        except Exception as ws_err:
+            logger.warning("Failed to broadcast message reaction for %s: %s", message_id, ws_err)
 
         return {"is_added": is_added, "reactions": formatted["reactions"]}
 
@@ -367,23 +551,43 @@ class ConnectService:
         await self.repo.soft_delete_message(message_id, company_id)
 
         # Broadcast deletion
-        if msg.conversation_id:
-            conv = await self.repo.get_conversation_by_id(msg.conversation_id, company_id)
-            if conv:
-                for p in conv.participants:
-                    await self.ws_manager.send_to_user(
-                        p.user_id,
+        try:
+            del_payload = {
+                "message_id": str(message_id),
+                "conversation_id": str(msg.conversation_id) if msg.conversation_id else None,
+                "channel_id": str(msg.channel_id) if msg.channel_id else None,
+            }
+            if msg.conversation_id:
+                conv = await self.repo.get_conversation_by_id(msg.conversation_id, company_id)
+                if conv:
+                    p_ids = [p.user_id for p in conv.participants if getattr(p, "user_id", None)]
+                    await self.ws_manager.send_to_users(
+                        p_ids,
                         company_id,
-                        "message_deleted",
-                        {"message_id": message_id, "conversation_id": msg.conversation_id},
+                        "message.deleted",
+                        del_payload,
                     )
-        elif msg.channel_id:
-            await self.ws_manager.send_to_room(
-                f"channel:{msg.channel_id}",
-                company_id,
-                "message_deleted",
-                {"message_id": message_id, "channel_id": msg.channel_id},
-            )
+            elif msg.channel_id:
+                ch = await self.repo.get_channel_by_id(msg.channel_id, company_id)
+                if ch:
+                    m_ids = [m.user_id for m in (ch.members or []) if getattr(m, "user_id", None)]
+                    await self.ws_manager.send_to_channel_recipients(
+                        channel_id=msg.channel_id,
+                        company_id=company_id,
+                        event="message.deleted",
+                        data=del_payload,
+                        is_private=bool(ch.is_private),
+                        member_user_ids=m_ids,
+                    )
+                else:
+                    await self.ws_manager.send_to_room(
+                        f"channel:{msg.channel_id}",
+                        company_id,
+                        "message.deleted",
+                        del_payload,
+                    )
+        except Exception as ws_err:
+            logger.warning("Failed to broadcast message deletion for %s: %s", message_id, ws_err)
 
         return {"deleted": True, "message_id": message_id}
 
@@ -410,11 +614,22 @@ class ConnectService:
         attachments: list[dict[str, Any]] | None = None,
         voice_url: str | None = None,
         voice_duration: int | None = None,
+        client_message_id: str | None = None,
     ) -> dict[str, Any]:
-        """Post a reply in a message thread."""
+        """Post a reply in a message thread and broadcast thread count update after commit."""
         parent = await self.repo.get_message_by_id(parent_message_id, company_id)
         if not parent:
             raise NotFoundException("Parent message not found.")
+
+        parent_conv_id = parent.conversation_id if isinstance(getattr(parent, "conversation_id", None), uuid.UUID) else None
+        parent_chan_id = parent.channel_id if isinstance(getattr(parent, "channel_id", None), uuid.UUID) else None
+
+        if parent_conv_id is not None:
+            is_participant = await self.repo.is_user_in_conversation(parent_conv_id, user.id, company_id)
+            if not is_participant and not self._is_admin(user):
+                raise ForbiddenException("You are not a participant in this conversation.")
+
+        resolved_attachments = await self._resolve_attachment_inputs(company_id, attachments)
 
         reply = await self.repo.create_message(
             company_id=company_id,
@@ -425,10 +640,49 @@ class ConnectService:
             content=text,
             voice_url=voice_url,
             voice_duration=voice_duration,
-            attachments=attachments,
+            attachments=resolved_attachments,
+            client_message_id=client_message_id,
         )
 
-        return self._format_message(reply, user.id)
+        formatted = self._format_message(reply, user.id)
+
+        if not self._is_reused_idempotent_message(reply):
+            try:
+                counts = await self._safe_thread_reply_counts(company_id, [parent])
+                reply_count = counts.get(parent_message_id, 1)
+                thread_event_data = {
+                    "parent_message_id": str(parent_message_id),
+                    "conversation_id": str(parent_conv_id) if parent_conv_id else None,
+                    "channel_id": str(parent_chan_id) if parent_chan_id else None,
+                    "thread_count": reply_count,
+                    "reply": formatted,
+                }
+                if parent_conv_id is not None:
+                    conv = await self.repo.get_conversation_by_id(parent_conv_id, company_id)
+                    if conv:
+                        p_ids = [p.user_id for p in conv.participants if getattr(p, "user_id", None)]
+                        await self.ws_manager.send_to_users(
+                            user_ids=p_ids,
+                            company_id=company_id,
+                            event="thread.reply_created",
+                            data=thread_event_data,
+                        )
+                elif parent_chan_id is not None:
+                    ch = await self.repo.get_channel_by_id(parent_chan_id, company_id)
+                    if ch:
+                        member_ids = [m.user_id for m in (ch.members or []) if getattr(m, "user_id", None)]
+                        await self.ws_manager.send_to_channel_recipients(
+                            channel_id=parent_chan_id,
+                            company_id=company_id,
+                            event="thread.reply_created",
+                            data=thread_event_data,
+                            is_private=bool(ch.is_private),
+                            member_user_ids=member_ids,
+                        )
+            except Exception as ws_err:
+                logger.warning("Thread reply WS broadcast failed after DB commit: %s", ws_err)
+
+        return formatted
 
     # =========================================================================
     # C. Team Channels
@@ -442,6 +696,7 @@ class ConnectService:
     ) -> list[dict[str, Any]]:
         """List accessible channels."""
         channels = await self.repo.get_channels(company_id, user.id, query)
+        unread_map = await self._safe_chan_unread_counts(company_id, user.id, [ch.id for ch in channels])
         results = []
         for ch in channels:
             is_member = any(m.user_id == user.id for m in ch.members)
@@ -453,7 +708,7 @@ class ConnectService:
                 "is_archived": ch.is_archived,
                 "created_by": ch.created_by,
                 "members_count": len(ch.members),
-                "unread_count": 0,
+                "unread_count": unread_map.get(ch.id, 0),
                 "is_member": is_member,
                 "created_at": ch.created_at,
                 "updated_at": ch.updated_at,
@@ -526,7 +781,47 @@ class ConnectService:
             after_id=after_id,
             limit=limit,
         )
-        return [self._format_message(m, user.id) for m in messages]
+        thread_counts = await self._safe_thread_reply_counts(company_id, messages)
+        return [
+            self._format_message(m, user.id, thread_count_override=thread_counts.get(getattr(m, "id", None)))
+            for m in messages
+        ]
+
+    async def mark_channel_read(
+        self,
+        company_id: uuid.UUID,
+        user: User,
+        channel_id: uuid.UUID,
+    ) -> dict[str, Any]:
+        """Mark a channel as read for the current user."""
+        ch = await self.repo.get_channel_by_id(channel_id, company_id)
+        if not ch:
+            raise NotFoundException("Channel not found.")
+
+        is_member = any(m.user_id == user.id for m in ch.members)
+        if ch.is_private and not is_member and not self._is_admin(user):
+            raise ForbiddenException("You do not have permission to access this private channel.")
+
+        read_at = await self.repo.mark_channel_read(channel_id, user.id, company_id)
+        try:
+            await self.ws_manager.send_to_user(
+                user_id=user.id,
+                company_id=company_id,
+                event="channel.read",
+                data={
+                    "channel_id": str(channel_id),
+                    "last_read_at": read_at,
+                    "unread_count": 0,
+                },
+            )
+        except Exception as ws_err:
+            logger.warning("Failed to broadcast channel.read for %s: %s", channel_id, ws_err)
+
+        return {
+            "channel_id": channel_id,
+            "last_read_at": read_at,
+            "unread_count": 0,
+        }
 
     async def send_channel_message(
         self,
@@ -538,8 +833,9 @@ class ConnectService:
         voice_url: str | None = None,
         voice_duration: int | None = None,
         reply_to_id: uuid.UUID | None = None,
+        client_message_id: str | None = None,
     ) -> dict[str, Any]:
-        """Post message to a channel."""
+        """Post message to a channel and broadcast to authorized recipients after commit."""
         ch = await self.repo.get_channel_by_id(channel_id, company_id)
         if not ch:
             raise NotFoundException("Channel not found.")
@@ -547,6 +843,8 @@ class ConnectService:
         is_member = any(m.user_id == user.id for m in ch.members)
         if ch.is_private and not is_member and not self._is_admin(user):
             raise ForbiddenException("You are not a member of this private channel.")
+
+        resolved_attachments = await self._resolve_attachment_inputs(company_id, attachments)
 
         msg = await self.repo.create_message(
             company_id=company_id,
@@ -556,18 +854,38 @@ class ConnectService:
             voice_url=voice_url,
             voice_duration=voice_duration,
             reply_to_id=reply_to_id,
-            attachments=attachments,
+            attachments=resolved_attachments,
+            client_message_id=client_message_id,
         )
 
         formatted = self._format_message(msg, user.id)
 
-        # Broadcast to channel room
-        await self.ws_manager.send_to_room(
-            f"channel:{channel_id}",
-            company_id,
-            "new_message",
-            {"channel_id": channel_id, "message": formatted},
-        )
+        # Update sender's own read cursor best-effort after commit
+        try:
+            await self.repo.mark_channel_read(channel_id, user.id, company_id)
+        except Exception:
+            pass
+
+        # Broadcast real-time event ONLY after commit and only on initial creation
+        if not self._is_reused_idempotent_message(msg):
+            try:
+                member_ids = [m.user_id for m in (ch.members or []) if getattr(m, "user_id", None)]
+                ws_payload = {
+                    **formatted,
+                    "conversation_type": "channel",
+                    "channel_id": str(channel_id),
+                    "message": formatted,
+                }
+                await self.ws_manager.send_to_channel_recipients(
+                    channel_id=channel_id,
+                    company_id=company_id,
+                    event="message.created",
+                    data=ws_payload,
+                    is_private=bool(ch.is_private),
+                    member_user_ids=member_ids,
+                )
+            except Exception as ws_err:
+                logger.warning("Channel real-time broadcast failed after DB commit (channel=%s): %s", channel_id, ws_err)
 
         return formatted
 
@@ -1848,7 +2166,12 @@ class ConnectService:
     # Formatting Helpers
     # =========================================================================
 
-    def _format_message(self, msg: ConnectMessage, current_user_id: uuid.UUID) -> dict[str, Any]:
+    def _format_message(
+        self,
+        msg: ConnectMessage,
+        current_user_id: uuid.UUID,
+        thread_count_override: int | None = None,
+    ) -> dict[str, Any]:
         """Format message entity with reaction aggregates and attachment data."""
         reactions_map: dict[str, list[uuid.UUID]] = {}
         for r in msg.reactions:
@@ -1877,10 +2200,13 @@ class ConnectService:
             for a in msg.attachments
         ]
 
-        thread_replies_val = msg.__dict__.get("thread_replies") if hasattr(msg, "__dict__") else None
-        if thread_replies_val is None and not hasattr(msg, "_sa_instance_state"):
-            thread_replies_val = getattr(msg, "thread_replies", None)
-        thread_count = len(thread_replies_val) if thread_replies_val else 0
+        if isinstance(thread_count_override, int):
+            thread_count = thread_count_override
+        else:
+            thread_replies_val = msg.__dict__.get("thread_replies") if hasattr(msg, "__dict__") else None
+            if thread_replies_val is None and not hasattr(msg, "_sa_instance_state"):
+                thread_replies_val = getattr(msg, "thread_replies", None)
+            thread_count = len(thread_replies_val) if isinstance(thread_replies_val, list) else 0
 
         sender_avatar = (
             getattr(msg.sender, "profile_photo", None)
@@ -1888,10 +2214,21 @@ class ConnectService:
             if msg.sender else None
         )
 
+        raw_client_msg_id = getattr(msg, "client_message_id", None)
+        client_message_id = raw_client_msg_id if isinstance(raw_client_msg_id, str) else None
+
+        conv_type: str | None = None
+        if isinstance(getattr(msg, "conversation_id", None), uuid.UUID):
+            conv_type = "dm"
+        elif isinstance(getattr(msg, "channel_id", None), uuid.UUID):
+            conv_type = "channel"
+
         return {
             "id": msg.id,
             "conversation_id": msg.conversation_id,
             "channel_id": msg.channel_id,
+            "conversation_type": conv_type,
+            "client_message_id": client_message_id,
             "sender_id": msg.sender_id,
             "sender_name": msg.sender.name if msg.sender else "Unknown",
             "sender_avatar": sender_avatar,

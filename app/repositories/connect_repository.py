@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 from typing import Any
 import uuid
 
 from sqlalchemy import and_, delete, desc, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.exceptions import NotFoundException
+from app.core.exceptions import ConflictException, NotFoundException
 
 from app.models.connect import (
     ConnectCallLog,
@@ -419,21 +420,133 @@ class ConnectRepository:
             stmt = stmt.where(func.lower(ConnectMessage.content).like(f"%{query.strip().lower()}%"))
 
         if before_id:
-            # Get created_at of before_id message
             before_msg = await self.session.get(ConnectMessage, before_id)
-            if before_msg:
-                stmt = stmt.where(ConnectMessage.created_at < before_msg.created_at)
-        elif after_id:
+            if (
+                not before_msg
+                or before_msg.company_id != company_id
+                or before_msg.conversation_id != conversation_id
+            ):
+                return []
+            stmt = stmt.where(
+                or_(
+                    ConnectMessage.created_at < before_msg.created_at,
+                    and_(
+                        ConnectMessage.created_at == before_msg.created_at,
+                        ConnectMessage.id < before_msg.id,
+                    ),
+                )
+            )
+            stmt = stmt.order_by(ConnectMessage.created_at.desc(), ConnectMessage.id.desc()).limit(limit)
+            res = await self.session.execute(stmt)
+            messages = list(res.scalars().all())
+            messages.reverse()
+            return messages
+        if after_id:
             after_msg = await self.session.get(ConnectMessage, after_id)
-            if after_msg:
-                stmt = stmt.where(ConnectMessage.created_at > after_msg.created_at)
+            if (
+                not after_msg
+                or after_msg.company_id != company_id
+                or after_msg.conversation_id != conversation_id
+            ):
+                return []
+            stmt = stmt.where(
+                or_(
+                    ConnectMessage.created_at > after_msg.created_at,
+                    and_(
+                        ConnectMessage.created_at == after_msg.created_at,
+                        ConnectMessage.id > after_msg.id,
+                    ),
+                )
+            )
+            stmt = stmt.order_by(ConnectMessage.created_at.asc(), ConnectMessage.id.asc()).limit(limit)
+            res = await self.session.execute(stmt)
+            return list(res.scalars().all())
 
-        stmt = stmt.order_by(ConnectMessage.created_at.desc()).limit(limit)
+        stmt = stmt.order_by(ConnectMessage.created_at.desc(), ConnectMessage.id.desc()).limit(limit)
         res = await self.session.execute(stmt)
         messages = list(res.scalars().all())
         # Return in ascending chronological order for chat UI
         messages.reverse()
         return messages
+
+    @staticmethod
+    def _normalize_attachment_signatures(attachments: list[dict[str, Any]] | None) -> list[tuple[str, str, str, int]]:
+        sigs: list[tuple[str, str, str, int]] = []
+        for att in attachments or []:
+            sigs.append((
+                str(att.get("fileName") or "attachment"),
+                str(att.get("fileUrl") or ""),
+                str(att.get("fileType") or "application/octet-stream"),
+                int(att.get("fileSize") or 0),
+            ))
+        return sigs
+
+    @classmethod
+    def _message_payload_matches(
+        cls,
+        existing: ConnectMessage,
+        content: str | None,
+        voice_url: str | None,
+        voice_duration: int | None,
+        reply_to_id: uuid.UUID | None,
+        attachments: list[dict[str, Any]] | None,
+    ) -> bool:
+        if (existing.content or None) != (content or None):
+            return False
+        if (existing.voice_url or None) != (voice_url or None):
+            return False
+        if existing.voice_duration != voice_duration:
+            return False
+        if existing.reply_to_id != reply_to_id:
+            return False
+        existing_atts = [
+            (
+                str(a.file_name or "attachment"),
+                str(a.file_url or ""),
+                str(a.file_type or "application/octet-stream"),
+                int(a.file_size or 0),
+            )
+            for a in (existing.attachments or [])
+        ]
+        incoming_atts = cls._normalize_attachment_signatures(attachments)
+        return existing_atts == incoming_atts
+
+    async def get_message_by_client_id(
+        self,
+        company_id: uuid.UUID,
+        sender_id: uuid.UUID,
+        client_message_id: str,
+        conversation_id: uuid.UUID | None = None,
+        channel_id: uuid.UUID | None = None,
+        parent_message_id: uuid.UUID | None = None,
+    ) -> ConnectMessage | None:
+        """Look up an existing message by scoped client_message_id for idempotency."""
+        stmt = (
+            select(ConnectMessage)
+            .options(
+                selectinload(ConnectMessage.sender),
+                selectinload(ConnectMessage.reactions).selectinload(ConnectMessageReaction.user),
+                selectinload(ConnectMessage.attachments),
+            )
+            .where(
+                ConnectMessage.company_id == company_id,
+                ConnectMessage.sender_id == sender_id,
+                ConnectMessage.client_message_id == client_message_id,
+            )
+        )
+        if parent_message_id is not None:
+            stmt = stmt.where(ConnectMessage.parent_message_id == parent_message_id)
+        else:
+            stmt = stmt.where(ConnectMessage.parent_message_id.is_(None))
+            if conversation_id is not None:
+                stmt = stmt.where(ConnectMessage.conversation_id == conversation_id)
+            elif channel_id is not None:
+                stmt = stmt.where(ConnectMessage.channel_id == channel_id)
+            else:
+                return None
+
+        res = await self.session.execute(stmt)
+        return res.scalar_one_or_none()
 
     async def create_message(
         self,
@@ -447,13 +560,46 @@ class ConnectRepository:
         reply_to_id: uuid.UUID | None = None,
         parent_message_id: uuid.UUID | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        client_message_id: str | None = None,
     ) -> ConnectMessage:
-        """Create and persist a message with attachments."""
+        """Create and persist a message with attachments and idempotent client_message_id handling."""
+        normalized_client_id = (
+            client_message_id.strip()[:64]
+            if isinstance(client_message_id, str) and client_message_id.strip()
+            else None
+        )
+
+        if normalized_client_id:
+            existing = await self.get_message_by_client_id(
+                company_id=company_id,
+                sender_id=sender_id,
+                client_message_id=normalized_client_id,
+                conversation_id=conversation_id,
+                channel_id=channel_id,
+                parent_message_id=parent_message_id,
+            )
+            if existing is not None:
+                if self._message_payload_matches(
+                    existing,
+                    content=content,
+                    voice_url=voice_url,
+                    voice_duration=voice_duration,
+                    reply_to_id=reply_to_id,
+                    attachments=attachments,
+                ):
+                    setattr(existing, "_idempotent_reused", True)
+                    return existing
+                raise ConflictException(
+                    message="Duplicate client_message_id with a different message payload.",
+                    code="MESSAGE_IDEMPOTENCY_CONFLICT",
+                )
+
         msg = ConnectMessage(
             company_id=company_id,
             sender_id=sender_id,
             conversation_id=conversation_id,
             channel_id=channel_id,
+            client_message_id=normalized_client_id,
             content=content,
             voice_url=voice_url,
             voice_duration=voice_duration,
@@ -461,35 +607,68 @@ class ConnectRepository:
             parent_message_id=parent_message_id,
         )
         self.session.add(msg)
-        await self.session.flush()
 
-        if attachments:
-            for att in attachments:
-                att_obj = ConnectMessageAttachment(
-                    message_id=msg.id,
+        try:
+            await self.session.flush()
+
+            if attachments:
+                for att in attachments:
+                    att_obj = ConnectMessageAttachment(
+                        message_id=msg.id,
+                        company_id=company_id,
+                        file_name=att.get("fileName", "attachment"),
+                        file_url=att.get("fileUrl", ""),
+                        file_type=att.get("fileType", "application/octet-stream"),
+                        file_size=att.get("fileSize", 0),
+                    )
+                    self.session.add(att_obj)
+
+            # Update conversation last message preview & timestamp for top-level DM messages
+            if conversation_id and parent_message_id is None:
+                preview = content[:200] if content else ("[Voice Message]" if voice_url else "[Attachment]")
+                await self.session.execute(
+                    update(ConnectConversation)
+                    .where(ConnectConversation.id == conversation_id)
+                    .values(
+                        last_message_at=func.now(),
+                        last_message_preview=preview,
+                        updated_at=func.now(),
+                    )
+                )
+
+            await self.session.commit()
+        except IntegrityError:
+            await self.session.rollback()
+            if normalized_client_id:
+                existing = await self.get_message_by_client_id(
                     company_id=company_id,
-                    file_name=att.get("fileName", "attachment"),
-                    file_url=att.get("fileUrl", ""),
-                    file_type=att.get("fileType", "application/octet-stream"),
-                    file_size=att.get("fileSize", 0),
+                    sender_id=sender_id,
+                    client_message_id=normalized_client_id,
+                    conversation_id=conversation_id,
+                    channel_id=channel_id,
+                    parent_message_id=parent_message_id,
                 )
-                self.session.add(att_obj)
+                if existing is not None:
+                    if self._message_payload_matches(
+                        existing,
+                        content=content,
+                        voice_url=voice_url,
+                        voice_duration=voice_duration,
+                        reply_to_id=reply_to_id,
+                        attachments=attachments,
+                    ):
+                        setattr(existing, "_idempotent_reused", True)
+                        return existing
+                    raise ConflictException(
+                        message="Duplicate client_message_id with a different message payload.",
+                        code="MESSAGE_IDEMPOTENCY_CONFLICT",
+                    )
+            raise
 
-        # Update conversation last message preview & timestamp
-        if conversation_id:
-            preview = content[:200] if content else ("[Voice Message]" if voice_url else "[Attachment]")
-            await self.session.execute(
-                update(ConnectConversation)
-                .where(ConnectConversation.id == conversation_id)
-                .values(
-                    last_message_at=func.now(),
-                    last_message_preview=preview,
-                    updated_at=func.now(),
-                )
-            )
-
-        await self.session.commit()
-        return await self.get_message_by_id(msg.id, company_id)
+        created = await self.get_message_by_id(msg.id, company_id)
+        if created is not None:
+            setattr(created, "_idempotent_reused", False)
+        return created
 
     async def get_message_by_id(
         self,
@@ -857,18 +1036,231 @@ class ConnectRepository:
 
         if before_id:
             before_msg = await self.session.get(ConnectMessage, before_id)
-            if before_msg:
-                stmt = stmt.where(ConnectMessage.created_at < before_msg.created_at)
-        elif after_id:
+            if (
+                not before_msg
+                or before_msg.company_id != company_id
+                or before_msg.channel_id != channel_id
+            ):
+                return []
+            stmt = stmt.where(
+                or_(
+                    ConnectMessage.created_at < before_msg.created_at,
+                    and_(
+                        ConnectMessage.created_at == before_msg.created_at,
+                        ConnectMessage.id < before_msg.id,
+                    ),
+                )
+            )
+            stmt = stmt.order_by(ConnectMessage.created_at.desc(), ConnectMessage.id.desc()).limit(limit)
+            res = await self.session.execute(stmt)
+            messages = list(res.scalars().all())
+            messages.reverse()
+            return messages
+        if after_id:
             after_msg = await self.session.get(ConnectMessage, after_id)
-            if after_msg:
-                stmt = stmt.where(ConnectMessage.created_at > after_msg.created_at)
+            if (
+                not after_msg
+                or after_msg.company_id != company_id
+                or after_msg.channel_id != channel_id
+            ):
+                return []
+            stmt = stmt.where(
+                or_(
+                    ConnectMessage.created_at > after_msg.created_at,
+                    and_(
+                        ConnectMessage.created_at == after_msg.created_at,
+                        ConnectMessage.id > after_msg.id,
+                    ),
+                )
+            )
+            stmt = stmt.order_by(ConnectMessage.created_at.asc(), ConnectMessage.id.asc()).limit(limit)
+            res = await self.session.execute(stmt)
+            return list(res.scalars().all())
 
-        stmt = stmt.order_by(ConnectMessage.created_at.desc()).limit(limit)
+        stmt = stmt.order_by(ConnectMessage.created_at.desc(), ConnectMessage.id.desc()).limit(limit)
         res = await self.session.execute(stmt)
         messages = list(res.scalars().all())
         messages.reverse()
         return messages
+
+    async def mark_conversation_read(
+        self,
+        conversation_id: uuid.UUID,
+        user_id: uuid.UUID,
+        company_id: uuid.UUID,
+        read_at: datetime | None = None,
+    ) -> datetime:
+        """Update last_read_at timestamp for a DM participant."""
+        ts = read_at or datetime.now(timezone.utc)
+        await self.session.execute(
+            update(ConnectConversationParticipant)
+            .where(
+                ConnectConversationParticipant.conversation_id == conversation_id,
+                ConnectConversationParticipant.user_id == user_id,
+                ConnectConversationParticipant.company_id == company_id,
+            )
+            .values(last_read_at=ts)
+        )
+        await self.session.commit()
+        return ts
+
+    async def mark_channel_read(
+        self,
+        channel_id: uuid.UUID,
+        user_id: uuid.UUID,
+        company_id: uuid.UUID,
+        read_at: datetime | None = None,
+    ) -> datetime:
+        """Update last_read_at timestamp for a channel member (auto-joins public channel member tracking)."""
+        ts = read_at or datetime.now(timezone.utc)
+        stmt = select(ConnectChannelMember).where(
+            ConnectChannelMember.channel_id == channel_id,
+            ConnectChannelMember.user_id == user_id,
+            ConnectChannelMember.company_id == company_id,
+        )
+        res = await self.session.execute(stmt)
+        member = res.scalar_one_or_none()
+        if member is not None:
+            member.last_read_at = ts
+            await self.session.commit()
+            return ts
+
+        new_member = ConnectChannelMember(
+            channel_id=channel_id,
+            user_id=user_id,
+            company_id=company_id,
+            role="member",
+            last_read_at=ts,
+        )
+        self.session.add(new_member)
+        try:
+            await self.session.commit()
+        except IntegrityError:
+            await self.session.rollback()
+            await self.session.execute(
+                update(ConnectChannelMember)
+                .where(
+                    ConnectChannelMember.channel_id == channel_id,
+                    ConnectChannelMember.user_id == user_id,
+                    ConnectChannelMember.company_id == company_id,
+                )
+                .values(last_read_at=ts)
+            )
+            await self.session.commit()
+        return ts
+
+    async def get_conversation_unread_counts(
+        self,
+        company_id: uuid.UUID,
+        user_id: uuid.UUID,
+        conversation_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, int]:
+        """Return unread message counts per DM conversation for the current user."""
+        if not conversation_ids:
+            return {}
+        stmt = (
+            select(ConnectMessage.conversation_id, func.count(ConnectMessage.id))
+            .join(
+                ConnectConversationParticipant,
+                and_(
+                    ConnectConversationParticipant.conversation_id == ConnectMessage.conversation_id,
+                    ConnectConversationParticipant.user_id == user_id,
+                    ConnectConversationParticipant.company_id == company_id,
+                ),
+            )
+            .where(
+                ConnectMessage.company_id == company_id,
+                ConnectMessage.conversation_id.in_(conversation_ids),
+                ConnectMessage.parent_message_id.is_(None),
+                ConnectMessage.is_deleted.is_(False),
+                ConnectMessage.sender_id != user_id,
+                or_(
+                    ConnectConversationParticipant.last_read_at.is_(None),
+                    ConnectMessage.created_at > ConnectConversationParticipant.last_read_at,
+                ),
+            )
+            .group_by(ConnectMessage.conversation_id)
+        )
+        res = await self.session.execute(stmt)
+        return {conv_id: int(cnt) for conv_id, cnt in res.all() if conv_id is not None}
+
+    async def get_channel_unread_counts(
+        self,
+        company_id: uuid.UUID,
+        user_id: uuid.UUID,
+        channel_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, int]:
+        """Return unread message counts per channel for channels the user belongs to."""
+        if not channel_ids:
+            return {}
+        stmt = (
+            select(ConnectMessage.channel_id, func.count(ConnectMessage.id))
+            .join(
+                ConnectChannelMember,
+                and_(
+                    ConnectChannelMember.channel_id == ConnectMessage.channel_id,
+                    ConnectChannelMember.user_id == user_id,
+                    ConnectChannelMember.company_id == company_id,
+                ),
+            )
+            .where(
+                ConnectMessage.company_id == company_id,
+                ConnectMessage.channel_id.in_(channel_ids),
+                ConnectMessage.parent_message_id.is_(None),
+                ConnectMessage.is_deleted.is_(False),
+                ConnectMessage.sender_id != user_id,
+                or_(
+                    and_(
+                        ConnectChannelMember.last_read_at.is_(None),
+                        ConnectMessage.created_at >= ConnectChannelMember.joined_at,
+                    ),
+                    and_(
+                        ConnectChannelMember.last_read_at.is_not(None),
+                        ConnectMessage.created_at > ConnectChannelMember.last_read_at,
+                    ),
+                ),
+            )
+            .group_by(ConnectMessage.channel_id)
+        )
+        res = await self.session.execute(stmt)
+        return {chan_id: int(cnt) for chan_id, cnt in res.all() if chan_id is not None}
+
+    async def get_thread_reply_counts(
+        self,
+        company_id: uuid.UUID,
+        message_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, int]:
+        """Return non-deleted thread reply counts keyed by parent_message_id."""
+        if not message_ids:
+            return {}
+        stmt = (
+            select(ConnectMessage.parent_message_id, func.count(ConnectMessage.id))
+            .where(
+                ConnectMessage.company_id == company_id,
+                ConnectMessage.parent_message_id.in_(message_ids),
+                ConnectMessage.is_deleted.is_(False),
+            )
+            .group_by(ConnectMessage.parent_message_id)
+        )
+        res = await self.session.execute(stmt)
+        return {pid: int(cnt) for pid, cnt in res.all() if pid is not None}
+
+    async def get_shared_files_by_ids(
+        self,
+        company_id: uuid.UUID,
+        file_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, ConnectSharedFile]:
+        """Look up shared files by ID within company scope."""
+        if not file_ids:
+            return {}
+        stmt = select(ConnectSharedFile).where(
+            ConnectSharedFile.company_id == company_id,
+            ConnectSharedFile.id.in_(file_ids),
+            ConnectSharedFile.is_deleted.is_(False),
+        )
+        res = await self.session.execute(stmt)
+        files = res.scalars().all()
+        return {f.id: f for f in files}
 
     async def remove_channel_member(
         self,
