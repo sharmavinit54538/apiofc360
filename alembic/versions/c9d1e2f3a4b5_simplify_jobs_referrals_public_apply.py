@@ -1,7 +1,7 @@
 """Add universal job details, employee referral config/links, and public application fields.
 
 Revision ID: c9d1e2f3a4b5
-Revises: b7c8d9e0f1a2
+Revises: c9d0e1f2a3b4
 Create Date: 2026-12-04 07:35:00.000000
 """
 
@@ -32,7 +32,7 @@ from helpers import (  # noqa: E402
 )
 
 revision: str = "c9d1e2f3a4b5"
-down_revision: Union[str, None] = "b7c8d9e0f1a2"
+down_revision: Union[str, None] = "c9d0e1f2a3b4"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

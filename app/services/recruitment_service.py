@@ -595,9 +595,24 @@ Generate realistic content under each heading. Make the tone professional, encou
         path = branding_file(logo_ref, "logo")
         return path if path and path.is_file() else None
 
-    async def get_public_careers(self) -> list[CareerPortalJobDetail]:
+    async def get_public_careers(
+        self,
+        *,
+        search: str | None = None,
+        department: str | None = None,
+        location: str | None = None,
+        category: str | None = None,
+    ) -> list[CareerPortalJobDetail]:
         try:
-            jobs = await self.repo.list_jobs(status="PUBLISHED", exclude_expired=True, limit=100)
+            jobs = await self.repo.list_jobs(
+                status="PUBLISHED",
+                search=search,
+                department=department,
+                location=location,
+                category=category,
+                exclude_expired=True,
+                limit=100,
+            )
             return [await self._build_public_job_detail(j) for j in jobs]
         except SQLAlchemyError as exc:
             logger.exception("get_public_careers: db error", exc_info=exc)
@@ -969,11 +984,51 @@ Generate realistic content under each heading. Make the tone professional, encou
             logger.exception("list_applications: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def get_application(self, app_uuid: uuid.UUID) -> ApplicationResponse:
+    async def _sync_referrals_for_application(self, app, stage_upper: str) -> None:
+        from app.models.recruitment import CandidateReferral
+        ref_stmt = select(CandidateReferral).where(
+            (CandidateReferral.application_id == app.id)
+            | (
+                (CandidateReferral.job_id == app.job_id)
+                & (CandidateReferral.candidate_id == app.candidate_id)
+            )
+        )
+        ref_res = await self.session.execute(ref_stmt)
+        linked_refs = ref_res.scalars().all()
+        if not linked_refs:
+            return
+        if stage_upper in {"HIRED", "OFFER_ACCEPTED", "EMPLOYEE_CREATED", "SELECTED"}:
+            for r in linked_refs:
+                r.status = "HIRED"
+                r.bonus_eligible = True
+                if r.reward_status == "PENDING":
+                    r.reward_status = "APPROVED"
+        elif stage_upper in {"REJECTED", "OFFER_REJECTED"}:
+            for r in linked_refs:
+                r.status = "REJECTED"
+                r.bonus_eligible = False
+                if r.reward_status == "PENDING":
+                    r.reward_status = "VOIDED"
+        elif stage_upper in {"SHORTLISTED", "INTERVIEW_SCHEDULED", "INTERVIEW_COMPLETED"}:
+            for r in linked_refs:
+                r.status = "SHORTLISTED"
+        else:
+            for r in linked_refs:
+                r.status = "UNDER_REVIEW"
+
+    def _check_app_tenant(self, app, company_id: uuid.UUID | None) -> None:
+        if company_id is None:
+            return
+        app_company = app.company_id or (app.job.company_id if app.job else None) or (app.candidate.company_id if app.candidate else None)
+        if app_company != company_id:
+            raise AppException(message="Application not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+    async def get_application(self, app_uuid: uuid.UUID, company_id: uuid.UUID | None = None) -> ApplicationResponse:
         try:
             app = await self.repo.get_application_by_id(app_uuid)
             if not app:
                 raise AppException(message="Application not found.", status_code=status.HTTP_404_NOT_FOUND)
+            self._check_app_tenant(app, company_id)
             return ApplicationResponse.model_validate(app)
         except AppException:
             raise
@@ -981,45 +1036,20 @@ Generate realistic content under each heading. Make the tone professional, encou
             logger.exception("get_application: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def update_application_status(self, app_uuid: uuid.UUID, new_status: str) -> ApplicationResponse:
+    async def update_application_status(
+        self,
+        app_uuid: uuid.UUID,
+        new_status: str,
+        company_id: uuid.UUID | None = None,
+    ) -> ApplicationResponse:
         try:
             app = await self.repo.get_application_by_id(app_uuid)
             if not app:
                 raise AppException(message="Application not found.", status_code=status.HTTP_404_NOT_FOUND)
+            self._check_app_tenant(app, company_id)
             await self.repo.update_application_status(app_uuid, new_status)
 
-            # Synchronize employee referral tracker & bonus eligibility with pipeline stage
-            from app.models.recruitment import CandidateReferral
-            stage_upper = new_status.upper()
-            ref_stmt = select(CandidateReferral).where(
-                (CandidateReferral.application_id == app_uuid)
-                | (
-                    (CandidateReferral.job_id == app.job_id)
-                    & (CandidateReferral.candidate_id == app.candidate_id)
-                )
-            )
-            ref_res = await self.session.execute(ref_stmt)
-            linked_refs = ref_res.scalars().all()
-            if linked_refs:
-                if stage_upper in {"HIRED", "OFFER_ACCEPTED", "EMPLOYEE_CREATED", "SELECTED"}:
-                    ref_status = "HIRED"
-                    for r in linked_refs:
-                        r.status = ref_status
-                        r.bonus_eligible = True
-                        if r.reward_status == "PENDING":
-                            r.reward_status = "APPROVED"
-                elif stage_upper in {"REJECTED", "OFFER_REJECTED"}:
-                    for r in linked_refs:
-                        r.status = "REJECTED"
-                        r.bonus_eligible = False
-                        if r.reward_status == "PENDING":
-                            r.reward_status = "VOIDED"
-                elif stage_upper in {"SHORTLISTED", "INTERVIEW_SCHEDULED", "INTERVIEW_COMPLETED"}:
-                    for r in linked_refs:
-                        r.status = "SHORTLISTED"
-                else:
-                    for r in linked_refs:
-                        r.status = "UNDER_REVIEW"
+            await self._sync_referrals_for_application(app, new_status.upper())
 
             await self.session.commit()
             
@@ -2861,14 +2891,28 @@ Generate realistic content under each heading. Make the tone professional, encou
             writer.writerow([str(c.id), c.first_name, c.last_name, c.email, c.phone, c.location, str(c.years_experience), c.source])
         return output.getvalue()
 
-    async def bulk_move_applications(self, application_ids: list[uuid.UUID], new_status: str) -> None:
+    async def bulk_move_applications(
+        self,
+        application_ids: list[uuid.UUID],
+        new_status: str,
+        company_id: uuid.UUID | None = None,
+    ) -> None:
         try:
-            from sqlalchemy import update
-            from app.models.recruitment import Application
-            await self.session.execute(
-                update(Application).where(Application.id.in_(application_ids)).values(status=new_status.upper())
-            )
+            stage_upper = new_status.upper()
+            for app_uuid in application_ids:
+                app = await self.repo.get_application_by_id(app_uuid)
+                if not app:
+                    continue
+                if company_id is not None:
+                    app_company = app.company_id or (app.job.company_id if app.job else None)
+                    if app_company != company_id:
+                        raise AppException(message="Application not found.", status_code=status.HTTP_404_NOT_FOUND)
+                await self.repo.update_application_status(app_uuid, stage_upper)
+                await self._sync_referrals_for_application(app, stage_upper)
             await self.session.commit()
+        except AppException:
+            await self.session.rollback()
+            raise
         except SQLAlchemyError as exc:
             await self.session.rollback()
             logger.exception("bulk_move_applications: db error", exc_info=exc)

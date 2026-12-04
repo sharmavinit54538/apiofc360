@@ -17,6 +17,7 @@ from app.models.user import User
 from app.attendance.repositories.attendance_repository import AttendanceRepository
 from app.attendance.schemas.face import FaceEnrollRequest, FaceStatusResponse
 from app.attendance.services.face_service import FaceRecognitionService
+from app.attendance.services.validation_service import AttendanceValidationService
 from app.attendance.utils.biometric_crypto import encrypt_face_embedding
 from app.attendance.utils.helpers import write_audit_log
 from app.attendance.utils.biometric_storage import save_biometric_image_base64
@@ -124,6 +125,8 @@ async def face_enroll(
             detail={"code": "EMPLOYEE_NOT_FOUND", "message": "Employee profile not found for this user account."},
         )
 
+    employee = AttendanceValidationService(repo).validate_employee(employee, company_id)
+
     # Prevent accidental duplicate enrollment unless explicitly flagged
     was_already_enrolled = bool(getattr(employee, "is_face_enrolled", False) and getattr(employee, "face_embedding", None))
     if was_already_enrolled and not payload.allow_re_enroll:
@@ -140,8 +143,11 @@ async def face_enroll(
 
     # 2, 3, 4, 5. Detect single face, validate quality & liveness, and extract embedding
     raw_embedding, liveness_score = FaceRecognitionService.extract_face_embedding(
-        rgb_array, enforce_liveness=True
+        rgb_array, enforce_liveness=True, for_enrollment=True
     )
+
+    if was_already_enrolled:
+        AttendanceValidationService(repo).validate_face_match(employee, raw_embedding)
 
     # 6. Encrypt biometric embedding at rest
     encrypted_payload = encrypt_face_embedding(raw_embedding)

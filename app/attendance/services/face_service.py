@@ -49,11 +49,13 @@ def _get_face_recognition():
         HAS_FACE_RECOGNITION = False
         return None
 
-# Documented Similarity Threshold: distance <= 0.50 corresponds to >= 85% biometric match confidence
+# Euclidean distance is not a calibrated confidence percentage.
 MATCH_DISTANCE_THRESHOLD: float = 0.50
 
 # Minimum image sharpness (Laplacian variance) to pass quality check
 MIN_LAPLACIAN_VARIANCE: float = 50.0
+GOOD_LAPLACIAN_VARIANCE: float = 100.0
+ENROLL_LAPLACIAN_VARIANCE: float = 80.0
 
 # Minimum face bounding box pixel dimensions
 MIN_FACE_WIDTH_PX: int = 60
@@ -97,7 +99,7 @@ class FaceRecognitionService:
             if missing_padding:
                 clean_base64 += "=" * (4 - missing_padding)
 
-            image_bytes = base64.b64decode(clean_base64, validate=False)
+            image_bytes = base64.b64decode(clean_base64, validate=True)
             if not image_bytes:
                 raise ValueError("Decoded image bytes are empty.")
         except Exception as exc:
@@ -155,7 +157,15 @@ class FaceRecognitionService:
         """
         cv2 = _get_cv2()
         np = _get_np()
-        gray = cv2.cvtColor(rgb_array, cv2.COLOR_RGB2GRAY)
+        top, right, bottom, left = face_location
+        img_h, img_w, _ = rgb_array.shape
+        top, bottom = max(0, top), min(img_h, bottom)
+        left, right = max(0, left), min(img_w, right)
+        face_w, face_h = right - left, bottom - top
+        if face_w <= 0 or face_h <= 0:
+            raise HTTPException(status_code=400, detail={"code": "FACE_QUALITY_LOW", "message": "Face region is invalid. Please face the camera."})
+        # Assess the actual face, not background texture or illumination.
+        gray = cv2.cvtColor(rgb_array[top:bottom, left:right], cv2.COLOR_RGB2GRAY)
         laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
         # Check blurriness
@@ -191,10 +201,6 @@ class FaceRecognitionService:
             )
 
         # Check face dimensions
-        top, right, bottom, left = face_location
-        face_w = right - left
-        face_h = bottom - top
-        img_h, img_w, _ = rgb_array.shape
         face_area_ratio = (face_w * face_h) / float(img_w * img_h)
 
         if face_w < MIN_FACE_WIDTH_PX or face_h < MIN_FACE_HEIGHT_PX:
@@ -220,6 +226,7 @@ class FaceRecognitionService:
         return {
             "sharpness": laplacian_var,
             "brightness": mean_brightness,
+            "category": "good" if laplacian_var >= GOOD_LAPLACIAN_VARIANCE and 60 <= mean_brightness <= 220 else "acceptable",
             "face_width": face_w,
             "face_height": face_h,
             "face_area_ratio": face_area_ratio,
@@ -339,7 +346,7 @@ class FaceRecognitionService:
 
     @classmethod
     def detect_and_validate_single_face(
-        cls, rgb_array: np.ndarray, enforce_liveness: bool = True
+        cls, rgb_array: np.ndarray, enforce_liveness: bool = True,
     ) -> Tuple[Tuple[int, int, int, int], Dict[str, Any], float]:
         """Detects faces in image, asserts exactly one face, runs quality and liveness checks.
         
@@ -385,14 +392,20 @@ class FaceRecognitionService:
 
     @classmethod
     def extract_face_embedding(
-        cls, rgb_array: np.ndarray, enforce_liveness: bool = True
+        cls, rgb_array: np.ndarray, enforce_liveness: bool = True,
+        for_enrollment: bool = False,
     ) -> Tuple[List[float], float]:
         """Detects single face, validates quality and liveness, and extracts 128-d embedding.
         
         Returns:
             (embedding_vector, liveness_score)
         """
-        location, _, liveness_score = cls.detect_and_validate_single_face(rgb_array, enforce_liveness=enforce_liveness)
+        location, quality, liveness_score = cls.detect_and_validate_single_face(rgb_array, enforce_liveness=enforce_liveness)
+        if for_enrollment and quality["sharpness"] < ENROLL_LAPLACIAN_VARIANCE:
+            raise HTTPException(status_code=400, detail={
+                "code": "FACE_QUALITY_LOW",
+                "message": "Enrollment needs a steadier image. Hold still and try again in better light.",
+            })
 
         face_recognition = _get_face_recognition()
         if face_recognition is None:
@@ -401,6 +414,14 @@ class FaceRecognitionService:
                 detail={"code": "SYSTEM_ERROR", "message": "Face recognition subsystem is not installed."},
             )
         encodings = face_recognition.face_encodings(rgb_array, known_face_locations=[location])
+        if not encodings and quality["category"] == "acceptable" and quality["brightness"] < 90:
+            # Retry landmark extraction with mild luminance correction. Detection,
+            # quality and anti-spoofing use only the original capture.
+            cv2 = _get_cv2()
+            lab = cv2.cvtColor(rgb_array, cv2.COLOR_RGB2LAB)
+            lab[:, :, 0] = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8)).apply(lab[:, :, 0])
+            corrected = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+            encodings = face_recognition.face_encodings(corrected, known_face_locations=[location])
         if not encodings:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -422,7 +443,7 @@ class FaceRecognitionService:
         """Compares saved baseline embedding and live embedding using Euclidean distance.
         
         Returns (is_match, distance).
-        Threshold <= 0.50 corresponds to >= 85% confidence match.
+        The configured distance threshold is not a confidence percentage.
         """
         if not saved_embedding or not live_embedding:
             return False, 1.0

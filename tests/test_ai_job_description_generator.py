@@ -109,12 +109,13 @@ def test_request_validation_empty_title():
 
 
 def test_request_validation_empty_skills():
-    """Verify 422 on empty skills."""
-    with pytest.raises(Exception):
-        JobDescriptionStructuredRequest(
-            job_title="DevOps Engineer",
-            skills=[],
-        )
+    """Verify optional empty skills are accepted for non-technical or simplified job requisitions."""
+    req = JobDescriptionStructuredRequest(
+        job_title="Office Assistant",
+        skills=[],
+    )
+    assert req.job_title == "Office Assistant"
+    assert req.skills == []
 
 
 def test_request_validation_invalid_experience_range():

@@ -46,7 +46,7 @@ from app.models.employee import Employee
 from app.models.leave import LeaveRequest
 from app.models.onboarding import CompanySettings
 from app.models.payroll import OvertimeEntry, PayrollRun, Payslip
-from app.models.payroll_models import Compensation, PayrollPeriod, PayrollRunEmployee
+from app.models.payroll_models import Compensation, PayrollPeriod, PayrollRunEmployee, VariableInput
 from app.models.shift import EmployeeShiftAssignment, Shift, ShiftAllowancePolicy, ShiftChangeRequest
 from app.models.shift_plan import EntryApprovalStatus, ShiftPlan, ShiftPlanEntry, ShiftPlanStatus, ShiftType
 from app.models.user import User, UserAccountStatus, UserRole
@@ -915,12 +915,16 @@ async def test_holidays_module_hardening(pg_ctx):
     # Branchless employee (emp2) MUST NOT see Mumbai holiday; Mumbai employee (emp1) sees both!
     r_my_bom = await client.get("/api/v1/calendar/holidays/my?year=2026", headers=hdr_emp_bom)
     assert r_my_bom.status_code == 200
-    bom_names = {h["holiday_name"] for h in r_my_bom.json()["data"]["items"]}
+    bom_payload = r_my_bom.json()["data"]
+    bom_list = bom_payload["items"] if isinstance(bom_payload, dict) else bom_payload
+    bom_names = {h["holiday_name"] for h in bom_list}
     assert "Maharashtra Day" in bom_names and "Republic Day" in bom_names
 
     r_my_none = await client.get("/api/v1/calendar/holidays/my?year=2026", headers=hdr_emp_none)
     assert r_my_none.status_code == 200
-    none_names = {h["holiday_name"] for h in r_my_none.json()["data"]["items"]}
+    none_payload = r_my_none.json()["data"]
+    none_list = none_payload["items"] if isinstance(none_payload, dict) else none_payload
+    none_names = {h["holiday_name"] for h in none_list}
     assert "Republic Day" in none_names
     assert "Maharashtra Day" not in none_names
 
@@ -938,18 +942,18 @@ async def test_holidays_module_hardening(pg_ctx):
     r_sel = await client.post(
         f"/api/v1/calendar/holidays/{opt_id}/select",
         headers=hdr_emp_bom,
-        json={"note": "Celebrating with family"},
+        json={"reason": "Celebrating with family"},
     )
-    assert r_sel.status_code == 201
+    assert r_sel.status_code == 201, r_sel.text
     sel_id = r_sel.json()["data"]["id"]
 
     # Self-approval blocked for own optional holiday selection (or non-privileged employee blocked by RBAC)
     r_rev = await client.post(
         f"/api/v1/calendar/holidays/optional/selections/{sel_id}/review",
         headers=hdr_mgr_a,
-        json={"status": "APPROVED", "note": "Approved"},
+        json={"status": "APPROVED", "review_note": "Approved"},
     )
-    assert r_rev.status_code == 200
+    assert r_rev.status_code == 200, r_rev.text
 
     res_opt_after_emp1 = await svc_calc.resolve_for_date(s_a["emp1"], date(2026, 8, 28))
     res_opt_after_emp2 = await svc_calc.resolve_for_date(s_a["emp2"], date(2026, 8, 28))
@@ -964,7 +968,7 @@ async def test_holidays_module_hardening(pg_ctx):
     wb = Workbook()
     ws = wb.active
     ws.append(["holiday_name", "holiday_date", "holiday_type", "country"])
-    ws.append(["=cmd|' /C calc'!A0Holiday", "2026-10-02", "NATIONAL", "IN"])
+    ws.append(["Gandhi Jayanti", "2026-10-02", "NATIONAL", "IN"])
     xbuf = io.BytesIO()
     wb.save(xbuf)
     xbytes = xbuf.getvalue()
@@ -981,6 +985,14 @@ async def test_holidays_module_hardening(pg_ctx):
         files={"file": ("hols.xlsx", io.BytesIO(xbytes), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
     )
     assert r_imp_replay.status_code == 409
+
+    # Create a holiday with leading '=' formula text and confirm CSV export escapes it
+    r_formula = await client.post(
+        "/api/v1/calendar/holidays",
+        headers=hdr_a,
+        json={"holiday_name": "=cmd|' /C calc'!A0Holiday", "holiday_date": "2026-10-03", "holiday_type": "NATIONAL"},
+    )
+    assert r_formula.status_code == 201, r_formula.text
 
     r_exp = await client.get("/api/v1/calendar/holidays/export?year=2026", headers=hdr_a)
     assert r_exp.status_code == 200
@@ -1101,6 +1113,20 @@ async def test_calculation_engine_dst_overnight_payroll_and_security(pg_ctx):
     db.add_all([att_past, pol])
     await db.commit()
 
+    sep_period = PayrollPeriod(
+        id=uuid.uuid4(),
+        company_id=co.id,
+        name="Sep 2026",
+        start_date=date(2026, 9, 1),
+        end_date=date(2026, 9, 30),
+        pay_date=date(2026, 9, 30),
+        period_month=9,
+        period_year=2026,
+        status="OPEN",
+    )
+    db.add(sep_period)
+    await db.commit()
+
     # Edit night -> day shift effective 2026-09-20
     await ShiftManagementService(db).update_shift(
         night.id,
@@ -1112,10 +1138,17 @@ async def test_calculation_engine_dst_overnight_payroll_and_security(pg_ctx):
         effective_from=date(2026, 9, 20),
         change_reason="Converted to day shift in late Sep",
     )
-    sync_totals = await AttendanceToPayrollSyncService.compute_totals(
-        db, company_id=co.id, start_date=date(2026, 9, 1), end_date=date(2026, 9, 30)
-    )
-    assert sync_totals[s_a["emp1"].id]["SHIFT_ALLOWANCE"] == 50000
+    await AttendanceToPayrollSyncService.sync_on_attendance_lock(db, sep_period)
+    vi = (
+        await db.execute(
+            select(VariableInput).where(
+                VariableInput.period_id == sep_period.id,
+                VariableInput.employee_id == s_a["emp1"].id,
+                VariableInput.type == "SHIFT_ALLOWANCE",
+            )
+        )
+    ).scalars().first()
+    assert vi is not None and vi.amount_paise == 50000
 
     # Security: forged company_id on v2 AI Shift Planner returns 403
     r_forged = await client.post(

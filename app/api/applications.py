@@ -82,7 +82,9 @@ async def get_application(
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[ApplicationResponse]:
     """Retrieve details of a candidate application. Admin and HR only."""
-    app = await service.get_application(id)
+    company_id_raw = claims.get("company_id") if isinstance(claims, dict) else None
+    company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+    app = await service.get_application(id, company_id=company_id)
     return APIResponse[ApplicationResponse](
         success=True,
         message="Application details retrieved successfully.",
@@ -102,7 +104,8 @@ async def shortlist_candidate(
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[ApplicationResponse]:
     """Shortlist candidate application. Admin and HR only."""
-    app = await service.update_application_status(id, "SHORTLISTED")
+    company_id = uuid.UUID(str(claims["company_id"])) if claims.get("company_id") else None
+    app = await service.update_application_status(id, "SHORTLISTED", company_id=company_id)
     return APIResponse[ApplicationResponse](
         success=True,
         message="Application shortlisted successfully.",
@@ -122,7 +125,8 @@ async def reject_candidate(
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[ApplicationResponse]:
     """Reject candidate application. Sends automated rejection email. Admin and HR only."""
-    app = await service.update_application_status(id, "REJECTED")
+    company_id = uuid.UUID(str(claims["company_id"])) if claims.get("company_id") else None
+    app = await service.update_application_status(id, "REJECTED", company_id=company_id)
     return APIResponse[ApplicationResponse](
         success=True,
         message="Application rejected successfully.",
@@ -142,7 +146,8 @@ async def hold_candidate(
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[ApplicationResponse]:
     """Put candidate application on hold status. Admin and HR only."""
-    app = await service.update_application_status(id, "HOLD")
+    company_id = uuid.UUID(str(claims["company_id"])) if claims.get("company_id") else None
+    app = await service.update_application_status(id, "HOLD", company_id=company_id)
     return APIResponse[ApplicationResponse](
         success=True,
         message="Application put on hold successfully.",
@@ -178,7 +183,8 @@ async def move_application_stage(
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[ApplicationResponse]:
     """Change the current workflow stage (status) of an application. Admin and HR only."""
-    app = await service.update_application_status(id, payload.stage)
+    company_id = uuid.UUID(str(claims["company_id"])) if claims.get("company_id") else None
+    app = await service.update_application_status(id, payload.stage, company_id=company_id)
     return APIResponse[ApplicationResponse](
         success=True,
         message="Application stage updated successfully.",
@@ -199,7 +205,8 @@ async def bulk_move_candidates(
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[None]:
     """Bulk update candidate workflow stages. Admin and HR only."""
-    await service.bulk_move_applications(payload.application_ids, payload.status)
+    company_id = uuid.UUID(str(claims["company_id"])) if claims.get("company_id") else None
+    await service.bulk_move_applications(payload.application_ids, payload.status, company_id=company_id)
     return APIResponse[None](
         success=True,
         message=f"Successfully moved {len(payload.application_ids)} candidates to stage {payload.status}.",
