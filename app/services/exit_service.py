@@ -98,7 +98,7 @@ class ExitService:
 
     async def hr_initiate_exit(self, payload: ExitInitiationRequest, actor_user_id: uuid.UUID, actor_role: str) -> ExitResponse:
         """HR/Admin-initiated exit (termination, retirement, contract end, etc.)."""
-        if actor_role not in {"super_admin", "hr_admin"}:
+        if actor_role not in {"hr_admin"}:
             raise AppException(message="Only HR/Admin can initiate exits on behalf of employees.", status_code=status.HTTP_403_FORBIDDEN)
         
         if not payload.employee_id:
@@ -113,7 +113,7 @@ class ExitService:
         if not actor_employee:
             raise AppException(message="Actor employee profile not found.", status_code=status.HTTP_404_NOT_FOUND)
         
-        if actor_role != "super_admin" and target_employee.company_id != actor_employee.company_id:
+        if actor_role == "super_admin" or target_employee.company_id != actor_employee.company_id:
             raise AppException(message="Cannot initiate exit for employee in different company.", status_code=status.HTTP_403_FORBIDDEN)
         
         # Check for existing active exit
@@ -882,8 +882,11 @@ class ExitService:
                 )
 
             clean_ref = str(payment_reference or "").strip()
-            if len(clean_ref) < 4:
-                raise AppException(message="Verified bank payment reference / UTR (min 4 characters) is required.", status_code=status.HTTP_400_BAD_REQUEST)
+            clean_utr = str(bank_utr or "").strip()
+            if len(clean_ref) < 4 or len(clean_utr) < 4:
+                raise AppException(message="Payment reference and bank UTR are required for manual reconciliation.", status_code=status.HTTP_400_BAD_REQUEST)
+            if payment_date > date.today():
+                raise AppException(message="Payment date cannot be in the future.", status_code=status.HTTP_400_BAD_REQUEST)
 
             from app.services.payroll.money import rupees_to_paise
             from app.api.payroll.permissions import enforce_maker_checker
@@ -905,7 +908,7 @@ class ExitService:
                 select(FnfSettlement).where(
                     or_(
                         FnfSettlement.payment_reference == clean_ref,
-                        FnfSettlement.payment_utr == clean_ref,
+                        FnfSettlement.payment_utr.in_([clean_ref, clean_utr]),
                     ),
                     FnfSettlement.id != fnf.id,
                 )
@@ -934,7 +937,7 @@ class ExitService:
             fnf.payment_status = "PAID"
             fnf.payment_date = payment_date
             fnf.payment_reference = clean_ref
-            fnf.payment_utr = bank_utr or clean_ref
+            fnf.payment_utr = clean_utr
             fnf.payment_confirmed_by = actor_user_id
             fnf.payment_confirmed_at = datetime.now(timezone.utc)
             fnf.payment_remarks = remarks
@@ -954,7 +957,7 @@ class ExitService:
                         currency="INR",
                         status="VERIFIED_PAID",
                         transaction_reference=clean_ref,
-                        bank_utr=bank_utr or clean_ref,
+                        bank_utr=clean_utr,
                         evidence_notes=remarks or "Verified Exit FnF payment",
                         verified_by=actor_user_id,
                         verified_at=datetime.now(timezone.utc),
@@ -968,13 +971,13 @@ class ExitService:
                 session=self.session,
                 entity_type="FnfSettlement",
                 entity_id=fnf.id,
-                action="PAYMENT_CONFIRMED",
+                action="PAYMENT_RECONCILED_MANUALLY",
                 company_id=exit_obj.company_id,
                 actor_id=actor_user_id,
                 actor_role=actor_role,
                 before_status=old_fnf_status,
                 after_status="SETTLED",
-                reason=f"Payment confirmed: {clean_ref}, Amount: {payment_amount}",
+                reason=f"Manual payment reconciliation: {clean_ref}, Amount: {payment_amount}",
                 extra_data={
                     "payment_reference": payment_reference,
                     "payment_amount": str(payment_amount),
@@ -1132,33 +1135,32 @@ class ExitService:
                     status_code=status.HTTP_409_CONFLICT,
                 )
 
-            data = payload.model_dump()
-            # payment_status is always PENDING initially and cannot skip approval
-            data["payment_status"] = "PENDING"
-            data["payment_date"] = None
-            data["status"] = "CALCULATED"
-            
-            # If all amounts are zero/empty, auto-calculate from FnfCalculationService
-            total_provided = sum(Decimal(str(v)) for k, v in data.items() if isinstance(v, (int, float, Decimal)) and k not in {"net_payable_amount", "payment_status"})
-            if total_provided == Decimal("0.00"):
-                from app.services.fnf_calculation_service import FnfCalculationService
-                preview = await FnfCalculationService(self.session).calculate_fnf_preview(exit_uuid)
-                data.update({
-                    "last_salary": Decimal(str(preview["last_salary"])),
-                    "pending_salary": Decimal(str(preview["pending_salary"])),
-                    "leave_encashment": Decimal(str(preview["leave_encashment"])),
-                    "gratuity": Decimal(str(preview["gratuity"])),
-                    "bonus": Decimal(str(preview["bonus"])),
-                    "incentives": Decimal(str(preview["incentives"])),
-                    "notice_recovery": Decimal(str(preview["notice_recovery"])),
-                    "loan_recovery": Decimal(str(preview["loan_recovery"])),
-                    "settlement_breakup": preview,
-                })
-                exit_obj.notice_period_days_required = preview["required_notice_days"]
-                exit_obj.notice_period_days_served = preview["actual_notice_days"]
-                exit_obj.notice_shortfall_days = preview["notice_shortfall_days"]
-                exit_obj.notice_buyout = preview["notice_buyout"]
-                exit_obj.notice_waived = preview["notice_waived"]
+            # Financial components are derived from the payroll-backed preview only.
+            # The client may request a recalculation, but cannot set settlement amounts.
+            from app.services.fnf_calculation_service import FnfCalculationService
+            preview = await FnfCalculationService(self.session).calculate_fnf_preview(exit_uuid)
+            data = {
+                "last_salary": Decimal(str(preview["last_salary"])),
+                "pending_salary": Decimal(str(preview["pending_salary"])),
+                "leave_encashment": Decimal(str(preview["leave_encashment"])),
+                "gratuity": Decimal(str(preview["gratuity"])),
+                "bonus": Decimal(str(preview["bonus"])),
+                "incentives": Decimal(str(preview["incentives"])),
+                "recoveries": Decimal(str(preview.get("recoveries", 0))),
+                "notice_recovery": Decimal(str(preview["notice_recovery"])),
+                "asset_recovery": Decimal(str(preview.get("asset_recovery", 0))),
+                "loan_recovery": Decimal(str(preview["loan_recovery"])),
+                "other_deductions": Decimal(str(preview.get("other_deductions", 0))),
+                "settlement_breakup": preview,
+                "payment_status": "PENDING",
+                "payment_date": None,
+                "status": "CALCULATED",
+            }
+            exit_obj.notice_period_days_required = preview["required_notice_days"]
+            exit_obj.notice_period_days_served = preview["actual_notice_days"]
+            exit_obj.notice_shortfall_days = preview["notice_shortfall_days"]
+            exit_obj.notice_buyout = preview["notice_buyout"]
+            exit_obj.notice_waived = preview["notice_waived"]
 
             fnf = await self.repo.upsert_fnf(exit_uuid, data)
             await self.session.commit()

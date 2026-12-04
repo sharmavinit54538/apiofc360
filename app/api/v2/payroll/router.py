@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
 from app.api.payroll.permissions import (
-    ALL_GRANULAR_PAYROLL_PERMISSIONS,
+    ALL_PAYROLL_PERMISSIONS,
     _raw_role_str,
     _require_authenticated,
     require_platform_super_admin_metrics,
@@ -48,8 +48,8 @@ async def get_my_payroll_permissions(claims: Claims = None):
             "company_id": verified.get("company_id"),
             "is_super_admin": role == "super_admin",
             "permissions": sorted(perms),
-            "all_defined_permissions": sorted(ALL_GRANULAR_PAYROLL_PERMISSIONS),
-            "capabilities": {p: (p in perms) for p in sorted(ALL_GRANULAR_PAYROLL_PERMISSIONS)},
+            "all_defined_permissions": sorted(ALL_PAYROLL_PERMISSIONS),
+            "capabilities": {p: (p in perms) for p in sorted(ALL_PAYROLL_PERMISSIONS)},
         },
         "message": "Payroll permissions resolved successfully",
     }

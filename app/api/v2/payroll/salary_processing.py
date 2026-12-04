@@ -27,7 +27,8 @@ from app.api.payroll.permissions import (
 from app.db.database import get_db_session
 from app.models.employee import Employee
 from app.models.employee_bank_account import EmployeeBankAccount
-from app.models.payroll import PayCycle, PayrollRun, PayrollValidationException, Payslip, SalaryStructure
+from app.models.payroll import PayCycle, PayrollRun, Payslip, SalaryStructure
+from app.models.payroll_models import PayrollValidationException
 from app.schemas.auth import APIResponse
 from app.api.payroll.services.dashboard_service import DashboardService
 from app.api.payroll.services.payroll_processing_service import PayrollProcessingService

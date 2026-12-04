@@ -285,7 +285,7 @@ class ExitRepository:
 
     async def get_fnf_by_exit_id(self, exit_uuid: uuid.UUID) -> FnfSettlement | None:
         result = await self.session.execute(
-            select(FnfSettlement).where(FnfSettlement.exit_id == exit_uuid)
+            select(FnfSettlement).where(FnfSettlement.exit_id == exit_uuid).with_for_update()
         )
         return result.scalar_one_or_none()
 

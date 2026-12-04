@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
-    BigInteger, Boolean, Date, DateTime, ForeignKey, Index, JSON, Numeric, String, Text, func, text
+    BigInteger, Boolean, Date, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, func, text
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship, synonym
@@ -65,6 +65,7 @@ class LeaveRequest(Base):
     employee: Mapped[Employee] = relationship("Employee", lazy="select")
     approved_by: Mapped[User | None] = relationship("User", foreign_keys=[approved_by_id], lazy="select")
     reviewed_by: Mapped[User | None] = relationship("User", foreign_keys=[reviewed_by_id], lazy="select")
+    attachments: Mapped[list[LeaveAttachment]] = relationship("LeaveAttachment", back_populates="leave_request", cascade="all, delete-orphan", lazy="select")
 
     @property
     def employee_name(self) -> str:
@@ -150,3 +151,32 @@ class CompOffLedger(Base):
     encashment_date = synonym("encashed_at")
 
     STATUSES = frozenset({"EARNED", "AVAILABLE", "AVAILED", "ENCASHED", "EXPIRED", "LAPSED"})
+
+
+class LeaveAttachment(Base):
+    """Attachment for leave request supporting documents."""
+
+    __tablename__ = "leave_attachments"
+    __table_args__ = (
+        Index("ix_leave_attachments_leave_request", "leave_request_id"),
+        Index("ix_leave_attachments_uploaded_by", "uploaded_by_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    leave_request_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("leave_requests.id", ondelete="CASCADE"), nullable=False
+    )
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)  # Stored filename
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)  # User-provided filename
+    mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    file_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    file_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    uploaded_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="SET NULL"), nullable=True
+    )
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_medical: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    leave_request: Mapped[LeaveRequest] = relationship("LeaveRequest", back_populates="attachments", lazy="select")
+    uploaded_by: Mapped[Employee | None] = relationship("Employee", lazy="select")

@@ -2378,13 +2378,8 @@ class CommunicationService:
         published_count = 0
         expired_count = 0
 
-        # Query distinct company IDs using raw company_ids from companies table (not tenant-enforced)
-        company_ids = list(
-            (await session.execute(select(Company.id).where(Company.is_active.is_(True)))).scalars().all()
-        )
-        if not company_ids:
-            # Fallback for test fixtures that may create inactive or minimal companies
-            company_ids = list((await session.execute(select(Company.id))).scalars().all())
+        # Query distinct company IDs directly from companies table
+        company_ids = list((await session.execute(select(Company.id))).scalars().all())
 
         for company_id in company_ids:
             token = tenant_id_ctx.set(company_id)

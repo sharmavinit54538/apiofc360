@@ -81,13 +81,25 @@ def _auth_header(token: str) -> dict[str, str]:
 async def pg_test_env():
     """Initialize a fresh isolated PostgreSQL database schema once for the test module."""
     db_url = _isolated_test_db_url()
-    # Recreate clean public schema on isolated test DB using AUTOCOMMIT to avoid PG max_locks_per_transaction limit
+    # Ensure isolated test DB schema exists cleanly, then truncate tables rapidly between runs
     ddl_engine = create_async_engine(db_url, echo=False, isolation_level="AUTOCOMMIT")
     try:
         async with ddl_engine.connect() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-            await conn.run_sync(Base.metadata.create_all)
+            has_ann = await conn.scalar(text("SELECT to_regclass('public.announcements')"))
+            has_audit = await conn.scalar(text("SELECT to_regclass('public.announcement_audit_logs')"))
+            if not has_ann or not has_audit:
+                await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
+                await conn.execute(text("CREATE SCHEMA public"))
+                await conn.run_sync(Base.metadata.create_all)
+            else:
+                await conn.execute(
+                    text(
+                        "TRUNCATE TABLE user_notifications, announcement_audit_logs, announcement_attachments, "
+                        "announcement_acknowledgments, announcement_reads, announcements, announcement_categories, "
+                        "role_permissions, security_roles, security_permissions, employees, managers, departments, "
+                        "branches, legal_entities, users, companies CASCADE"
+                    )
+                )
     finally:
         await ddl_engine.dispose()
 
@@ -126,16 +138,35 @@ async def pg_test_env():
             id=comp_a_id,
             name="Acme India Pvt Ltd",
             timezone="Asia/Kolkata",
-            is_active=True,
         )
         comp_b = Company(
             id=comp_b_id,
             name="Beta US Corp",
             timezone="America/New_York",
-            is_active=True,
         )
         db.add_all([comp_a, comp_b])
         await db.flush()
+
+        # Super Admin must have company_id=None (created outside tenant context)
+        tok_none = tenant_id_ctx.set(None)
+        try:
+            u_super = User(
+                id=uuid.uuid4(),
+                company_id=None,
+                name="Platform Super Admin",
+                email="superadmin@ofc360.com",
+                phone="9900000001",
+                password_hash="not-used-in-jwt-tests",
+                role=RoleEnum.SUPER_ADMIN,
+                is_active=True,
+                is_verified=True,
+                account_status="ACTIVE",
+                is_deleted=False,
+            )
+            db.add(u_super)
+            await db.flush()
+        finally:
+            tenant_id_ctx.reset(tok_none)
 
         # Tenant A context
         tok_a = tenant_id_ctx.set(comp_a_id)
@@ -202,7 +233,7 @@ async def pg_test_env():
 
             def next_phone() -> str:
                 phone_seq[0] += 1
-                return f"+9199000{phone_seq[0]:05d}"
+                return f"99000{phone_seq[0]:05d}"
 
             def make_user(email: str, role: RoleEnum, company_id: uuid.UUID | None, name: str) -> User:
                 return User(
@@ -219,7 +250,6 @@ async def pg_test_env():
                     is_deleted=False,
                 )
 
-            u_super = make_user("superadmin@ofc360.com", RoleEnum.SUPER_ADMIN, None, "Platform Super Admin")
             u_owner = make_user("owner@acme.in", RoleEnum.ORG_OWNER, comp_a_id, "Vikram Owner")
             u_hr = make_user("hr@acme.in", RoleEnum.HR_ADMIN, comp_a_id, "Priya Sharma")
             u_mgr_auth = make_user("mgr.auth@acme.in", RoleEnum.MANAGER, comp_a_id, "Rohan Manager")
@@ -235,7 +265,6 @@ async def pg_test_env():
 
             db.add_all(
                 [
-                    u_super,
                     u_owner,
                     u_hr,
                     u_mgr_auth,
@@ -290,8 +319,8 @@ async def pg_test_env():
             db.add_all([mgr_auth_rec, mgr_unauth_rec])
             await db.flush()
 
-            # Assign dept_eng manager to mgr_auth_rec
-            dept_eng.manager_id = mgr_auth_rec.id
+            # Assign dept_eng manager to u_mgr_auth.id (FK -> users.id)
+            dept_eng.manager_id = u_mgr_auth.id
 
             # Employee profiles
             def make_emp(
@@ -306,7 +335,7 @@ async def pg_test_env():
                 *,
                 team: str | None = None,
                 work_location: str | None = None,
-                mgr: Manager | None = None,
+                mgr_emp: Employee | None = None,
             ) -> Employee:
                 return Employee(
                     id=uuid.uuid4(),
@@ -326,16 +355,20 @@ async def pg_test_env():
                     designation=desig,
                     role=role_str,
                     team=team,
-                    reporting_manager_id=mgr.id if mgr else None,
-                    manager_id=mgr.id if mgr else None,
+                    reporting_manager_id=mgr_emp.id if mgr_emp else None,
+                    manager_id=mgr_emp.id if mgr_emp else None,
                     is_active=True,
                     is_deleted=False,
                 )
 
             emp_hr = make_emp(u_hr, "EMP-HR-01", "Priya", "Sharma", dept_hr, branch_mum, "HR Director", "hr_admin", team="People Ops")
             emp_mgr_auth = make_emp(u_mgr_auth, "EMP-MGR-01", "Rohan", "Manager", dept_eng, branch_mum, "Engineering Manager", "manager", team="Platform")
-            emp_eng = make_emp(u_emp_eng_mum, "EMP-ENG-01", "Aarav", "Dev", dept_eng, branch_mum, "Software Engineer", "employee", team="Platform", work_location="Mumbai HQ", mgr=mgr_auth_rec)
-            emp_sales = make_emp(u_emp_sales_blr, "EMP-SLS-01", "Neha", "Sales", dept_sales, branch_blr, "Account Executive", "employee", team="Enterprise Sales", work_location="Bengaluru Hub", mgr=mgr_unauth_rec)
+            emp_mgr_unauth = make_emp(u_mgr_unauth, "EMP-MGR-02", "Suresh", "Lead", dept_sales, branch_blr, "Sales Manager", "manager", team="Enterprise Sales")
+            db.add_all([emp_mgr_auth, emp_mgr_unauth])
+            await db.flush()
+
+            emp_eng = make_emp(u_emp_eng_mum, "EMP-ENG-01", "Aarav", "Dev", dept_eng, branch_mum, "Software Engineer", "employee", team="Platform", work_location="Mumbai HQ", mgr_emp=emp_mgr_auth)
+            emp_sales = make_emp(u_emp_sales_blr, "EMP-SLS-01", "Neha", "Sales", dept_sales, branch_blr, "Account Executive", "employee", team="Enterprise Sales", work_location="Bengaluru Hub", mgr_emp=emp_mgr_unauth)
             emp_it = make_emp(u_it, "EMP-IT-01", "Karan", "IT", dept_eng, branch_mum, "IT Administrator", "it_admin")
             emp_fin = make_emp(u_fin, "EMP-FIN-01", "Meera", "Finance", dept_hr, branch_blr, "Finance Controller", "finance_admin")
             emp_hrbp = make_emp(u_hrbp, "EMP-HRBP-01", "Anita", "HRBP", dept_hr, branch_mum, "HR Business Partner", "hr_business_partner")
@@ -345,7 +378,6 @@ async def pg_test_env():
             db.add_all(
                 [
                     emp_hr,
-                    emp_mgr_auth,
                     emp_eng,
                     emp_sales,
                     emp_it,

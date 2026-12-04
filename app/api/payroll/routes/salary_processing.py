@@ -24,7 +24,8 @@ from app.api.payroll.responses import success_response
 from app.api.payroll.services.dashboard_service import DashboardService
 from app.api.payroll.services.payroll_processing_service import PayrollProcessingService
 from app.api.payroll.serializers import _payslip_dict
-from app.models.payroll import PayCycle, PayrollRun, PayrollValidationException, Payslip
+from app.models.payroll import PayCycle, PayrollRun, Payslip
+from app.models.payroll_models import PayrollValidationException
 from app.schemas.auth import APIResponse
 from sqlalchemy import select, func, desc
 from sqlalchemy.orm import selectinload
