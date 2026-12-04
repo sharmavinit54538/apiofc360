@@ -18,6 +18,7 @@ from app.services.hr_admin_service import HRAdminService
 from app.repositories.auth_repository import AuthRepository
 from app.repositories.employee_repository import EmployeeRepository
 from app.services.email_service import EmailService
+from app.core.config import settings
 
 
 @pytest.fixture
@@ -190,9 +191,11 @@ async def test_auth_login_unverified_user(test_app):
             data = resp.json()
             assert data["requires_email_verification"] is True
             assert data["verification_id"]
-            assert data["data"]["access_token"] is None
-            assert data["data"]["refresh_token"] is None
-            assert data["data"]["user"] is None
+            # LoginResponse uses response_model_exclude_none=True, so absent
+            # authentication fields prove that no session was issued.
+            assert "access_token" not in data["data"]
+            assert "refresh_token" not in data["data"]
+            assert "user" not in data["data"]
             assert not resp.cookies
     finally:
         async with AsyncSessionLocal() as session:
@@ -390,7 +393,8 @@ async def test_auth_login_successfully_activated_employee(test_app):
             assert data["success"] is True
             assert "access_token" in data["data"]
             assert data["data"]["user"]["email"] == email
-            assert data["data"]["user"]["onboarding_completed"] is False
+            expected_onboarding_complete = not settings.ENABLE_ONBOARDING_FLOW
+            assert data["data"]["user"]["onboarding_completed"] is expected_onboarding_complete
     finally:
         async with AsyncSessionLocal() as session:
             e = await session.get(Employee, emp_id)

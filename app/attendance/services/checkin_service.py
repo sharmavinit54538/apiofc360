@@ -263,7 +263,7 @@ class AttendanceCheckInService:
             f"Liveness={liveness_score:.2f} | Late={eval_result.is_late} ({eval_result.late_minutes}m) | "
             f"GPS={lat_val},{lng_val} ({geofence_res.get('status')})"
         )
-        await write_audit_log(self.db, user_id, "FACE_CHECK_IN", ip_address, details, company_id=company_id)
+        await write_audit_log(self.db, user_id, "FACE_CHECK_IN", ip_address, details, company_id=company_id, strict=True)
 
         record.employee_name = f"{employee.first_name} {employee.last_name}"
         return record

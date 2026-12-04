@@ -11,9 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance.schemas.face import BreakEndRequest, BreakSessionResponse, BreakStartRequest
 from app.attendance.services.break_service import BreakService
-from app.attendance.utils.helpers import parse_face_request
+from app.attendance.utils.helpers import parse_face_request_with_security
 from app.attendance.utils.biometric_storage import enrich_break_with_presigned_urls
 from app.core.exceptions import AppException
+from app.core.rbac import reject_super_admin_operational_access
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 
@@ -44,11 +45,12 @@ async def start_break(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict:
     """Starts a new break session for today's active check-in with mandatory face verification."""
+    reject_super_admin_operational_access(claims)
     user_id = _get_user_id(claims)
     company_id = _get_company_id(claims)
     ip_address = request.client.host if request and request.client else None
 
-    image_b64, location_dict, notes, device_info = await parse_face_request(
+    parsed = await parse_face_request_with_security(
         request,
         require_image=True,
         missing_image_message="Face image is required for break verification.",
@@ -58,25 +60,35 @@ async def start_break(
     break_session = await service.start_break(
         user_id=user_id,
         company_id=company_id,
-        image_base64=image_b64,
-        location=location_dict,
-        notes=notes,
-        device_info=device_info,
+        image_base64=parsed["image_base64"],
+        location=parsed["location"],
+        notes=parsed["notes"],
+        device_info=parsed["device_info"],
         ip_address=ip_address,
+        work_mode=parsed["work_mode"],
+        challenge_token=parsed["challenge_token"],
+        idempotency_key=parsed["idempotency_key"],
+        require_challenge=True,
     )
 
-    break_data = {
-        "id": str(break_session.id),
-        "attendance_id": str(break_session.attendance_id),
-        "break_start": break_session.break_start.isoformat(),
-        "status": break_session.status,
-        "notes": break_session.notes,
-        "face_distance": break_session.start_face_distance,
-        "liveness_score": break_session.start_liveness_score,
-        "image_url": break_session.start_image_url,
-        "start_image_url": break_session.start_image_url,
-        "end_image_url": break_session.end_image_url,
-    }
+    replay_payload = getattr(break_session, "_idempotent_replay_payload", None)
+    if replay_payload is not None and not hasattr(break_session, "break_start"):
+        break_data = dict(replay_payload)
+    else:
+        break_data = {
+            "id": str(break_session.id),
+            "attendance_id": str(break_session.attendance_id),
+            "break_start": break_session.break_start.isoformat(),
+            "status": break_session.status,
+            "notes": break_session.notes,
+            "face_distance": break_session.start_face_distance,
+            "liveness_score": break_session.start_liveness_score,
+            "image_url": break_session.start_image_url,
+            "start_image_url": break_session.start_image_url,
+            "end_image_url": break_session.end_image_url,
+        }
+        if replay_payload is not None:
+            break_data["idempotent_replay"] = True
     break_data = enrich_break_with_presigned_urls(break_data)
 
     return {
@@ -98,11 +110,12 @@ async def end_break(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict:
     """Ends the currently active break session with mandatory face verification and records duration."""
+    reject_super_admin_operational_access(claims)
     user_id = _get_user_id(claims)
     company_id = _get_company_id(claims)
     ip_address = request.client.host if request and request.client else None
 
-    image_b64, location_dict, notes, device_info = await parse_face_request(
+    parsed = await parse_face_request_with_security(
         request,
         require_image=True,
         missing_image_message="Face image is required for break verification.",
@@ -112,27 +125,37 @@ async def end_break(
     break_session = await service.end_break(
         user_id=user_id,
         company_id=company_id,
-        image_base64=image_b64,
-        location=location_dict,
-        notes=notes,
-        device_info=device_info,
+        image_base64=parsed["image_base64"],
+        location=parsed["location"],
+        notes=parsed["notes"],
+        device_info=parsed["device_info"],
         ip_address=ip_address,
+        work_mode=parsed["work_mode"],
+        challenge_token=parsed["challenge_token"],
+        idempotency_key=parsed["idempotency_key"],
+        require_challenge=True,
     )
 
-    break_data = {
-        "id": str(break_session.id),
-        "attendance_id": str(break_session.attendance_id),
-        "break_start": break_session.break_start.isoformat(),
-        "break_end": break_session.break_end.isoformat() if break_session.break_end else None,
-        "duration_minutes": break_session.duration_minutes,
-        "status": break_session.status,
-        "notes": break_session.notes,
-        "face_distance": break_session.end_face_distance,
-        "liveness_score": break_session.end_liveness_score,
-        "image_url": break_session.end_image_url,
-        "start_image_url": break_session.start_image_url,
-        "end_image_url": break_session.end_image_url,
-    }
+    replay_payload = getattr(break_session, "_idempotent_replay_payload", None)
+    if replay_payload is not None and not hasattr(break_session, "break_end"):
+        break_data = dict(replay_payload)
+    else:
+        break_data = {
+            "id": str(break_session.id),
+            "attendance_id": str(break_session.attendance_id),
+            "break_start": break_session.break_start.isoformat(),
+            "break_end": break_session.break_end.isoformat() if break_session.break_end else None,
+            "duration_minutes": break_session.duration_minutes,
+            "status": break_session.status,
+            "notes": break_session.notes,
+            "face_distance": break_session.end_face_distance,
+            "liveness_score": break_session.end_liveness_score,
+            "image_url": break_session.end_image_url,
+            "start_image_url": break_session.start_image_url,
+            "end_image_url": break_session.end_image_url,
+        }
+        if replay_payload is not None:
+            break_data["idempotent_replay"] = True
     break_data = enrich_break_with_presigned_urls(break_data)
 
     return {

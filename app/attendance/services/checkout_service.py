@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import HTTPException, UploadFile, status
+from sqlalchemy import and_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance.models.attendance import Attendance, AttendanceState
@@ -35,6 +36,63 @@ class AttendanceCheckOutService:
         self.shift_service = ShiftService(db)
         self.geofence_service = GeofenceService(db)
 
+    async def _resolve_checkout_shift(
+        self,
+        record: Attendance,
+        employee,
+        tz,
+    ):
+        from app.attendance.services.shift_service import ResolvedShift
+
+        if record.scheduled_start and record.scheduled_end:
+            sched_gross = elapsed_seconds(record.scheduled_start, record.scheduled_end) / 3600.0
+            if record.scheduled_break_minutes is not None:
+                sched_break_mins = int(record.scheduled_break_minutes)
+                sched_net_hours = (
+                    float(record.scheduled_net_hours)
+                    if record.scheduled_net_hours is not None
+                    else round(max(0.0, sched_gross - (sched_break_mins / 60.0)), 2)
+                )
+            else:
+                try:
+                    hist_resolved, _ = await self.shift_service.resolve_for_timestamp(
+                        employee, record.check_in_time, tz
+                    )
+                    sched_break_mins = int(hist_resolved.break_duration_mins or 0)
+                    sched_net_hours = float(
+                        hist_resolved.scheduled_net_hours
+                        if hist_resolved.scheduled_net_hours is not None
+                        else round(max(0.0, sched_gross - (sched_break_mins / 60.0)), 2)
+                    )
+                except Exception:
+                    sched_break_mins = 0
+                    sched_net_hours = round(max(0.0, sched_gross), 2)
+
+            return ResolvedShift(
+                shift_id=record.shift_id,
+                shift_name=record.shift_name or "Unknown",
+                source=record.shift_source or "unknown",
+                business_date=record.date,
+                start_dt=record.scheduled_start,
+                end_dt=record.scheduled_end,
+                is_overnight=record.scheduled_end.date() > record.scheduled_start.date(),
+                grace_period_mins=15,
+                break_duration_mins=sched_break_mins,
+                scheduled_gross_hours=round(sched_gross, 2),
+                scheduled_net_hours=sched_net_hours,
+                is_off=record.is_off_day_work,
+                off_reason=None,
+                is_holiday=record.is_holiday_work,
+                holiday_name=None,
+                night_shift=False,
+                night_premium_percent=0.0,
+                working_days=[],
+            )
+        resolved, _ = await self.shift_service.resolve_for_timestamp(
+            employee, record.check_in_time, tz
+        )
+        return resolved
+
     async def check_out_with_face_base64(
         self,
         user_id: uuid.UUID,
@@ -45,68 +103,96 @@ class AttendanceCheckOutService:
         device_info: Optional[str] = None,
         ip_address: Optional[str] = None,
         work_mode: Optional[str] = None,
+        challenge_token: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        require_challenge: bool = False,
     ) -> Attendance:
-        """Execute AI face verification check-out.
+        """Execute AI face verification check-out with row lock, shift snapshot, and idempotency."""
+        from app.attendance.services.attendance_security_service import (
+            AttendanceSecurityService,
+            compute_canonical_request_hash,
+            hash_image_fingerprint,
+        )
+        from app.attendance.services.checkin_service import AttendanceCheckInService
+        from app.attendance.utils.biometric_storage import delete_biometric_image
 
-        Steps:
-        1. Resolve employee and validate company/active status.
-        2. Verify employee has an active check-in session without a check-out.
-        3. Decode image, run quality checks & passive anti-spoofing liveness verification.
-        4. Extract 128-d face embedding (ensuring exactly 1 face).
-        5. Biometric comparison against enrolled baseline embedding.
-        6. Geofence verification against database-configured office location if coordinates provided.
-        7. Auto-complete open break session if employee forgot to end break before checkout.
-        8. Calculate net working hours = (check_out_time - check_in_time) - break_duration.
-        9. Evaluate shift overtime or early departure using shift snapshot from check-in.
-        10. Update Attendance record with early/overtime fields and write audit log.
-        """
-        # 1. Resolve employee
         employee = await self.repo.get_employee_by_user_id(user_id)
-        employee = self.validator.validate_employee(employee, company_id)
+        company_tz = await get_company_tz(self.db, str(company_id))
+        tz = await get_employee_tz(self.db, employee, fallback_company_tz=company_tz) if employee else company_tz
+        today_local = company_today(tz)
+        employee = await self.validator.validate_employment_eligibility(
+            employee, company_id, business_date=today_local, allow_checkout_open_session=True
+        )
+        lat_val, lng_val, accuracy_val = AttendanceCheckInService._extract_location_coords(location)
 
-        # 2. Check for active session (order by check_in_time DESC to handle legacy duplicates)
-        record = await self.repo.get_active_session(employee.id)
-        if not record:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "code": "NO_ACTIVE_CHECKIN",
-                    "message": "No active check-in session found. Please check in first.",
-                },
+        security_svc = AttendanceSecurityService(self.db)
+        req_hash = compute_canonical_request_hash(
+            {
+                "op": "FACE_CHECK_OUT",
+                "company_id": str(company_id),
+                "employee_id": str(employee.id),
+                "image_sha256": hash_image_fingerprint(image_base64),
+                "lat": lat_val,
+                "lng": lng_val,
+                "accuracy": accuracy_val,
+                "work_mode": work_mode,
+                "notes": notes,
+            }
+        )
+        claim_id, replay = await security_svc.claim_idempotency(
+            company_id=company_id,
+            employee_id=employee.id,
+            operation="FACE_CHECK_OUT",
+            idempotency_key=idempotency_key,
+            request_hash=req_hash,
+        )
+        if replay is not None:
+            _status, replay_body = replay
+            existing_id = replay_body.get("id")
+            if existing_id:
+                existing_rec = await self.repo.get_record_by_id(
+                    uuid.UUID(existing_id), employee.id, company_id=company_id
+                )
+                if existing_rec is not None:
+                    existing_rec.employee_name = f"{employee.first_name} {employee.last_name}"
+                    existing_rec._idempotent_replay_payload = replay_body
+                    return existing_rec
+            replay_stub = type("IdempotentReplay", (), replay_body)()
+            replay_stub._idempotent_replay_payload = replay_body
+            return replay_stub
+
+        consumed_challenge_id: Optional[uuid.UUID] = None
+        uploaded_image_key: Optional[str] = None
+        try:
+            if require_challenge or challenge_token is not None:
+                consumed_challenge_id = await security_svc.consume_challenge(
+                    challenge_token=challenge_token,
+                    company_id=company_id,
+                    user_id=user_id,
+                    employee_id=employee.id,
+                    operation="FACE_CHECK_OUT",
+                )
+
+            record = await self.repo.get_active_session(employee.id, company_id=company_id, for_update=True)
+            if not record or record.check_out_time is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "NO_ACTIVE_CHECKIN",
+                        "message": "No active check-in session found. Please check in first.",
+                    },
+                )
+
+            self.validator.validate_face_enrolled(employee)
+            live_embedding, liveness_score = await FaceRecognitionService.decode_and_extract_async(
+                image_base64, enforce_liveness=True, for_enrollment=False
+            )
+            distance = self.validator.validate_face_match(
+                employee=employee,
+                live_embedding=live_embedding,
+                threshold=MATCH_DISTANCE_THRESHOLD,
             )
 
-        # 3 & 4. Decode image, quality checks, anti-spoofing liveness, and embedding extraction
-        rgb_array = FaceRecognitionService.decode_base64_image(image_base64)
-        live_embedding, liveness_score = FaceRecognitionService.extract_face_embedding(
-            rgb_array, enforce_liveness=True
-        )
-
-        # 5. Biometric comparison against stored baseline
-        distance = self.validator.validate_face_match(
-            employee=employee,
-            live_embedding=live_embedding,
-            threshold=MATCH_DISTANCE_THRESHOLD,
-        )
-
-        # 6. Geofence verification if location is provided
-        lat_val: Optional[float] = None
-        lng_val: Optional[float] = None
-        accuracy_val: Optional[float] = None
-        if location and isinstance(location, dict):
-            try:
-                lat_raw = location.get("latitude") or location.get("lat")
-                lng_raw = location.get("longitude") or location.get("lng") or location.get("long")
-                acc_raw = location.get("accuracy")
-                if lat_raw is not None:
-                    lat_val = float(lat_raw)
-                if lng_raw is not None:
-                    lng_val = float(lng_raw)
-                if acc_raw is not None:
-                    accuracy_val = float(acc_raw)
-            except (ValueError, TypeError):
-                pass
-
-        if lat_val is not None and lng_val is not None:
             geofence_res = await self.geofence_service.verify_geofence(
                 employee=employee,
                 company_id=company_id,
@@ -115,106 +201,166 @@ class AttendanceCheckOutService:
                 accuracy=accuracy_val,
                 work_mode=work_mode,
             )
-            logger.info("Checkout Geofence: %s", geofence_res)
-            
-            # Handle geofence results for checkout (less strict than check-in)
-            if not geofence_res["inside_geofence"]:
-                if geofence_res["status"] in ("OUTSIDE_GEOFENCE", "LOCATION_MISSING", "INVALID_COORDINATES", "GEOFENCE_REQUIRED_NOT_CONFIGURED"):
-                    # For checkout, we log but don't block - employee needs to check out
-                    logger.warning("Checkout geofence issue for employee %s: %s", employee.id, geofence_res["message"])
-            if geofence_res["status"] == "ACCURACY_LOW":
-                logger.warning("Checkout GPS accuracy low for employee %s: %s", employee.id, geofence_res["message"])
+            geo_status = str(geofence_res.get("status") or "")
+            if not geofence_res.get("inside_geofence", False):
+                if geo_status in ("UNAUTHORIZED_REMOTE_WORK", "UNAUTHORIZED_FIELD_WORK", "TENANT_MISMATCH"):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail={
+                            "code": geo_status,
+                            "message": geofence_res.get("message"),
+                            "data": geofence_res,
+                        },
+                    )
+                if geo_status == "GEOFENCE_SETTINGS_UNAVAILABLE":
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail={
+                            "code": geo_status,
+                            "message": geofence_res.get("message"),
+                            "data": geofence_res,
+                        },
+                    )
+                err_code = "SUSPICIOUS_LOCATION" if geo_status == "ACCURACY_LOW" else (geo_status or "OUTSIDE_GEOFENCE")
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": err_code,
+                        "message": geofence_res.get("message"),
+                        "data": geofence_res,
+                    },
+                )
+            if geo_status == "ACCURACY_LOW":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "SUSPICIOUS_LOCATION",
+                        "message": geofence_res.get("message"),
+                        "data": geofence_res,
+                    },
+                )
 
-        # 7. Auto-complete open break session if active
-        now_dt = now_utc()
-        active_break = await self.break_service.get_active_break_for_attendance(record.id)
-        if active_break:
-            active_break.break_end = now_dt
-            active_break.duration_minutes = round(max(0.0, elapsed_seconds(active_break.break_start, now_dt) / 60.0), 2)
-            active_break.status = "COMPLETED"
-            active_break.notes = (
-                f"{active_break.notes} | Auto-ended at checkout"
-                if active_break.notes
-                else "Auto-ended at checkout"
+            now_dt = now_utc()
+            active_break = await self.break_service.get_active_break_for_attendance(record.id)
+            if active_break:
+                active_break.break_end = now_dt
+                active_break.duration_minutes = round(
+                    max(0.0, elapsed_seconds(active_break.break_start, now_dt) / 60.0), 2
+                )
+                active_break.status = "COMPLETED"
+                active_break.notes = (
+                    f"{active_break.notes} | Auto-ended at checkout"
+                    if active_break.notes
+                    else "Auto-ended at checkout"
+                )
+
+                all_breaks = await self.break_service.get_all_breaks_for_attendance(record.id)
+                total_break_mins = (
+                    sum(b.duration_minutes or 0.0 for b in all_breaks if b.id != active_break.id)
+                    + active_break.duration_minutes
+                )
+                record.break_duration = round(total_break_mins / 60.0, 2)
+
+            logged_break_hours = max(0.0, float(record.break_duration or 0.0))
+            resolved = await self._resolve_checkout_shift(record, employee, tz)
+            eval_result: CheckoutEval = self.shift_service.evaluate_checkout(
+                resolved, record.check_in_time, now_dt, logged_break_hours
             )
 
-            all_breaks = await self.break_service.get_all_breaks_for_attendance(record.id)
-            total_break_mins = sum(b.duration_minutes or 0.0 for b in all_breaks if b.id != active_break.id) + active_break.duration_minutes
-            record.break_duration = round(total_break_mins / 60.0, 2)
+            checkout_image_url = await save_base64_image(image_base64, prefix="checkout")
+            uploaded_image_key = checkout_image_url
 
-        # 8. Shift engine checkout evaluation using stored shift snapshot
-        logged_break_hours = record.break_duration or 0.0
-        company_tz = await get_company_tz(self.db, str(company_id))
-        tz = await get_employee_tz(self.db, employee, fallback_company_tz=company_tz)
-
-        # Build resolved shift from stored snapshot for accurate evaluation
-        if record.scheduled_start and record.scheduled_end:
-            from app.attendance.services.shift_service import ResolvedShift
-            sched_hours = elapsed_seconds(record.scheduled_start, record.scheduled_end) / 3600.0
-            resolved = ResolvedShift(
-                shift_id=record.shift_id,
-                shift_name=record.shift_name or "Unknown",
-                source=record.shift_source or "unknown",
-                business_date=record.date,
-                start_dt=record.scheduled_start,
-                end_dt=record.scheduled_end,
-                is_overnight=record.scheduled_end.date() > record.scheduled_start.date(),
-                grace_period_mins=15,  # not used in checkout
-                break_duration_mins=int((record.break_duration or 0) * 60),
-                scheduled_gross_hours=round(sched_hours, 2),
-                scheduled_net_hours=round(max(0, sched_hours - (record.break_duration or 0)), 2),
-                is_off=record.is_off_day_work,
-                off_reason=None,
-                is_holiday=record.is_holiday_work,
-                holiday_name=None,
-                night_shift=False,  # not used in checkout
-                night_premium_percent=0.0,
-                working_days=[],
+            new_notes = f"{record.notes} | Checkout: {notes}" if (record.notes and notes) else (notes or record.notes)
+            upd = (
+                update(Attendance)
+                .where(and_(Attendance.id == record.id, Attendance.check_out_time.is_(None)))
+                .values(
+                    check_out_time=now_dt,
+                    checkout_image_url=checkout_image_url,
+                    working_hours=max(0.0, float(eval_result.working_hours or 0.0)),
+                    is_early_checkout=eval_result.is_early_checkout,
+                    early_minutes=max(0, int(eval_result.early_minutes or 0)),
+                    overtime_hours=max(0.0, float(eval_result.overtime_hours or 0.0)),
+                    attendance_state=AttendanceState.CHECKED_OUT,
+                    punch_type="OUT",
+                    latitude=lat_val if lat_val is not None else record.latitude,
+                    longitude=lng_val if lng_val is not None else record.longitude,
+                    location_accuracy=accuracy_val if accuracy_val is not None else record.location_accuracy,
+                    notes=new_notes,
+                    scheduled_break_minutes=(
+                        record.scheduled_break_minutes
+                        if record.scheduled_break_minutes is not None
+                        else resolved.break_duration_mins
+                    ),
+                    scheduled_net_hours=(
+                        record.scheduled_net_hours
+                        if record.scheduled_net_hours is not None
+                        else resolved.scheduled_net_hours
+                    ),
+                )
+                .returning(Attendance.id)
             )
-        else:
-            # Legacy record without snapshot - re-resolve
-            resolved, _ = await self.shift_service.resolve_for_timestamp(employee, record.check_in_time, tz)
+            updated_id = (await self.db.execute(upd)).scalar_one_or_none()
+            if updated_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "ALREADY_CHECKED_OUT",
+                        "message": "Attendance session was already checked out.",
+                    },
+                )
 
-        eval_result: CheckoutEval = self.shift_service.evaluate_checkout(
-            resolved, record.check_in_time, now_dt, logged_break_hours
-        )
+            await self.db.flush()
 
-        # 9. Save image proof locally
-        checkout_image_url = await save_base64_image(image_base64, prefix="checkout")
+            details = (
+                f"Face Check-Out Verified: Date={record.date} | Dist={distance:.3f} | "
+                f"Liveness={liveness_score:.2f} | NetHours={max(0.0, float(eval_result.working_hours or 0.0))} "
+                f"(Gross={round(elapsed_seconds(record.check_in_time, now_dt) / 3600.0, 2)}h, Break={logged_break_hours:.2f}h) | "
+                f"Overtime={max(0.0, float(eval_result.overtime_hours or 0.0))}h | "
+                f"Early={eval_result.is_early_checkout} ({max(0, int(eval_result.early_minutes or 0))}m) | "
+                f"GPS={lat_val},{lng_val}"
+            )
+            await write_audit_log(
+                self.db, user_id, "FACE_CHECK_OUT", ip_address, details, company_id=company_id, strict=True
+            )
+            await security_svc.attach_challenge_attendance(consumed_challenge_id, record.id)
 
-        # 10. Update record columns with early/overtime data
-        record.check_out_time = now_dt
-        record.checkout_image_url = checkout_image_url
-        record.working_hours = eval_result.working_hours
-        record.is_early_checkout = eval_result.is_early_checkout
-        record.early_minutes = eval_result.early_minutes
-        record.overtime_hours = eval_result.overtime_hours
-        record.attendance_state = AttendanceState.CHECKED_OUT
-        record.punch_type = "OUT"
-        if lat_val is not None:
-            record.latitude = lat_val
-        if lng_val is not None:
-            record.longitude = lng_val
-        if accuracy_val is not None:
-            record.location_accuracy = accuracy_val
-        if notes:
-            record.notes = f"{record.notes} | Checkout: {notes}" if record.notes else notes
+            response_snapshot = {
+                "id": str(record.id),
+                "employee_id": str(record.employee_id),
+                "company_id": str(record.company_id),
+                "date": record.date.isoformat() if record.date else None,
+                "check_in_time": record.check_in_time.isoformat() if record.check_in_time else None,
+                "check_out_time": now_dt.isoformat(),
+                "status": record.status,
+                "attendance_state": AttendanceState.CHECKED_OUT,
+                "working_hours": max(0.0, float(eval_result.working_hours or 0.0)),
+                "overtime_hours": max(0.0, float(eval_result.overtime_hours or 0.0)),
+                "is_early_checkout": bool(eval_result.is_early_checkout),
+                "early_minutes": max(0, int(eval_result.early_minutes or 0)),
+                "scheduled_break_minutes": resolved.break_duration_mins,
+                "scheduled_net_hours": resolved.scheduled_net_hours,
+                "liveness_score": liveness_score,
+                "face_distance": distance,
+            }
+            await security_svc.complete_idempotency(
+                claim_id, status_code=200, response_body=response_snapshot
+            )
 
-        # 11. Security Audit Log
-        details = (
-            f"Face Check-Out Verified: Date={record.date} | Dist={distance:.3f} | "
-            f"Liveness={liveness_score:.2f} | NetHours={eval_result.working_hours} "
-            f"(Gross={round(elapsed_seconds(record.check_in_time, now_dt) / 3600.0, 2)}h, Break={logged_break_hours:.2f}h) | "
-            f"Overtime={eval_result.overtime_hours}h | Early={eval_result.is_early_checkout} ({eval_result.early_minutes}m) | "
-            f"GPS={lat_val},{lng_val}"
-        )
-        await write_audit_log(self.db, user_id, "FACE_CHECK_OUT", ip_address, details, company_id=company_id)
+            await self.db.commit()
+            await self.db.refresh(record)
 
-        await self.db.commit()
-        await self.db.refresh(record)
-
-        record.employee_name = f"{employee.first_name} {employee.last_name}"
-        return record
+            record.employee_name = f"{employee.first_name} {employee.last_name}"
+            return record
+        except Exception:
+            await self.db.rollback()
+            if uploaded_image_key:
+                try:
+                    await delete_biometric_image(uploaded_image_key)
+                except Exception:
+                    pass
+            await security_svc.burn_consumed_challenge_after_rollback(consumed_challenge_id)
+            raise
 
     async def check_out(
         self,
