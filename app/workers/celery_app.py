@@ -44,6 +44,7 @@ try:
             "app.workers.automation_tasks",
             "app.workers.notification_tasks",
             "app.workers.payroll_tasks",
+            "app.workers.jd_generation_tasks",
         ],
     )
 
@@ -75,6 +76,7 @@ try:
         task_routes={
             "app.workers.resume_tasks.*": {"queue": "resume_parsing"},
             "app.workers.notification_tasks.*": {"queue": "notifications"},
+            "app.workers.jd_generation_tasks.*": {"queue": "jd_generation"},
         },
         task_default_queue="default",
         beat_schedule={

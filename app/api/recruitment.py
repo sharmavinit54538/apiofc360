@@ -4,6 +4,7 @@ import uuid
 from typing import Annotated, Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Form, Query, Request, UploadFile, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.jobs import check_ai_jd_rate_limit
@@ -250,7 +251,8 @@ async def generate_recruitment_job_description(
     payload: JobDescriptionStructuredRequest,
     claims: Annotated[dict, Depends(require_recruitment_writer)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> APIResponse[JobDescriptionStructuredResponse]:
+    request: Request,
+) -> Any:
     """Generate a structured, role-specific job description using AI."""
     from app.services.jd_generator_service import get_jd_generator_service
     from app.services.jd_normalizer import extract_authorized_company_context
@@ -260,6 +262,13 @@ async def generate_recruitment_job_description(
     started = time.perf_counter()
     company_ctx = await extract_authorized_company_context(db, claims)
     logging.getLogger(__name__).info("ai_jd_stage stage=organization_lookup duration_ms=%.1f", (time.perf_counter() - started) * 1000)
+    if "respond-async" in request.headers.get("Prefer", ""):
+        from app.services.jd_generation_jobs import submit_jd_job
+        accepted = await submit_jd_job(payload, company_ctx, claims)
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={"success": True, "message": "JD generation queued", "data": accepted, "errors": None},
+        )
     generator = get_jd_generator_service()
     structured_jd = await generator.generate_structured_jd(payload, company_ctx)
     logging.getLogger(__name__).info("ai_jd_stage stage=response_build duration_ms=%.1f", (time.perf_counter() - started) * 1000)
@@ -269,6 +278,24 @@ async def generate_recruitment_job_description(
         data=structured_jd,
         errors=None,
     )
+
+
+@router.get("/jobs/generate-description/{job_id}", response_model=APIResponse[Any])
+async def get_recruitment_jd_generation_job(
+    job_id: str,
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
+) -> APIResponse[Any]:
+    from app.services.jd_generation_jobs import get_owned_jd_job
+    return APIResponse[Any](success=True, message="JD generation status", data=await get_owned_jd_job(job_id, claims), errors=None)
+
+
+@router.delete("/jobs/generate-description/{job_id}", response_model=APIResponse[Any])
+async def cancel_recruitment_jd_generation_job(
+    job_id: str,
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
+) -> APIResponse[Any]:
+    from app.services.jd_generation_jobs import cancel_owned_jd_job
+    return APIResponse[Any](success=True, message="JD generation cancelled", data=await cancel_owned_jd_job(job_id, claims), errors=None)
 
 
 @router.post(
