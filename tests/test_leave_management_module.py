@@ -262,6 +262,7 @@ async def test_client_total_days_ignored():
         used_days=Decimal("0.0"),
     )
     service.repo.get_employee_leave_policy_by_type = AsyncMock(return_value=policy)
+    service.repo.get_employee_leave_policy_by_type_for_date = AsyncMock(return_value=policy)
     service.repo.get_pending_leave_days_by_type = AsyncMock(return_value=Decimal("0.0"))
 
     # Mock attendance period check and calculate_leave_duration
@@ -269,9 +270,9 @@ async def test_client_total_days_ignored():
          patch("app.services.leave_service.calculate_leave_duration", new_callable=AsyncMock) as mock_calc:
         mock_calc.return_value = Decimal("3.0")
         
-        # Client passes bogus total_days=99.0 for a 3-day range (Oct 10 to Oct 12)
-        start_d = date(2026, 10, 10)
-        end_d = date(2026, 10, 12)
+        # Use future dates to avoid backdating restrictions
+        start_d = date.today() + timedelta(days=10)
+        end_d = start_d + timedelta(days=2)
         req = LeaveRequestCreate(
             leave_type="Sick Leave",
             start_date=start_d,
