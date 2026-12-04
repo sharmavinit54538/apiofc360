@@ -1,28 +1,167 @@
 """Authorization and Permission utilities for Payroll module."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
 import uuid
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
+from fastapi import Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.payroll.constants import ADMIN_OR_MANAGER_ROLES, ADMIN_ROLES
+from app.api.payroll.constants import (
+    ADMIN_OR_MANAGER_ROLES,
+    ADMIN_ROLES,
+    PAYROLL_ORG_OPERATOR_ROLES,
+)
 from app.api.payroll.exceptions import ForbiddenException, UnauthorizedException
+from app.middleware.auth import get_current_user_claims
 from app.models.payroll import StatutoryComplianceConfig
-from app.models.user.role import RoleEnum
+from app.models.user.role import OFFICIAL_SUPER_ADMIN_EMAIL, RoleEnum
 
 logger = logging.getLogger(__name__)
 
 #: Error code emitted (and audited) whenever a maker tries to approve their own work.
 MAKER_CHECKER_VIOLATION = "MAKER_CHECKER_VIOLATION"
 
-# Granular attendance-close permissions.  They are also seeded by the Step 3
-# migration; the role fallback preserves compatibility with existing JWTs that
-# pre-date granular permission claims.
+# Granular P-03 Payroll Permission Identifiers (deny-by-default)
+PAYROLL_READ = "payroll.read"
+PAYROLL_CALCULATE = "payroll.calculate"
+PAYROLL_VALIDATE = "payroll.validate"
+PAYROLL_PROCESS = "payroll.process"
+PAYROLL_REVIEW = "payroll.review"
+PAYROLL_APPROVE = "payroll.approve"
+PAYROLL_FINALIZE = "payroll.finalize"
+PAYROLL_PAYMENT_INITIATE = "payroll.payment.initiate"
+PAYROLL_PAYMENT_RECONCILE = "payroll.payment.reconcile"
+PAYROLL_REPORTS = "payroll.reports"
+PAYROLL_PAYSLIP_SELF = "payroll.payslip.self"
+PAYROLL_SETTINGS_MANAGE = "payroll.settings.manage"
+PAYROLL_SALARY_MANAGE = "payroll.salary.manage"
+PAYROLL_FNF_MANAGE = "payroll.fnf.manage"
+PAYROLL_FNF_APPROVE = "payroll.fnf.approve"
+
+# Legacy/granular attendance & platform constants
 PAYROLL_LOCK_ATTENDANCE = "payroll:lock_attendance"
 PAYROLL_UNLOCK_ATTENDANCE = "payroll:unlock_attendance"
+PAYROLL_PLATFORM_METRICS = "payroll.platform.metrics"
+
+ALL_PAYROLL_PERMISSIONS: tuple[str, ...] = (
+    PAYROLL_READ,
+    PAYROLL_CALCULATE,
+    PAYROLL_VALIDATE,
+    PAYROLL_PROCESS,
+    PAYROLL_REVIEW,
+    PAYROLL_APPROVE,
+    PAYROLL_FINALIZE,
+    PAYROLL_PAYMENT_INITIATE,
+    PAYROLL_PAYMENT_RECONCILE,
+    PAYROLL_REPORTS,
+    PAYROLL_PAYSLIP_SELF,
+    PAYROLL_SETTINGS_MANAGE,
+    PAYROLL_SALARY_MANAGE,
+    PAYROLL_FNF_MANAGE,
+    PAYROLL_FNF_APPROVE,
+)
+
+_ORG_OWNER_PERMISSIONS = frozenset(ALL_PAYROLL_PERMISSIONS) | frozenset(
+    {PAYROLL_LOCK_ATTENDANCE, PAYROLL_UNLOCK_ATTENDANCE}
+)
+_HR_ADMIN_PERMISSIONS = frozenset(
+    {
+        PAYROLL_READ,
+        PAYROLL_CALCULATE,
+        PAYROLL_VALIDATE,
+        PAYROLL_PROCESS,
+        PAYROLL_REVIEW,
+        PAYROLL_REPORTS,
+        PAYROLL_PAYSLIP_SELF,
+        PAYROLL_SETTINGS_MANAGE,
+        PAYROLL_SALARY_MANAGE,
+        PAYROLL_FNF_MANAGE,
+        PAYROLL_LOCK_ATTENDANCE,
+        PAYROLL_UNLOCK_ATTENDANCE,
+    }
+)
+_PAYROLL_ADMIN_PERMISSIONS = frozenset(
+    {
+        PAYROLL_READ,
+        PAYROLL_CALCULATE,
+        PAYROLL_VALIDATE,
+        PAYROLL_PROCESS,
+        PAYROLL_REVIEW,
+        PAYROLL_REPORTS,
+        PAYROLL_PAYSLIP_SELF,
+        PAYROLL_SALARY_MANAGE,
+        PAYROLL_FNF_MANAGE,
+        PAYROLL_LOCK_ATTENDANCE,
+    }
+)
+_FINANCE_ADMIN_PERMISSIONS = frozenset(
+    {
+        PAYROLL_READ,
+        PAYROLL_REVIEW,
+        PAYROLL_APPROVE,
+        PAYROLL_FINALIZE,
+        PAYROLL_PAYMENT_INITIATE,
+        PAYROLL_PAYMENT_RECONCILE,
+        PAYROLL_REPORTS,
+        PAYROLL_PAYSLIP_SELF,
+        PAYROLL_FNF_APPROVE,
+    }
+)
+_LIMITED_EXEC_PERMISSIONS = frozenset({PAYROLL_PAYSLIP_SELF})
+_SELF_ONLY_PERMISSIONS = frozenset({PAYROLL_PAYSLIP_SELF})
+_EMPTY_PERMISSIONS: frozenset[str] = frozenset()
+
+ROLE_DEFAULT_PAYROLL_PERMISSIONS: dict[str, frozenset[str]] = {
+    RoleEnum.ORG_OWNER.value: _ORG_OWNER_PERMISSIONS,
+    "organization_owner": _ORG_OWNER_PERMISSIONS,
+    "owner": _ORG_OWNER_PERMISSIONS,
+    RoleEnum.COMPANY_ADMIN.value: _ORG_OWNER_PERMISSIONS,
+    RoleEnum.ADMIN.value: _ORG_OWNER_PERMISSIONS,
+    RoleEnum.HR_ADMIN.value: _HR_ADMIN_PERMISSIONS,
+    RoleEnum.HR_MANAGER.value: _HR_ADMIN_PERMISSIONS,
+    "hr": _HR_ADMIN_PERMISSIONS,
+    "hradmin": _HR_ADMIN_PERMISSIONS,
+    RoleEnum.PAYROLL_ADMIN.value: _PAYROLL_ADMIN_PERMISSIONS,
+    "payrolladmin": _PAYROLL_ADMIN_PERMISSIONS,
+    RoleEnum.FINANCE_ADMIN.value: _FINANCE_ADMIN_PERMISSIONS,
+    "financeadmin": _FINANCE_ADMIN_PERMISSIONS,
+    "finance": _FINANCE_ADMIN_PERMISSIONS,
+    RoleEnum.CFO.value: _FINANCE_ADMIN_PERMISSIONS,
+    RoleEnum.EXECUTIVE.value: _FINANCE_ADMIN_PERMISSIONS,
+    RoleEnum.CEO.value: _ORG_OWNER_PERMISSIONS,
+    RoleEnum.COO.value: frozenset({PAYROLL_READ, PAYROLL_REVIEW, PAYROLL_REPORTS, PAYROLL_PAYSLIP_SELF}),
+    "chro": _HR_ADMIN_PERMISSIONS,
+    RoleEnum.CTO.value: _LIMITED_EXEC_PERMISSIONS,
+    RoleEnum.CMO.value: _LIMITED_EXEC_PERMISSIONS,
+    RoleEnum.CLO.value: _LIMITED_EXEC_PERMISSIONS,
+    RoleEnum.CISO.value: _LIMITED_EXEC_PERMISSIONS,
+    RoleEnum.CIO.value: _LIMITED_EXEC_PERMISSIONS,
+    RoleEnum.MANAGER.value: _SELF_ONLY_PERMISSIONS,
+    "lead": _SELF_ONLY_PERMISSIONS,
+    "team_lead": _SELF_ONLY_PERMISSIONS,
+    RoleEnum.EMPLOYEE.value: _SELF_ONLY_PERMISSIONS,
+    RoleEnum.INTERN.value: _SELF_ONLY_PERMISSIONS,
+    RoleEnum.IT_ADMIN.value: _EMPTY_PERMISSIONS,
+    "itadmin": _EMPTY_PERMISSIONS,
+    "it": _EMPTY_PERMISSIONS,
+    "tech_admin": _EMPTY_PERMISSIONS,
+    "system_admin": _EMPTY_PERMISSIONS,
+    "it_system_admin": _EMPTY_PERMISSIONS,
+    "sysadmin": _EMPTY_PERMISSIONS,
+    "sys_admin": _EMPTY_PERMISSIONS,
+    RoleEnum.SUPER_ADMIN.value: _EMPTY_PERMISSIONS,
+}
+
+_PERMISSION_ALIASES: dict[str, set[str]] = {
+    PAYROLL_LOCK_ATTENDANCE: {PAYROLL_PROCESS, PAYROLL_CALCULATE},
+    PAYROLL_UNLOCK_ATTENDANCE: {PAYROLL_SETTINGS_MANAGE},
+    "payroll:view_payslips": {PAYROLL_READ},
+    "payroll:manage_payslips": {PAYROLL_PROCESS, PAYROLL_SETTINGS_MANAGE},
+}
 
 
 def _require_authenticated(claims: dict | None) -> dict:
@@ -62,24 +201,77 @@ def _require_tenant_id(
         raise ForbiddenException("Invalid company tenant scope.") from exc
 
 
-def _require_payroll_permission(claims: dict | None, permission: str) -> None:
-    """Require a granular permission, with an admin/manager role fallback (fail-closed)."""
+def _raw_role_str(claims: dict | None) -> Optional[str]:
+    if not isinstance(claims, dict):
+        return None
+    role = claims.get("role")
+    return str(role).strip().lower() if role else None
+
+
+def resolve_payroll_permissions(claims: dict | None) -> set[str]:
+    """Resolve effective fail-closed payroll permissions for the authenticated caller."""
     verified = _reject_super_admin(claims)
+    raw_role = _raw_role_str(verified)
+    norm_role = _role(verified)
+    if norm_role is None:
+        return set()
+
     raw_permissions = verified.get("permissions")
     if raw_permissions is None:
         raw_permissions = verified.get("permission_codes")
     if raw_permissions is not None:
         if isinstance(raw_permissions, str):
-            permissions = {raw_permissions}
+            explicit = {raw_permissions.strip()} if raw_permissions.strip() else set()
         else:
             try:
-                permissions = {str(p) for p in raw_permissions}
+                explicit = {str(p).strip() for p in raw_permissions if str(p).strip()}
             except TypeError:
-                permissions = set()
-        if permission not in permissions and "*" not in permissions and "payroll:*" not in permissions:
-            raise ForbiddenException(f"Permission '{permission}' required.")
-        return
-    _require_admin_or_manager(verified)
+                explicit = set()
+        if "*" in explicit or "payroll:*" in explicit:
+            if norm_role in {RoleEnum.IT_ADMIN.value, RoleEnum.MANAGER.value, RoleEnum.EMPLOYEE.value, RoleEnum.INTERN.value}:
+                # Defense-in-depth: prevent wildcard token bloat from escalating IT/Employee/Manager defaults
+                return set(ROLE_DEFAULT_PAYROLL_PERMISSIONS.get(norm_role, _EMPTY_PERMISSIONS))
+            return set(ALL_PAYROLL_PERMISSIONS) | {PAYROLL_LOCK_ATTENDANCE, PAYROLL_UNLOCK_ATTENDANCE}
+        return explicit
+
+    if raw_role and raw_role in ROLE_DEFAULT_PAYROLL_PERMISSIONS:
+        return set(ROLE_DEFAULT_PAYROLL_PERMISSIONS[raw_role])
+    return set(ROLE_DEFAULT_PAYROLL_PERMISSIONS.get(norm_role, _EMPTY_PERMISSIONS))
+
+
+def _require_payroll_permission(claims: dict | None, *permissions: str) -> dict:
+    """Require one of the specified granular payroll permissions (strict deny-by-default)."""
+    verified = _reject_super_admin(claims)
+    _require_tenant_id(verified)
+    effective = resolve_payroll_permissions(verified)
+
+    for perm in permissions:
+        if perm in effective:
+            return verified
+        aliases = _PERMISSION_ALIASES.get(perm, set())
+        if aliases and (effective & aliases):
+            return verified
+
+    needed_label = ", ".join(permissions)
+    raise ForbiddenException(f"Permission '{needed_label}' required.")
+
+
+def require_payroll_permission(*permissions: str) -> Callable[[dict], dict]:
+    """FastAPI dependency enforcing at least one granular payroll permission."""
+    def _dep(claims: dict = Depends(get_current_user_claims)) -> dict:
+        return _require_payroll_permission(claims, *permissions)
+
+    return _dep
+
+
+def require_platform_super_admin_metrics(claims: dict | None) -> dict:
+    """Allow strictly official Super Admin to read redacted platform-level aggregate metrics only."""
+    verified = _require_authenticated(claims)
+    role = _role(verified)
+    email = str(verified.get("email") or "").strip().lower()
+    if role != RoleEnum.SUPER_ADMIN.value or (email and email != OFFICIAL_SUPER_ADMIN_EMAIL):
+        raise ForbiddenException("Official Super Admin platform authorization required.")
+    return verified
 
 
 def _uid(claims: dict | None) -> Optional[uuid.UUID]:
@@ -134,19 +326,31 @@ def _has_explicit_permission(claims: dict | None, *needed: str) -> bool:
     """Return True only when explicit permission claims include one of *needed*."""
     if not claims or not isinstance(claims, dict):
         return False
+    role = _role(claims)
+    if role == RoleEnum.SUPER_ADMIN.value:
+        return False
     raw_permissions = claims.get("permissions")
     if raw_permissions is None:
         raw_permissions = claims.get("permission_codes")
     if raw_permissions is None:
         return False
     if isinstance(raw_permissions, str):
-        perms = {raw_permissions}
+        perms = {raw_permissions.strip()} if raw_permissions.strip() else set()
     else:
         try:
-            perms = {str(p) for p in raw_permissions}
+            perms = {str(p).strip() for p in raw_permissions if str(p).strip()}
         except TypeError:
             return False
-    return bool(perms & set(needed) or "*" in perms or "payroll:*" in perms)
+    if perms & set(needed):
+        return True
+    if ("*" in perms or "payroll:*" in perms) and role not in {
+        RoleEnum.IT_ADMIN.value,
+        RoleEnum.MANAGER.value,
+        RoleEnum.EMPLOYEE.value,
+        RoleEnum.INTERN.value,
+    }:
+        return True
+    return False
 
 
 async def _is_payslip_admin_authorized(
@@ -159,15 +363,13 @@ async def _is_payslip_admin_authorized(
     Platform Super Admin is strictly blocked. Tenant Managers are denied unless
     explicitly authorized by BOTH company policy (`hr_settings.allow_manager_payslip_access`
     or `payslip_settings.allow_manager_payslip_access`) AND backend permission claims
-    (`payroll:view_payslips` / `payroll:manage_payslips`); reporting hierarchy alone never
-    grants salary access.
+    (`payroll:view_payslips` / `payroll:manage_payslips` / `payroll.read`); reporting
+    hierarchy alone never grants salary access.
     """
     verified = _reject_super_admin(claims)
     role = _role(verified)
-    if role in ADMIN_ROLES or role == RoleEnum.EXECUTIVE.value:
-        return True
     if role == RoleEnum.MANAGER.value:
-        if not _has_explicit_permission(verified, "payroll:view_payslips", "payroll:manage_payslips"):
+        if not _has_explicit_permission(verified, "payroll:view_payslips", "payroll:manage_payslips", PAYROLL_READ):
             return False
         if company_id is None:
             return False
@@ -179,7 +381,9 @@ async def _is_payslip_admin_authorized(
         hr_cfg = comp.hr_settings if isinstance(comp.hr_settings, dict) else {}
         ps_cfg = comp.payslip_settings if isinstance(comp.payslip_settings, dict) else {}
         return bool(hr_cfg.get("allow_manager_payslip_access") or ps_cfg.get("allow_manager_payslip_access"))
-    return False
+
+    effective = resolve_payroll_permissions(verified)
+    return bool(effective & {PAYROLL_READ, PAYROLL_PROCESS, "payroll:view_payslips", "payroll:manage_payslips"})
 
 
 async def _require_payslip_manager_or_admin(
@@ -219,25 +423,12 @@ async def is_maker_checker_enforced(
 ) -> bool:
     """Return whether strict maker-checker applies to this tenant.
 
-    The policy is read from the tenant's *own* active
-    ``StatutoryComplianceConfig`` row (``payroll_maker_checker_enforced``).  The
-    lookup is deliberately scoped to ``company_id`` only — the shared/global
-    template row (``company_id IS NULL``) never decides a tenant's control
-    policy, and a tenant without a configured row is not silently subjected to a
-    global default it never set.
+    P-10 Fail-Closed Rule: Strict dual-control maker-checker is ALWAYS enforced for
+    sensitive financial payroll operations even if the tenant's configuration row
+    is missing, unconfigured, or attempts to disable dual control.
     """
-    tenant_id = _as_uuid(company_id)
-    if tenant_id is None:
-        return False
-
-    stmt = select(StatutoryComplianceConfig).where(
-        StatutoryComplianceConfig.company_id == tenant_id,
-        StatutoryComplianceConfig.is_active == True,  # noqa: E712
-    )
-    config = (await session.execute(stmt)).scalar_one_or_none()
-    if config is None:
-        return False
-    return bool(getattr(config, "payroll_maker_checker_enforced", False))
+    _ = session, company_id
+    return True
 
 
 async def enforce_maker_checker(
@@ -251,32 +442,35 @@ async def enforce_maker_checker(
     actor_role: Optional[str] = None,
     action: str = "APPROVE",
     before_status: Optional[str] = None,
+    reason: Optional[str] = None,
 ) -> bool:
-    """Enforce dual control on an approval.
+    """Enforce dual control on a sensitive payroll financial action (always fail-closed).
 
-    Raises ``ForbiddenException`` (HTTP 403, code ``MAKER_CHECKER_VIOLATION``)
-    when the tenant enforces maker-checker and the approving user is one of the
-    users who initiated/processed the entity.  Every violation — and every
-    allowed approval made under an enforced policy — is written to the immutable
-    payroll audit log.
+    Raises ``ForbiddenException`` (HTTP 403, code ``MAKER_CHECKER_VIOLATION``) when:
+    - No authenticated approver identity is supplied, OR
+    - The acting user is one of the users who initiated/processed/approved the prior
+      maker step listed in ``maker_ids``.
 
-    Returns ``True`` when the policy is active and the approver is a different
-    user (i.e. dual control was actually exercised), ``False`` when the tenant
-    has no active maker-checker policy.
+    Every violation and every verified dual-control action is logged to ``PayrollAuditLog``.
     """
-    if not await is_maker_checker_enforced(session, company_id):
-        return False
+    await is_maker_checker_enforced(session, company_id)
 
     approver = _as_uuid(approver_id)
     makers = {m for m in (_as_uuid(mid) for mid in (maker_ids or ())) if m is not None}
 
-    if approver is not None and approver in makers:
+    if approver is None:
+        raise ForbiddenException(
+            message=f"Authenticated actor identity required for maker-checker controlled {entity_type} {action}.",
+            code=MAKER_CHECKER_VIOLATION,
+        )
+
+    if approver in makers:
         from app.services.payroll.audit_service import PayrollAuditService
 
         message = (
             f"Maker-checker violation: user '{approver}' initiated or processed this "
-            f"{entity_type} and cannot also approve it. A different authorized user "
-            "must approve."
+            f"{entity_type} and cannot also perform '{action}'. A different authorized user "
+            "must perform this action."
         )
         await PayrollAuditService.log_event(
             session=session,
@@ -292,6 +486,8 @@ async def enforce_maker_checker(
             extra_data={
                 "violation": MAKER_CHECKER_VIOLATION,
                 "maker_ids": [str(m) for m in sorted(makers)],
+                "justification": reason,
+                "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
             },
         )
         await session.commit()
@@ -316,10 +512,12 @@ async def enforce_maker_checker(
         actor_role=actor_role,
         before_status=before_status,
         after_status=before_status,
-        reason="Dual control satisfied: approver differs from maker/processor.",
+        reason=reason or "Dual control satisfied: acting checker differs from maker/processor.",
         extra_data={
             "maker_ids": [str(m) for m in sorted(makers)],
-            "approver_id": str(approver) if approver else None,
+            "approver_id": str(approver),
+            "justification": reason,
+            "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
         },
     )
     return True

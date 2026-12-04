@@ -6,17 +6,43 @@ from app.models.user.role import RoleEnum
 # Job store for async operations
 _JOB_STORE: dict[str, dict] = {}
 
-# Canonical Role groupings using RoleEnum (tenant operational roles only; Super Admin is platform-owner only)
+# Canonical Role groupings using RoleEnum (tenant payroll roles only;
+# Super Admin, IT Admin, and Managers have NO default organization-wide payroll access)
 ADMIN_ROLES = (
+    RoleEnum.ORG_OWNER.value,
     RoleEnum.HR_ADMIN.value,
-    RoleEnum.IT_ADMIN.value,
+    RoleEnum.PAYROLL_ADMIN.value,
+    RoleEnum.FINANCE_ADMIN.value,
+    RoleEnum.ADMIN.value,
+    RoleEnum.COMPANY_ADMIN.value,
+    RoleEnum.HR_MANAGER.value,
 )
 
 ADMIN_OR_MANAGER_ROLES = (
+    RoleEnum.ORG_OWNER.value,
     RoleEnum.HR_ADMIN.value,
-    RoleEnum.IT_ADMIN.value,
+    RoleEnum.PAYROLL_ADMIN.value,
+    RoleEnum.FINANCE_ADMIN.value,
+    RoleEnum.ADMIN.value,
+    RoleEnum.COMPANY_ADMIN.value,
+    RoleEnum.HR_MANAGER.value,
     RoleEnum.EXECUTIVE.value,
+    RoleEnum.CEO.value,
+    RoleEnum.CFO.value,
     RoleEnum.MANAGER.value,
+)
+
+PAYROLL_ORG_OPERATOR_ROLES = (
+    RoleEnum.ORG_OWNER.value,
+    RoleEnum.HR_ADMIN.value,
+    RoleEnum.PAYROLL_ADMIN.value,
+    RoleEnum.FINANCE_ADMIN.value,
+    RoleEnum.ADMIN.value,
+    RoleEnum.COMPANY_ADMIN.value,
+    RoleEnum.HR_MANAGER.value,
+    RoleEnum.EXECUTIVE.value,
+    RoleEnum.CEO.value,
+    RoleEnum.CFO.value,
 )
 
 # Status constants

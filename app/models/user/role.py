@@ -21,7 +21,10 @@ class RoleEnum(str, enum.Enum):
     # Executive & Admin roles present in production database
     ADMIN = "admin"
     COMPANY_ADMIN = "company_admin"
+    ORG_OWNER = "org_owner"
     HR_MANAGER = "hr_manager"
+    PAYROLL_ADMIN = "payroll_admin"
+    FINANCE_ADMIN = "finance_admin"
     CEO = "ceo"
     CTO = "cto"
     CFO = "cfo"
@@ -46,14 +49,20 @@ class RoleEnum(str, enum.Enum):
             "superadmin": cls.SUPER_ADMIN,
             "super_admin": cls.SUPER_ADMIN,
             "super_administrator": cls.SUPER_ADMIN,
+            "org_owner": cls.ORG_OWNER,
+            "organization_owner": cls.ORG_OWNER,
+            "owner": cls.ORG_OWNER,
             "admin": cls.HR_ADMIN,
             "company_admin": cls.HR_ADMIN,
             "hr": cls.HR_ADMIN,
             "hradmin": cls.HR_ADMIN,
             "hr_admin": cls.HR_ADMIN,
             "hr_manager": cls.HR_ADMIN,
-            "payroll_admin": cls.HR_ADMIN,
-            "finance": cls.HR_ADMIN,
+            "payroll_admin": cls.PAYROLL_ADMIN,
+            "payrolladmin": cls.PAYROLL_ADMIN,
+            "finance_admin": cls.FINANCE_ADMIN,
+            "financeadmin": cls.FINANCE_ADMIN,
+            "finance": cls.FINANCE_ADMIN,
             "itadmin": cls.IT_ADMIN,
             "it_admin": cls.IT_ADMIN,
             "it": cls.IT_ADMIN,
@@ -102,7 +111,10 @@ class RoleEnum(str, enum.Enum):
         """Check if role has administrative privileges."""
         return self in (
             RoleEnum.SUPER_ADMIN,
+            RoleEnum.ORG_OWNER,
             RoleEnum.HR_ADMIN,
+            RoleEnum.PAYROLL_ADMIN,
+            RoleEnum.FINANCE_ADMIN,
             RoleEnum.IT_ADMIN,
             RoleEnum.ADMIN,
             RoleEnum.COMPANY_ADMIN,
@@ -117,6 +129,7 @@ class RoleEnum(str, enum.Enum):
         return self in (
             RoleEnum.MANAGER,
             RoleEnum.SUPER_ADMIN,
+            RoleEnum.ORG_OWNER,
             RoleEnum.HR_ADMIN,
             RoleEnum.EXECUTIVE,
             RoleEnum.HR_MANAGER,
@@ -135,7 +148,9 @@ class RoleEnum(str, enum.Enum):
         return self in (
             RoleEnum.EXECUTIVE,
             RoleEnum.SUPER_ADMIN,
+            RoleEnum.ORG_OWNER,
             RoleEnum.HR_ADMIN,
+            RoleEnum.FINANCE_ADMIN,
             RoleEnum.CEO,
             RoleEnum.CTO,
             RoleEnum.CFO,
