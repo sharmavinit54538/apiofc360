@@ -10,8 +10,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
 from app.api.payroll.permissions import (
-    PAYROLL_LOCK_ATTENDANCE, PAYROLL_UNLOCK_ATTENDANCE,
-    _require_admin_or_manager, _require_payroll_permission, _require_tenant_id, _role, _uid,
+    PAYROLL_CALCULATE,
+    PAYROLL_FINALIZE,
+    PAYROLL_LOCK_ATTENDANCE,
+    PAYROLL_PROCESS,
+    PAYROLL_READ,
+    PAYROLL_SETTINGS_MANAGE,
+    PAYROLL_UNLOCK_ATTENDANCE,
+    _require_payroll_permission,
+    _require_tenant_id,
+    _role,
+    _uid,
 )
 from app.db.database import get_db_session
 from app.schemas.payroll_v2.cycles import PayrollCycleActionRequest, PayrollCycleCreateRequest, PayrollCycleLockRequest
@@ -65,8 +74,8 @@ async def list_payroll_cycles(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     res = await PayrollCycleService.list_cycles(
         db,
         company_id=c_uuid,
@@ -88,8 +97,8 @@ async def create_payroll_cycle(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_CALCULATE, PAYROLL_PROCESS, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     user_id = _uid(claims)
     user_role = _role(claims)
     cycle = await PayrollCycleService.create_cycle(
@@ -118,8 +127,8 @@ async def get_payroll_cycle(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     cycle = await PayrollCycleService.get_cycle(db, cycleId, company_id=c_uuid)
     return _ok(_period_dict(cycle), "Payroll period retrieved successfully")
 
@@ -132,9 +141,10 @@ async def lock_attendance_v2(
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_payroll_permission(claims, PAYROLL_LOCK_ATTENDANCE)
+    c_uuid = _require_tenant_id(claims)
     cycle = await PayrollCycleService.lock_attendance(
         db, cycleId, user_id=_uid(claims), user_role=_role(claims),
-        company_id=uuid.UUID(claims["company_id"]) if claims and claims.get("company_id") else None,
+        company_id=c_uuid,
     )
     return _ok(_period_dict(cycle), "Attendance locked and payroll inputs synchronised successfully")
 
@@ -148,9 +158,10 @@ async def unlock_attendance_v2(
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_payroll_permission(claims, PAYROLL_UNLOCK_ATTENDANCE)
+    c_uuid = _require_tenant_id(claims)
     cycle = await PayrollCycleService.unlock_attendance(
         db, cycleId, reason=payload.reason, user_id=_uid(claims), user_role=_role(claims),
-        company_id=uuid.UUID(claims["company_id"]) if claims and claims.get("company_id") else None,
+        company_id=c_uuid,
     )
     return _ok(_period_dict(cycle), "Attendance unlocked and reason recorded in payroll audit")
 
@@ -163,8 +174,8 @@ async def lock_payroll_cycle(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_FINALIZE, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     user_id = _uid(claims)
     user_role = _role(claims)
     cycle = await PayrollCycleService.lock_cycle(
@@ -186,8 +197,8 @@ async def reopen_payroll_cycle(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_FINALIZE, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     user_id = _uid(claims)
     user_role = _role(claims)
     cycle = await PayrollCycleService.reopen_cycle(
@@ -209,8 +220,8 @@ async def void_payroll_cycle(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_FINALIZE, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     user_id = _uid(claims)
     user_role = _role(claims)
     cycle = await PayrollCycleService.void_cycle(

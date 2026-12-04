@@ -5,119 +5,38 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 import uuid
 
-from sqlalchemy import select, update, delete
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.payroll import PayCycle, PayrollCycleHistory, PayrollCycleLog, PayrollAuditLog
+from app.models.payroll import PayCycle, PayrollCycleLog
 
 
 class PayCycleFullService:
     @staticmethod
-    async def list_cycles(db: AsyncSession, status_filter: Optional[str] = None) -> List[PayCycle]:
-        """Fetch all payroll cycles ordered by period and start date."""
+    async def list_cycles(
+        db: AsyncSession,
+        status_filter: Optional[str] = None,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> List[PayCycle]:
+        """Fetch all payroll cycles for the organization ordered by period."""
         stmt = select(PayCycle)
+        if company_id is not None:
+            stmt = stmt.where(PayCycle.company_id == company_id)
         if status_filter:
             stmt = stmt.where(PayCycle.status == status_filter.upper())
         stmt = stmt.order_by(PayCycle.period_year.desc(), PayCycle.period_month.desc(), PayCycle.created_at.desc())
-        
+
         res = await db.execute(stmt)
-        cycles = res.scalars().all()
-
-        if not cycles:
-            # Seed initial active payroll cycle if database is empty
-            initial_cycle = PayCycle(
-                name="July 2026 Regular Payroll Cycle",
-                frequency="MONTHLY",
-                period_month=7,
-                period_year=2026,
-                status="RUNNING",
-                start_date=date(2026, 7, 1),
-                end_date=date(2026, 7, 31),
-                processing_date=date(2026, 7, 28),
-                payment_date=date(2026, 7, 31),
-                payslip_generation_date=date(2026, 7, 29),
-                attendance_lock_date=date(2026, 7, 25),
-                leave_lock_date=date(2026, 7, 25),
-                overtime_lock_date=date(2026, 7, 26),
-                tax_calculation_date=date(2026, 7, 27),
-                bonus_processing_date=date(2026, 7, 26),
-                is_active=True,
-                is_locked=False,
-                locks={
-                    "attendance": True,
-                    "leaves": True,
-                    "overtime": False,
-                    "components": False,
-                    "tax": False,
-                    "payslips": False
-                },
-                automation={
-                    "auto_generation": True,
-                    "auto_payslip": True,
-                    "auto_calc": True,
-                    "auto_email": True,
-                    "auto_whatsapp": False,
-                    "auto_rollover": True
-                },
-                total_employees=142,
-                total_gross=1250000.00,
-                total_deductions=185000.00,
-                total_net=1065000.00,
-                remarks="Current active regular monthly cycle"
-            )
-            db.add(initial_cycle)
-
-            # Seed an upcoming scheduled cycle
-            upcoming_cycle = PayCycle(
-                name="August 2026 Regular Payroll Cycle",
-                frequency="MONTHLY",
-                period_month=8,
-                period_year=2026,
-                status="SCHEDULED",
-                start_date=date(2026, 8, 1),
-                end_date=date(2026, 8, 31),
-                processing_date=date(2026, 8, 28),
-                payment_date=date(2026, 8, 31),
-                payslip_generation_date=date(2026, 8, 29),
-                attendance_lock_date=date(2026, 8, 25),
-                leave_lock_date=date(2026, 8, 25),
-                overtime_lock_date=date(2026, 8, 26),
-                is_active=False,
-                is_locked=False,
-                locks={
-                    "attendance": False,
-                    "leaves": False,
-                    "overtime": False,
-                    "components": False,
-                    "tax": False,
-                    "payslips": False
-                },
-                automation={
-                    "auto_generation": True,
-                    "auto_payslip": True,
-                    "auto_calc": True,
-                    "auto_email": True,
-                    "auto_whatsapp": False,
-                    "auto_rollover": True
-                },
-                total_employees=145,
-                total_gross=0.0,
-                total_deductions=0.0,
-                total_net=0.0,
-                remarks="Upcoming scheduled cycle"
-            )
-            db.add(upcoming_cycle)
-            await db.commit()
-
-            res = await db.execute(stmt)
-            cycles = res.scalars().all()
-
-        return list(cycles)
+        return list(res.scalars().all())
 
     @staticmethod
-    async def get_cycle_by_id(db: AsyncSession, cycle_id: uuid.UUID) -> Optional[PayCycle]:
-        """Get single cycle by ID."""
+    async def get_cycle_by_id(
+        db: AsyncSession, cycle_id: uuid.UUID, company_id: Optional[uuid.UUID] = None
+    ) -> Optional[PayCycle]:
+        """Get single cycle by ID scoped to organization."""
         stmt = select(PayCycle).where(PayCycle.id == cycle_id)
+        if company_id is not None:
+            stmt = stmt.where(PayCycle.company_id == company_id)
         res = await db.execute(stmt)
         return res.scalars().first()
 
@@ -127,17 +46,21 @@ class PayCycleFullService:
         data: Dict[str, Any],
         actor_email: Optional[str] = None,
         ip_address: Optional[str] = None,
-        browser: Optional[str] = None
+        browser: Optional[str] = None,
+        company_id: Optional[uuid.UUID] = None,
     ) -> PayCycle:
         """Create new payroll cycle and log audit trail."""
         p_month = int(data.get("period_month", 1))
-        p_year = int(data.get("period_year", 2026))
+        p_year = int(data.get("period_year", date.today().year))
+        eff_cid = company_id or (uuid.UUID(str(data["company_id"])) if data.get("company_id") else None)
 
-        # Check for duplicate cycle in same period
+        # Check for duplicate cycle in same period for tenant
         existing_stmt = select(PayCycle).where(
             PayCycle.period_month == p_month,
             PayCycle.period_year == p_year,
         )
+        if eff_cid is not None:
+            existing_stmt = existing_stmt.where(PayCycle.company_id == eff_cid)
         res = await db.execute(existing_stmt)
         if res.scalars().first():
             from app.core.exceptions import ConflictException
@@ -150,7 +73,8 @@ class PayCycleFullService:
             return val if isinstance(val, date) else None
 
         new_cycle = PayCycle(
-            name=data.get("name", "New Payroll Cycle"),
+            company_id=eff_cid,
+            name=data.get("name", f"Payroll Cycle {p_month:02d}/{p_year}"),
             frequency=data.get("frequency", "MONTHLY"),
             period_month=p_month,
             period_year=p_year,
@@ -201,12 +125,16 @@ class PayCycleFullService:
         payload: Dict[str, Any],
         actor_email: Optional[str] = None,
         ip_address: Optional[str] = None,
-        browser: Optional[str] = None
+        browser: Optional[str] = None,
+        company_id: Optional[uuid.UUID] = None,
     ) -> Optional[PayCycle]:
-        """Update cycle details with audit logging."""
-        cycle = await PayCycleFullService.get_cycle_by_id(db, cycle_id)
+        """Update cycle details with audit logging and immutability checks."""
+        from app.services.payroll.state_machine import PayCycleStateMachine
+
+        cycle = await PayCycleFullService.get_cycle_by_id(db, cycle_id, company_id=company_id)
         if not cycle:
             return None
+        PayCycleStateMachine.assert_mutable(cycle.status, is_locked=bool(cycle.is_locked))
 
         def parse_d(val):
             if isinstance(val, str) and val.strip():
@@ -241,17 +169,24 @@ class PayCycleFullService:
         return cycle
 
     @staticmethod
-    async def activate_cycle(db: AsyncSession, cycle_id: uuid.UUID, actor_email: Optional[str] = None) -> Optional[PayCycle]:
-        """Mark target cycle as sole Active cycle and set status to RUNNING."""
-        # Deactivate all existing cycles
-        await db.execute(update(PayCycle).values(is_active=False))
-
-        cycle = await PayCycleFullService.get_cycle_by_id(db, cycle_id)
+    async def activate_cycle(
+        db: AsyncSession,
+        cycle_id: uuid.UUID,
+        actor_email: Optional[str] = None,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> Optional[PayCycle]:
+        """Mark target cycle as sole Active cycle for this tenant."""
+        cycle = await PayCycleFullService.get_cycle_by_id(db, cycle_id, company_id=company_id)
         if not cycle:
             return None
+        deact = update(PayCycle).values(is_active=False)
+        if cycle.company_id is not None:
+            deact = deact.where(PayCycle.company_id == cycle.company_id)
+        await db.execute(deact)
 
         cycle.is_active = True
-        cycle.status = "RUNNING"
+        if str(cycle.status or "").upper() == "DRAFT":
+            cycle.status = "DRAFT"
         cycle.updated_at = datetime.utcnow()
         db.add(cycle)
 
@@ -275,19 +210,25 @@ class PayCycleFullService:
         cycle_id: uuid.UUID,
         lock_state: bool,
         locks_data: Optional[Dict[str, bool]] = None,
-        actor_email: Optional[str] = None
+        actor_email: Optional[str] = None,
+        company_id: Optional[uuid.UUID] = None,
     ) -> Optional[PayCycle]:
-        """Lock or unlock payroll cycle and its granular lock flags."""
-        cycle = await PayCycleFullService.get_cycle_by_id(db, cycle_id)
+        """Lock or unlock approved payroll cycle granular flags."""
+        from app.services.payroll.state_machine import PayCycleStateMachine
+
+        cycle = await PayCycleFullService.get_cycle_by_id(db, cycle_id, company_id=company_id)
         if not cycle:
             return None
-
-        cycle.is_locked = lock_state
-        if lock_state and cycle.status != "LOCKED":
+        if str(cycle.status or "").upper() in {"PAID", "DISBURSED", "CLOSED", "PAYMENT_PENDING", "PARTIALLY_PAID"}:
+            raise ValueError(f"Cannot modify lock state on a '{cycle.status}' cycle.")
+        if lock_state and str(cycle.status or "").upper() != "LOCKED":
+            PayCycleStateMachine.assert_transition(cycle.status, "LOCKED", context="toggle_lock")
             cycle.status = "LOCKED"
             cycle.locked_at = datetime.utcnow()
-        elif not lock_state and cycle.status == "LOCKED":
-            cycle.status = "RUNNING"
+        elif not lock_state and str(cycle.status or "").upper() == "LOCKED":
+            cycle.status = "APPROVED"
+
+        cycle.is_locked = lock_state
 
         if locks_data:
             current_locks = cycle.locks or {}
@@ -363,11 +304,16 @@ class PayCycleFullService:
         return cycle
 
     @staticmethod
-    async def delete_cycle(db: AsyncSession, cycle_id: uuid.UUID) -> bool:
+    async def delete_cycle(
+        db: AsyncSession, cycle_id: uuid.UUID, company_id: Optional[uuid.UUID] = None
+    ) -> bool:
         """Delete draft or cancelled cycle."""
-        cycle = await PayCycleFullService.get_cycle_by_id(db, cycle_id)
+        from app.services.payroll.state_machine import PayCycleStateMachine
+
+        cycle = await PayCycleFullService.get_cycle_by_id(db, cycle_id, company_id=company_id)
         if not cycle:
             return False
+        PayCycleStateMachine.assert_mutable(cycle.status, is_locked=bool(cycle.is_locked))
 
         await db.delete(cycle)
         await db.commit()

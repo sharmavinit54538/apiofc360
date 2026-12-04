@@ -45,6 +45,7 @@ try:
             "app.workers.notification_tasks",
             "app.workers.payroll_tasks",
             "app.workers.jd_generation_tasks",
+            "app.workers.announcement_tasks",
         ],
     )
 
@@ -87,6 +88,10 @@ try:
             "recover-abandoned-payroll-claims": {
                 "task": "app.workers.payroll_tasks.recover_abandoned_payroll_runs_task",
                 "schedule": 60.0,
+            },
+            "process-scheduled-announcements": {
+                "task": "app.workers.announcement_tasks.process_scheduled_announcements",
+                "schedule": 30.0,
             },
         },
     )

@@ -9,16 +9,31 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _role, _uid
+from app.api.payroll.permissions import (
+    PAYROLL_APPROVE,
+    PAYROLL_FINALIZE,
+    PAYROLL_FNF_APPROVE,
+    PAYROLL_FNF_MANAGE,
+    PAYROLL_PAYMENT_INITIATE,
+    PAYROLL_PAYMENT_RECONCILE,
+    PAYROLL_READ,
+    _require_payroll_permission,
+    _require_tenant_id,
+    _role,
+    _uid,
+)
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
 from app.schemas.payroll_v2.full_and_final import (
     FullAndFinalApproveRequest,
     FullAndFinalCreateRequest,
     FullAndFinalFinalizeRequest,
+    FullAndFinalPaymentConfirmRequest,
+    FullAndFinalPaymentInitiateRequest,
     FullAndFinalRejectRequest,
+    FullAndFinalReviewRequest,
 )
 from app.services.payroll.full_and_final_service import FullAndFinalService
+from app.services.payroll.idempotency_service import get_optional_idempotency_key
 
 router = APIRouter(tags=["Payroll v2 - Full and Final"])
 
@@ -40,13 +55,23 @@ def _fnf_dict(item) -> dict[str, Any]:
         "notice_period_days_served": item.notice_period_days_served,
         "shortfall_days": item.shortfall_days,
         "status": item.status,
-        "net_payable_paise": item.net_payable_paise,
+        "gross_earnings_paise": int(getattr(item, "gross_earnings_paise", 0) or 0),
+        "total_deductions_paise": int(getattr(item, "total_deductions_paise", 0) or 0),
+        "net_payable_paise": int(item.net_payable_paise or 0),
+        "paid_amount_paise": int(getattr(item, "paid_amount_paise", 0) or 0),
+        "payment_status": getattr(item, "payment_status", "PENDING") or "PENDING",
+        "payment_reference": getattr(item, "payment_reference", None),
+        "payment_utr": getattr(item, "payment_utr", None),
+        "payment_date": item.payment_date.isoformat() if getattr(item, "payment_date", None) else None,
+        "settlement_breakup": getattr(item, "settlement_breakup", None),
         "remarks": item.remarks,
         "notes": item.notes,
         "statement_path": item.statement_path,
         "settled_at": item.settled_at.isoformat() if item.settled_at else None,
         "settlement_sheet_hash": item.settlement_sheet_hash,
         "generated_letters": item.generated_letters_json or [],
+        "reviewed_by": str(getattr(item, "reviewed_by", None)) if getattr(item, "reviewed_by", None) else None,
+        "reviewed_at": item.reviewed_at.isoformat() if getattr(item, "reviewed_at", None) else None,
         "approved_by": str(item.approved_by) if item.approved_by else None,
         "approved_at": item.approved_at.isoformat() if item.approved_at else None,
         "finalized_by": str(item.finalized_by) if item.finalized_by else None,
@@ -58,7 +83,6 @@ def _fnf_dict(item) -> dict[str, Any]:
     }
 
 
-# GET /api/v2/payroll/full-and-final
 @router.get("/full-and-final", summary="List full and final settlements")
 async def list_full_and_final(
     status: Optional[str] = Query(None),
@@ -69,9 +93,8 @@ async def list_full_and_final(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_FNF_MANAGE, PAYROLL_FNF_APPROVE, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     res = await FullAndFinalService.list_settlements(
         session=db,
         company_id=c_uuid,
@@ -90,48 +113,76 @@ async def list_full_and_final(
     }, "Full and final settlements retrieved successfully")
 
 
-# POST /api/v2/payroll/full-and-final
 @router.post("/full-and-final", status_code=status.HTTP_201_CREATED, summary="Initiate full and final settlement")
 async def create_full_and_final(
     payload: FullAndFinalCreateRequest,
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    user_id = _uid(claims)
-    user_role = _role(claims)
-    emp_uuid = uuid.UUID(payload.employee_id)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
-
+    _require_payroll_permission(claims, PAYROLL_FNF_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     settlement = await FullAndFinalService.create_settlement(
         session=db,
-        employee_id=emp_uuid,
+        employee_id=uuid.UUID(payload.employee_id),
         exit_details=payload.exit_details,
         remarks=payload.remarks,
-        user_id=user_id,
-        user_role=user_role,
+        user_id=_uid(claims),
+        user_role=_role(claims),
         company_id=c_uuid,
     )
     return _ok(_fnf_dict(settlement), "Full and final settlement initiated successfully")
 
 
-# GET /api/v2/payroll/full-and-final/{fnfId}
 @router.get("/full-and-final/{fnfId}", summary="Get full and final settlement details")
 async def get_full_and_final(
     fnfId: uuid.UUID,
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    from app.api.payroll.permissions import _require_tenant_id
-
-    _require_admin_or_manager(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_FNF_MANAGE, PAYROLL_FNF_APPROVE, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     settlement = await FullAndFinalService.get_settlement(db, fnfId, company_id=c_uuid)
     return _ok(_fnf_dict(settlement), "Full and final settlement details retrieved successfully")
 
 
-# POST /api/v2/payroll/full-and-final/{fnfId}/approve
+@router.post("/full-and-final/{fnfId}/calculate", summary="Calculate complete itemized FnF settlement from real records")
+async def calculate_full_and_final(
+    fnfId: uuid.UUID,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_FNF_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    settlement = await FullAndFinalService.calculate_settlement(
+        session=db,
+        fnf_id=fnfId,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+        company_id=c_uuid,
+    )
+    return _ok(_fnf_dict(settlement), "Full and final settlement calculated successfully")
+
+
+@router.post("/full-and-final/{fnfId}/submit-for-review", summary="Submit calculated FnF settlement for review")
+async def review_full_and_final(
+    fnfId: uuid.UUID,
+    payload: Optional[FullAndFinalReviewRequest] = None,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_FNF_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    settlement = await FullAndFinalService.submit_for_review(
+        session=db,
+        fnf_id=fnfId,
+        remarks=payload.remarks if payload else None,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+        company_id=c_uuid,
+    )
+    return _ok(_fnf_dict(settlement), "Full and final settlement submitted for review")
+
+
 @router.post("/full-and-final/{fnfId}/approve", summary="Approve full and final settlement")
 async def approve_full_and_final(
     fnfId: uuid.UUID,
@@ -139,25 +190,19 @@ async def approve_full_and_final(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    from app.api.payroll.permissions import _require_tenant_id
-
-    _require_admin_or_manager(claims)
-    user_id = _uid(claims)
-    user_role = _role(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
-    remarks = payload.remarks if payload else None
+    _require_payroll_permission(claims, PAYROLL_FNF_APPROVE, PAYROLL_APPROVE)
+    c_uuid = _require_tenant_id(claims)
     settlement = await FullAndFinalService.approve_settlement(
         session=db,
         fnf_id=fnfId,
-        user_id=user_id,
-        user_role=user_role,
-        remarks=remarks,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+        remarks=payload.remarks if payload else None,
         company_id=c_uuid,
     )
     return _ok(_fnf_dict(settlement), "Full and final settlement approved successfully")
 
 
-# POST /api/v2/payroll/full-and-final/{fnfId}/finalize
 @router.post("/full-and-final/{fnfId}/finalize", summary="Finalize full and final settlement")
 async def finalize_full_and_final(
     fnfId: uuid.UUID,
@@ -165,25 +210,66 @@ async def finalize_full_and_final(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    from app.api.payroll.permissions import _require_tenant_id
-
-    _require_admin_or_manager(claims)
-    user_id = _uid(claims)
-    user_role = _role(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
-    notes = payload.notes if payload else None
+    _require_payroll_permission(claims, PAYROLL_FNF_APPROVE, PAYROLL_FINALIZE)
+    c_uuid = _require_tenant_id(claims)
     settlement = await FullAndFinalService.finalize_settlement(
         session=db,
         fnf_id=fnfId,
-        user_id=user_id,
-        user_role=user_role,
-        notes=notes,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+        notes=payload.notes if payload else None,
         company_id=c_uuid,
     )
     return _ok(_fnf_dict(settlement), "Full and final settlement finalized successfully")
 
 
-# POST /api/v2/payroll/full-and-final/{fnfId}/reject
+@router.post("/full-and-final/{fnfId}/initiate-payment", summary="Initiate payment for finalized FnF settlement")
+async def initiate_full_and_final_payment(
+    fnfId: uuid.UUID,
+    payload: Optional[FullAndFinalPaymentInitiateRequest] = None,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE, PAYROLL_FNF_APPROVE)
+    c_uuid = _require_tenant_id(claims)
+    settlement = await FullAndFinalService.initiate_payment(
+        session=db,
+        fnf_id=fnfId,
+        payment_reference=payload.payment_reference if payload else None,
+        notes=payload.notes if payload else None,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+        company_id=c_uuid,
+    )
+    return _ok(_fnf_dict(settlement), "Full and final settlement payment initiated")
+
+
+@router.post("/full-and-final/{fnfId}/confirm-payment", summary="Verify & reconcile bank payment for finalized FnF settlement")
+async def confirm_full_and_final_payment(
+    fnfId: uuid.UUID,
+    payload: FullAndFinalPaymentConfirmRequest,
+    claims: Claims = None,
+    idempotency_key: Optional[str] = Depends(get_optional_idempotency_key),
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE, PAYROLL_FNF_APPROVE)
+    c_uuid = _require_tenant_id(claims)
+    settlement = await FullAndFinalService.confirm_payment(
+        session=db,
+        fnf_id=fnfId,
+        payment_reference=payload.payment_reference,
+        amount_paise=payload.amount_paise,
+        payment_date_val=payload.payment_date,
+        bank_utr=payload.bank_utr,
+        evidence_notes=payload.evidence_notes,
+        idempotency_key=idempotency_key,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+        company_id=c_uuid,
+    )
+    return _ok(_fnf_dict(settlement), "Full and final settlement payment verified and reconciled")
+
+
 @router.post("/full-and-final/{fnfId}/reject", summary="Reject full and final settlement")
 async def reject_full_and_final(
     fnfId: uuid.UUID,
@@ -191,33 +277,26 @@ async def reject_full_and_final(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    from app.api.payroll.permissions import _require_tenant_id
-
-    _require_admin_or_manager(claims)
-    user_id = _uid(claims)
-    user_role = _role(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_FNF_APPROVE, PAYROLL_APPROVE)
+    c_uuid = _require_tenant_id(claims)
     settlement = await FullAndFinalService.reject_settlement(
         session=db,
         fnf_id=fnfId,
-        user_id=user_id,
-        user_role=user_role,
+        user_id=_uid(claims),
+        user_role=_role(claims),
         reason=payload.reason,
         company_id=c_uuid,
     )
     return _ok(_fnf_dict(settlement), "Full and final settlement rejected")
 
 
-# POST /api/v2/payroll/full-and-final/{fnfId}/settle
-@router.post("/full-and-final/{fnfId}/settle", summary="Settle FnF after 100% clearance and generate exit letters")
+@router.post("/full-and-final/{fnfId}/settle", summary="Settle paid FnF after 100% clearance and generate exit letters")
 async def settle_full_and_final(
     fnfId: uuid.UUID, claims: Claims = None, db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    current = await FullAndFinalService.get_settlement(db, fnfId)
-    company_id = claims.get("company_id") if claims else None
-    if _role(claims) != "super_admin" and str(current.company_id) != str(company_id):
-        raise HTTPException(status_code=404, detail="Full and final settlement not found")
+    _require_payroll_permission(claims, PAYROLL_FNF_MANAGE, PAYROLL_FNF_APPROVE)
+    c_uuid = _require_tenant_id(claims)
+    await FullAndFinalService.get_settlement(db, fnfId, company_id=c_uuid)
     from app.services.fnf_workflow_service import FnFWorkflowService
     try:
         settlement = await FnFWorkflowService(db).settle_payroll_fnf(
@@ -228,19 +307,16 @@ async def settle_full_and_final(
     return _ok(_fnf_dict(settlement), "Full and final settlement settled; PDF and exit letters generated")
 
 
-# GET /api/v2/payroll/full-and-final/{fnfId}/statement/download
 @router.get("/full-and-final/{fnfId}/statement/download", summary="Download full and final settlement statement")
 async def download_full_and_final_statement(
     fnfId: uuid.UUID,
     claims: Claims,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    settlement = await FullAndFinalService.get_settlement(db, fnfId)
-    company_id = claims.get("company_id") if claims else None
-    if _role(claims) != "super_admin" and str(settlement.company_id) != str(company_id):
-        raise HTTPException(status_code=404, detail="Full and final settlement not found")
-    content_bytes, filename = await FullAndFinalService.generate_statement(db, fnf_id=fnfId)
+    _require_payroll_permission(claims, PAYROLL_FNF_MANAGE, PAYROLL_FNF_APPROVE, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
+    await FullAndFinalService.get_settlement(db, fnfId, company_id=c_uuid)
+    content_bytes, filename = await FullAndFinalService.generate_statement(db, fnf_id=fnfId, company_id=c_uuid)
     return Response(
         content=content_bytes,
         media_type="application/pdf" if filename.lower().endswith(".pdf") else "text/plain",

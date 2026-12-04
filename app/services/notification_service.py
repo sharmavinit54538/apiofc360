@@ -23,6 +23,7 @@ from app.models.notification import UserNotification
 logger = logging.getLogger("app.services.notification_service")
 
 VALID_CATEGORIES: Set[str] = {
+    "announcements",
     "attendance",
     "leave",
     "payroll",
@@ -402,6 +403,101 @@ async def get_unread_count(
     }
 
 
+async def _sync_announcement_read_receipts(
+    session: AsyncSession,
+    *,
+    company_id: uuid.UUID,
+    user_id: uuid.UUID,
+    entity_ids: List[str],
+    mark_as_read: bool,
+) -> None:
+    """Propagate Notification Center read/unread actions back to AnnouncementRead receipts."""
+    ann_uuids: list[uuid.UUID] = []
+    for raw_id in entity_ids:
+        try:
+            ann_uuids.append(uuid.UUID(str(raw_id)))
+        except (TypeError, ValueError):
+            continue
+    if not ann_uuids:
+        return
+    try:
+        from sqlalchemy import delete as sa_delete
+        from app.models.communication import Announcement, AnnouncementRead
+
+        valid_ann_ids = list(
+            (
+                await session.execute(
+                    select(Announcement.id).where(
+                        Announcement.company_id == company_id,
+                        Announcement.id.in_(ann_uuids),
+                        Announcement.is_deleted.is_(False),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not valid_ann_ids:
+            return
+        if not mark_as_read:
+            await session.execute(
+                sa_delete(AnnouncementRead).where(
+                    AnnouncementRead.company_id == company_id,
+                    AnnouncementRead.user_id == user_id,
+                    AnnouncementRead.announcement_id.in_(valid_ann_ids),
+                )
+            )
+            return
+
+        now_utc = datetime.now(timezone.utc)
+        bind = session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            rows = [
+                {
+                    "id": uuid.uuid4(),
+                    "company_id": company_id,
+                    "announcement_id": aid,
+                    "user_id": user_id,
+                    "read_at": now_utc,
+                }
+                for aid in valid_ann_ids
+            ]
+            stmt = (
+                pg_insert(AnnouncementRead)
+                .values(rows)
+                .on_conflict_do_nothing(
+                    index_elements=["company_id", "announcement_id", "user_id"]
+                )
+            )
+            await session.execute(stmt)
+        else:
+            existing = set(
+                (
+                    await session.execute(
+                        select(AnnouncementRead.announcement_id).where(
+                            AnnouncementRead.company_id == company_id,
+                            AnnouncementRead.user_id == user_id,
+                            AnnouncementRead.announcement_id.in_(valid_ann_ids),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for aid in valid_ann_ids:
+                if aid not in existing:
+                    session.add(
+                        AnnouncementRead(
+                            company_id=company_id,
+                            announcement_id=aid,
+                            user_id=user_id,
+                            read_at=now_utc,
+                        )
+                    )
+    except Exception as exc:
+        logger.debug("Announcement read-receipt sync skipped: %s", exc)
+
+
 async def mark_read(
     session: AsyncSession,
     *,
@@ -425,6 +521,14 @@ async def mark_read(
     item = res.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="Notification not found")
+    if item.entity_type == "announcement" and item.entity_id:
+        await _sync_announcement_read_receipts(
+            session,
+            company_id=company_id,
+            user_id=recipient_id,
+            entity_ids=[item.entity_id],
+            mark_as_read=True,
+        )
     await session.commit()
     return serialize_notification(item)
 
@@ -451,6 +555,14 @@ async def mark_unread(
     item = res.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="Notification not found")
+    if item.entity_type == "announcement" and item.entity_id:
+        await _sync_announcement_read_receipts(
+            session,
+            company_id=company_id,
+            user_id=recipient_id,
+            entity_ids=[item.entity_id],
+            mark_as_read=False,
+        )
     await session.commit()
     return serialize_notification(item)
 
@@ -466,6 +578,21 @@ async def mark_many_read(
     if not notification_ids:
         return {"updatedCount": 0, "readAt": None}
 
+    ann_entity_ids = list(
+        (
+            await session.execute(
+                select(UserNotification.entity_id).where(
+                    UserNotification.id.in_(notification_ids),
+                    UserNotification.company_id == company_id,
+                    UserNotification.recipient_id == recipient_id,
+                    UserNotification.entity_type == "announcement",
+                    UserNotification.entity_id.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
     now = datetime.now(timezone.utc)
     stmt = (
         update(UserNotification)
@@ -478,6 +605,14 @@ async def mark_many_read(
         .values(read_at=now)
     )
     res = await session.execute(stmt)
+    if ann_entity_ids:
+        await _sync_announcement_read_receipts(
+            session,
+            company_id=company_id,
+            user_id=recipient_id,
+            entity_ids=[eid for eid in ann_entity_ids if eid],
+            mark_as_read=True,
+        )
     await session.commit()
     return {"updatedCount": res.rowcount, "readAt": now.isoformat()}
 
@@ -499,8 +634,29 @@ async def mark_all_read(
     if category:
         conditions.append(UserNotification.category == category)
 
+    ann_entity_ids = list(
+        (
+            await session.execute(
+                select(UserNotification.entity_id).where(
+                    *conditions,
+                    UserNotification.entity_type == "announcement",
+                    UserNotification.entity_id.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
     stmt = update(UserNotification).where(*conditions).values(read_at=now)
     res = await session.execute(stmt)
+    if ann_entity_ids:
+        await _sync_announcement_read_receipts(
+            session,
+            company_id=company_id,
+            user_id=recipient_id,
+            entity_ids=[eid for eid in ann_entity_ids if eid],
+            mark_as_read=True,
+        )
     await session.commit()
     return {"updatedCount": res.rowcount, "readAt": now.isoformat()}
 

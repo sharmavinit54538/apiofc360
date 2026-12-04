@@ -633,18 +633,22 @@ async def get_fnf_preview(
     claims: Annotated[dict, Depends(require_tenant_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[FnfPreviewResponse]:
-    """Auto-calculate Gratuity, Leave Encashment, Pending Salary, Notice Recovery, and Loan Recovery for FNF. With tenant validation."""
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    
+    """Auto-calculate Gratuity, Leave Encashment, Pending Salary, Notice Recovery, and Loan Recovery for FNF."""
+    from app.api.payroll.permissions import (
+        PAYROLL_FNF_APPROVE,
+        PAYROLL_FNF_MANAGE,
+        PAYROLL_READ,
+        _require_payroll_permission,
+        _require_tenant_id,
+    )
+
+    _require_payroll_permission(claims, PAYROLL_FNF_MANAGE, PAYROLL_FNF_APPROVE, PAYROLL_READ)
+    company_id = _require_tenant_id(claims)
+
     exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
+    if not exit_obj or str(exit_obj.company_id) != str(company_id):
         raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role != "super_admin" and str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
+
     res = await service.get_fnf_preview(id)
     return APIResponse[FnfPreviewResponse](
         success=True,
@@ -666,18 +670,16 @@ async def submit_fnf(
     claims: Annotated[dict, Depends(require_tenant_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[FnfResponse]:
-    """HR creates FNF settlement numbers and payouts. Admin and HR only with tenant validation."""
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    
+    """HR creates/calculates FNF settlement numbers with tenant isolation and approval workflow."""
+    from app.api.payroll.permissions import PAYROLL_FNF_MANAGE, _require_payroll_permission, _require_tenant_id
+
+    _require_payroll_permission(claims, PAYROLL_FNF_MANAGE)
+    company_id = _require_tenant_id(claims)
+
     exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
+    if not exit_obj or str(exit_obj.company_id) != str(company_id):
         raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role != "super_admin" and str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
+
     res = await service.submit_fnf(id, payload)
     return APIResponse[FnfResponse](
         success=True,
@@ -716,22 +718,21 @@ async def confirm_fnf_payment(
     claims: Annotated[dict, Depends(require_tenant_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[FnfResponse]:
-    """Confirm FNF payment with full audit trail.
-    
-    This is the ONLY authorized way to set payment_status=PAID.
-    Requires payment reference, amount validation, and creates immutable audit log.
-    Admin and HR only with tenant validation.
-    """
+    """Confirm FNF payment with full audit trail, maker-checker, exact amount, and UTR."""
+    from app.api.payroll.permissions import (
+        PAYROLL_FNF_APPROVE,
+        PAYROLL_PAYMENT_RECONCILE,
+        _require_payroll_permission,
+        _require_tenant_id,
+    )
+
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE, PAYROLL_FNF_APPROVE)
+    company_id = _require_tenant_id(claims)
     role = claims.get("role")
-    company_id = claims.get("company_id")
     actor_user_id = uuid.UUID(claims["sub"])
-    
+
     exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role != "super_admin" and str(exit_obj.company_id) != str(company_id):
+    if not exit_obj or str(exit_obj.company_id) != str(company_id):
         raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
     
     res = await service.confirm_fnf_payment(

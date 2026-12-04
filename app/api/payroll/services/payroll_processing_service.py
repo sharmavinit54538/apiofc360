@@ -30,7 +30,11 @@ from app.models.payroll import (
     SalaryStructure,
     StatutoryComplianceConfig,
 )
+from app.models.payroll_models import PayrollPaymentTransaction
+from app.api.payroll.permissions import _require_tenant_id, enforce_maker_checker
 from app.repositories.payroll_repository import PayrollRepository
+from app.services.payroll.attendance_integration_service import _table_available
+from app.services.payroll.state_machine import PayCycleStateMachine, PayrollRunStateMachine
 from app.services.payroll_service import PayrollService
 
 logger = logging.getLogger(__name__)
@@ -83,8 +87,12 @@ class PayrollProcessingService:
                 created_by=actor_id,
             )
             await self.repo.create_cycle(cycle)
-        elif cycle.status in ("APPROVED", "DISBURSED", "CLOSED"):
-            raise BadRequestException(f"Pay cycle for {month}/{year} is already '{cycle.status}' and cannot be re-run directly. Rollback first.")
+        elif str(cycle.status or "").upper() in {
+            "APPROVED", "FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID", "DISBURSED", "CLOSED"
+        }:
+            raise BadRequestException(
+                f"Pay cycle for {month}/{year} is already '{cycle.status}' and cannot be re-run."
+            )
         else:
             # Clean up previously generated payslips and installments for this period before recalculation
             await self.db.execute(
@@ -163,10 +171,11 @@ class PayrollProcessingService:
         }
 
     async def approve_run(self, body: dict, claims: Optional[dict] = None) -> dict:
-        """Approve salary processing run."""
+        """Approve salary processing run (requires review & maker-checker)."""
         run_id_raw = body.get("run_id") or body.get("id") or body.get("cycle_id")
-        company_id_raw = body.get("company_id") or (claims.get("company_id") if claims else None)
-        company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+        company_id = _require_tenant_id(claims) if claims and claims.get("company_id") else (
+            uuid.UUID(str(body["company_id"])) if body.get("company_id") else None
+        )
 
         if run_id_raw:
             cycle = await self.repo.get_cycle(uuid.UUID(str(run_id_raw)))
@@ -175,16 +184,25 @@ class PayrollProcessingService:
             y = body.get("period_year") or body.get("year") or datetime.now().year
             cycle = await self.repo.get_cycle_by_period(company_id, int(m), int(y))
 
-        if not cycle:
+        if not cycle or (company_id is not None and cycle.company_id != company_id):
             raise NotFoundException("Pay cycle not found.")
 
-        if cycle.status not in ("VALIDATED", "LOCKED"):
-            raise BadRequestException(
-                f"Cannot approve pay cycle in '{cycle.status}' status. Pay cycle must be VALIDATED or LOCKED before approval."
-            )
+        PayCycleStateMachine.assert_transition(cycle.status, "APPROVED", context="V1 approve_run")
 
         actor_id = await self._resolve_actor_id(claims)
         actor_role = claims.get("role") if claims else None
+        await enforce_maker_checker(
+            self.db,
+            entity_type="PayCycle",
+            entity_id=cycle.id,
+            company_id=cycle.company_id,
+            maker_ids=[cycle.created_by],
+            approver_id=actor_id,
+            actor_role=actor_role,
+            action="APPROVE",
+            before_status=cycle.status,
+            reason=body.get("remarks"),
+        )
         now = datetime.now(timezone.utc)
 
         old_status = cycle.status
@@ -195,6 +213,7 @@ class PayrollProcessingService:
         run_res = await self.db.execute(select(PayrollRun).where(PayrollRun.id == cycle.id))
         run_obj = run_res.scalar_one_or_none()
         if run_obj:
+            PayrollRunStateMachine.assert_transition(run_obj.status, "APPROVED", context="V1 approve_run sync")
             run_obj.status = "APPROVED"
             run_obj.approved_by = actor_id
             run_obj.approved_at = now
@@ -222,11 +241,53 @@ class PayrollProcessingService:
             "message": "Salary processing run approved successfully.",
         }
 
-    async def rollback_run(self, body: dict, claims: Optional[dict] = None) -> dict:
-        """Rollback salary processing run and void generated payslips."""
+    async def submit_for_review(self, body: dict, claims: Optional[dict] = None) -> dict:
+        """Transition PROCESSED pay cycle -> UNDER_REVIEW before approval."""
         run_id_raw = body.get("run_id") or body.get("id") or body.get("cycle_id")
-        company_id_raw = body.get("company_id") or (claims.get("company_id") if claims else None)
-        company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+        company_id = _require_tenant_id(claims) if claims and claims.get("company_id") else (
+            uuid.UUID(str(body["company_id"])) if body.get("company_id") else None
+        )
+        if run_id_raw:
+            cycle = await self.repo.get_cycle(uuid.UUID(str(run_id_raw)))
+        else:
+            m = body.get("period_month") or body.get("month") or datetime.now().month
+            y = body.get("period_year") or body.get("year") or datetime.now().year
+            cycle = await self.repo.get_cycle_by_period(company_id, int(m), int(y))
+        if not cycle or (company_id is not None and cycle.company_id != company_id):
+            raise NotFoundException("Pay cycle not found.")
+
+        PayCycleStateMachine.assert_transition(cycle.status, "UNDER_REVIEW", context="V1 submit_for_review")
+        old_status = cycle.status
+        cycle.status = "UNDER_REVIEW"
+        run_obj = (await self.db.execute(select(PayrollRun).where(PayrollRun.id == cycle.id))).scalar_one_or_none()
+        if run_obj is not None:
+            PayrollRunStateMachine.assert_transition(run_obj.status, "UNDER_REVIEW")
+            run_obj.status = "UNDER_REVIEW"
+
+        actor_id = await self._resolve_actor_id(claims)
+        actor_role = claims.get("role") if claims else None
+        await self.repo.log_action(
+            entity_type="PayCycle",
+            action="UNDER_REVIEW",
+            actor_id=actor_id,
+            actor_role=actor_role,
+            pay_cycle_id=cycle.id,
+            entity_id=cycle.id,
+            company_id=cycle.company_id,
+            old_status=old_status,
+            new_status="UNDER_REVIEW",
+            reason=body.get("remarks") or "Submitted for payroll review",
+        )
+        await self.db.commit()
+        await self.db.refresh(cycle)
+        return {"run_id": str(cycle.id), "status": cycle.status, "message": "Submitted for review."}
+
+    async def rollback_run(self, body: dict, claims: Optional[dict] = None) -> dict:
+        """Rollback unapproved salary processing run and void generated payslips."""
+        run_id_raw = body.get("run_id") or body.get("id") or body.get("cycle_id")
+        company_id = _require_tenant_id(claims) if claims and claims.get("company_id") else (
+            uuid.UUID(str(body["company_id"])) if body.get("company_id") else None
+        )
 
         if run_id_raw:
             cycle = await self.repo.get_cycle(uuid.UUID(str(run_id_raw)))
@@ -235,11 +296,24 @@ class PayrollProcessingService:
             y = body.get("period_year") or body.get("year") or datetime.now().year
             cycle = await self.repo.get_cycle_by_period(company_id, int(m), int(y))
 
-        if not cycle:
+        if not cycle or (company_id is not None and cycle.company_id != company_id):
             raise NotFoundException("Pay cycle not found.")
 
-        if cycle.status in ("DISBURSED", "CLOSED"):
-            raise BadRequestException(f"Cannot rollback pay cycle in '{cycle.status}' status.")
+        if str(cycle.status or "").upper() in {
+            "APPROVED", "FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID", "DISBURSED", "CLOSED"
+        }:
+            raise BadRequestException(f"Cannot rollback pay cycle in immutable '{cycle.status}' status.")
+
+        paid_slip = (
+            await self.db.execute(
+                select(Payslip.id).where(
+                    Payslip.payroll_run_id == cycle.id,
+                    Payslip.payment_status == "PAID",
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        if paid_slip is not None:
+            raise BadRequestException("Cannot rollback pay cycle with paid payslips.")
 
         actor_id = await self._resolve_actor_id(claims)
         actor_role = claims.get("role") if claims else None
@@ -354,115 +428,248 @@ class PayrollProcessingService:
     async def auto_fix_salary_processing(
         self, body: dict, claims: Optional[dict] = None
     ) -> dict:
-        """Auto-fix missing salary structures or compliance configs."""
-        company_id_raw = body.get("company_id") or (claims.get("company_id") if claims else None)
+        """Audit missing salary structures without fabricating synthetic salaries."""
+        company_id_raw = (claims.get("company_id") if claims else None) or body.get("company_id")
         company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
 
-        fixed_count = 0
         emp_stmt = select(Employee).where(
             Employee.status == "ACTIVE",
             Employee.is_deleted == False,  # noqa: E712
         )
         if company_id:
             emp_stmt = emp_stmt.where(Employee.company_id == company_id)
-        emp_res = await self.db.execute(emp_stmt)
-        employees = emp_res.scalars().all()
+        employees = list((await self.db.execute(emp_stmt)).scalars().all())
+        emp_ids = [e.id for e in employees]
 
-        for emp in employees:
-            sal_res = await self.db.execute(
-                select(SalaryStructure).where(
-                    SalaryStructure.employee_id == emp.id,
-                    SalaryStructure.is_active == True,  # noqa: E712
+        configured_emp_ids: set[uuid.UUID] = set()
+        if emp_ids:
+            configured_emp_ids = set(
+                (
+                    await self.db.execute(
+                        select(SalaryStructure.employee_id).where(
+                            SalaryStructure.employee_id.in_(emp_ids),
+                            SalaryStructure.is_active == True,  # noqa: E712
+                        )
+                    )
                 )
+                .scalars()
+                .all()
             )
-            if not sal_res.scalar_one_or_none():
-                # Auto-create baseline salary structure
-                basic = Decimal(str(emp.basic_salary or "30000.00"))
-                hra = Decimal(str(emp.hra or "15000.00"))
-                ctc = Decimal(str(emp.ctc or (basic + hra) * 12))
-                new_struct = SalaryStructure(
-                    id=uuid.uuid4(),
-                    company_id=emp.company_id,
-                    employee_id=emp.id,
-                    annual_ctc=ctc,
-                    basic_monthly=basic,
-                    hra_monthly=hra,
-                    conveyance_monthly=Decimal("1600.00"),
-                    special_allowance_monthly=Decimal("0.00"),
-                    annual_bonus=Decimal(str(emp.bonus or "0.00")),
-                    tax_regime="NEW",
-                    effective_from=date.today(),
-                    is_active=True,
-                )
-                self.db.add(new_struct)
-                fixed_count += 1
 
-        await self.db.commit()
+        missing = [
+            {
+                "employee_id": str(e.id),
+                "employee_code": e.employee_id,
+                "name": f"{e.first_name or ''} {e.last_name or ''}".strip(),
+            }
+            for e in employees
+            if e.id not in configured_emp_ids
+        ]
         return {
-            "fixed_count": fixed_count,
-            "remaining_issues": 0,
-            "status": "COMPLETED",
-            "message": f"Successfully auto-configured {fixed_count} missing salary structures.",
+            "fixed_count": 0,
+            "remaining_issues": len(missing),
+            "missing_employees": missing,
+            "status": "ACTION_REQUIRED" if missing else "HEALTHY",
+            "message": (
+                f"{len(missing)} active employee(s) require explicit authorized salary structure setup; "
+                "synthetic fallback salaries are disabled."
+                if missing
+                else "All active employees have configured salary structures."
+            ),
         }
 
     async def batch_payout(
         self, body: dict, claims: Optional[dict] = None
     ) -> dict:
-        """Batch payout: mark payslips as PAID with reference."""
-        ids = body.get("ids", [])
-        now = datetime.now(timezone.utc)
-        today = date.today()
+        """Verified manual batch payout reconciliation requiring UTR, approval, maker-checker & exact amount."""
+        company_id = _require_tenant_id(claims) if claims and claims.get("company_id") else (
+            uuid.UUID(str(body["company_id"])) if body.get("company_id") else None
+        )
+        if company_id is None:
+            raise BadRequestException("Organization company_id is required for salary payout.")
 
-        if ids:
-            uuids = [uuid.UUID(str(i)) for i in ids]
-            stmt = (
-                update(Payslip)
-                .where(Payslip.id.in_(uuids))
-                .values(
-                    payment_status="PAID",
-                    payment_date=today,
-                    payment_reference=f"PAY-{now.strftime('%Y%m%d%H%M%S')}",
-                    updated_at=now,
+        tx_ref = (
+            str(
+                body.get("payment_reference")
+                or body.get("utr_number")
+                or body.get("transaction_ref")
+                or ""
+            ).strip()
+        )
+        evidence = str(body.get("evidence_notes") or body.get("evidence_url") or body.get("remarks") or "").strip()
+        idempotency_key = str(body.get("idempotency_key") or "").strip() or None
+        if len(tx_ref) < 4:
+            raise BadRequestException(
+                "Verified bank transaction reference / UTR (min 4 chars) is required; blind payout is prohibited."
+            )
+
+        ids = body.get("ids") or []
+        if not ids:
+            raise BadRequestException("At least one payslip ID is required for payout reconciliation.")
+        uuids = [uuid.UUID(str(i)) for i in ids]
+
+        payslips = list(
+            (
+                await self.db.execute(
+                    select(Payslip).where(
+                        Payslip.id.in_(uuids),
+                        Payslip.company_id == company_id,
+                    ).with_for_update()
                 )
             )
-            await self.db.execute(stmt)
-            await self.db.commit()
+            .scalars()
+            .all()
+        )
+        if len(payslips) != len(set(uuids)):
+            raise NotFoundException("One or more payslips were not found for this organization.")
+
+        actor_id = await self._resolve_actor_id(claims)
+        actor_role = claims.get("role") if claims else None
+        run_ids = list({p.payroll_run_id for p in payslips if p.payroll_run_id})
+        runs = {
+            r.id: r
+            for r in (await self.db.execute(select(PayrollRun).where(PayrollRun.id.in_(run_ids)))).scalars().all()
+        } if run_ids else {}
+
+        expected_total_paise = sum(int(round(Decimal(str(p.net_pay or 0)) * 100)) for p in payslips)
+        if body.get("amount_paise") is not None and int(body["amount_paise"]) != expected_total_paise:
+            raise BadRequestException(
+                f"Payment amount mismatch: expected {expected_total_paise} paise, got {int(body['amount_paise'])}."
+            )
+
+        for slip in payslips:
+            if str(slip.payment_status or "").upper() == "PAID":
+                raise ConflictException(f"Duplicate payment blocked: payslip {slip.payslip_number} is already PAID.")
+            run_obj = runs.get(slip.payroll_run_id)
+            if run_obj is None:
+                raise BadRequestException(f"Payslip {slip.payslip_number} is missing parent payroll run.")
+            if str(run_obj.status or "").upper() not in {
+                "APPROVED", "FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID"
+            }:
+                raise BadRequestException(
+                    f"Unapproved payroll run ({run_obj.status}) cannot initiate or confirm salary payments."
+                )
+            await enforce_maker_checker(
+                self.db,
+                entity_type="PayrollRun",
+                entity_id=run_obj.id,
+                company_id=company_id,
+                maker_ids=[run_obj.created_by, run_obj.processed_by],
+                approver_id=actor_id,
+                actor_role=actor_role,
+                action="PAYMENT_RECONCILE",
+                before_status=run_obj.status,
+                reason=evidence or f"Manual UTR {tx_ref}",
+            )
+
+        now = datetime.now(timezone.utc)
+        today = date.today()
+        has_ppt = await _table_available(self.db, "payroll_payment_transactions")
+        for idx, slip in enumerate(payslips):
+            per_ref = tx_ref if len(payslips) == 1 else f"{tx_ref}-{idx + 1}"
+            slip.payment_status = "PAID"
+            slip.payment_date = today
+            slip.payment_reference = per_ref
+            slip.updated_at = now
+            if has_ppt:
+                ppt_key = f"{idempotency_key or tx_ref}:{slip.id}"
+                self.db.add(
+                    PayrollPaymentTransaction(
+                        id=uuid.uuid4(),
+                        company_id=company_id,
+                        run_id=slip.payroll_run_id,
+                        payslip_id=slip.id,
+                        employee_id=slip.employee_id,
+                        idempotency_key=ppt_key,
+                        payment_mode=str(body.get("payment_mode") or "MANUAL_BANK"),
+                        amount_paise=int(round(Decimal(str(slip.net_pay or 0)) * 100)),
+                        currency=getattr(slip, "currency", "INR") or "INR",
+                        status="VERIFIED_PAID",
+                        transaction_reference=per_ref,
+                        bank_utr=tx_ref,
+                        evidence_notes=evidence or "Authorized manual reconciliation",
+                        initiated_by=actor_id,
+                        initiated_at=now,
+                        verified_by=actor_id,
+                        verified_at=now,
+                        is_reconciled=True,
+                    )
+                )
+
+        from app.services.payroll.run_service import PayrollRunService
+        for rid in run_ids:
+            await PayrollRunService.sync_run_payment_status(
+                self.db, rid, actor_id=actor_id, actor_role=actor_role, reason=f"Manual payment reconciliation {tx_ref}"
+            )
+        await self.db.commit()
 
         return {
-            "count": len(ids),
+            "count": len(payslips),
             "status": "PAID",
+            "payment_reference": tx_ref,
             "payment_date": today.isoformat(),
-            "message": f"Successfully disbursed payment for {len(ids)} payslip(s).",
+            "message": f"Verified and reconciled payment for {len(payslips)} payslip(s).",
         }
 
     async def batch_approve(
         self, body: dict, claims: Optional[dict] = None
     ) -> dict:
-        """Batch approve multiple pay runs or payslips."""
+        """Batch approve reviewed pay cycles with FSM and maker-checker enforcement."""
+        company_id = _require_tenant_id(claims) if claims and claims.get("company_id") else (
+            uuid.UUID(str(body["company_id"])) if body.get("company_id") else None
+        )
         ids = body.get("ids", [])
         actor_id = await self._resolve_actor_id(claims)
+        actor_role = claims.get("role") if claims else None
         now = datetime.now(timezone.utc)
 
+        approved_count = 0
         if ids:
             uuids = [uuid.UUID(str(i)) for i in ids]
-            stmt = (
-                update(PayCycle)
-                .where(PayCycle.id.in_(uuids))
-                .values(
-                    status="APPROVED",
-                    approved_by=actor_id,
-                    approved_at=now,
-                    updated_at=now,
+            c_stmt = select(PayCycle).where(PayCycle.id.in_(uuids))
+            if company_id is not None:
+                c_stmt = c_stmt.where(PayCycle.company_id == company_id)
+            cycles = list((await self.db.execute(c_stmt.with_for_update())).scalars().all())
+            if len(cycles) != len(set(uuids)):
+                raise NotFoundException("One or more pay cycles were not found.")
+            for c in cycles:
+                PayCycleStateMachine.assert_transition(c.status, "APPROVED", context="V1 batch_approve")
+                await enforce_maker_checker(
+                    self.db,
+                    entity_type="PayCycle",
+                    entity_id=c.id,
+                    company_id=c.company_id,
+                    maker_ids=[c.created_by],
+                    approver_id=actor_id,
+                    actor_role=actor_role,
+                    action="APPROVE",
+                    before_status=c.status,
                 )
-            )
-            await self.db.execute(stmt)
+                old_st = c.status
+                c.status = "APPROVED"
+                c.approved_by = actor_id
+                c.approved_at = now
+                c.updated_at = now
+                await self.repo.log_action(
+                    entity_type="PayCycle",
+                    action="APPROVED",
+                    actor_id=actor_id,
+                    actor_role=actor_role,
+                    pay_cycle_id=c.id,
+                    entity_id=c.id,
+                    company_id=c.company_id,
+                    old_status=old_st,
+                    new_status="APPROVED",
+                    reason=body.get("remarks") or "Batch approved",
+                )
+                approved_count += 1
             await self.db.commit()
 
         return {
-            "count": len(ids),
+            "count": approved_count,
             "status": "APPROVED",
             "approved_at": now.isoformat(),
-            "message": f"Successfully approved {len(ids)} pay cycle(s).",
+            "message": f"Successfully approved {approved_count} pay cycle(s).",
         }
 
     async def batch_recalculate(

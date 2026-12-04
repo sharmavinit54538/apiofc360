@@ -863,53 +863,104 @@ class ExitService:
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
-            # Authorization: only HR/Admin can confirm payments
-            if actor_role not in {"super_admin", "hr_admin"}:
-                raise AppException(message="Only HR/Admin can confirm FNF payments.", status_code=status.HTTP_403_FORBIDDEN)
+            # Authorization: only authorized organization payroll/finance/HR approvers (NEVER Super Admin)
+            if str(actor_role or "").lower() not in {"org_owner", "finance_admin", "hr_admin", "payroll_admin", "executive", "admin"}:
+                raise AppException(message="Only authorized organization Finance/HR approvers can confirm FNF payments.", status_code=status.HTTP_403_FORBIDDEN)
 
             fnf = await self.repo.get_fnf_by_exit_id(exit_uuid)
             if not fnf:
                 raise AppException(message="FNF settlement not found.", status_code=status.HTTP_404_NOT_FOUND)
 
-            # Validate FNF is in a state that can be paid
-            if fnf.payment_status == "PAID":
-                raise AppException(message="Payment already confirmed for this settlement.", status_code=status.HTTP_400_BAD_REQUEST)
+            # Validate FNF is finalized and payment not already confirmed
+            if str(fnf.payment_status or "").upper() == "PAID":
+                raise AppException(message="Payment already confirmed for this settlement.", status_code=status.HTTP_409_CONFLICT)
 
-            if fnf.status not in {"FINALIZED", "DRAFT", "SETTLED"}:
-                raise AppException(message=f"Cannot confirm payment for FNF in status '{fnf.status}'.", status_code=status.HTTP_400_BAD_REQUEST)
-
-            # Validate payment amount matches net payable (within 1 rupee tolerance)
-            expected_amount = float(fnf.net_payable_amount)
-            actual_amount = float(payment_amount)
-            if abs(expected_amount - actual_amount) > 1.0:
+            if str(fnf.status or "").upper() not in {"FINALIZED", "PAYMENT_PENDING", "PARTIALLY_PAID"}:
                 raise AppException(
-                    message=f"Payment amount mismatch. Expected: {expected_amount}, Provided: {actual_amount}",
-                    status_code=status.HTTP_400_BAD_REQUEST
+                    message=f"FNF settlement must be APPROVED and FINALIZED before payment confirmation (current: '{fnf.status}').",
+                    status_code=status.HTTP_409_CONFLICT,
                 )
 
-            # Check for duplicate payment reference (idempotency)
+            clean_ref = str(payment_reference or "").strip()
+            if len(clean_ref) < 4:
+                raise AppException(message="Verified bank payment reference / UTR (min 4 characters) is required.", status_code=status.HTTP_400_BAD_REQUEST)
+
+            from app.services.payroll.money import rupees_to_paise
+            from app.api.payroll.permissions import enforce_maker_checker
+            from app.models.payroll_models import PayrollPaymentTransaction
+            from app.services.payroll.attendance_integration_service import _table_available
+
+            expected_paise = rupees_to_paise(fnf.net_payable_amount)
+            actual_paise = rupees_to_paise(payment_amount)
+            if expected_paise != actual_paise:
+                raise AppException(
+                    message=f"Payment amount mismatch. Expected: {expected_paise} paise, Provided: {actual_paise} paise",
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                )
+
+            # Check for duplicate payment reference across settlements
             from app.models.exit import FnfSettlement
-            from sqlalchemy import select
+            from sqlalchemy import or_, select
             existing_payment = await self.session.execute(
                 select(FnfSettlement).where(
-                    FnfSettlement.payment_reference == payment_reference
+                    or_(
+                        FnfSettlement.payment_reference == clean_ref,
+                        FnfSettlement.payment_utr == clean_ref,
+                    ),
+                    FnfSettlement.id != fnf.id,
                 )
             )
             if existing_payment.scalars().first():
                 raise AppException(message="Payment reference already used.", status_code=status.HTTP_409_CONFLICT)
 
+            # Maker-checker guard when maker attribution exists on exit
+            exit_maker_ids = [getattr(exit_obj, "initiated_by_user_id", None)]
+            if any(exit_maker_ids):
+                await enforce_maker_checker(
+                    self.session,
+                    entity_type="FnfSettlement",
+                    entity_id=fnf.id,
+                    company_id=exit_obj.company_id,
+                    maker_ids=exit_maker_ids,
+                    approver_id=actor_user_id,
+                    actor_role=actor_role,
+                    action="PAYMENT_RECONCILE",
+                    before_status=fnf.status,
+                    reason=remarks or f"FnF UTR {clean_ref}",
+                )
+
+            old_fnf_status = fnf.status
             # Update payment status with audit trail
             fnf.payment_status = "PAID"
             fnf.payment_date = payment_date
-            fnf.payment_reference = payment_reference
-            fnf.payment_utr = bank_utr
+            fnf.payment_reference = clean_ref
+            fnf.payment_utr = bank_utr or clean_ref
             fnf.payment_confirmed_by = actor_user_id
             fnf.payment_confirmed_at = datetime.now(timezone.utc)
             fnf.payment_remarks = remarks
 
-            # Also update legacy summary fields
             fnf.status = "SETTLED"
             exit_obj.fnf_status = "SETTLED"
+
+            if exit_obj.company_id is not None and await _table_available(self.session, "payroll_payment_transactions"):
+                self.session.add(
+                    PayrollPaymentTransaction(
+                        id=uuid.uuid4(),
+                        company_id=exit_obj.company_id,
+                        employee_id=exit_obj.employee_id,
+                        idempotency_key=f"exit-fnf:{fnf.id}:{clean_ref}",
+                        payment_mode="BANK_TRANSFER",
+                        amount_paise=actual_paise,
+                        currency="INR",
+                        status="VERIFIED_PAID",
+                        transaction_reference=clean_ref,
+                        bank_utr=bank_utr or clean_ref,
+                        evidence_notes=remarks or "Verified Exit FnF payment",
+                        verified_by=actor_user_id,
+                        verified_at=datetime.now(timezone.utc),
+                        is_reconciled=True,
+                    )
+                )
 
             # Create audit log entry
             from app.services.payroll.audit_service import PayrollAuditService
@@ -921,9 +972,9 @@ class ExitService:
                 company_id=exit_obj.company_id,
                 actor_id=actor_user_id,
                 actor_role=actor_role,
-                before_status=fnf.status,
+                before_status=old_fnf_status,
                 after_status="SETTLED",
-                reason=f"Payment confirmed: {payment_reference}, Amount: {payment_amount}",
+                reason=f"Payment confirmed: {clean_ref}, Amount: {payment_amount}",
                 extra_data={
                     "payment_reference": payment_reference,
                     "payment_amount": str(payment_amount),
@@ -1072,10 +1123,20 @@ class ExitService:
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
+            existing_fnf = await self.repo.get_fnf_by_exit_id(exit_uuid)
+            if existing_fnf is not None and str(existing_fnf.status or "").upper() in {
+                "APPROVED", "FINALIZED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID", "SETTLED"
+            }:
+                raise AppException(
+                    message=f"FNF settlement in '{existing_fnf.status}' status is immutable and cannot be modified.",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
+
             data = payload.model_dump()
-            # payment_status is always PENDING initially - cannot be set via this endpoint
+            # payment_status is always PENDING initially and cannot skip approval
             data["payment_status"] = "PENDING"
             data["payment_date"] = None
+            data["status"] = "CALCULATED"
             
             # If all amounts are zero/empty, auto-calculate from FnfCalculationService
             total_provided = sum(Decimal(str(v)) for k, v in data.items() if isinstance(v, (int, float, Decimal)) and k not in {"net_payable_amount", "payment_status"})

@@ -103,17 +103,19 @@ class FnFWorkflowService:
             )
         return status
 
-    async def finalize_exit_fnf(self, exit_id: uuid.UUID, *, actor_id: uuid.UUID) -> FnfSettlement:
-        """Finalize the legacy exit FnF only after both clearances are complete."""
+    async def finalize_exit_fnf(self, exit_id: uuid.UUID, *, actor_id: uuid.UUID, actor_role: str | None = None) -> FnfSettlement:
+        """Finalize approved legacy exit FnF only after approval, maker-checker, and clearances."""
+        from app.services.payroll.state_machine import FnFStateMachine
+
         exit_obj = await self._exit(exit_id)
         clearance = await self.assert_clearances(exit_id)
-        preview = await FnfCalculationService(self.session).calculate_fnf_preview(exit_id)
         fnf = (await self.session.execute(select(FnfSettlement).where(
             FnfSettlement.exit_id == exit_id
         ))).scalars().first()
         if fnf is None:
-            fnf = FnfSettlement(exit_id=exit_id)
-            self.session.add(fnf)
+            raise ValueError("FnF settlement must be calculated and approved before finalization.")
+        FnFStateMachine.assert_transition(fnf.status, "FINALIZED", context="finalize_exit_fnf")
+        preview = await FnfCalculationService(self.session).calculate_fnf_preview(exit_id)
         for field in (
             "last_salary", "pending_salary", "leave_encashment", "gratuity", "bonus",
             "incentives", "recoveries", "notice_recovery", "asset_recovery", "loan_recovery",
@@ -244,8 +246,10 @@ class FnFWorkflowService:
         settlement = await self.session.get(FullAndFinalSettlement, fnf_id)
         if settlement is None:
             raise ValueError("Payroll FnF settlement not found.")
-        if settlement.status not in {"SETTLED", "FINALIZED"}:
-            raise ValueError("Payroll FnF must be FINALIZED before it can be SETTLED.")
+        if settlement.status not in {"SETTLED", "FINALIZED", "PAYMENT_PENDING", "PAID"}:
+            raise ValueError("Payroll FnF must be FINALIZED/PAID before it can be SETTLED.")
+        if settlement.status != "SETTLED" and str(getattr(settlement, "payment_status", "") or "").upper() != "PAID":
+            raise ValueError("Payroll FnF payment must be confirmed PAID before closing settlement.")
         exit_obj = await self.session.get(EmployeeExit, settlement.exit_id) if settlement.exit_id else None
         if exit_obj is None:
             exit_obj = (await self.session.execute(select(EmployeeExit).where(

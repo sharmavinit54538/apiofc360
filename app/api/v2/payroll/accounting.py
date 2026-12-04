@@ -9,7 +9,16 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _uid
+from app.api.payroll.permissions import (
+    PAYROLL_APPROVE,
+    PAYROLL_FINALIZE,
+    PAYROLL_PAYMENT_RECONCILE,
+    PAYROLL_READ,
+    PAYROLL_REPORTS,
+    PAYROLL_SETTINGS_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+)
 from app.db.database import get_db_session
 from app.services.payroll.accounting_service import AccountingService
 
@@ -27,9 +36,8 @@ async def export_accounting_entries(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     res = await AccountingService.export_accounting_entries(db, period_id=periodId, company_id=c_uuid)
     return _ok(res, "Accounting entries exported successfully")
 
@@ -78,9 +86,9 @@ class ReconciliationRequest(BaseModel):
 
 @router.post("/gl-mappings", status_code=201)
 async def create_gl_mapping(body: GLMappingRequest, claims: Claims = None, db: AsyncSession = Depends(get_db_session)):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_FINALIZE)
     try:
-        row = await EnterpriseAccountingService(db).upsert_mapping(company_id=_tenant_id(claims), **body.model_dump())
+        row = await EnterpriseAccountingService(db).upsert_mapping(company_id=_require_tenant_id(claims), **body.model_dump())
         return _ok({"id": str(row.id), "source_key": row.source_key, "account_code": row.account_code})
     except (ValueError, LookupError) as exc:
         _translate(exc)
@@ -88,9 +96,9 @@ async def create_gl_mapping(body: GLMappingRequest, claims: Claims = None, db: A
 
 @router.post("/journals/build")
 async def build_payroll_journal(body: JournalRequest, claims: Claims = None, db: AsyncSession = Depends(get_db_session)):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_FINALIZE, PAYROLL_PAYMENT_RECONCILE)
     try:
-        journal = await EnterpriseAccountingService(db).build_journal(company_id=_tenant_id(claims), **body.model_dump())
+        journal = await EnterpriseAccountingService(db).build_journal(company_id=_require_tenant_id(claims), **body.model_dump())
         return _ok(journal)
     except (ValueError, LookupError) as exc:
         _translate(exc)
@@ -98,9 +106,9 @@ async def build_payroll_journal(body: JournalRequest, claims: Claims = None, db:
 
 @router.post("/journals/export")
 async def export_enterprise_journal(body: AccountingExportRequest, claims: Claims = None, db: AsyncSession = Depends(get_db_session)):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_FINALIZE, PAYROLL_PAYMENT_RECONCILE)
     try:
-        result = await EnterpriseAccountingService(db).export_journal(company_id=_tenant_id(claims), **body.model_dump())
+        result = await EnterpriseAccountingService(db).export_journal(company_id=_require_tenant_id(claims), **body.model_dump())
         return _ok(result)
     except (ValueError, LookupError) as exc:
         _translate(exc)
@@ -108,9 +116,9 @@ async def export_enterprise_journal(body: AccountingExportRequest, claims: Claim
 
 @router.post("/expenses", status_code=201)
 async def post_expense(body: ExpensePostingRequest, claims: Claims = None, db: AsyncSession = Depends(get_db_session)):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_APPROVE, PAYROLL_FINALIZE, PAYROLL_PAYMENT_RECONCILE)
     try:
-        expense = await EnterpriseAccountingService(db).post_expense(company_id=_tenant_id(claims), **body.model_dump())
+        expense = await EnterpriseAccountingService(db).post_expense(company_id=_require_tenant_id(claims), **body.model_dump())
         return _ok({"id": str(expense.id), "status": expense.status, "amount_paise": expense.amount_paise})
     except (ValueError, LookupError) as exc:
         _translate(exc)
@@ -118,9 +126,9 @@ async def post_expense(body: ExpensePostingRequest, claims: Claims = None, db: A
 
 @router.post("/reconciliations", status_code=201)
 async def reconcile_gl(body: ReconciliationRequest, claims: Claims = None, db: AsyncSession = Depends(get_db_session)):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE, PAYROLL_FINALIZE)
     try:
-        row = await EnterpriseAccountingService(db).reconcile_gl(company_id=_tenant_id(claims), **body.model_dump())
+        row = await EnterpriseAccountingService(db).reconcile_gl(company_id=_require_tenant_id(claims), **body.model_dump())
         return _ok({"id": str(row.id), "status": row.status, "difference_paise": row.difference_paise})
     except (ValueError, LookupError) as exc:
         _translate(exc)

@@ -1,6 +1,6 @@
 """Harden announcements module with categories, multi-audience, scheduling, attachments, acknowledgments, unique read receipts, and immutable audit logs.
 
-Revision ID: d4e5f6a7b8c9
+Revision ID: c9d2e3f4a5b6
 Revises: c9d1e2f3a4b5
 Create Date: 2026-12-04 18:30:00.000000
 """
@@ -31,7 +31,7 @@ from helpers import (  # noqa: E402
     safe_drop_table,
 )
 
-revision: str = "d4e5f6a7b8c9"
+revision: str = "c9d2e3f4a5b6"
 down_revision: Union[str, None] = "c9d1e2f3a4b5"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

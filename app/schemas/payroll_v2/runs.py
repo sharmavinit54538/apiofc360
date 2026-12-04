@@ -134,3 +134,35 @@ class PayrollRunResponse(PayrollBaseModel):
     job_id: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+
+
+class PayrollRunReviewRequest(PayrollBaseModel):
+    comments: Optional[str] = Field(None, max_length=1000)
+
+
+class PayrollValidationResolveRequest(PayrollBaseModel):
+    action: str = Field("RESOLVED", pattern="^(RESOLVED|ACKNOWLEDGED|IGNORED)$")
+    resolution_note: str = Field(..., min_length=3, max_length=1000)
+
+
+class PayrollRunEmployeePaymentInput(PayrollBaseModel):
+    employee_id: uuid.UUID
+    amount_paise: Optional[int] = Field(None, ge=0)
+    payment_reference: str = Field(..., min_length=4, max_length=150)
+    bank_utr: Optional[str] = Field(None, max_length=150)
+    payment_mode: str = Field("BANK_TRANSFER", max_length=30)
+    payment_date: Optional[date] = None
+    status: str = Field("PAID", max_length=20)
+    evidence_notes: Optional[str] = Field(None, max_length=1000)
+    failure_reason: Optional[str] = Field(None, max_length=500)
+
+
+class PayrollRunMarkPaidRequest(PayrollBaseModel):
+    payment_reference: Optional[str] = Field(None, min_length=4, max_length=150)
+    bank_utr: Optional[str] = Field(None, max_length=150)
+    payment_mode: str = Field("MANUAL_BANK", max_length=30)
+    payment_date: Optional[date] = None
+    amount_paise: Optional[int] = Field(None, ge=0)
+    evidence_notes: Optional[str] = Field(None, max_length=1000)
+    evidence_url: Optional[str] = Field(None, max_length=500)
+    employee_payments: Optional[List[PayrollRunEmployeePaymentInput]] = None

@@ -2,8 +2,21 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.payroll.dependencies import Claims
+from app.api.payroll.permissions import (
+    ALL_GRANULAR_PAYROLL_PERMISSIONS,
+    _raw_role_str,
+    _require_authenticated,
+    require_platform_super_admin_metrics,
+    resolve_payroll_permissions,
+)
+from app.db.database import get_db_session
+from app.models.company import Company
+from app.models.payroll import PayrollRun, Payslip
 from app.api.v2.payroll.accounting import router as accounting_router
 from app.api.v2.payroll.company_bank import router as company_bank_router
 from app.api.v2.payroll.compensation import router as compensation_router
@@ -21,6 +34,57 @@ from app.api.v2.payroll.statutory import router as statutory_router
 from app.api.v2.payroll.variable_inputs import router as variable_inputs_router
 
 router = APIRouter(prefix="/payroll", tags=["Payroll v2"])
+
+
+@router.get("/me/permissions", summary="Resolve current caller payroll RBAC permissions")
+async def get_my_payroll_permissions(claims: Claims = None):
+    verified = _require_authenticated(claims)
+    role = _raw_role_str(verified) or "employee"
+    perms = resolve_payroll_permissions(verified)
+    return {
+        "success": True,
+        "data": {
+            "role": role,
+            "company_id": verified.get("company_id"),
+            "is_super_admin": role == "super_admin",
+            "permissions": sorted(perms),
+            "all_defined_permissions": sorted(ALL_GRANULAR_PAYROLL_PERMISSIONS),
+            "capabilities": {p: (p in perms) for p in sorted(ALL_GRANULAR_PAYROLL_PERMISSIONS)},
+        },
+        "message": "Payroll permissions resolved successfully",
+    }
+
+
+@router.get("/platform/metrics", summary="Platform-level aggregate payroll counts (Super Admin only; zero tenant financial/PII data)")
+async def get_platform_payroll_metrics(
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    require_platform_super_admin_metrics(claims)
+    companies_count = (await db.scalar(select(func.count(Company.id)))) or 0
+    total_runs = (await db.scalar(select(func.count(PayrollRun.id)))) or 0
+    finalized_runs = (
+        await db.scalar(
+            select(func.count(PayrollRun.id)).where(
+                PayrollRun.status.in_(("FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID"))
+            )
+        )
+    ) or 0
+    paid_runs = (
+        await db.scalar(select(func.count(PayrollRun.id)).where(PayrollRun.status == "PAID"))
+    ) or 0
+    total_payslips = (await db.scalar(select(func.count(Payslip.id)))) or 0
+    return {
+        "success": True,
+        "data": {
+            "total_organizations": int(companies_count),
+            "total_payroll_runs": int(total_runs),
+            "finalized_payroll_runs": int(finalized_runs),
+            "paid_payroll_runs": int(paid_runs),
+            "total_payslips_issued": int(total_payslips),
+        },
+        "message": "Platform aggregate payroll metrics retrieved successfully",
+    }
 
 # Mount all domain sub-routers
 router.include_router(accounting_router)

@@ -250,25 +250,70 @@ class PayrollComplianceService:
         period_year: int,
         company_id: Optional[uuid.UUID] = None,
     ) -> ComplianceChallan:
-        """Generate EPFO ECR or ESIC Challan text payload for a company."""
+        """Generate real EPFO ECR or ESIC Challan payload from processed period payslips."""
+        from app.models.payroll import Payslip, PayrollRun
+        from app.models.employee import Employee
+
         tenant_id = _require_company_id(company_id)
-        sample_ecr_payload = (
-            "UAN#MEMBER_NAME#GROSS_WAGES#EPF_WAGES#EPS_WAGES#EDLI_WAGES#EE_SHARE#ER_SHARE#EPS_SHARE\n"
-            "100984758192#RAMESH KUMAR#45000#15000#15000#15000#1800#550#1250\n"
-            "100984758193#PRIYA SHARMA#62000#15000#15000#15000#1800#550#1250\n"
-            "100984758194#ANISH VERMA#38000#15000#15000#15000#1800#550#1250\n"
-        )
+        rows = (
+            await db.execute(
+                select(Payslip, Employee)
+                .join(Employee, Payslip.employee_id == Employee.id)
+                .outerjoin(PayrollRun, Payslip.payroll_run_id == PayrollRun.id)
+                .where(
+                    Payslip.company_id == tenant_id,
+                    Payslip.period_month == period_month,
+                    Payslip.period_year == period_year,
+                    Employee.is_deleted == False,  # noqa: E712
+                    (PayrollRun.id.is_(None)) | (PayrollRun.status.notin_(("CANCELLED", "VOID", "REJECTED"))),
+                )
+            )
+        ).all()
+        if not rows:
+            raise HTTPException(
+                status_code=409,
+                detail=f"No processed payslips found for {period_month:02d}/{period_year} to generate {challan_type.upper()} challan.",
+            )
+
+        ctype = challan_type.upper()
+        total_amount = Decimal("0.00")
+        lines: list[str] = []
+        if "ESI" in ctype:
+            lines.append("IP_NUMBER#IP_NAME#DAYS_WORKED#TOTAL_WAGES#EE_CONTRIB#ER_CONTRIB")
+            for slip, emp in rows:
+                ee_esi = Decimal(str(slip.employee_esi or 0))
+                er_esi = Decimal(str(slip.employer_esi or 0))
+                total_amount += ee_esi + er_esi
+                ip_no = getattr(emp, "esi_number", None) or getattr(emp, "employee_id", str(emp.id))
+                name = f"{emp.first_name or ''} {emp.last_name or ''}".strip().upper()
+                lines.append(
+                    f"{ip_no}#{name}#{slip.paid_days or 0}#{Decimal(str(slip.gross_earnings or 0)):.2f}#{ee_esi:.2f}#{er_esi:.2f}"
+                )
+        else:
+            lines.append("UAN#MEMBER_NAME#GROSS_WAGES#EPF_WAGES#EPS_WAGES#EDLI_WAGES#EE_SHARE#ER_SHARE#EPS_SHARE")
+            for slip, emp in rows:
+                ee_pf = Decimal(str(slip.employee_pf or 0))
+                er_pf = Decimal(str(slip.employer_pf or 0))
+                total_amount += ee_pf + er_pf
+                uan = getattr(emp, "uan_number", None) or getattr(emp, "pf_number", None) or getattr(emp, "employee_id", str(emp.id))
+                name = f"{emp.first_name or ''} {emp.last_name or ''}".strip().upper()
+                epf_w = min(Decimal(str(slip.basic or 0)), Decimal("25000.00"))
+                eps_share = min((epf_w * Decimal("0.0833")).quantize(Decimal("1")), er_pf)
+                er_share = max(Decimal("0.00"), er_pf - eps_share)
+                lines.append(
+                    f"{uan}#{name}#{Decimal(str(slip.gross_earnings or 0)):.0f}#{epf_w:.0f}#{epf_w:.0f}#{epf_w:.0f}#{ee_pf:.0f}#{er_share:.0f}#{eps_share:.0f}"
+                )
 
         challan = ComplianceChallan(
             company_id=tenant_id,
-            challan_type=challan_type.upper(),
+            challan_type=ctype,
             period_month=period_month,
             period_year=period_year,
-            total_amount=Decimal("185000.00"),
-            employee_count=142,
+            total_amount=total_amount,
+            employee_count=len(rows),
             trrn_number=f"TRRN_{period_year}{period_month:02d}_{uuid.uuid4().hex[:6].upper()}",
             status="GENERATED",
-            file_payload=sample_ecr_payload
+            file_payload="\n".join(lines) + "\n",
         )
 
         db.add(challan)

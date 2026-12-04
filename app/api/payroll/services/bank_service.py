@@ -331,6 +331,8 @@ class BankService:
         pay_cycle = pay_cycle_res.scalars().first()
         if not pay_cycle:
             raise ValueError(f"PayCycle {pay_cycle_id} not found for this company.")
+        if str(pay_cycle.status or "").upper() not in {"APPROVED", "FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "DISBURSED"}:
+            raise ValueError(f"PayCycle {pay_cycle_id} must be APPROVED or FINALIZED before creating bank transfers (current: {pay_cycle.status}).")
 
         # Query pending payslips for this company and pay cycle period
         payslips_stmt = select(Payslip).where(
@@ -477,23 +479,7 @@ class BankService:
             target_file = res.scalars().first()
 
         if not target_file:
-            # Create a placeholder advice file if none exists
-            batch_id = uuid.uuid4()
-            batch_code = f"BATCH-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-            fmt = advice_file_id_or_format if advice_file_id_or_format in ("NEFT", "ACH", "RTGS", "CSV") else "NEFT"
-            target_file = BankAdviceFile(
-                id=batch_id,
-                company_id=cid,
-                pay_cycle_id=uuid.uuid4(),
-                file_name=f"SALARY_ADVICE_{batch_code}.csv",
-                file_format=fmt,
-                total_amount=Decimal(0),
-                total_records=0,
-                batch_code=batch_code,
-                status="GENERATED",
-            )
-            self.db.add(target_file)
-            await self.db.flush()
+            raise ValueError("Bank advice batch not found. Create an approved transfer batch before generating bank files.")
 
         # Query disbursements for this advice file
         d_stmt = select(BankDisbursementRecord).where(BankDisbursementRecord.advice_file_id == target_file.id)
@@ -688,15 +674,22 @@ class BankService:
         remarks: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
         actor_id: Optional[uuid.UUID] = None,
+        actor_role: Optional[str] = None,
+        amount_paise: Optional[int] = None,
     ) -> dict:
-        """Mark a transfer as manually paid with reference number and supporting evidence.
-        
-        Links the transfer to its exact payslip via pay_cycle_id -> PayCycle(period_month, period_year)
-        and employee_id. Updates only that specific payslip. Returns reconciliation error
-        if the link is ambiguous or missing.
-        """
+        """Reconcile a manual bank transfer with verified UTR, amount check, and maker-checker."""
+        from decimal import Decimal
+        from app.api.payroll.permissions import enforce_maker_checker
+        from app.models.payroll_models import PayrollPaymentTransaction
+        from app.services.payroll.attendance_integration_service import _table_available
+        from app.services.payroll.money import as_decimal, round_paise
+
         cid = self._resolve_cid(company_id)
         aid = actor_id or self.actor_id
+
+        clean_ref = str(transaction_ref or "").strip()
+        if len(clean_ref) < 4:
+            raise ValueError("Verified bank transaction_ref / UTR (minimum 4 characters) is required; fabricated references are prohibited.")
 
         try:
             uid = uuid.UUID(transfer_id)
@@ -724,28 +717,63 @@ class BankService:
             raise ValueError(f"Transfer record '{transfer_id}' not found.")
 
         if (record.status or "").upper() == "SUCCESS":
-            return {
-                "id": str(record.id),
-                "status": "COMPLETED",
-                "reference_number": record.transaction_ref,
-                "disbursed_at": record.disbursed_at.isoformat() if record.disbursed_at else None,
-                "message": "Transfer already marked as paid.",
-            }
+            if record.transaction_ref and record.transaction_ref.strip().upper() == clean_ref.upper():
+                return {
+                    "id": str(record.id),
+                    "status": "COMPLETED",
+                    "reference_number": record.transaction_ref,
+                    "disbursed_at": record.disbursed_at.isoformat() if record.disbursed_at else None,
+                    "message": "Transfer already marked as paid.",
+                }
+            raise ValueError(f"Transfer {transfer_id} is already settled with reference '{record.transaction_ref}'.")
+
+        advice_file = (
+            await self.db.execute(select(BankAdviceFile).where(BankAdviceFile.id == record.advice_file_id))
+        ).scalar_one_or_none() if record.advice_file_id else None
+        if advice_file is not None:
+            await enforce_maker_checker(
+                self.db,
+                entity_type="BankDisbursementRecord",
+                entity_id=record.id,
+                company_id=cid,
+                maker_ids=[advice_file.generated_by],
+                approver_id=aid,
+                actor_role=actor_role,
+                action="PAYMENT_RECONCILE",
+                before_status=record.status,
+                reason=remarks,
+            )
+
+        dup_ref = (
+            await self.db.execute(
+                select(BankDisbursementRecord.id).where(
+                    BankDisbursementRecord.transaction_ref == clean_ref,
+                    BankDisbursementRecord.id != record.id,
+                    BankDisbursementRecord.status == "SUCCESS",
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        if dup_ref is not None:
+            raise ValueError(f"Duplicate transaction reference '{clean_ref}' is already reconciled on another payout.")
 
         old_status = record.status
-        ref = transaction_ref or f"MANUAL-{uuid.uuid4().hex[:8].upper()}"
+        ref = clean_ref
         now = datetime.now(timezone.utc)
 
-        # Find the exact payslip linked to this transfer
+        # Find the exact payslip & verify approved cycle/run
         target_payslip = None
+        pay_cycle = None
+        payroll_run = None
         if record.pay_cycle_id:
-            # Try to resolve via PayCycle first
             pay_cycle_stmt = select(PayCycle).where(PayCycle.id == record.pay_cycle_id)
             pay_cycle_res = await self.db.execute(pay_cycle_stmt)
             pay_cycle = pay_cycle_res.scalars().first()
-            
+
             if pay_cycle:
-                # Find payslip by employee_id, period_month, period_year
+                if str(pay_cycle.status or "").upper() not in {
+                    "APPROVED", "FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "DISBURSED"
+                }:
+                    raise ValueError(f"Cannot disburse unapproved PayCycle (status: {pay_cycle.status}).")
                 ps_stmt = select(Payslip).where(
                     Payslip.employee_id == record.employee_id,
                     Payslip.period_month == pay_cycle.period_month,
@@ -756,11 +784,14 @@ class BankService:
                 ps_res = await self.db.execute(ps_stmt)
                 target_payslip = ps_res.scalars().first()
             else:
-                # pay_cycle_id might be a PayrollRun ID (legacy bug) - try that
                 pr_stmt = select(PayrollRun).where(PayrollRun.id == record.pay_cycle_id)
                 pr_res = await self.db.execute(pr_stmt)
                 payroll_run = pr_res.scalars().first()
                 if payroll_run:
+                    if str(payroll_run.status or "").upper() not in {
+                        "APPROVED", "FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID"
+                    }:
+                        raise ValueError(f"Cannot disburse unapproved PayrollRun (status: {payroll_run.status}).")
                     ps_stmt = select(Payslip).where(
                         Payslip.employee_id == record.employee_id,
                         Payslip.period_month == payroll_run.period_month,
@@ -772,7 +803,6 @@ class BankService:
                     target_payslip = ps_res.scalars().first()
 
         if not target_payslip:
-            # No linked payslip found - ambiguous link
             await PayrollAuditService.log_event(
                 session=self.db,
                 entity_type="BankDisbursementRecord",
@@ -782,17 +812,26 @@ class BankService:
                 actor_id=aid,
                 before_status=old_status,
                 after_status=old_status,
-                reason=f"Cannot mark as paid: no matching payslip found for employee {record.employee_id} and pay_cycle_id {record.pay_cycle_id}. Manual reconciliation required.",
+                reason=f"Cannot mark as paid: no matching payslip found for employee {record.employee_id} and pay_cycle_id {record.pay_cycle_id}.",
                 extra_data={"reference_number": ref, "error": "AMBIGUOUS_LINK"},
             )
             await self.db.commit()
             raise ValueError(
                 f"Reconciliation error: Transfer {transfer_id} has no linked payslip. "
-                f"pay_cycle_id={record.pay_cycle_id}, employee_id={record.employee_id}. "
-                f"Manual reconciliation required."
+                f"pay_cycle_id={record.pay_cycle_id}, employee_id={record.employee_id}."
             )
 
-        # Verify payslip is not already paid
+        rec_paise = round_paise(as_decimal(record.amount or 0) * 100)
+        slip_paise = round_paise(as_decimal(target_payslip.net_pay or 0) * 100)
+        if rec_paise <= 0 or rec_paise != slip_paise:
+            raise ValueError(
+                f"Payment amount mismatch: transfer={rec_paise} paise vs payslip={slip_paise} paise."
+            )
+        if amount_paise is not None and int(amount_paise) != rec_paise:
+            raise ValueError(
+                f"Supplied amount mismatch: expected {rec_paise} paise, got {int(amount_paise)} paise."
+            )
+
         if (target_payslip.payment_status or "").upper() == "PAID":
             await PayrollAuditService.log_event(
                 session=self.db,
@@ -811,7 +850,6 @@ class BankService:
                 f"Linked payslip {target_payslip.id} is already paid. Cannot mark transfer as paid again."
             )
 
-        # Atomic update: transfer, payslip, and audit in one transaction
         record.status = "SUCCESS"
         record.transaction_ref = ref
         record.disbursed_at = now
@@ -821,6 +859,40 @@ class BankService:
         target_payslip.payment_date = now.date()
         target_payslip.payment_reference = ref
         target_payslip.updated_at = now
+
+        if cid is not None and await _table_available(self.db, "payroll_payment_transactions"):
+            self.db.add(
+                PayrollPaymentTransaction(
+                    id=uuid.uuid4(),
+                    company_id=cid,
+                    run_id=target_payslip.payroll_run_id,
+                    payslip_id=target_payslip.id,
+                    employee_id=target_payslip.employee_id,
+                    idempotency_key=f"bank-disb:{record.id}:{ref}",
+                    payment_mode="BANK_TRANSFER",
+                    amount_paise=rec_paise,
+                    currency=getattr(target_payslip, "currency", "INR") or "INR",
+                    status="VERIFIED_PAID",
+                    transaction_reference=ref,
+                    bank_utr=ref,
+                    evidence_notes=remarks or f"V1 bank transfer {record.id} reconciled",
+                    initiated_by=advice_file.generated_by if advice_file else None,
+                    initiated_at=record.created_at,
+                    verified_by=aid,
+                    verified_at=now,
+                    is_reconciled=True,
+                )
+            )
+
+        if target_payslip.payroll_run_id:
+            from app.services.payroll.run_service import PayrollRunService
+            await PayrollRunService.sync_run_payment_status(
+                self.db,
+                target_payslip.payroll_run_id,
+                actor_id=aid,
+                actor_role=actor_role,
+                reason=f"Bank disbursement {ref} reconciled",
+            )
 
         await self.db.commit()
 

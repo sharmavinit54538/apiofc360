@@ -28,6 +28,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "payroll:read", "payroll:write",
             "recruitment:read", "recruitment:write",
             "documents:read", "documents:write",
+            "announcements.read", "announcements.acknowledge",
             "settings:read", "settings:write",
             "reports:read", "exports:read",
             "analytics:read",
@@ -37,6 +38,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "managers": True, "recruitment": True, "attendance": True,
             "leaves": True, "payroll": True, "documents": True,
             "settings": True, "exports": True, "analytics": True,
+            "announcements": False,
         }
     elif role_lower in {"it_admin", "admin", "system_admin", "sysadmin"}:
         perms = [
@@ -46,6 +48,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "managers:read",
             "attendance:read",
             "documents:read", "documents:write",
+            "announcements.read", "announcements.acknowledge",
             "settings:read", "settings:write",
             "reports:read", "exports:read",
             "analytics:read",
@@ -55,6 +58,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "managers": True, "recruitment": False, "attendance": True,
             "leaves": False, "payroll": False, "documents": True,
             "settings": True, "exports": True, "analytics": True,
+            "announcements": True,
         }
     elif role_lower in {"executive", "ceo", "cto", "cfo", "coo", "cmo", "clo", "ciso", "cio", "cxo"}:
         perms = [
@@ -67,6 +71,8 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "payroll:read",
             "recruitment:read",
             "documents:read",
+            "announcements.read",
+            "announcements.acknowledge",
             "reports:read", "exports:read",
             "analytics:read",
         ]
@@ -75,8 +81,9 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "managers": True, "recruitment": True, "attendance": True,
             "leaves": True, "payroll": True, "documents": True,
             "settings": False, "exports": True, "analytics": True,
+            "announcements": True,
         }
-    elif role_lower in {"hr_admin", "hr", "hr_manager", "hr_head"}:
+    elif role_lower in {"hr_admin", "hr", "hr_manager", "hr_head", "org_owner", "company_admin"}:
         perms = [
             "dashboard:read",
             "employees:read", "employees:write", "employees:create",
@@ -87,6 +94,10 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "payroll:read",
             "recruitment:read", "recruitment:write",
             "documents:read", "documents:write",
+            "announcements.read", "announcements.create", "announcements.update",
+            "announcements.publish", "announcements.schedule", "announcements.archive",
+            "announcements.restore", "announcements.delete", "announcements.pin",
+            "announcements.acknowledge", "announcements.analytics.read", "announcements.categories.manage",
             "reports:read", "exports:read",
             "analytics:read",
         ]
@@ -95,6 +106,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "managers": True, "recruitment": True, "attendance": True,
             "leaves": True, "payroll": True, "documents": True,
             "settings": False, "exports": True, "analytics": True,
+            "announcements": True,
         }
     elif role_lower in {"manager", "dept_manager", "team_lead"}:
         perms = [
@@ -105,6 +117,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "leaves:read", "leaves:approve",
             "timesheets:read", "timesheets:approve",
             "documents:read",
+            "announcements.read", "announcements.acknowledge",
             "reports:read",
         ]
         modules = {
@@ -112,9 +125,10 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "managers": False, "recruitment": False, "attendance": True,
             "leaves": True, "payroll": False, "documents": True,
             "settings": False, "exports": False, "analytics": False,
+            "announcements": True,
         }
     else:
-        # Standard employee
+        # Standard employee / enterprise non-announcement-admin roles
         perms = [
             "dashboard:read",
             "portal:access",
@@ -122,16 +136,20 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "leaves:request",
             "attendance:read",
             "payslip:read",
+            "announcements.read",
+            "announcements.acknowledge",
         ]
         modules = {
             "dashboard": True, "employees": False, "departments": False,
             "managers": False, "recruitment": False, "attendance": True,
             "leaves": True, "payroll": True, "documents": True,
             "settings": False, "exports": False, "analytics": False,
+            "announcements": True,
         }
 
     sidebar_items = [
         {"id": "dashboard", "title": "Dashboard", "path": "/dashboard", "icon": "layout-dashboard", "visible": modules.get("dashboard", True), "permissions": ["dashboard:read"]},
+        {"id": "announcements", "title": "Announcements", "path": "/dashboard/announcements", "icon": "megaphone", "visible": modules.get("announcements", False), "permissions": ["announcements.read"]},
         {"id": "employees", "title": "Employees", "path": "/employees", "icon": "users", "visible": modules.get("employees", False), "permissions": ["employees:read"]},
         {"id": "departments", "title": "Departments", "path": "/departments", "icon": "building", "visible": modules.get("departments", False), "permissions": ["departments:read"]},
         {"id": "managers", "title": "Managers", "path": "/managers", "icon": "user-check", "visible": modules.get("managers", False), "permissions": ["managers:read"]},

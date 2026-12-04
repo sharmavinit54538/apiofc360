@@ -16,7 +16,6 @@ from fastapi import HTTPException
 from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.communication import Announcement
 from app.models.employee import Employee
 from app.models.leave import LeaveRequest
 from app.models.leave_balance import LeaveBalance
@@ -30,7 +29,7 @@ from app.services.whatsapp_service import send_whatsapp_message
 
 HELP = (
     "OFC360 commands:\nLEAVE BALANCE\nLEAVE APPLY (interactive)\nCHECKIN / CHECKOUT (interactive)\n"
-    "REGULARISE YYYY-MM-DD HH:MM HH:MM reason\nPAYSLIP [MM YYYY]\nANNOUNCEMENTS\n"
+    "REGULARISE YYYY-MM-DD HH:MM HH:MM reason\nPAYSLIP [MM YYYY]\n"
     "APPROVALS\nAPPROVE <leave-id> / REJECT <leave-id> reason\nTICKET (interactive)"
 )
 
@@ -113,7 +112,7 @@ class WhatsAppBotService:
         mapping = {
             "leave_balance": "LEAVE BALANCE", "leave_apply": "LEAVE APPLY",
             "attendance_checkin": "CHECKIN", "attendance_checkout": "CHECKOUT",
-            "payslip_latest": "PAYSLIP", "announcements_latest": "ANNOUNCEMENTS",
+            "payslip_latest": "PAYSLIP",
             "manager_approvals": "APPROVALS", "helpdesk_new": "TICKET",
         }
         return mapping.get(text.strip().lower(), text.strip())
@@ -132,7 +131,7 @@ class WhatsAppBotService:
         conversation = await self._conversation(user.id)
         new_command = any(upper.startswith(prefix) for prefix in (
             "MENU", "HELP", "LEAVE ", "CHECKIN", "CHECKOUT", "REGULARISE", "REGULARIZE",
-            "PAYSLIP", "ANNOUNCEMENTS", "APPROVALS", "APPROVE ", "REJECT ", "TICKET",
+            "PAYSLIP", "APPROVALS", "APPROVE ", "REJECT ", "TICKET",
         ))
         if conversation and not new_command:
             return await self._continue_flow(user, employee, conversation, text, message)
@@ -154,8 +153,8 @@ class WhatsAppBotService:
             return {"text": await self._regularise(employee, text)}
         if upper.startswith("PAYSLIP"):
             return await self._payslip(employee, upper)
-        if upper == "ANNOUNCEMENTS":
-            return {"text": await self._announcements(employee)}
+        if upper in {"ANNOUNCEMENTS", "ANNOUNCEMENTS_LATEST"}:
+            return {"text": "Announcements via WhatsApp are disabled. Please check announcements in the OFC360 web portal."}
         if upper == "APPROVALS":
             return {"text": await self._approvals(user, employee)}
         if upper.startswith("APPROVE ") or upper.startswith("REJECT "):
@@ -286,16 +285,8 @@ class WhatsAppBotService:
         return {"text": f"Payslip for {payslip.period_month:02d}/{payslip.period_year}.", "attachment": (filename, content, "application/pdf")}
 
     async def _announcements(self, employee: Employee) -> str:
-        today = date.today()
-        rows = (await self.session.execute(select(Announcement).where(
-            Announcement.company_id == employee.company_id, Announcement.status == "PUBLISHED",
-            Announcement.is_deleted.is_(False), Announcement.publish_date <= today,
-            or_(Announcement.expiry_date.is_(None), Announcement.expiry_date >= today),
-        ).order_by(Announcement.is_pinned.desc(), Announcement.publish_date.desc()).limit(20))).scalars().all()
-        targeted = [a for a in rows if (not a.department or a.department == employee.department) and (not a.branch or a.branch == employee.branch)][:5]
-        if not targeted:
-            return "There are no current announcements for you."
-        return "Announcements:\n" + "\n".join(f"• {a.title}: {a.description[:240]}" for a in targeted)
+        """Announcements delivery over WhatsApp is intentionally disabled."""
+        return "Announcements via WhatsApp are disabled. Please check announcements in the OFC360 web portal."
 
     async def _approvals(self, user: User, employee: Employee) -> str:
         role = self._role(user)

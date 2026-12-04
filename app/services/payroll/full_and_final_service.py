@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import logging
 import uuid
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Optional
 
 from fastapi import HTTPException, status
@@ -13,15 +13,24 @@ from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.employee import Employee
-from app.models.payroll_models import Compensation, FullAndFinalSettlement
+from app.models.exit import EmployeeExit
+from app.models.payroll_models import (
+    ArrearLedger,
+    FullAndFinalSettlement,
+    PayrollPaymentTransaction,
+    VariableInput,
+)
 from app.schemas.payroll_v2.full_and_final import ExitDetails
+from app.services.payroll.attendance_integration_service import _table_available
 from app.services.payroll.audit_service import PayrollAuditService
+from app.services.payroll.money import paise_to_rupees, round_paise, rupees_to_paise
+from app.services.payroll.state_machine import FnFStateMachine
 
 logger = logging.getLogger(__name__)
 
 
 class FullAndFinalService:
-    """Business logic for employee exit Full & Final settlements."""
+    """Business logic for employee exit Full & Final settlements (P-04 & P-05)."""
 
     @classmethod
     async def get_settlement(
@@ -29,11 +38,15 @@ class FullAndFinalService:
         session: AsyncSession,
         fnf_id: uuid.UUID,
         company_id: Optional[uuid.UUID] = None,
+        *,
+        lock: bool = False,
     ) -> FullAndFinalSettlement:
         stmt = select(FullAndFinalSettlement).where(FullAndFinalSettlement.id == fnf_id)
         if company_id is not None:
             stmt = stmt.where(FullAndFinalSettlement.company_id == company_id)
-        res = await session.execute(stmt)
+        if lock:
+            stmt = stmt.with_for_update()
+        res = await session.execute(stmt.execution_options(populate_existing=True))
         item = res.scalar_one_or_none()
         if not item:
             raise HTTPException(
@@ -87,6 +100,44 @@ class FullAndFinalService:
         }
 
     @classmethod
+    async def _compute_real_breakup(
+        cls,
+        session: AsyncSession,
+        *,
+        employee_id: uuid.UUID,
+        last_working_date: date,
+        resignation_date: Optional[date],
+        notice_required: Optional[int],
+        notice_served: Optional[int],
+        exit_id: Optional[uuid.UUID] = None,
+    ) -> dict[str, Any]:
+        from app.services.fnf_calculation_service import FnfCalculationService
+
+        exit_obj: Optional[EmployeeExit] = None
+        if await _table_available(session, "employee_exits"):
+            if exit_id is not None:
+                exit_obj = await session.get(EmployeeExit, exit_id)
+            if exit_obj is None:
+                exit_obj = (
+                    await session.execute(
+                        select(EmployeeExit)
+                        .where(EmployeeExit.employee_id == employee_id, EmployeeExit.is_deleted == False)  # noqa: E712
+                        .order_by(desc(EmployeeExit.created_at))
+                    )
+                ).scalars().first()
+
+        calc = FnfCalculationService(session)
+        return await calc.calculate_settlement_for_employee(
+            employee_id=employee_id,
+            last_working_date=last_working_date,
+            resignation_date=resignation_date,
+            exit_id=exit_obj.id if exit_obj else exit_id,
+            exit_obj=exit_obj,
+            required_notice_days=notice_required,
+            served_notice_days=notice_served,
+        )
+
+    @classmethod
     async def create_settlement(
         cls,
         session: AsyncSession,
@@ -98,6 +149,8 @@ class FullAndFinalService:
         user_role: Optional[str] = None,
     ) -> FullAndFinalSettlement:
         emp_stmt = select(Employee).where(Employee.id == employee_id)
+        if company_id is not None:
+            emp_stmt = emp_stmt.where(Employee.company_id == company_id)
         emp = (await session.execute(emp_stmt)).scalar_one_or_none()
         if not emp:
             raise HTTPException(
@@ -107,23 +160,36 @@ class FullAndFinalService:
 
         target_company_id = company_id or emp.company_id
 
-        # Calculate preliminary net payable in paise
-        comp_stmt = select(Compensation).where(
-            Compensation.employee_id == employee_id, Compensation.status == "ACTIVE"
-        )
-        comp = (await session.execute(comp_stmt)).scalar_one_or_none()
-        # Missing compensation is zero, never a fabricated demo salary.
-        monthly_ctc_paise = (comp.ctc_annual_paise // 12) if comp else 0
+        # Prevent duplicate active FnF settlement for the same employee
+        dup = (
+            await session.execute(
+                select(FullAndFinalSettlement.id).where(
+                    FullAndFinalSettlement.employee_id == employee_id,
+                    FullAndFinalSettlement.company_id == target_company_id,
+                    FullAndFinalSettlement.status.notin_(("CANCELLED", "REJECTED")),
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        if dup is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An active Full & Final settlement already exists for this employee.",
+            )
 
-        daily_rate_paise = monthly_ctc_paise // 30
-        notice_shortfall_deduction = exit_details.shortfall_days * daily_rate_paise
-        pending_salary_paise = monthly_ctc_paise
-        net_payable_paise = max(0, pending_salary_paise - notice_shortfall_deduction)
+        breakup = await cls._compute_real_breakup(
+            session,
+            employee_id=employee_id,
+            last_working_date=exit_details.last_working_date,
+            resignation_date=exit_details.resignation_date,
+            notice_required=exit_details.notice_period_days_required,
+            notice_served=exit_details.notice_period_days_served,
+        )
 
         settlement = FullAndFinalSettlement(
             id=uuid.uuid4(),
             employee_id=employee_id,
             company_id=target_company_id,
+            exit_id=uuid.UUID(breakup["exit_id"]) if breakup.get("exit_id") else None,
             resignation_date=exit_details.resignation_date,
             last_working_date=exit_details.last_working_date,
             exit_type=exit_details.exit_type,
@@ -133,17 +199,16 @@ class FullAndFinalService:
             shortfall_days=exit_details.shortfall_days,
             status="DRAFT",
             created_by=user_id,
-            net_payable_paise=net_payable_paise,
-            settlement_breakup={
-                "monthly_salary_paise": monthly_ctc_paise,
-                "shortfall_deduction_paise": notice_shortfall_deduction,
-                "net_payable_paise": net_payable_paise,
-            },
+            gross_earnings_paise=int(breakup["gross_earnings_paise"]),
+            total_deductions_paise=int(breakup["total_deductions_paise"]),
+            net_payable_paise=int(breakup["net_payable_paise"]),
+            paid_amount_paise=0,
+            payment_status="PENDING",
+            settlement_breakup=breakup,
             remarks=remarks,
         )
         session.add(settlement)
-        await session.commit()
-        await session.refresh(settlement)
+        await session.flush()
 
         await PayrollAuditService.log_event(
             session=session,
@@ -157,6 +222,95 @@ class FullAndFinalService:
             after_status="DRAFT",
             reason=remarks or "Created F&F settlement request",
         )
+        await session.commit()
+        await session.refresh(settlement)
+        return settlement
+
+    @classmethod
+    async def calculate_settlement(
+        cls,
+        session: AsyncSession,
+        fnf_id: uuid.UUID,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> FullAndFinalSettlement:
+        """Recalculate all FnF components from live records and transition DRAFT|REJECTED|CALCULATED -> CALCULATED."""
+        settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
+        FnFStateMachine.assert_mutable(settlement.status)
+        old_status = settlement.status
+        FnFStateMachine.assert_transition(old_status, "CALCULATED", context="calculate_settlement")
+
+        breakup = await cls._compute_real_breakup(
+            session,
+            employee_id=settlement.employee_id,
+            last_working_date=settlement.last_working_date,
+            resignation_date=settlement.resignation_date,
+            notice_required=settlement.notice_period_days_required,
+            notice_served=settlement.notice_period_days_served,
+            exit_id=settlement.exit_id,
+        )
+        settlement.gross_earnings_paise = int(breakup["gross_earnings_paise"])
+        settlement.total_deductions_paise = int(breakup["total_deductions_paise"])
+        settlement.net_payable_paise = int(breakup["net_payable_paise"])
+        settlement.settlement_breakup = breakup
+        settlement.status = "CALCULATED"
+        if user_id is not None:
+            settlement.processed_by = user_id
+
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="FullAndFinalSettlement",
+            entity_id=settlement.id,
+            action="CALCULATE",
+            company_id=settlement.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=old_status,
+            after_status="CALCULATED",
+            reason=f"Calculated FnF settlement (net={settlement.net_payable_paise} paise)",
+        )
+        await session.commit()
+        await session.refresh(settlement)
+        return settlement
+
+    @classmethod
+    async def submit_for_review(
+        cls,
+        session: AsyncSession,
+        fnf_id: uuid.UUID,
+        remarks: Optional[str] = None,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> FullAndFinalSettlement:
+        """Transition CALCULATED -> UNDER_REVIEW for independent maker-checker review."""
+        settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
+        old_status = settlement.status
+        FnFStateMachine.assert_transition(old_status, "UNDER_REVIEW", context="submit_for_review")
+
+        settlement.status = "UNDER_REVIEW"
+        settlement.reviewed_by = user_id
+        settlement.reviewed_at = datetime.now(UTC)
+        if remarks:
+            settlement.remarks = remarks
+        if user_id is not None and settlement.processed_by is None:
+            settlement.processed_by = user_id
+
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="FullAndFinalSettlement",
+            entity_id=settlement.id,
+            action="SUBMIT_REVIEW",
+            company_id=settlement.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=old_status,
+            after_status="UNDER_REVIEW",
+            reason=remarks or "Submitted F&F settlement for review",
+        )
+        await session.commit()
+        await session.refresh(settlement)
         return settlement
 
     @classmethod
@@ -169,18 +323,10 @@ class FullAndFinalService:
         user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> FullAndFinalSettlement:
-        settlement = await cls.get_settlement(session, fnf_id, company_id=company_id)
-        if settlement.status in ("APPROVED", "FINALIZED"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Settlement already in '{settlement.status}' status.",
-            )
-
+        settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
         old_status = settlement.status
+        FnFStateMachine.assert_transition(old_status, "APPROVED", context="approve_settlement")
 
-        # Strict maker-checker / role separation: the user who initiated or
-        # processed the settlement may not approve it.  Raises HTTP 403 with code
-        # MAKER_CHECKER_VIOLATION and writes an immutable audit record.
         from app.services.fnf_calculation_service import FnfCalculationService
 
         await FnfCalculationService.enforce_settlement_maker_checker(
@@ -193,8 +339,9 @@ class FullAndFinalService:
 
         settlement.status = "APPROVED"
         settlement.approved_by = user_id
-        settlement.approved_at = datetime.now()
-        settlement.remarks = remarks
+        settlement.approved_at = datetime.now(UTC)
+        if remarks:
+            settlement.remarks = remarks
 
         await PayrollAuditService.log_event(
             session=session,
@@ -222,15 +369,52 @@ class FullAndFinalService:
         user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> FullAndFinalSettlement:
-        settlement = await cls.get_settlement(session, fnf_id, company_id=company_id)
+        settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
         old_status = settlement.status
+        FnFStateMachine.assert_transition(old_status, "FINALIZED", context="finalize_settlement")
+
+        # Maker-checker: finalization cannot be performed by the original maker/creator alone
+        from app.services.fnf_calculation_service import FnfCalculationService
+        await FnfCalculationService.enforce_settlement_maker_checker(
+            session,
+            settlement=settlement,
+            approver_id=user_id,
+            actor_role=user_role,
+            action="FINALIZE",
+        )
+
         settlement.status = "FINALIZED"
         settlement.finalized_by = user_id
-        settlement.finalized_at = datetime.now()
+        settlement.finalized_at = datetime.now(UTC)
         settlement.notes = notes
-        # Finalizing is "processing" the settlement for maker-checker purposes.
-        if user_id is not None:
-            settlement.processed_by = user_id
+
+        # Lock eligible variable inputs & mark pending arrears settled so regular payroll cannot double-pay
+        if await _table_available(session, "variable_inputs"):
+            vis = (
+                await session.execute(
+                    select(VariableInput).where(
+                        VariableInput.employee_id == settlement.employee_id,
+                        VariableInput.company_id == settlement.company_id,
+                        VariableInput.status == "APPROVED",
+                        VariableInput.is_locked == False,  # noqa: E712
+                    )
+                )
+            ).scalars().all()
+            for v in vis:
+                v.is_locked = True
+        if await _table_available(session, "arrear_ledger"):
+            arrs = (
+                await session.execute(
+                    select(ArrearLedger).where(
+                        ArrearLedger.employee_id == settlement.employee_id,
+                        ArrearLedger.company_id == settlement.company_id,
+                        ArrearLedger.status == "PENDING",
+                    )
+                )
+            ).scalars().all()
+            for a in arrs:
+                a.status = "APPLIED"
+                a.applied_at = datetime.now(UTC)
 
         await PayrollAuditService.log_event(
             session=session,
@@ -249,6 +433,193 @@ class FullAndFinalService:
         return settlement
 
     @classmethod
+    async def initiate_payment(
+        cls,
+        session: AsyncSession,
+        fnf_id: uuid.UUID,
+        *,
+        payment_reference: Optional[str] = None,
+        notes: Optional[str] = None,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> FullAndFinalSettlement:
+        """Transition FINALIZED -> PAYMENT_PENDING before confirmed bank UTR reconciliation."""
+        settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
+        old_status = settlement.status
+        FnFStateMachine.assert_transition(old_status, "PAYMENT_PENDING", context="initiate_payment")
+        if str(settlement.payment_status or "").upper() == "PAID":
+            raise HTTPException(status_code=409, detail="FnF settlement has already been paid.")
+
+        now = datetime.now(UTC)
+        settlement.status = "PAYMENT_PENDING"
+        settlement.payment_status = "INITIATED"
+        settlement.payment_initiated_by = user_id
+        settlement.payment_initiated_at = now
+        if payment_reference:
+            settlement.payment_reference = payment_reference.strip()
+        if notes:
+            settlement.notes = notes
+
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="FullAndFinalSettlement",
+            entity_id=settlement.id,
+            action="PAYMENT_INITIATE",
+            company_id=settlement.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=old_status,
+            after_status="PAYMENT_PENDING",
+            reason=notes or "Initiated F&F settlement disbursement",
+        )
+        await session.commit()
+        await session.refresh(settlement)
+        return settlement
+
+    @classmethod
+    async def confirm_payment(
+        cls,
+        session: AsyncSession,
+        fnf_id: uuid.UUID,
+        *,
+        payment_reference: str,
+        amount_paise: Optional[int] = None,
+        payment_date_val: Optional[date] = None,
+        bank_utr: Optional[str] = None,
+        evidence_notes: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> FullAndFinalSettlement:
+        """Confirm bank payment for FINALIZED/PAYMENT_PENDING FnF settlement with UTR, exact amount & maker-checker."""
+        settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
+        old_status = settlement.status
+        if old_status not in FnFStateMachine.PAYMENT_ELIGIBLE_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"FnF settlement must be APPROVED & FINALIZED before confirming payment (current: {old_status}).",
+            )
+
+        clean_ref = str(payment_reference or "").strip()
+        clean_utr = str(bank_utr or clean_ref).strip()
+        if len(clean_ref) < 4:
+            raise HTTPException(
+                status_code=422,
+                detail="Verified bank transaction reference / UTR (min 4 characters) is required.",
+            )
+
+        clean_idem = str(idempotency_key or "").strip() or None
+        has_ppt = await _table_available(session, "payroll_payment_transactions")
+        if clean_idem and has_ppt and settlement.company_id is not None:
+            existing_tx = (
+                await session.execute(
+                    select(PayrollPaymentTransaction).where(
+                        PayrollPaymentTransaction.company_id == settlement.company_id,
+                        PayrollPaymentTransaction.idempotency_key == clean_idem,
+                    )
+                )
+            ).scalars().first()
+            if existing_tx is not None:
+                if existing_tx.fnf_id != settlement.id:
+                    raise HTTPException(status_code=409, detail="Idempotency-Key already used by another payment.")
+                return settlement
+
+        if str(settlement.payment_status or "").upper() == "PAID":
+            raise HTTPException(status_code=409, detail="Duplicate settlement payment blocked: FnF is already PAID.")
+
+        expected_paise = int(settlement.net_payable_paise or 0)
+        paid_now_paise = expected_paise if amount_paise is None else int(amount_paise)
+        if paid_now_paise != expected_paise:
+            raise HTTPException(
+                status_code=422,
+                detail=f"FnF payment amount mismatch: expected {expected_paise} paise, got {paid_now_paise} paise.",
+            )
+
+        dup_ref = (
+            await session.execute(
+                select(FullAndFinalSettlement.id).where(
+                    FullAndFinalSettlement.company_id == settlement.company_id,
+                    or_(
+                        FullAndFinalSettlement.payment_reference == clean_ref,
+                        FullAndFinalSettlement.payment_utr == clean_utr,
+                    ),
+                    FullAndFinalSettlement.id != settlement.id,
+                    FullAndFinalSettlement.payment_status == "PAID",
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        if dup_ref is not None:
+            raise HTTPException(status_code=409, detail=f"Payment reference '{clean_ref}' is already reconciled on another settlement.")
+
+        from app.api.payroll.permissions import enforce_maker_checker
+        await enforce_maker_checker(
+            session,
+            entity_type="FullAndFinalSettlement",
+            entity_id=settlement.id,
+            company_id=settlement.company_id,
+            maker_ids=[settlement.created_by, settlement.processed_by, settlement.payment_initiated_by],
+            approver_id=user_id,
+            actor_role=user_role,
+            action="PAYMENT_RECONCILE",
+            before_status=old_status,
+            reason=evidence_notes or f"Confirmed FnF UTR {clean_utr}",
+        )
+
+        now = datetime.now(UTC)
+        settlement.status = "PAID"
+        settlement.payment_status = "PAID"
+        settlement.paid_amount_paise = paid_now_paise
+        settlement.payment_reference = clean_ref
+        settlement.payment_utr = clean_utr
+        settlement.payment_evidence = evidence_notes
+        settlement.payment_date = payment_date_val or date.today()
+        settlement.payment_confirmed_by = user_id
+        settlement.payment_confirmed_at = now
+        settlement.settled_at = now
+
+        if has_ppt and settlement.company_id is not None:
+            session.add(
+                PayrollPaymentTransaction(
+                    id=uuid.uuid4(),
+                    company_id=settlement.company_id,
+                    fnf_id=settlement.id,
+                    employee_id=settlement.employee_id,
+                    idempotency_key=clean_idem or f"fnf:{settlement.id}:{clean_utr}",
+                    payment_mode="BANK_TRANSFER",
+                    amount_paise=paid_now_paise,
+                    currency="INR",
+                    status="VERIFIED_PAID",
+                    transaction_reference=clean_ref,
+                    bank_utr=clean_utr,
+                    evidence_notes=evidence_notes or "Verified FnF payment reconciliation",
+                    initiated_by=settlement.payment_initiated_by or settlement.created_by,
+                    initiated_at=settlement.payment_initiated_at or now,
+                    verified_by=user_id,
+                    verified_at=now,
+                    is_reconciled=True,
+                )
+            )
+
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="FullAndFinalSettlement",
+            entity_id=settlement.id,
+            action="PAYMENT_CONFIRMED",
+            company_id=settlement.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=old_status,
+            after_status="PAID",
+            reason=evidence_notes or f"Confirmed FnF payment ref={clean_ref}",
+            extra_data={"utr": clean_utr, "amount_paise": paid_now_paise},
+        )
+        await session.commit()
+        await session.refresh(settlement)
+        return settlement
+
+    @classmethod
     async def reject_settlement(
         cls,
         session: AsyncSession,
@@ -258,11 +629,12 @@ class FullAndFinalService:
         user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> FullAndFinalSettlement:
-        settlement = await cls.get_settlement(session, fnf_id, company_id=company_id)
+        settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
         old_status = settlement.status
+        FnFStateMachine.assert_transition(old_status, "REJECTED", context="reject_settlement")
         settlement.status = "REJECTED"
         settlement.rejected_by = user_id
-        settlement.rejected_at = datetime.now()
+        settlement.rejected_at = datetime.now(UTC)
         settlement.rejection_reason = reason
 
         await PayrollAuditService.log_event(
@@ -295,6 +667,14 @@ class FullAndFinalService:
                 return handle.read(), f"FnF_Settlement_{settlement.id}.pdf"
         emp_stmt = select(Employee).where(Employee.id == settlement.employee_id)
         emp = (await session.execute(emp_stmt)).scalar_one_or_none()
+        br = settlement.settlement_breakup if isinstance(settlement.settlement_breakup, dict) else {}
+
+        def _fmt_p(key: str, alt_rupee_key: Optional[str] = None) -> str:
+            if key in br and br[key] is not None:
+                return f"Rs. {paise_to_rupees(int(br[key])):,.2f}"
+            if alt_rupee_key and alt_rupee_key in br and br[alt_rupee_key] is not None:
+                return f"Rs. {float(br[alt_rupee_key]):,.2f}"
+            return "Rs. 0.00"
 
         emp_name = f"{emp.first_name} {emp.last_name}".strip() if emp else "Employee"
         statement_text = (
@@ -307,13 +687,35 @@ class FullAndFinalService:
             f"Exit Type: {settlement.exit_type}\n"
             f"Notice Required / Served: {settlement.notice_period_days_required} / {settlement.notice_period_days_served} days\n"
             f"Shortfall: {settlement.shortfall_days} days\n"
-            f"Status: {settlement.status}\n"
+            f"Approval Status: {settlement.status}\n"
+            f"Payment Status: {getattr(settlement, 'payment_status', 'PENDING')}\n"
+            f"Payment Reference / UTR: {getattr(settlement, 'payment_utr', None) or getattr(settlement, 'payment_reference', None) or 'PENDING'}\n"
             f"-----------------------------------\n"
-            f"Net Payable: Rs. {settlement.net_payable_paise / 100.0:,.2f}\n"
+            f"EARNINGS\n"
+            f"  Pending Salary:        {_fmt_p('pending_salary_paise', 'base_pending_salary')}\n"
+            f"  Prorated Salary:       {_fmt_p('prorated_salary_paise', 'prorated_salary')}\n"
+            f"  Arrears / OT:          {_fmt_p('arrears_paise', 'arrears')}\n"
+            f"  Leave Encashment:      {_fmt_p('leave_encashment_paise', 'leave_encashment')}\n"
+            f"  Gratuity:              {_fmt_p('gratuity_paise', 'gratuity')}\n"
+            f"  Approved Bonus:        {_fmt_p('bonus_paise', 'bonus')}\n"
+            f"  Approved Incentives:   {_fmt_p('incentives_paise', 'incentives')}\n"
+            f"  Pending Reimbursements:{_fmt_p('reimbursements_paise', 'reimbursements')}\n"
+            f"  Notice Compensation:   {_fmt_p('notice_payout_paise', 'notice_payout')}\n"
+            f"Gross Settlement:        Rs. {paise_to_rupees(int(getattr(settlement, 'gross_earnings_paise', 0) or br.get('gross_earnings_paise', 0))):,.2f}\n"
+            f"-----------------------------------\n"
+            f"DEDUCTIONS\n"
+            f"  Notice Recovery:       {_fmt_p('notice_recovery_paise', 'notice_recovery')}\n"
+            f"  Loans & Advances:      {_fmt_p('total_loan_recovery_paise', 'loan_recovery')}\n"
+            f"  Asset Recovery:        {_fmt_p('asset_recovery_paise', 'asset_recovery')}\n"
+            f"  Employee PF:           {_fmt_p('statutory_pf_paise', 'statutory_pf')}\n"
+            f"  Employee ESI:          {_fmt_p('statutory_esi_paise', 'statutory_esi')}\n"
+            f"  Professional Tax:      {_fmt_p('professional_tax_paise', 'professional_tax')}\n"
+            f"  TDS:                   {_fmt_p('tds_paise', 'tds')}\n"
+            f"  Other Deductions:      {_fmt_p('other_deductions_paise', 'other_deductions')}\n"
+            f"Total Deductions:        Rs. {paise_to_rupees(int(getattr(settlement, 'total_deductions_paise', 0) or br.get('total_deductions_paise', 0))):,.2f}\n"
+            f"-----------------------------------\n"
+            f"Net Settlement Payable:  Rs. {paise_to_rupees(int(settlement.net_payable_paise or 0)):,.2f}\n"
             f"===================================\n"
         )
-        # Preserve the legacy pre-settlement text contract.  Once the new
-        # clearance-guarded workflow has generated a settlement sheet, the
-        # branch above serves that real PDF instead.
         filename = f"FnF_Statement_{settlement.id}.txt"
         return statement_text.encode("utf-8"), filename

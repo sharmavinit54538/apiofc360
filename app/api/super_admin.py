@@ -26,7 +26,6 @@ from app.models.audit_log import AuditLog, create_audit_entry
 from app.models.refresh_token import RefreshToken
 from app.models.subscription import Subscription
 from app.models.payment import PaymentTransaction
-from app.models.communication import Announcement
 from app.services.payment_evidence import collections_summary
 
 logger = logging.getLogger(__name__)

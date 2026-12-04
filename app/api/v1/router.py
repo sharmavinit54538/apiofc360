@@ -47,6 +47,7 @@ from app.api.jobs import router as jobs_router
 from app.api.assets import router as assets_router
 from app.api.timesheets import router as timesheets_router
 from app.api.leaves import router as leaves_router
+from app.api.v1.manager.leaves import router as manager_leaves_router
 from app.api.careers import router as careers_router
 from app.api.applications import router as applications_router
 from app.api.interviews import router as interviews_router
@@ -55,6 +56,7 @@ from app.api.exits import router as exits_router
 from app.api.calendar import router as calendar_router
 from app.api.documents import router as documents_router
 from app.api.templates import router as templates_router
+from app.api.branches import router as branches_router
 from app.api.announcements import router as announcements_router
 from app.api.news import router as news_router
 from app.api.events import router as events_router
@@ -195,6 +197,7 @@ def get_v1_router() -> APIRouter:
         assets_router,
         timesheets_router,
         leaves_router,
+        manager_leaves_router,
         careers_router,
         applications_router,
         interviews_router,
@@ -203,6 +206,7 @@ def get_v1_router() -> APIRouter:
         calendar_router,
         documents_router,
         templates_router,
+        branches_router,
         announcements_router,
         news_router,
         events_router,

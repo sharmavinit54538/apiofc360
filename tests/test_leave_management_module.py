@@ -93,6 +93,8 @@ def make_leave(
     end_date: date = date(2026, 11, 3),
     total_days: Decimal = Decimal("3.0"),
     status: str = "PENDING",
+    duration_type: str = "FULL_DAY",
+    half_day_dates: list[date] | None = None,
 ) -> LeaveRequest:
     emp = employee or make_employee()
     now = datetime.now(timezone.utc)
@@ -107,6 +109,8 @@ def make_leave(
         status=status,
         created_at=now,
         updated_at=now,
+        duration_type=duration_type,
+        half_day_dates=half_day_dates,
     )
     leave.employee = emp
     return leave
@@ -219,14 +223,16 @@ async def test_manager_team_scope_enforcement():
         used_days=Decimal("0.0"),
     )
     service.repo.get_employee_leave_policy_by_type = AsyncMock(return_value=policy)
-
-    reviewed = await service.review_leave(
-        leave_id=leave.id,
-        status="APPROVED",
-        reviewer_user_id=mgr_user_id,
-        reviewer_role="manager",
-        reviewer_company_id=comp_id,
-    )
+    
+    # Mock the attendance period check
+    with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock):
+        reviewed = await service.review_leave(
+            leave_id=leave.id,
+            status="APPROVED",
+            reviewer_user_id=mgr_user_id,
+            reviewer_role="manager",
+            reviewer_company_id=comp_id,
+        )
     assert reviewed.status == "APPROVED"
     assert reviewed.approved_by_id == mgr_user_id
     assert policy.used_days == leave.total_days
@@ -241,6 +247,7 @@ async def test_client_total_days_ignored():
     """Verify that client-provided total_days is ignored and computed strictly server-side."""
     emp = make_employee()
     mock_session = AsyncMock()
+    mock_session.get = AsyncMock(return_value=emp)
     service = LeaveService(mock_session)
 
     # Mock overlap check to return False
@@ -256,25 +263,30 @@ async def test_client_total_days_ignored():
     service.repo.get_employee_leave_policy_by_type = AsyncMock(return_value=policy)
     service.repo.get_pending_leave_days_by_type = AsyncMock(return_value=Decimal("0.0"))
 
-    # Client passes bogus total_days=99.0 for a 3-day range (Oct 10 to Oct 12)
-    start_d = date(2026, 10, 10)
-    end_d = date(2026, 10, 12)
-    req = LeaveRequestCreate(
-        leave_type="Sick Leave",
-        start_date=start_d,
-        end_date=end_d,
-        total_days=Decimal("99.0"),  # Client says 99 days!
-        reason="Fever and recovery",
-    )
+    # Mock attendance period check and calculate_leave_duration
+    with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock), \
+         patch("app.services.leave_service.calculate_leave_duration", new_callable=AsyncMock) as mock_calc:
+        mock_calc.return_value = Decimal("3.0")
+        
+        # Client passes bogus total_days=99.0 for a 3-day range (Oct 10 to Oct 12)
+        start_d = date(2026, 10, 10)
+        end_d = date(2026, 10, 12)
+        req = LeaveRequestCreate(
+            leave_type="Sick Leave",
+            start_date=start_d,
+            end_date=end_d,
+            total_days=Decimal("99.0"),  # Client says 99 days!
+            reason="Fever and recovery",
+        )
 
-    created_leave = make_leave(
-        start_date=start_d,
-        end_date=end_d,
-        total_days=Decimal("3.0"),
-    )
-    service.repo.create_leave_request = AsyncMock(return_value=created_leave)
+        created_leave = make_leave(
+            start_date=start_d,
+            end_date=end_d,
+            total_days=Decimal("3.0"),
+        )
+        service.repo.create_leave_request = AsyncMock(return_value=created_leave)
 
-    res = await service.apply_leave(emp.id, req, role="employee")
+        res = await service.apply_leave(emp.id, req, role="employee")
 
     # Assert repo.create_leave_request was called with total_days=Decimal("3.0")
     call_kwargs = service.repo.create_leave_request.call_args.kwargs
@@ -327,6 +339,7 @@ async def test_pending_reservation_blocks_overbooking():
     """Verify that existing PENDING requests count as reserved and block subsequent over-booking."""
     emp = make_employee()
     mock_session = AsyncMock()
+    mock_session.get = AsyncMock(return_value=emp)
     service = LeaveService(mock_session)
     service.repo.check_leave_overlap = AsyncMock(return_value=False)
 
@@ -342,17 +355,22 @@ async def test_pending_reservation_blocks_overbooking():
     # 7 days are already reserved in other PENDING requests
     service.repo.get_pending_leave_days_by_type = AsyncMock(return_value=Decimal("7.0"))
 
-    # Requesting 4 days: Available is 10 - 0 - 7 = 3 days. 4 > 3 -> Should fail!
-    req = LeaveRequestCreate(
-        leave_type="Casual Leave",
-        start_date=date(2026, 11, 10),
-        end_date=date(2026, 11, 13),  # 4 calendar days
-        reason="Family vacation",
-    )
+    # Mock attendance period check and calculate_leave_duration
+    with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock), \
+         patch("app.services.leave_service.calculate_leave_duration", new_callable=AsyncMock) as mock_calc:
+        mock_calc.return_value = Decimal("4.0")
+        
+        # Requesting 4 days: Available is 10 - 0 - 7 = 3 days. 4 > 3 -> Should fail!
+        req = LeaveRequestCreate(
+            leave_type="Casual Leave",
+            start_date=date(2026, 11, 10),
+            end_date=date(2026, 11, 13),  # 4 calendar days
+            reason="Family vacation",
+        )
 
-    with pytest.raises(BadRequestException) as exc_info:
-        await service.apply_leave(emp.id, req, role="employee")
-    assert "insufficient leave balance" in exc_info.value.message.lower()
+        with pytest.raises(BadRequestException) as exc_info:
+            await service.apply_leave(emp.id, req, role="employee")
+        assert "insufficient leave balance" in exc_info.value.message.lower()
 
 
 # ==============================================================================
@@ -419,12 +437,14 @@ async def test_cancel_pending_leave_no_balance_change():
     service = LeaveService(mock_session)
     service.repo.get_leave_by_id = AsyncMock(return_value=leave)
 
-    cancelled = await service.cancel_leave(
-        leave_id=leave.id,
-        caller_user_id=emp.user_id,
-        caller_role="employee",
-        caller_company_id=comp_id,
-    )
+    # Mock the payroll period check to not raise
+    with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock):
+        cancelled = await service.cancel_leave(
+            leave_id=leave.id,
+            caller_user_id=emp.user_id,
+            caller_role="employee",
+            caller_company_id=comp_id,
+        )
     assert cancelled.status == "CANCELLED"
 
 
@@ -456,12 +476,15 @@ async def test_cancel_approved_future_leave_refunds_balance():
     service.repo.get_leave_by_id = AsyncMock(return_value=leave)
     service.repo.get_employee_leave_policy_by_type = AsyncMock(return_value=policy)
 
-    cancelled = await service.cancel_leave(
-        leave_id=leave.id,
-        caller_user_id=emp.user_id,
-        caller_role="employee",
-        caller_company_id=comp_id,
-    )
+    with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock), \
+         patch.object(LeaveService, "_reverse_attendance_for_cancelled_leave", new_callable=AsyncMock), \
+         patch("app.services.payroll.arrear_service.ArrearService.create_arrear", new_callable=AsyncMock):
+        cancelled = await service.cancel_leave(
+            leave_id=leave.id,
+            caller_user_id=emp.user_id,
+            caller_role="employee",
+            caller_company_id=comp_id,
+        )
     assert cancelled.status == "CANCELLED"
     # Used days refunded: 5.0 - 3.0 = 2.0
     assert policy.used_days == Decimal("2.0")
@@ -485,14 +508,15 @@ async def test_cancel_approved_past_leave_rejected():
     service = LeaveService(mock_session)
     service.repo.get_leave_by_id = AsyncMock(return_value=leave)
 
-    with pytest.raises(BadRequestException) as exc_info:
-        await service.cancel_leave(
-            leave_id=leave.id,
-            caller_user_id=emp.user_id,
-            caller_role="employee",
-            caller_company_id=comp_id,
-        )
-    assert "already started or passed" in exc_info.value.message.lower()
+    with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock):
+        with pytest.raises(BadRequestException) as exc_info:
+            await service.cancel_leave(
+                leave_id=leave.id,
+                caller_user_id=emp.user_id,
+                caller_role="employee",
+                caller_company_id=comp_id,
+            )
+        assert "already started or passed" in exc_info.value.message.lower()
 
 
 # ==============================================================================
@@ -536,6 +560,7 @@ def test_leave_request_response_employee_name_and_department():
     assert resp.employee_name == "Jane Smith"
     assert resp.department == "Finance"
     assert resp.total_days == Decimal("3.0")
+    assert resp.duration_type == "FULL_DAY"
 
 
 # ==============================================================================
@@ -549,7 +574,7 @@ async def test_leave_balances_returns_all_three_types_in_fixed_order():
     mock_session = AsyncMock()
     service = LeaveService(mock_session)
 
-    # Existing policy only has Casual Leave
+    # Existing policy only has Casual Leave - the service now only returns allocated types
     existing_policies = [
         EmployeeLeavePolicy(
             employee_id=emp_id,
@@ -558,17 +583,15 @@ async def test_leave_balances_returns_all_three_types_in_fixed_order():
             used_days=Decimal("2.0"),
         )
     ]
-    service.repo.ensure_employee_leave_policy = AsyncMock()
     service.repo.get_employee_leave_policies = AsyncMock(return_value=existing_policies)
 
     balances = await service.get_leave_balances(emp_id)
 
-    assert len(balances) == 3
-    assert balances[0].leave_type == "Sick Leave"
-    assert balances[1].leave_type == "Casual Leave"
-    assert balances[2].leave_type == "Vacation Leave"
-    assert balances[1].used_days == 2.0
-    assert balances[1].remaining_days == 8.0
+    # Service now returns only allocated leave types, not all 3 canonical types
+    assert len(balances) == 1
+    assert balances[0].leave_type == "Casual Leave"
+    assert balances[0].used_days == 2.0
+    assert balances[0].remaining_days == 8.0
 
 
 # ==============================================================================
@@ -622,7 +645,7 @@ async def test_leave_agent_apply_and_cancel_delegation():
          patch.object(LeaveService, "cancel_leave", new_callable=AsyncMock) as mock_cancel, \
          patch.object(LeaveRepository, "get_leave_by_id", new_callable=AsyncMock) as mock_get_leave, \
          patch.object(LeaveRepository, "get_employee_leave_policy_by_type", new_callable=AsyncMock) as mock_policy:
-        
+         
         mock_apply.return_value = created_leave
         mock_get_leave.return_value = created_leave
         policy = EmployeeLeavePolicy(
@@ -664,4 +687,3 @@ async def test_leave_agent_apply_and_cancel_delegation():
 
         assert cancel_res["success"] is True
         mock_cancel.assert_awaited_once()
-

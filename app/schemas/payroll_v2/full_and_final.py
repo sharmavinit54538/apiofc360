@@ -60,7 +60,14 @@ class FullAndFinalResponse(PayrollBaseModel):
     notice_period_days_served: int
     shortfall_days: int
     status: str
+    gross_earnings_paise: int = 0
+    total_deductions_paise: int = 0
     net_payable_paise: int = 0
+    paid_amount_paise: int = 0
+    payment_status: str = "PENDING"
+    payment_reference: Optional[str] = None
+    payment_utr: Optional[str] = None
+    payment_date: Optional[date] = None
     remarks: Optional[str] = None
     notes: Optional[str] = None
     statement_path: Optional[str] = None
@@ -73,3 +80,20 @@ class FullAndFinalResponse(PayrollBaseModel):
     rejection_reason: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+
+
+class FullAndFinalReviewRequest(PayrollBaseModel):
+    remarks: Optional[str] = Field(None, max_length=500)
+
+
+class FullAndFinalPaymentInitiateRequest(PayrollBaseModel):
+    payment_reference: Optional[str] = Field(None, max_length=150)
+    notes: Optional[str] = Field(None, max_length=1000)
+
+
+class FullAndFinalPaymentConfirmRequest(PayrollBaseModel):
+    payment_reference: str = Field(..., min_length=4, max_length=150)
+    amount_paise: Optional[int] = Field(None, ge=0)
+    payment_date: Optional[date] = None
+    bank_utr: Optional[str] = Field(None, max_length=150)
+    evidence_notes: Optional[str] = Field(None, max_length=1000)

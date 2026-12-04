@@ -52,19 +52,15 @@ from app.models.payroll import (
     TaxDeclarationProof,
 )
 from app.repositories.payroll_repository import PayrollRepository
+from app.services.payroll.attendance_integration_service import _table_available
+from app.services.payroll.state_machine import PayCycleStateMachine
+from app.api.payroll.permissions import enforce_maker_checker
 
 logger = logging.getLogger(__name__)
 
-# Valid PayCycle FSM transitions (from → allowed_nexts)
+# Valid PayCycle FSM transitions aligned with PayCycleStateMachine (P-02)
 _CYCLE_TRANSITIONS: dict[str, list[str]] = {
-    "DRAFT":     ["VALIDATED", "VOID"],
-    "VALIDATED": ["LOCKED", "DRAFT", "VOID"],
-    "LOCKED":    ["APPROVED", "REOPENED", "VOID"],
-    "REOPENED":  ["VALIDATED", "LOCKED", "VOID"],
-    "APPROVED":  ["DISBURSED", "REOPENED", "VOID"],
-    "DISBURSED": ["CLOSED"],
-    "CLOSED":    [],
-    "VOID":      [],
+    k: sorted(v) for k, v in PayCycleStateMachine.TRANSITIONS.items()
 }
 
 
@@ -134,12 +130,36 @@ class PayrollService:
         if not cycle:
             raise NotFoundException(f"Pay cycle {cycle_id} not found.")
 
-        allowed = _CYCLE_TRANSITIONS.get(cycle.status, [])
+        allowed = _CYCLE_TRANSITIONS.get(str(cycle.status or "").upper(), [])
         if new_status not in allowed:
             raise BadRequestException(
                 f"Cannot transition from '{cycle.status}' to '{new_status}'. "
                 f"Allowed transitions: {allowed}"
             )
+
+        if new_status in {"APPROVED", "FINALIZED"}:
+            await enforce_maker_checker(
+                self.db,
+                entity_type="PayCycle",
+                entity_id=cycle.id,
+                company_id=cycle.company_id,
+                maker_ids=[cycle.created_by],
+                approver_id=actor_id,
+                actor_role=actor_role,
+                action=new_status,
+                before_status=cycle.status,
+                reason=reason,
+            )
+
+        if new_status in {"DISBURSED", "PAID"}:
+            payslips = await self.repo.get_payslips_for_cycle(cycle.id)
+            if not payslips or any(
+                str(p.payment_status or "").upper() != "PAID" or not getattr(p, "payment_reference", None)
+                for p in payslips
+            ):
+                raise BadRequestException(
+                    "Cannot mark PayCycle DISBURSED/PAID without verified payment references on all payslips."
+                )
 
         # Block LOCKED transition if validation flags exist
         if new_status == "LOCKED" and cycle.validation_flags:
@@ -501,6 +521,11 @@ class PayrollService:
         config_res = await self.db.execute(config_stmt)
         config = config_res.scalar_one_or_none()
 
+        if str(cycle.status or "").upper() in {
+            "APPROVED", "FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID", "DISBURSED", "CLOSED"
+        }:
+            raise BadRequestException(f"PayCycle in '{cycle.status}' cannot be reprocessed.")
+
         if not config:
             config = StatutoryComplianceConfig(
                 id=uuid.uuid4(), company_id=cycle.company_id,
@@ -508,22 +533,30 @@ class PayrollService:
                 employer_pf_rate=Decimal("0.12"), pf_wage_ceiling=Decimal("15000.00"),
                 esi_enabled=True, employee_esi_rate=Decimal("0.0075"),
                 employer_esi_rate=Decimal("0.0325"), esi_wage_ceiling=Decimal("21000.00"),
-                pt_state="TELANGANA", default_tax_regime="NEW", lop_basis="CALENDAR_DAYS",
+                pt_state=None, default_tax_regime="NEW", lop_basis="CALENDAR_DAYS",
             )
             self.db.add(config)
             await self.db.flush()
 
+        p_start = date(cycle.period_year, cycle.period_month, 1)
+        p_end = date(cycle.period_year, cycle.period_month, calendar.monthrange(cycle.period_year, cycle.period_month)[1])
         emp_stmt = select(Employee).where(
-            Employee.status == "ACTIVE",
             Employee.is_deleted == False,  # noqa: E712
         )
         if cycle.company_id:
             emp_stmt = emp_stmt.where(Employee.company_id == cycle.company_id)
         emp_res = await self.db.execute(emp_stmt)
-        employees = emp_res.scalars().all()
+        raw_employees = emp_res.scalars().all()
+        employees = [
+            e
+            for e in raw_employees
+            if not (getattr(e, "status", "").upper() in {"DRAFT", "ARCHIVED", "DELETED"} and getattr(e, "is_active", True) is False)
+            and not (getattr(e, "joining_date", None) and e.joining_date > p_end)
+            and not (getattr(e, "deactivated_at", None) and e.is_deactivated and e.deactivated_at.date() < p_start)
+        ]
 
         if not employees:
-            cycle.status = "VALIDATED"
+            cycle.status = "PROCESSED"
             cycle.total_employees = 0
             cycle.total_gross = Decimal("0.00")
             cycle.total_deductions = Decimal("0.00")
@@ -761,7 +794,7 @@ class PayrollService:
         cycle.total_net = total_net
         cycle.total_bonuses = total_bonuses
         cycle.total_reimbursements = total_reimbursements
-        cycle.status = "VALIDATED"
+        cycle.status = "PROCESSED"
 
         if old_run:
             old_run.total_employees = total_employees
@@ -892,8 +925,8 @@ class PayrollService:
     async def approve_bonus_award(
         self, award_id: uuid.UUID, actor_id: Optional[uuid.UUID], actor_role: Optional[str], reason: Optional[str]
     ) -> BonusAward:
-        if actor_role not in ("super_admin", "hr_admin", "manager"):
-            raise BadRequestException("Only Admin or Manager can approve bonus awards.")
+        if actor_role not in ("org_owner", "hr_admin", "payroll_admin", "finance_admin", "executive", "admin"):
+            raise BadRequestException("Only authorized organization payroll approvers can approve bonus awards.")
         award = await self.repo.get_bonus_award(award_id)
         if not award:
             raise NotFoundException(f"Bonus award {award_id} not found.")
@@ -913,8 +946,8 @@ class PayrollService:
     async def reject_bonus_award(
         self, award_id: uuid.UUID, actor_id: Optional[uuid.UUID], actor_role: Optional[str], reason: Optional[str]
     ) -> BonusAward:
-        if actor_role not in ("super_admin", "hr_admin", "manager"):
-            raise BadRequestException("Only Admin or Manager can reject bonus awards.")
+        if actor_role not in ("org_owner", "hr_admin", "payroll_admin", "finance_admin", "executive", "admin"):
+            raise BadRequestException("Only authorized organization payroll approvers can reject bonus awards.")
         award = await self.repo.get_bonus_award(award_id)
         if not award:
             raise NotFoundException(f"Bonus award {award_id} not found.")
@@ -982,7 +1015,7 @@ class PayrollService:
             start_from_year=data["start_from_year"],
             status="ACTIVE",
             reason=data.get("reason"),
-            approved_by=actor_id if actor_role in ("super_admin", "hr_admin", "manager") else None,
+            approved_by=actor_id if actor_role in ("org_owner", "hr_admin", "payroll_admin", "finance_admin", "executive", "admin") else None,
             created_by=actor_id,
         )
         created = await self.repo.create_loan(loan)
@@ -1019,8 +1052,8 @@ class PayrollService:
     async def approve_reimbursement(
         self, claim_id: uuid.UUID, actor_id: Optional[uuid.UUID], actor_role: Optional[str], reason: Optional[str]
     ) -> ReimbursementClaim:
-        if actor_role not in ("super_admin", "hr_admin", "manager"):
-            raise BadRequestException("Only Admin or Manager can approve reimbursements.")
+        if actor_role not in ("org_owner", "hr_admin", "payroll_admin", "finance_admin", "executive", "admin"):
+            raise BadRequestException("Only authorized organization approvers can approve reimbursements.")
         claim = await self.repo.get_reimbursement(claim_id)
         if not claim:
             raise NotFoundException(f"Reimbursement claim {claim_id} not found.")
@@ -1039,8 +1072,8 @@ class PayrollService:
     async def reject_reimbursement(
         self, claim_id: uuid.UUID, actor_id: Optional[uuid.UUID], actor_role: Optional[str], reason: Optional[str]
     ) -> ReimbursementClaim:
-        if actor_role not in ("super_admin", "hr_admin", "manager"):
-            raise BadRequestException("Only Admin or Manager can reject reimbursements.")
+        if actor_role not in ("org_owner", "hr_admin", "payroll_admin", "finance_admin", "executive", "admin"):
+            raise BadRequestException("Only authorized organization approvers can reject reimbursements.")
         claim = await self.repo.get_reimbursement(claim_id)
         if not claim:
             raise NotFoundException(f"Reimbursement claim {claim_id} not found.")
@@ -1066,8 +1099,8 @@ class PayrollService:
         cycle = await self.repo.get_cycle(cycle_id)
         if not cycle:
             raise NotFoundException(f"Pay cycle {cycle_id} not found.")
-        if cycle.status != "APPROVED":
-            raise BadRequestException("Bank advice can only be generated for APPROVED pay cycles.")
+        if str(cycle.status or "").upper() not in {"APPROVED", "FINALIZED", "LOCKED"}:
+            raise BadRequestException("Bank advice can only be generated for APPROVED or FINALIZED pay cycles.")
 
         payslips = await self.repo.get_payslips_for_cycle(cycle_id)
         if not payslips:

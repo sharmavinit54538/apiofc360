@@ -13,6 +13,7 @@ from app.repositories.leave_repository import LeaveRepository
 from app.schemas.auth import APIResponse
 from app.schemas.leave import (
     LeaveApprovalRequest,
+    LeaveBalanceDetailResponse,
     LeaveBalanceResponse,
     LeaveEmployeeItem,
     LeaveRequestCreate,
@@ -81,6 +82,26 @@ async def get_balances(
     return APIResponse[list[LeaveBalanceResponse]](
         success=True,
         message="Leave balances retrieved.",
+        data=balances,
+    )
+
+
+@router.get(
+    "/balances/detailed",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[list[LeaveBalanceDetailResponse]],
+    summary="Get current employee's comprehensive leave balances with all components",
+)
+async def get_detailed_balances(
+    claims: dict = Depends(get_current_user_claims),
+    db: Any = Depends(get_db_session),
+) -> APIResponse[list[LeaveBalanceDetailResponse]]:
+    employee_id = await _get_current_employee_id(claims, db)
+    service = LeaveService(db)
+    balances = await service.get_comprehensive_balances(employee_id)
+    return APIResponse[list[LeaveBalanceDetailResponse]](
+        success=True,
+        message="Comprehensive leave balances retrieved.",
         data=balances,
     )
 

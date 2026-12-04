@@ -13,11 +13,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
 from app.api.payroll.permissions import (
-    _is_admin_or_manager,
+    PAYROLL_APPROVE,
+    PAYROLL_CALCULATE,
+    PAYROLL_FINALIZE,
+    PAYROLL_PAYMENT_INITIATE,
+    PAYROLL_PAYMENT_RECONCILE,
+    PAYROLL_PAYSLIP_SELF,
+    PAYROLL_PROCESS,
+    PAYROLL_READ,
+    PAYROLL_REPORTS,
+    PAYROLL_REVIEW,
+    PAYROLL_SETTINGS_MANAGE,
+    PAYROLL_VALIDATE,
     _is_payslip_admin_authorized,
-    _reject_super_admin,
-    _require_admin,
-    _require_admin_or_manager,
+    _require_payroll_permission,
     _require_payslip_manager_or_admin,
     _require_tenant_id,
     _role,
@@ -30,10 +39,13 @@ from app.schemas.payroll_v2.runs import (
     PayrollRunApproveRequest,
     PayrollRunCreateRequest,
     PayrollRunFinalizeRequest,
+    PayrollRunMarkPaidRequest,
     PayrollRunPaymentBatchCreateRequest,
     PayrollRunPayslipGenerateRequest,
     PayrollRunRejectRequest,
+    PayrollRunReviewRequest,
     PayrollRunSendBackRequest,
+    PayrollValidationResolveRequest,
 )
 from app.services.payroll.idempotency_service import IdempotencyService, get_optional_idempotency_key
 from app.services.payroll.payment_batch_service import PaymentBatchService
@@ -122,11 +134,9 @@ async def list_runs_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    stmt = select(PayrollRun)
-    if company_id_str:
-        stmt = stmt.where(PayrollRun.company_id == uuid.UUID(company_id_str))
+    _require_payroll_permission(claims, PAYROLL_READ)
+    company_uuid = _optional_claims_company(claims)
+    stmt = select(PayrollRun).where(PayrollRun.company_id == company_uuid)
     runs = (await db.execute(stmt)).scalars().all()
     return _ok([_run_dict(r) for r in runs], "Payroll runs retrieved successfully")
 
@@ -135,8 +145,8 @@ class PayrollRunCancelRequest(BaseModel):
     reason: Optional[str] = Field(None, max_length=500)
 
 
-def _optional_claims_company(claims: Claims) -> uuid.UUID | None:
-    return _require_tenant_id(claims, allow_super_admin_global=True)
+def _optional_claims_company(claims: Claims) -> uuid.UUID:
+    return _require_tenant_id(claims)
 
 
 async def _run_status_payload(run: PayrollRun, job_id: Optional[str] = None) -> dict[str, Any]:
@@ -204,7 +214,7 @@ async def create_run_v2(
     idempotency_key: Optional[str] = Depends(get_optional_idempotency_key),
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_CALCULATE, PAYROLL_PROCESS)
     user_id = _uid(claims)
     user_role = _role(claims)
     c_uuid = _optional_claims_company(claims)
@@ -241,7 +251,7 @@ async def get_run_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ)
     run = await PayrollRunService.get_run(db, runId, company_id=_optional_claims_company(claims))
     return _ok(_run_dict(run), "Payroll run details retrieved successfully")
 
@@ -253,7 +263,7 @@ async def delete_run_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_CALCULATE, PAYROLL_PROCESS)
     res = await PayrollRunService.delete_run(db, run_id=runId, company_id=_optional_claims_company(claims))
     return _ok(res, "Payroll run deleted successfully")
 
@@ -266,7 +276,7 @@ async def cancel_run_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_PROCESS, PAYROLL_CALCULATE, PAYROLL_APPROVE)
     run = await PayrollRunService.cancel_run(
         db,
         run_id=runId,
@@ -286,7 +296,7 @@ async def get_run_status_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ)
     run = await PayrollRunService.get_run(db, runId, company_id=_optional_claims_company(claims))
     return _ok(await _run_status_payload(run, job_id=job_id), "Payroll run status retrieved successfully")
 
@@ -299,7 +309,7 @@ async def retry_run_v2(
     idempotency_key: Optional[str] = Depends(get_optional_idempotency_key),
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_PROCESS, PAYROLL_CALCULATE)
     c_uuid = _optional_claims_company(claims)
     scoped_key = f"retry_run:{c_uuid or 'global'}:{runId}:{idempotency_key}" if idempotency_key else None
     if scoped_key:
@@ -329,7 +339,7 @@ async def recalculate_run_v2(
     idempotency_key: Optional[str] = Depends(get_optional_idempotency_key),
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_CALCULATE, PAYROLL_PROCESS)
     c_uuid = _optional_claims_company(claims)
     scoped_key = f"recalc_run:{c_uuid or 'global'}:{runId}:{idempotency_key}" if idempotency_key else None
     if scoped_key:
@@ -358,7 +368,7 @@ async def get_run_approval_details(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_REVIEW, PAYROLL_APPROVE)
     run = await PayrollRunService.get_run(db, runId, company_id=_optional_claims_company(claims))
     return _ok({
         "run_id": str(run.id),
@@ -392,7 +402,7 @@ async def approve_run_v2(
     idempotency_key: Optional[str] = Depends(get_optional_idempotency_key),
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_APPROVE)
     user_id = _uid(claims)
     user_role = _role(claims)
     c_uuid = _optional_claims_company(claims)
@@ -424,6 +434,7 @@ async def _authorize_employee_payslip_access(
     employee_id: uuid.UUID,
     action_label: str = "payslip",
 ) -> uuid.UUID | None:
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_PROCESS)
     c_uuid = _optional_claims_company(claims)
     if await _is_payslip_admin_authorized(db, claims, c_uuid):
         return c_uuid
@@ -464,7 +475,7 @@ async def list_run_employees_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ)
     res = await PayrollRunService.list_run_employees(
         session=db,
         run_id=runId,
@@ -488,7 +499,7 @@ async def get_run_employee_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ)
     res = await PayrollRunService.get_run_employee(
         db,
         run_id=runId,
@@ -559,7 +570,7 @@ async def get_run_finalization_summary(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_FINALIZE)
     run = await PayrollRunService.get_run(db, runId, company_id=_optional_claims_company(claims))
     return _ok({
         "run_id": str(run.id),
@@ -586,7 +597,7 @@ async def finalize_run_v2(
     idempotency_key: Optional[str] = Depends(get_optional_idempotency_key),
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_FINALIZE)
     user_id = _uid(claims)
     user_role = _role(claims)
     c_uuid = _optional_claims_company(claims)
@@ -622,7 +633,7 @@ async def get_run_generation_status(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ)
     run = await PayrollRunService.get_run(db, runId, company_id=_optional_claims_company(claims))
     return _ok(await _run_status_payload(run, job_id=job_id), "Generation status retrieved successfully")
 
@@ -635,9 +646,8 @@ async def create_payment_batch_from_run(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    _reject_super_admin(claims)
-    c_uuid = _require_tenant_id(claims)
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
+    c_uuid = _optional_claims_company(claims)
     user_id = _uid(claims)
     user_role = _role(claims)
     try:
@@ -668,9 +678,8 @@ async def list_run_payment_batches(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    _reject_super_admin(claims)
-    c_uuid = _require_tenant_id(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_PAYMENT_INITIATE, PAYROLL_PAYMENT_RECONCILE)
+    c_uuid = _optional_claims_company(claims)
     await PayrollRunService.get_run(db, runId, company_id=c_uuid)
     res = await PaymentBatchService.list_batches(session=db, company_id=c_uuid, run_id=runId)
     ctx = await PaymentBatchService.build_batch_contexts(db, res["items"])
@@ -688,6 +697,7 @@ async def generate_run_payslips_v2(
 ):
     from app.services.payroll.payslip_service import FINALIZED_RUN_STATUSES
 
+    _require_payroll_permission(claims, PAYROLL_PROCESS, PAYROLL_FINALIZE)
     c_uuid = _optional_claims_company(claims)
     await _require_payslip_manager_or_admin(db, claims, c_uuid)
     run = await PayrollRunService.get_run(db, runId, company_id=c_uuid)
@@ -721,7 +731,7 @@ async def preview_run_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_REVIEW, PAYROLL_APPROVE)
     preview = await PayrollRunService.get_preview(db, run_id=runId, company_id=_optional_claims_company(claims))
     return _ok(preview, "Payroll run preview retrieved successfully")
 
@@ -734,11 +744,11 @@ async def parallel_compare_run_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REVIEW, PAYROLL_REPORTS)
     upload = file or legacy_file
     if upload is None:
         raise HTTPException(status_code=422, detail="A legacy CSV or XLSX file is required (field 'file').")
-    company_id = uuid.UUID(claims["company_id"]) if claims and claims.get("company_id") else None
+    company_id = _optional_claims_company(claims)
     report = await ParallelPayrollComparisonService.compare_file(
         db, run_id=run_id, file=upload, company_id=company_id, created_by=_uid(claims)
     )
@@ -752,8 +762,8 @@ async def process_run_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id = uuid.UUID(claims["company_id"]) if claims and claims.get("company_id") else None
+    _require_payroll_permission(claims, PAYROLL_PROCESS, PAYROLL_CALCULATE)
+    company_id = _optional_claims_company(claims)
     await PayrollRunService.get_run(db, runId, company_id=company_id)
     job_id = await dispatch_payroll_processing(run_id=runId, company_id=company_id)
     return _ok({"job_id": job_id, "status": "PROCESSING"}, "Payroll run processing initiated")
@@ -766,12 +776,27 @@ async def calculate_run_sync_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_CALCULATE, PAYROLL_PROCESS)
     run = await PayrollRunService.execute_run_calculation(
         db, run_id=runId, user_id=_uid(claims), user_role=_role(claims),
-        company_id=uuid.UUID(claims["company_id"]) if claims and claims.get("company_id") else None,
+        company_id=_optional_claims_company(claims),
     )
     return _ok(_run_dict(run), "Payroll calculation executed successfully")
+
+
+@router.post("/runs/{runId}/submit-for-review", summary="Submit a processed run for reviewer check")
+async def submit_run_for_review_v2(
+    runId: uuid.UUID,
+    payload: Optional[PayrollRunReviewRequest] = None,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_REVIEW, PAYROLL_PROCESS)
+    run = await PayrollRunService.submit_for_review(
+        db, runId, user_id=_uid(claims), user_role=_role(claims),
+        company_id=_optional_claims_company(claims),
+    )
+    return _ok(_run_dict(run), "Payroll run submitted for review")
 
 
 @router.post("/runs/{runId}/submit-for-approval", summary="Submit a processed run for approval")
@@ -781,10 +806,10 @@ async def submit_run_for_approval_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REVIEW, PAYROLL_PROCESS)
     run = await PayrollRunService.submit_for_approval(
         db, runId, user_id=_uid(claims), user_role=_role(claims),
-        company_id=uuid.UUID(claims["company_id"]) if claims and claims.get("company_id") else None,
+        company_id=_optional_claims_company(claims),
     )
     return _ok(_run_dict(run), "Payroll run submitted for approval")
 
@@ -796,28 +821,43 @@ async def lock_run_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_FINALIZE)
     run = await PayrollRunService.finalize_run(
         db, runId, notes=payload.notes if payload else None, lock=True,
         user_id=_uid(claims), user_role=_role(claims),
-        company_id=uuid.UUID(claims["company_id"]) if claims and claims.get("company_id") else None,
+        company_id=_optional_claims_company(claims),
     )
     return _ok(_run_dict(run), "Payroll run locked successfully")
 
 
-@router.post("/runs/{runId}/mark-paid", summary="Mark a locked payroll run as paid")
-@router.post("/runs/{runId}/pay", summary="Mark a locked payroll run as paid (alias)")
+@router.post("/runs/{runId}/mark-paid", summary="Reconcile and mark a finalized payroll run as paid")
+@router.post("/runs/{runId}/pay", summary="Reconcile and mark a finalized payroll run as paid (alias)")
 async def mark_run_paid_v2(
     runId: uuid.UUID,
+    payload: Optional[PayrollRunMarkPaidRequest] = None,
     claims: Claims = None,
+    idempotency_key: Optional[str] = Depends(get_optional_idempotency_key),
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE)
     run = await PayrollRunService.mark_paid(
-        db, runId, user_id=_uid(claims), user_role=_role(claims),
-        company_id=uuid.UUID(claims["company_id"]) if claims and claims.get("company_id") else None,
+        db,
+        runId,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+        company_id=_optional_claims_company(claims),
+        payment_reference=(payload.bank_utr or payload.payment_reference) if payload else None,
+        paid_amount_paise=payload.amount_paise if payload else None,
+        payment_date=payload.payment_date if payload else None,
+        payment_mode=payload.payment_mode if payload else "MANUAL_BANK",
+        evidence_notes=payload.evidence_notes if payload else None,
+        evidence_url=payload.evidence_url if payload else None,
+        idempotency_key=idempotency_key,
+        employee_payments=[ep.model_dump() for ep in payload.employee_payments]
+        if (payload and payload.employee_payments)
+        else None,
     )
-    return _ok(_run_dict(run), "Payroll run marked as paid")
+    return _ok(_run_dict(run), "Payroll run payment status reconciled successfully")
 
 
 # 16. POST /api/v2/payroll/runs/{runId}/reject
@@ -828,7 +868,7 @@ async def reject_run_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REVIEW, PAYROLL_APPROVE)
     user_id = _uid(claims)
     user_role = _role(claims)
     run = await PayrollRunService.reject_run(
@@ -850,7 +890,7 @@ async def revalidate_run_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_VALIDATE)
     res = await PayrollRunService.revalidate_run(db, run_id=runId, company_id=_optional_claims_company(claims))
     return _ok(res, "Payroll run revalidated successfully")
 
@@ -862,7 +902,7 @@ async def review_run_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REVIEW, PAYROLL_READ)
     c_uuid = _optional_claims_company(claims)
     preview = await PayrollRunService.get_preview(db, run_id=runId, company_id=c_uuid)
     val = await PayrollRunService.validate_run(db, run_id=runId, company_id=c_uuid)
@@ -877,7 +917,7 @@ async def send_back_run_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REVIEW, PAYROLL_APPROVE)
     user_id = _uid(claims)
     user_role = _role(claims)
     reason = payload.reason if payload else "Sent back for review"
@@ -901,7 +941,7 @@ async def validate_run_post_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_VALIDATE)
     res = await PayrollRunService.validate_run(db, run_id=runId, company_id=_optional_claims_company(claims))
     return _ok(res, "Run validation completed")
 
@@ -913,7 +953,7 @@ async def get_run_validation_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_VALIDATE)
     res = await PayrollRunService.validate_run(db, run_id=runId, company_id=_optional_claims_company(claims))
     return _ok(res, "Payroll run validation status retrieved successfully")
 
@@ -925,10 +965,51 @@ async def get_run_validation_issues_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_VALIDATE)
     res = await PayrollRunService.validate_run(db, run_id=runId, company_id=_optional_claims_company(claims))
     issues = res.get("issues", [])
     return _ok(issues, "Validation issues retrieved successfully")
+
+
+@router.get("/runs/{runId}/exceptions", summary="List persisted payroll validation exceptions")
+async def list_run_exceptions_v2(
+    runId: uuid.UUID,
+    severity: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_VALIDATE, PAYROLL_REVIEW)
+    rows = await PayrollRunService.list_run_exceptions(
+        db,
+        runId,
+        company_id=_optional_claims_company(claims),
+        severity=severity,
+        status_filter=status_filter,
+    )
+    return _ok(rows, "Payroll validation exceptions retrieved successfully")
+
+
+@router.post("/runs/{runId}/exceptions/{exceptionId}/resolve", summary="Resolve non-critical validation exception")
+async def resolve_run_exception_v2(
+    runId: uuid.UUID,
+    exceptionId: uuid.UUID,
+    payload: PayrollValidationResolveRequest,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_VALIDATE, PAYROLL_REVIEW)
+    res = await PayrollRunService.resolve_run_exception(
+        db,
+        runId,
+        exceptionId,
+        company_id=_optional_claims_company(claims),
+        user_id=_uid(claims),
+        user_role=_role(claims),
+        action=payload.action,
+        resolution_note=payload.resolution_note,
+    )
+    return _ok(res, "Payroll validation exception updated")
 
 
 class EntityPayrollCalendarRequest(BaseModel):
@@ -950,10 +1031,7 @@ class EmployeeEntityTransferRequest(BaseModel):
 
 
 def _claims_company(claims: dict) -> uuid.UUID:
-    value = claims.get("company_id") if claims else None
-    if not value:
-        raise HTTPException(status_code=403, detail="Tenant claim is required")
-    return uuid.UUID(str(value))
+    return _require_tenant_id(claims)
 
 
 @router.post("/entities/{legal_entity_id}/calendar", summary="Create/update an entity-specific payroll calendar")
@@ -961,7 +1039,7 @@ async def upsert_entity_calendar(
     legal_entity_id: uuid.UUID, payload: EntityPayrollCalendarRequest,
     claims: Claims = None, db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     try:
         calendar, period = await PayrollRunService.upsert_entity_payroll_calendar(
             db, legal_entity_id=legal_entity_id, company_id=_claims_company(claims), **payload.model_dump(),
@@ -981,7 +1059,7 @@ async def transfer_employee_entity(
     payload: EmployeeEntityTransferRequest, claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     try:
         transfer = await PayrollRunService.transfer_employee(
             db, employee_id=payload.employee_id, to_legal_entity_id=payload.to_legal_entity_id,
@@ -1000,6 +1078,6 @@ async def transfer_employee_entity(
 
 @router.post("/entities/transfers/process-due", summary="Complete all effective-dated employee transfers")
 async def process_entity_transfers(claims: Claims = None, db: AsyncSession = Depends(get_db_session)):
-    _require_admin(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     count = await PayrollRunService.process_due_entity_transfers(db, company_id=_claims_company(claims))
     return _ok({"completed": count}, "Due employee entity transfers processed")

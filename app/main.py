@@ -326,6 +326,30 @@ async def lifespan(app: FastAPI):
         except Exception as preflight_err:
             logger.warning("AI Preflight check failed (non-blocking): %s", preflight_err)
 
+        # Recover any missed scheduled announcements across restarts, and poll if Celery is disabled
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                from app.workers.announcement_tasks import process_due_announcements_once
+
+                recovery = await process_due_announcements_once()
+                if recovery.get("published") or recovery.get("expired"):
+                    logger.info("Announcement startup recovery completed: %s", recovery)
+
+                if not settings.USE_CELERY:
+                    async def _announcement_scheduler_loop() -> None:
+                        while True:
+                            await asyncio.sleep(30)
+                            try:
+                                await process_due_announcements_once()
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as loop_err:
+                                logger.warning("Announcement fallback scheduler error: %s", loop_err)
+
+                    app.state.announcement_scheduler_task = asyncio.create_task(_announcement_scheduler_loop())
+            except Exception as ann_sched_err:
+                logger.warning("Announcement scheduler startup notice: %s", ann_sched_err)
+
         logger.info("Server Running at: http://127.0.0.1:8000")
         if settings.should_enable_docs:
             logger.info(" Swagger API Docs: http://127.0.0.1:8000/docs")
@@ -373,6 +397,14 @@ async def lifespan(app: FastAPI):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await sched_task
             app.state.expiry_scheduler_task = None
+
+        ann_sched_task = getattr(app.state, "announcement_scheduler_task", None)
+        if ann_sched_task is not None:
+            if not ann_sched_task.done():
+                ann_sched_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await ann_sched_task
+            app.state.announcement_scheduler_task = None
 
         # Drain/cancel any in-process fallback payroll background tasks
         try:

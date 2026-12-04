@@ -7,7 +7,12 @@ from fastapi import APIRouter, Query
 from sqlalchemy import select, func, or_, and_
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager
+from app.api.payroll.permissions import (
+    PAYROLL_READ,
+    PAYROLL_REPORTS,
+    _require_payroll_permission,
+    _require_tenant_id,
+)
 from app.api.payroll.responses import success_response
 from app.schemas.auth import APIResponse
 from app.models.employee import Employee
@@ -36,13 +41,11 @@ async def get_tax_management_records(
     sort_dir: Optional[str] = Query("asc"),
     search: Optional[str] = Query(None),
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    company_id = _require_tenant_id(claims)
     fy = financial_year or "2026-2027"
 
-    stmt = select(Employee).where(Employee.is_deleted == False)
-
-    if claims and isinstance(claims, dict) and claims.get("company_id"):
-        stmt = stmt.where(Employee.company_id == claims.get("company_id"))
+    stmt = select(Employee).where(Employee.is_deleted == False, Employee.company_id == company_id)  # noqa: E712
 
     if search and search.strip():
         from app.core.field_encryption import hmac_sha256_blind_index
@@ -56,13 +59,11 @@ async def get_tax_management_records(
             func.lower(Employee.company_email).like(s),
             func.lower(Employee.personal_email).like(s),
         ]
-        company_id = claims.get("company_id") if claims and isinstance(claims, dict) else None
-        if company_id:
-            # Exact PAN matches use the deterministic tenant-bound index;
-            # ciphertext must never be queried with LIKE or lower().
-            search_filters.append(
-                Employee.pan_number_blind_idx == hmac_sha256_blind_index(clean_search, company_id)
-            )
+        # Exact PAN matches use the deterministic tenant-bound index;
+        # ciphertext must never be queried with LIKE or lower().
+        search_filters.append(
+            Employee.pan_number_blind_idx == hmac_sha256_blind_index(clean_search, company_id)
+        )
         stmt = stmt.where(or_(*search_filters))
 
     if department and department != "all":
@@ -81,26 +82,57 @@ async def get_tax_management_records(
 
     res = await db.execute(stmt)
     employees = res.scalars().all()
+    emp_ids = [emp.id for emp in employees]
+    start_year = int(fy.split("-")[0]) if "-" in fy else 2026
+
+    decl_by_emp: dict = {}
+    sal_by_emp: dict = {}
+    ytd_by_emp: dict = {}
+    if emp_ids:
+        decl_rows = (
+            await db.execute(
+                select(EmployeeInvestmentDeclaration).where(
+                    EmployeeInvestmentDeclaration.employee_id.in_(emp_ids),
+                    EmployeeInvestmentDeclaration.financial_year == fy,
+                )
+            )
+        ).scalars().all()
+        for row in decl_rows:
+            decl_by_emp.setdefault(row.employee_id, row)
+
+        sal_rows = (
+            await db.execute(
+                select(SalaryStructure).where(
+                    SalaryStructure.employee_id.in_(emp_ids),
+                    SalaryStructure.is_active == True,  # noqa: E712
+                )
+            )
+        ).scalars().all()
+        for row in sal_rows:
+            sal_by_emp.setdefault(row.employee_id, row)
+
+        ytd_rows = (
+            await db.execute(
+                select(
+                    Payslip.employee_id,
+                    func.sum(Payslip.tds),
+                    func.sum(Payslip.professional_tax),
+                )
+                .where(
+                    Payslip.employee_id.in_(emp_ids),
+                    Payslip.period_year == start_year,
+                    Payslip.company_id == company_id,
+                )
+                .group_by(Payslip.employee_id)
+            )
+        ).all()
+        for row in ytd_rows:
+            ytd_by_emp[row[0]] = (float(row[1] or 0.0), float(row[2] or 0.0))
 
     tax_items = []
     for emp in employees:
-        decl_stmt = select(EmployeeInvestmentDeclaration).where(
-            and_(
-                EmployeeInvestmentDeclaration.employee_id == emp.id,
-                EmployeeInvestmentDeclaration.financial_year == fy,
-            )
-        )
-        decl_res = await db.execute(decl_stmt)
-        decl = decl_res.scalars().first()
-
-        sal_stmt = select(SalaryStructure).where(
-            and_(
-                SalaryStructure.employee_id == emp.id,
-                SalaryStructure.is_active == True,
-            )
-        )
-        sal_res = await db.execute(sal_stmt)
-        sal = sal_res.scalars().first()
+        decl = decl_by_emp.get(emp.id)
+        sal = sal_by_emp.get(emp.id)
 
         gross_salary = float(sal.annual_ctc) if sal and sal.annual_ctc else (float(emp.ctc) if emp.ctc else 0.0)
         chosen_regime = (decl.tax_regime if decl and decl.tax_regime else (sal.tax_regime if sal and sal.tax_regime else (emp.tax_regime or "NEW"))).upper()
@@ -152,17 +184,9 @@ async def get_tax_management_records(
 
         monthly_tds = round(net_tax / 12.0, 2)
 
-        start_year = int(fy.split("-")[0]) if "-" in fy else 2026
-        payslip_stmt = select(func.sum(Payslip.tds), func.sum(Payslip.professional_tax)).where(
-            and_(
-                Payslip.employee_id == emp.id,
-                Payslip.period_year == start_year,
-            )
-        )
-        tds_res = await db.execute(payslip_stmt)
-        tds_row = tds_res.first()
-        tds_collected_ytd = float(tds_row[0]) if tds_row and tds_row[0] else 0.0
-        pt_collected_ytd = float(tds_row[1]) if tds_row and tds_row[1] else (float(emp.professional_tax or 0.0) * 12)
+        tds_row = ytd_by_emp.get(emp.id)
+        tds_collected_ytd = tds_row[0] if tds_row else 0.0
+        pt_collected_ytd = tds_row[1] if tds_row and tds_row[1] else (float(emp.professional_tax or 0.0) * 12)
 
         emp_name = f"{emp.first_name} {emp.last_name}".strip()
         item = {
@@ -175,7 +199,7 @@ async def get_tax_management_records(
             "department": emp.department or "General",
             "designation": emp.designation or "Employee",
             "location": emp.work_location or emp.branch or "Main Office",
-            "pan_number": emp.pan_number or "N/A",
+            "pan_number": mask_pan(emp.pan_number) or "N/A",
             "financial_year": fy,
             "tax_regime": "NEW" if "NEW" in chosen_regime else "OLD",
             "regime": "NEW_REGIME" if "NEW" in chosen_regime else "OLD_REGIME",

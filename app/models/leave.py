@@ -54,6 +54,10 @@ class LeaveRequest(Base):
     policy_trace_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     approval_source: Mapped[str | None] = mapped_column(String(30), nullable=True)
 
+    # Duration and half-day support
+    duration_type: Mapped[str] = mapped_column(String(20), nullable=False, default="FULL_DAY", server_default=text("'FULL_DAY'"))  # FULL_DAY, HALF_DAY, FIRST_HALF, SECOND_HALF
+    half_day_dates: Mapped[list[date] | None] = mapped_column(JSON, nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
