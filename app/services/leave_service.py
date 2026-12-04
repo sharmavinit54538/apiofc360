@@ -55,14 +55,6 @@ LEAVE_TYPE_ALIASES = {
     "bereavement_leave": "Bereavement Leave",
 }
 
-DEFAULT_LEAVE_ALLOCATIONS = [
-    {"leave_type": "Sick Leave", "total_days": Decimal("12.0")},
-    {"leave_type": "Casual Leave", "total_days": Decimal("10.0")},
-    {"leave_type": "Vacation Leave", "total_days": Decimal("15.0")},
-    {"leave_type": "Bereavement Leave", "total_days": Decimal("5.0")},
-]
-
-
 def normalize_leave_type(leave_type: str) -> str:
     """Normalize leave type to canonical form.
     
@@ -111,66 +103,20 @@ class LeaveService:
         self.repo = LeaveRepository(session)
 
     async def get_leave_balances(self, employee_id: uuid.UUID) -> list[LeaveBalanceResponse]:
-        """Ensure all default leave types exist (without unnecessary writes on GET) and return balances."""
-        current_year = date.today().year
-        effective_from = date(current_year, 1, 1)
-        effective_to = date(current_year, 12, 31)
-
+        """Return only leave types allocated to this employee; reads never allocate leave."""
         policies = await self.repo.get_employee_leave_policies(employee_id)
-        existing_types = {p.leave_type for p in policies}
-        missing_allocs = [alloc for alloc in DEFAULT_LEAVE_ALLOCATIONS if alloc["leave_type"] not in existing_types]
-
-        if missing_allocs:
-            from unittest.mock import Mock
-            single_fn = getattr(self.repo, "ensure_employee_leave_policy", None)
-            if isinstance(single_fn, Mock) or not hasattr(self.repo, "ensure_employee_leave_policies_bulk"):
-                for alloc in missing_allocs:
-                    await self.repo.ensure_employee_leave_policy(
-                        employee_id=employee_id,
-                        leave_type=alloc["leave_type"],
-                        total_days=alloc["total_days"],
-                        effective_from=effective_from,
-                        effective_to=effective_to,
-                    )
-            else:
-                await self.repo.ensure_employee_leave_policies_bulk(
-                    employee_id=employee_id,
-                    allocations=missing_allocs,
-                    effective_from=effective_from,
-                    effective_to=effective_to,
-                )
-            await self.session.commit()
-            policies = await self.repo.get_employee_leave_policies(employee_id)
-        policy_map = {p.leave_type: p for p in policies}
-
-        order = ["Sick Leave", "Casual Leave", "Vacation Leave", "Bereavement Leave"]
-        balances: list[LeaveBalanceResponse] = []
-        for ltype in order:
-            p = policy_map.get(ltype)
-            if p:
-                total = float(p.total_days)
-                used = float(p.used_days)
-                # remaining = total - used - pending (pending handled in apply_leave)
-                balances.append(
-                    LeaveBalanceResponse(
-                        leave_type=p.leave_type,
-                        total_days=total,
-                        used_days=used,
-                        remaining_days=max(0.0, total - used),
-                    )
-                )
-            else:
-                default_alloc = next((x for x in DEFAULT_LEAVE_ALLOCATIONS if x["leave_type"] == ltype), None)
-                tot = float(default_alloc["total_days"]) if default_alloc else 0.0
-                balances.append(
-                    LeaveBalanceResponse(
-                        leave_type=ltype,
-                        total_days=tot,
-                        used_days=0.0,
-                        remaining_days=tot,
-                    )
-                )
-        return balances
+        today = date.today()
+        return [
+            LeaveBalanceResponse(
+                leave_type=p.leave_type,
+                total_days=float(p.total_days),
+                used_days=float(p.used_days),
+                remaining_days=float(p.total_days - p.used_days),
+            )
+            for p in sorted(policies, key=lambda policy: policy.leave_type)
+            if (p.effective_from is None or p.effective_from <= today)
+            and (p.effective_to is None or p.effective_to >= today)
+        ]
 
     async def apply_leave(
         self,
@@ -179,6 +125,8 @@ class LeaveService:
         role: str = "employee",
     ) -> LeaveRequest:
         """Apply for leave with server-side day calculation, backdating check, and pending reservation."""
+        if role.lower() not in ("employee", "manager", "hr_admin"):
+            raise AppException(message="Access denied.", status_code=403)
         # Normalize leave type
         normalized_leave_type = normalize_leave_type(data.leave_type)
         if normalized_leave_type != data.leave_type:
@@ -207,7 +155,7 @@ class LeaveService:
         data.reason = stripped_reason
 
         # Backdating rules
-        if role.lower() not in ("hr_admin", "super_admin"):
+        if role.lower() != "hr_admin":
             today = date.today()
             allowed_past_date = today - timedelta(days=LEAVE_BACKDATE_DAYS)
             if data.start_date < allowed_past_date:
@@ -218,7 +166,9 @@ class LeaveService:
         # Payroll cut-off applies to new leave applications as well as
         # attendance corrections.  Retroactive approval is handled separately
         # in review_leave, where an arrear can be recorded.
-        applicant = await self.session.get(Employee, employee_id)
+        applicant = await self.session.get(Employee, employee_id, with_for_update=True)
+        if not applicant or applicant.is_deleted:
+            raise NotFoundException(message="Employee profile not found.")
         await assert_attendance_period_editable(
             self.session, applicant.company_id if applicant else None, data.start_date,
             action="apply for leave",
@@ -234,17 +184,7 @@ class LeaveService:
             employee_id, data.leave_type, target_date=data.start_date
         )
         if not policy:
-            default_alloc = next((x for x in DEFAULT_LEAVE_ALLOCATIONS if x["leave_type"] == data.leave_type), None)
-            if not default_alloc:
-                raise BadRequestException(message=f"Leave type {data.leave_type} is not supported.")
-
-            policy = await self.repo.ensure_employee_leave_policy(
-                employee_id=employee_id,
-                leave_type=data.leave_type,
-                total_days=default_alloc["total_days"],
-                effective_from=date(data.start_date.year, 1, 1),
-                effective_to=date(data.start_date.year, 12, 31),
-            )
+            raise BadRequestException(message=f"No active leave allocation for {data.leave_type}.")
 
         # Count PENDING requests of the same type as reserved: remaining = total - used - sum(pending)
         pending_days = await self.repo.get_pending_leave_days_by_type(employee_id, data.leave_type)
@@ -282,7 +222,7 @@ class LeaveService:
                 admin_res = await self.session.execute(
                     select(User.id).where(
                         User.company_id == emp.company_id,
-                        User.role.in_(["hr_admin", "manager", "super_admin", "admin"]),
+                        User.role.in_(["hr_admin", "manager"]),
                     ).limit(5)
                 )
                 recipient_ids = list(admin_res.scalars().all())
@@ -361,6 +301,8 @@ class LeaveService:
         rejection_reason: str | None = None,
     ) -> LeaveRequest:
         """Review leave with FOR UPDATE locking, tenant check, self-review guard, and manager hierarchy check."""
+        if reviewer_role.lower() not in ("hr_admin", "manager"):
+            raise AppException(message="Access denied.", status_code=403)
         leave = await self.repo.get_leave_by_id(leave_id, for_update=True)
         if not leave:
             raise NotFoundException(message="Leave request not found.")
@@ -496,6 +438,8 @@ class LeaveService:
         APPROVED & future start_date -> CANCELLED + refund used_days.
         REJECTED/CANCELLED -> error.
         """
+        if caller_role.lower() not in ("employee", "manager", "hr_admin"):
+            raise AppException(message="Access denied.", status_code=403)
         leave = await self.repo.get_leave_by_id(leave_id, for_update=True)
         if not leave:
             raise NotFoundException(message="Leave request not found.")
@@ -510,9 +454,9 @@ class LeaveService:
             action="modify or cancel leave",
         )
 
-        # Ownership / Role check: only owner or hr_admin/super_admin can cancel
+        # Ownership / Role check: only owner or HR Admin can cancel
         is_owner = emp.user_id == caller_user_id
-        is_admin = caller_role.lower() in ("hr_admin", "super_admin")
+        is_admin = caller_role.lower() == "hr_admin"
         if not (is_owner or is_admin):
             raise AppException(message="You can only cancel your own leave requests.", status_code=403)
 
@@ -578,6 +522,7 @@ class LeaveService:
     async def get_all_leave_requests(
         self,
         company_id: uuid.UUID,
+        manager_employee_id: uuid.UUID | None = None,
         status: str | None = None,
         department: str | None = None,
         employee_id: uuid.UUID | None = None,
@@ -591,6 +536,7 @@ class LeaveService:
         offset = (page - 1) * limit
         items = await self.repo.get_all_leave_requests(
             company_id=company_id,
+            manager_employee_id=manager_employee_id,
             status=status,
             department=department,
             employee_id=employee_id,
@@ -602,6 +548,7 @@ class LeaveService:
         )
         total = await self.repo.count_all_leave_requests(
             company_id=company_id,
+            manager_employee_id=manager_employee_id,
             status=status,
             department=department,
             employee_id=employee_id,

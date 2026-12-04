@@ -159,89 +159,22 @@ async def evaluate_daily_attendance(
 
     emp_ids = [e.id for e in employees]
 
-    # 1. Holidays (Holiday + HolidayCalendar)
-    h_rows = (
-        await session.execute(
-            select(Holiday.name).where(
-                Holiday.holiday_date == eval_date,
-                or_(Holiday.company_id == ctx.company_id, Holiday.company_id.is_(None)),
-            )
-        )
-    ).scalars().all()
-    hc_rows = (
-        await session.execute(
-            select(HolidayCalendar.holiday_name, HolidayCalendar.branch).where(
-                HolidayCalendar.company_id == ctx.company_id,
-                HolidayCalendar.holiday_date == eval_date,
-            )
-        )
-    ).all()
+    # 1. Resolve authoritative daily schedules in batch via unified ShiftService
+    from app.attendance.services.shift_service import ShiftService
 
-    company_holiday_name: Optional[str] = str(h_rows[0]) if h_rows else None
-    branch_holidays: dict[str, str] = {}
-    for h_name, h_branch in hc_rows:
-        if not h_branch or not str(h_branch).strip():
-            company_holiday_name = company_holiday_name or str(h_name)
-        else:
-            branch_holidays[str(h_branch).strip().lower()] = str(h_name)
+    shift_service = ShiftService(session)
+    resolved_by_emp = await shift_service.resolve_for_employees_date(
+        ctx.company_id,
+        employees,
+        eval_date,
+        tz_override=tz,
+    )
+    company_holiday_name: Optional[str] = next(
+        (rs.holiday_name for rs in resolved_by_emp.values() if rs.is_holiday and rs.holiday_name),
+        None,
+    )
 
-    # 2. Published approved ShiftPlanEntry
-    roster_rows = (
-        await session.execute(
-            select(ShiftPlanEntry)
-            .join(ShiftPlan, ShiftPlanEntry.plan_id == ShiftPlan.id)
-            .where(
-                ShiftPlanEntry.company_id == ctx.company_id,
-                ShiftPlanEntry.shift_date == eval_date,
-                ShiftPlanEntry.employee_id.in_(emp_ids),
-                ShiftPlan.status == ShiftPlanStatus.PUBLISHED,
-                ShiftPlanEntry.approval_status == EntryApprovalStatus.APPROVED,
-            )
-        )
-    ).scalars().all()
-    roster_by_emp = {entry.employee_id: entry for entry in roster_rows}
-
-    # 3. Effective Shift Assignments + Shifts + CompanySettings
-    assign_rows = (
-        await session.execute(
-            select(EmployeeShiftAssignment)
-            .where(
-                EmployeeShiftAssignment.company_id == ctx.company_id,
-                EmployeeShiftAssignment.employee_id.in_(emp_ids),
-                EmployeeShiftAssignment.effective_from <= eval_date,
-                or_(
-                    EmployeeShiftAssignment.effective_to.is_(None),
-                    EmployeeShiftAssignment.effective_to >= eval_date,
-                ),
-            )
-            .order_by(EmployeeShiftAssignment.effective_from.desc())
-        )
-    ).scalars().all()
-    assign_by_emp: dict[uuid.UUID, EmployeeShiftAssignment] = {}
-    for a in assign_rows:
-        assign_by_emp.setdefault(a.employee_id, a)
-
-    shift_rows = (
-        await session.execute(
-            select(Shift).where(
-                Shift.company_id == ctx.company_id,
-                Shift.deleted_at.is_(None),
-                Shift.is_active == True,  # noqa: E712
-            )
-        )
-    ).scalars().all()
-    shifts_by_id = {s.id: s for s in shift_rows}
-    shifts_by_name = {s.name.strip().lower(): s for s in shift_rows if s.name}
-    default_shift = next((s for s in shift_rows if s.is_default), None)
-
-    cs_working_days_raw = (
-        await session.execute(
-            select(CompanySettings.working_days).where(CompanySettings.company_id == ctx.company_id)
-        )
-    ).scalar_one_or_none()
-    company_working_days = _normalize_working_days(cs_working_days_raw)
-
-    # 4. Approved LeaveRequest overlapping eval_date
+    # 2. Approved LeaveRequest overlapping eval_date (kept for descriptive leave_type metadata)
     leave_rows = (
         await session.execute(
             select(LeaveRequest.employee_id, LeaveRequest.leave_type)
@@ -255,13 +188,13 @@ async def evaluate_daily_attendance(
     ).all()
     leave_by_emp = {emp_id: leave_type for emp_id, leave_type in leave_rows}
 
-    # 5. Attendance logs matching eval_date (or local date of check_in_time in company timezone)
+    # 3. Attendance logs matching eval_date (or local date of check_in_time in company timezone)
     att_rows = (
         await session.execute(
             select(Attendance)
             .where(
                 Attendance.employee_id.in_(emp_ids),
-                or_(Attendance.company_id == ctx.company_id, Attendance.company_id.is_(None)),
+                Attendance.company_id == ctx.company_id,
                 Attendance.date >= eval_date - timedelta(days=1),
                 Attendance.date <= eval_date + timedelta(days=1),
             )
@@ -277,7 +210,6 @@ async def evaluate_daily_attendance(
         elif local_checkin_date == eval_date and att.employee_id not in att_by_emp:
             att_by_emp[att.employee_id] = att
 
-    weekday_abbr = eval_date.strftime("%a")
     present_cnt = 0
     late_cnt = 0
     wfh_cnt = 0
@@ -289,27 +221,10 @@ async def evaluate_daily_attendance(
 
     for emp in employees:
         att = att_by_emp.get(emp.id)
-        roster = roster_by_emp.get(emp.id)
-        branch_key = (emp.branch or "").strip().lower()
-        emp_holiday = company_holiday_name or (branch_holidays.get(branch_key) if branch_key else None)
-
-        # Resolve shift for working-days check & display
-        emp_shift: Optional[Shift] = None
-        if roster and roster.shift_id and roster.shift_id in shifts_by_id:
-            emp_shift = shifts_by_id[roster.shift_id]
-        elif emp.id in assign_by_emp and assign_by_emp[emp.id].shift_id in shifts_by_id:
-            emp_shift = shifts_by_id[assign_by_emp[emp.id].shift_id]
-        elif emp.shift_id and emp.shift_id in shifts_by_id:
-            emp_shift = shifts_by_id[emp.shift_id]
-        elif emp.shift and emp.shift.strip().lower() in shifts_by_name:
-            emp_shift = shifts_by_name[emp.shift.strip().lower()]
-        else:
-            emp_shift = default_shift
-
+        resolved = resolved_by_emp.get(emp.id)
         shift_name = (att.shift_name if att and att.shift_name else None) or (
-            emp_shift.name if emp_shift else (emp.shift or "Default")
+            resolved.shift_name if resolved else (emp.shift or "Default")
         )
-        working_days = _normalize_working_days(emp_shift.working_days) if emp_shift else company_working_days
 
         att_status_lower = str(att.status or "").strip().lower() if att else ""
         if att is not None and att_status_lower != "absent":
@@ -342,8 +257,8 @@ async def evaluate_daily_attendance(
             })
             continue
 
-        # Not checked in: evaluate holiday -> weekly/roster off -> approved leave -> absent
-        if emp_holiday or (roster and roster.shift_type == ShiftType.HOLIDAY):
+        # Not checked in: evaluate via unified ShiftService resolution (holiday -> leave -> weekly/roster off -> absent)
+        if resolved and resolved.is_holiday:
             holiday_off_cnt += 1
             records.append({
                 "id": str(emp.id),
@@ -352,29 +267,12 @@ async def evaluate_daily_attendance(
                 "department": emp.department,
                 "designation": emp.designation,
                 "classification": "holiday_or_off",
-                "off_reason": f"Holiday ({emp_holiday})" if emp_holiday else "Holiday",
+                "off_reason": f"Holiday ({resolved.holiday_name})" if resolved.holiday_name else "Holiday",
                 "shift_name": shift_name,
             })
             continue
 
-        is_roster_off = bool(roster and roster.shift_type in {ShiftType.OFF, ShiftType.WEEKLY_OFF})
-        is_roster_work = bool(roster and roster.shift_type not in {ShiftType.OFF, ShiftType.WEEKLY_OFF, ShiftType.HOLIDAY, ShiftType.LEAVE})
-        is_weekly_off = (not is_roster_work) and (weekday_abbr not in working_days)
-        if is_roster_off or is_weekly_off:
-            holiday_off_cnt += 1
-            records.append({
-                "id": str(emp.id),
-                "employee_id": emp.employee_id,
-                "name": emp_full_name(emp),
-                "department": emp.department,
-                "designation": emp.designation,
-                "classification": "holiday_or_off",
-                "off_reason": "Roster Off" if is_roster_off else "Weekly Off",
-                "shift_name": shift_name,
-            })
-            continue
-
-        if emp.id in leave_by_emp or (roster and roster.shift_type == ShiftType.LEAVE):
+        if (resolved and resolved.source == "approved_leave") or emp.id in leave_by_emp:
             on_leave_cnt += 1
             records.append({
                 "id": str(emp.id),
@@ -384,6 +282,20 @@ async def evaluate_daily_attendance(
                 "designation": emp.designation,
                 "classification": "on_leave",
                 "leave_type": leave_by_emp.get(emp.id, "Approved Leave"),
+                "shift_name": shift_name,
+            })
+            continue
+
+        if resolved and resolved.is_off:
+            holiday_off_cnt += 1
+            records.append({
+                "id": str(emp.id),
+                "employee_id": emp.employee_id,
+                "name": emp_full_name(emp),
+                "department": emp.department,
+                "designation": emp.designation,
+                "classification": "holiday_or_off",
+                "off_reason": resolved.off_reason or "Weekly Off",
                 "shift_name": shift_name,
             })
             continue

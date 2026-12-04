@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy import and_, func, or_, select, update, delete
@@ -92,6 +92,7 @@ class CommunicationRepository:
             stmt = stmt.where(
                 Announcement.status == "PUBLISHED",
                 Announcement.publish_date <= today,
+                or_(Announcement.publish_at.is_(None), Announcement.publish_at <= datetime.now(timezone.utc)),
                 or_(Announcement.expiry_date.is_(None), Announcement.expiry_date >= today),
             )
         if viewer_id is not None:

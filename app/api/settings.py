@@ -1648,7 +1648,8 @@ async def get_leave_settings(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[Dict[str, Any]]:
     """Return leave management settings configuration."""
-    check_admin_or_manager(claims)
+    if str(claims.get("role") or "").lower() not in ("hr_admin", "manager", "employee"):
+        raise HTTPException(status_code=403, detail="Access denied to leave settings.")
     co_id_str = claims.get("company_id")
     if not co_id_str:
         raise HTTPException(status_code=403, detail="No company association found.")
@@ -1662,31 +1663,6 @@ async def get_leave_settings(
 
     hr_settings_data = company.hr_settings or {}
     leave_settings = hr_settings_data.get("leave_settings") or {}
-
-    defaults = {
-        "leave_year_start_month": 1,
-        "leave_year_start_day": 1,
-        "approval_workflow": "MANAGER_THEN_HR",
-        "half_day_leave_enabled": True,
-        "carry_forward_enabled": True,
-        "max_carry_forward_days": 30,
-        "carry_forward_expiry_months": 12,
-        "encashment_enabled": True,
-        "encashment_rate_percentage": 100,
-        "negative_balance_allowed": False,
-        "max_negative_balance_days": 0,
-        "leave_types": [
-            {"id": "casual", "name": "Casual Leave", "annual_entitlement": 12, "carry_forward": True, "requires_approval": True},
-            {"id": "sick", "name": "Sick Leave", "annual_entitlement": 12, "carry_forward": False, "requires_approval": True},
-            {"id": "earned", "name": "Earned Leave", "annual_entitlement": 18, "carry_forward": True, "requires_approval": True},
-            {"id": "maternity", "name": "Maternity Leave", "annual_entitlement": 180, "carry_forward": False, "requires_approval": True},
-            {"id": "paternity", "name": "Paternity Leave", "annual_entitlement": 15, "carry_forward": False, "requires_approval": True},
-        ],
-    }
-
-    for k, v in defaults.items():
-        if k not in leave_settings:
-            leave_settings[k] = v
 
     return APIResponse[Dict[str, Any]](
         success=True,
@@ -1703,7 +1679,8 @@ async def update_leave_settings(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[Dict[str, Any]]:
     """Update leave management settings configuration."""
-    check_admin_or_manager(claims)
+    if str(claims.get("role") or "").lower() != "hr_admin":
+        raise HTTPException(status_code=403, detail="Only HR Admin can update leave settings.")
     co_id_str = claims.get("company_id")
     if not co_id_str:
         raise HTTPException(status_code=403, detail="No company association found.")

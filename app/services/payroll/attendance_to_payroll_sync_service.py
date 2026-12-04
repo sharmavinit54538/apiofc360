@@ -15,7 +15,7 @@ from app.models.employee import Employee
 from app.models.leave import CompOffLedger
 from app.models.payroll import OvertimeEntry, OvertimePolicy, SalaryStructure
 from app.models.payroll_models import Compensation, PayrollPeriod, VariableInput
-from app.models.shift import Shift, ShiftAllowancePolicy
+from app.models.shift import Shift, ShiftAllowancePolicy, ShiftVersion
 from app.services.payroll.money import as_decimal, round_paise
 
 
@@ -206,10 +206,14 @@ class AttendanceToPayrollSyncService:
         if company_id is not None:
             att_stmt = att_stmt.where(Attendance.company_id == company_id)
         attendance_rows = (await session.execute(att_stmt)).scalars().all()
-        shift_policies = (await session.execute(
-            select(ShiftAllowancePolicy).where(ShiftAllowancePolicy.is_active == True)  # noqa: E712
-        )).scalars().all()
+        policy_stmt = select(ShiftAllowancePolicy).where(ShiftAllowancePolicy.is_active == True)  # noqa: E712
+        if company_id is not None:
+            policy_stmt = policy_stmt.where(
+                (ShiftAllowancePolicy.company_id == company_id) | (ShiftAllowancePolicy.company_id.is_(None))
+            )
+        shift_policies = (await session.execute(policy_stmt)).scalars().all()
         shift_cache: dict[uuid.UUID, Shift | None] = {}
+        shift_versions_cache: dict[uuid.UUID, list[ShiftVersion]] = {}
         for attendance in attendance_rows:
             # Only count verified attendance for payroll
             if not attendance.verified:
@@ -220,12 +224,47 @@ class AttendanceToPayrollSyncService:
             if attendance.attendance_state in (AttendanceState.CORRECTION_PENDING,):
                 continue
             shift = None
+            is_night_on_date = False
             if attendance.shift_id:
                 if attendance.shift_id not in shift_cache:
-                    shift_cache[attendance.shift_id] = await session.get(Shift, attendance.shift_id)
+                    s_obj = await session.get(Shift, attendance.shift_id)
+                    if s_obj is not None and company_id is not None and s_obj.company_id != company_id:
+                        s_obj = None
+                    shift_cache[attendance.shift_id] = s_obj
+                    if s_obj is not None:
+                        try:
+                            async with session.begin_nested():
+                                sv_rows = (
+                                    await session.execute(
+                                        select(ShiftVersion)
+                                        .where(
+                                            ShiftVersion.shift_id == s_obj.id,
+                                            ShiftVersion.company_id == s_obj.company_id,
+                                        )
+                                        .order_by(ShiftVersion.effective_from.desc(), ShiftVersion.version_number.desc())
+                                    )
+                                ).scalars().all()
+                            shift_versions_cache[attendance.shift_id] = list(sv_rows)
+                        except Exception:
+                            shift_versions_cache[attendance.shift_id] = []
                 shift = shift_cache[attendance.shift_id]
+                if shift is not None:
+                    # Prefer effective-dated ShiftVersion matching attendance.date so shift edits
+                    # never retroactively mutate historical payroll allowances.
+                    att_d = attendance.date
+                    matched_ver = next(
+                        (
+                            v
+                            for v in shift_versions_cache.get(shift.id, [])
+                            if v.effective_from <= att_d and (v.effective_to is None or v.effective_to >= att_d)
+                        ),
+                        None,
+                    )
+                    is_night_on_date = bool(
+                        matched_ver.is_night_shift if matched_ver is not None else shift.is_night_shift
+                    )
             names = {str(attendance.shift_name or "").upper(), str(getattr(shift, "code", "") or "").upper(), str(getattr(shift, "name", "") or "").upper()}
-            if getattr(shift, "is_night_shift", False):
+            if is_night_on_date:
                 names.add("NIGHT")
             if attendance.is_off_day_work:
                 names.add("WEEKEND")

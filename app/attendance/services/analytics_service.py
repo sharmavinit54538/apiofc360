@@ -354,7 +354,8 @@ class AttendanceAnalyticsService:
         )
 
         daily_data = []
-        today = date.today()
+        tz = await get_company_tz(self.db, str(company_id))
+        today = company_today(tz)
         cur = start_date
         while cur <= end_date:
             row = rows.get(cur)
@@ -410,7 +411,8 @@ class AttendanceAnalyticsService:
         location_id: str | None = None,
     ) -> dict[str, Any]:
         """Get attendance rate KPI & daily percentages for a date range plus prior-period delta."""
-        start_d, end_d = self._resolve_date_range(start_date, end_date, view_mode)
+        tz = await get_company_tz(self.db, str(company_id))
+        start_d, end_d = self._resolve_date_range(start_date, end_date, view_mode, today=company_today(tz))
         total_active = await self._get_total_active_employees(company_id, department_id, shift_id, location_id)
         daily_aggregates = await self._get_daily_aggregates(
             company_id, start_d, end_d, department_id, shift_id, location_id
@@ -505,7 +507,8 @@ class AttendanceAnalyticsService:
         location_id: str | None = None,
     ) -> dict[str, Any]:
         """Get attendance distribution (on time, late, absent, on leave) for a date range."""
-        start_d, end_d = self._resolve_date_range(start_date, end_date, view_mode)
+        tz = await get_company_tz(self.db, str(company_id))
+        start_d, end_d = self._resolve_date_range(start_date, end_date, view_mode, today=company_today(tz))
         daily_aggregates = await self._get_daily_aggregates(
             company_id, start_d, end_d, department_id, shift_id, location_id
         )
@@ -565,7 +568,8 @@ class AttendanceAnalyticsService:
         location_id: str | None = None,
     ) -> dict[str, Any]:
         """Get weekly aggregated attendance by weekday (Mon-Sun)."""
-        start_d, end_d = self._resolve_date_range(start_date, end_date, view_mode)
+        tz = await get_company_tz(self.db, str(company_id))
+        start_d, end_d = self._resolve_date_range(start_date, end_date, view_mode, today=company_today(tz))
         daily_aggregates = await self._get_daily_aggregates(
             company_id, start_d, end_d, department_id, shift_id, location_id
         )
@@ -628,7 +632,8 @@ class AttendanceAnalyticsService:
         location_id: str | None = None,
     ) -> dict[str, Any]:
         """Get daily attendance trends for a date range."""
-        start_d, end_d = self._resolve_date_range(start_date, end_date, view_mode)
+        tz = await get_company_tz(self.db, str(company_id))
+        start_d, end_d = self._resolve_date_range(start_date, end_date, view_mode, today=company_today(tz))
         total_active = await self._get_total_active_employees(company_id, department_id, shift_id, location_id)
         daily_aggregates = await self._get_daily_aggregates(
             company_id, start_d, end_d, department_id, shift_id, location_id

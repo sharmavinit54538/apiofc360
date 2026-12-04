@@ -58,7 +58,45 @@ class ShiftPlannerService:
         self.db = db
         self.llm = get_llm_client()
 
-    async def create_shift_plan(self, company_id: uuid.UUID, department: Optional[str], plan_type: str, period_start: date, period_end: date, employees: list, constraints: str, model: Optional[str] = None) -> ShiftPlan:
+    async def create_shift_plan(
+        self,
+        company_id: uuid.UUID,
+        department: Optional[str],
+        plan_type: str,
+        period_start: date,
+        period_end: date,
+        employees: list,
+        constraints: str,
+        model: Optional[str] = None,
+    ):
+        from fastapi import HTTPException
+        from app.models.employee import Employee
+        from app.models.shift_plan import EntryApprovalStatus, ShiftPlanSource, ShiftPlanStatus, ShiftType
+
+        if period_end < period_start:
+            raise HTTPException(status_code=400, detail="period_end must be >= period_start.")
+
+        parsed_emp_ids: list[uuid.UUID] = []
+        for raw_id in employees:
+            try:
+                parsed_emp_ids.append(uuid.UUID(str(raw_id)))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid employee_id: {raw_id}") from exc
+
+        valid_emp_ids = set(
+            (
+                await self.db.execute(
+                    select(Employee.id).where(
+                        Employee.company_id == company_id,
+                        Employee.id.in_(parsed_emp_ids),
+                        Employee.is_deleted == False,
+                    )
+                )
+            ).scalars().all()
+        )
+        if len(valid_emp_ids) != len(set(parsed_emp_ids)):
+            raise HTTPException(status_code=404, detail="One or more employees do not belong to this company.")
+
         period_str = f"{period_start} to {period_end}"
         try:
             res = await self.llm.complete(PromptLibrary.ai_shift_planner_user(str(employees), period_str, constraints), system=PromptLibrary.AI_SHIFT_PLANNER, model=model, json_mode=True, temperature=0.3)
@@ -66,19 +104,64 @@ class ShiftPlannerService:
         except Exception as e:
             logger.error("ShiftPlanner failed: %s", e)
             data = {"entries": [], "ai_optimization_notes": "Fallback: manual scheduling required."}
-        plan = ShiftPlan(id=uuid.uuid4(), company_id=company_id, department=department, plan_type=plan_type, period_start=period_start, period_end=period_end, ai_optimization_notes=data.get("ai_optimization_notes"))
+
+        plan = ShiftPlan(
+            id=uuid.uuid4(),
+            company_id=company_id,
+            department=department,
+            plan_type=plan_type,
+            period_start=period_start,
+            period_end=period_end,
+            source=ShiftPlanSource.AI,
+            status=ShiftPlanStatus.DRAFT,
+            version=1,
+            ai_optimization_notes=data.get("ai_optimization_notes"),
+        )
         self.db.add(plan)
         await self.db.flush()
+
+        seen_pairs: set[tuple[uuid.UUID, date]] = set()
+        entries_count = 0
         for entry_data in data.get("entries", []):
             try:
-                emp_id = uuid.UUID(entry_data.get("employee_id", str(employees[0]))) if employees else uuid.uuid4()
+                emp_id = uuid.UUID(str(entry_data.get("employee_id", "")))
             except Exception:
-                emp_id = employees[0] if employees else uuid.uuid4()
-            entry = ShiftPlanEntry(id=uuid.uuid4(), plan_id=plan.id, employee_id=emp_id, shift_date=date.fromisoformat(entry_data.get("shift_date", str(period_start))), shift_type=entry_data.get("shift_type", "DAY"), notes=entry_data.get("notes"))
+                continue
+            if emp_id not in valid_emp_ids:
+                continue
+            try:
+                s_date = date.fromisoformat(str(entry_data.get("shift_date", str(period_start))))
+            except ValueError:
+                continue
+            if not (period_start <= s_date <= period_end):
+                continue
+            if (emp_id, s_date) in seen_pairs:
+                continue
+            seen_pairs.add((emp_id, s_date))
+
+            raw_st = str(entry_data.get("shift_type", "DAY")).strip().upper()
+            try:
+                st_enum = ShiftType(raw_st)
+            except ValueError:
+                st_enum = ShiftType.DAY
+
+            entry = ShiftPlanEntry(
+                id=uuid.uuid4(),
+                plan_id=plan.id,
+                company_id=company_id,
+                employee_id=emp_id,
+                shift_date=s_date,
+                shift_type=st_enum,
+                approval_status=EntryApprovalStatus.PENDING,
+                is_published_active=False,
+                notes=entry_data.get("notes"),
+            )
             self.db.add(entry)
+            entries_count += 1
+
         await self.db.commit()
         await self.db.refresh(plan)
-        return plan
+        return plan, entries_count
 
 
 class DigitalTwinService:

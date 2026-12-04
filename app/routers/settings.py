@@ -36,7 +36,7 @@ ALLOWED_EMPLOYEE_SETTINGS_WRITE_ROLES = {
     "super_admin", "hr_admin", "admin", "company_admin", "hr_manager",
 }
 ALLOWED_LEAVE_SETTINGS_WRITE_ROLES = {
-    "super_admin", "hr_admin", "admin", "company_admin", "hr_manager",
+    "hr_admin",
 }
 ALLOWED_DOCUMENT_SETTINGS_WRITE_ROLES = {
     "super_admin", "hr_admin", "admin", "company_admin", "it_admin", "hr_manager",
@@ -435,7 +435,7 @@ async def get_leave_settings(
     session: AsyncSession = Depends(get_db_session),
 ) -> Dict[str, Any]:
     """Retrieve organization-wide leave management configuration."""
-    _require_role_in(claims, ALL_TENANT_READ_ROLES)
+    _require_role_in(claims, {"hr_admin", "manager", "employee"})
     cid = _get_valid_company_id(claims)
     srv = SettingsManagementService(session)
     settings_obj = await srv.get_or_create_leave_settings(cid)

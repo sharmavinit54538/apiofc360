@@ -1,0 +1,124 @@
+"""Focused leave authorization and allocation regressions."""
+
+import uuid
+from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi import HTTPException
+from sqlalchemy.dialects import postgresql
+
+from app.core.exceptions import AppException
+from app.api.leaves import get_employee_balances
+from app.api.settings import get_leave_settings as get_legacy_leave_settings
+from app.routers.settings import get_leave_settings as get_core_leave_settings
+from app.models.employee import Employee
+from app.models.employee_leave_policy import EmployeeLeavePolicy
+from app.repositories.leave_repository import LeaveRepository
+from app.services.leave_service import LeaveService
+
+
+@pytest.mark.asyncio
+async def test_balance_read_does_not_create_allocations():
+    session = AsyncMock()
+    service = LeaveService(session)
+    service.repo.get_employee_leave_policies = AsyncMock(
+        return_value=[
+            EmployeeLeavePolicy(
+                leave_type="Custom Leave",
+                total_days=Decimal("4"),
+                used_days=Decimal("1"),
+            )
+        ]
+    )
+
+    balances = await service.get_leave_balances(uuid.uuid4())
+
+    assert [(balance.leave_type, balance.remaining_days) for balance in balances] == [
+        ("Custom Leave", 3.0)
+    ]
+    session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_super_admin_cannot_review_or_cancel_even_via_service():
+    service = LeaveService(AsyncMock())
+    service.repo.get_leave_by_id = AsyncMock()
+    with pytest.raises(AppException) as review_error:
+        await service.review_leave(
+            uuid.uuid4(), "APPROVED", uuid.uuid4(), "super_admin", uuid.uuid4()
+        )
+    with pytest.raises(AppException) as cancel_error:
+        await service.cancel_leave(
+            uuid.uuid4(), uuid.uuid4(), "super_admin", uuid.uuid4()
+        )
+    assert review_error.value.status_code == cancel_error.value.status_code == 403
+    service.repo.get_leave_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manager_scope_is_applied_before_pagination_and_count():
+    session = AsyncMock()
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = []
+    result.scalar.return_value = 0
+    session.execute.return_value = result
+    repo = LeaveRepository(session)
+    company_id, manager_id = uuid.uuid4(), uuid.uuid4()
+    result = await repo.get_all_leave_requests(
+        company_id, manager_employee_id=manager_id, limit=10, offset=10
+    )
+    count = await repo.count_all_leave_requests(
+        company_id, manager_employee_id=manager_id
+    )
+
+    assert result == []
+    assert count == 0
+    list_sql = str(
+        session.execute.await_args_list[0].args[0].compile(dialect=postgresql.dialect())
+    )
+    count_sql = str(
+        session.execute.await_args_list[1].args[0].compile(dialect=postgresql.dialect())
+    )
+    for sql in (list_sql, count_sql):
+        assert "reporting_manager_id" in sql
+        assert "manager_id" in sql
+        assert "company_id" in sql
+
+
+@pytest.mark.asyncio
+async def test_manager_cannot_read_non_report_balance():
+    company_id, manager_id, employee_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    employee = Employee(id=employee_id, company_id=company_id)
+    service = MagicMock()
+    service.repo.get_employee_by_id = AsyncMock(return_value=employee)
+    service.repo.get_employee_id_by_user_id = AsyncMock(return_value=manager_id)
+    service.get_leave_balances = AsyncMock()
+
+    with patch("app.api.leaves.LeaveService", return_value=service):
+        with pytest.raises(AppException) as error:
+            await get_employee_balances(
+                employee_id,
+                claims={
+                    "role": "manager",
+                    "company_id": str(company_id),
+                    "sub": str(uuid.uuid4()),
+                },
+                db=AsyncMock(),
+            )
+
+    assert error.value.status_code == 403
+    service.get_leave_balances.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint", [get_legacy_leave_settings, get_core_leave_settings]
+)
+async def test_super_admin_cannot_read_leave_settings(endpoint):
+    with pytest.raises(HTTPException) as error:
+        await endpoint(
+            claims={"role": "super_admin", "company_id": str(uuid.uuid4())},
+            session=AsyncMock(),
+        )
+    assert error.value.status_code == 403

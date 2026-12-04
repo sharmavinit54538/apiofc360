@@ -1896,7 +1896,7 @@ async def organization_get_settings(
         await session.execute(
             select(Holiday.name, Holiday.holiday_date, Holiday.type)
             .where(
-                or_(Holiday.company_id == ctx.company_id, Holiday.company_id.is_(None)),
+                Holiday.company_id == ctx.company_id,
                 Holiday.holiday_date >= today,
                 Holiday.holiday_date <= end_horizon,
             )
@@ -1909,6 +1909,8 @@ async def organization_get_settings(
             select(HolidayCalendar.holiday_name, HolidayCalendar.holiday_date, HolidayCalendar.holiday_type)
             .where(
                 HolidayCalendar.company_id == ctx.company_id,
+                HolidayCalendar.is_archived == False,  # noqa: E712
+                HolidayCalendar.is_optional == False,  # noqa: E712
                 HolidayCalendar.holiday_date >= today,
                 HolidayCalendar.holiday_date <= end_horizon,
             )

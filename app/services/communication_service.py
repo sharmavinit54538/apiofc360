@@ -173,6 +173,7 @@ class CommunicationService:
         user_id: uuid.UUID,
         company_id: uuid.UUID,
         can_manage: bool = False,
+        active: bool = False,
         viewer_role: str = "",
         status: str | None = None,
         priority: str | None = None,
@@ -186,9 +187,9 @@ class CommunicationService:
             offset = (page - 1) * limit
             anns = await self.repo.list_announcements(
                 company_id=company_id,
-                viewer_id=None if can_manage else user_id,
+                viewer_id=None if can_manage and not active else user_id,
                 viewer_role=viewer_role,
-                active_only=not can_manage,
+                active_only=active or not can_manage,
                 status=status,
                 priority=priority,
                 department=department,

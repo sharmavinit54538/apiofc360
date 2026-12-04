@@ -11,6 +11,7 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.add_column("announcements", sa.Column("publish_at", sa.DateTime(timezone=True), nullable=True))
     op.add_column("announcements", sa.Column("target_role", sa.String(50), nullable=True))
     op.add_column("announcements", sa.Column("target_designation", sa.String(100), nullable=True))
     op.add_column("announcements", sa.Column("target_employee_ids", JSONB(), nullable=True))
@@ -20,3 +21,4 @@ def downgrade() -> None:
     op.drop_column("announcements", "target_employee_ids")
     op.drop_column("announcements", "target_designation")
     op.drop_column("announcements", "target_role")
+    op.drop_column("announcements", "publish_at")

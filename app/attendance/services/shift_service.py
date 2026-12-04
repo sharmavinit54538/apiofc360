@@ -346,20 +346,24 @@ class ShiftService:
 
             shift_ids = list(shifts_by_id.keys())
             if shift_ids:
-                ver_rows = (
-                    await self.db.execute(
-                        select(ShiftVersion)
-                        .where(
-                            and_(
-                                ShiftVersion.company_id == cid,
-                                ShiftVersion.shift_id.in_(shift_ids),
+                try:
+                    async with self.db.begin_nested():
+                        ver_rows = (
+                            await self.db.execute(
+                                select(ShiftVersion)
+                                .where(
+                                    and_(
+                                        ShiftVersion.company_id == cid,
+                                        ShiftVersion.shift_id.in_(shift_ids),
+                                    )
+                                )
+                                .order_by(ShiftVersion.effective_from.desc(), ShiftVersion.version_number.desc())
                             )
-                        )
-                        .order_by(ShiftVersion.effective_from.desc(), ShiftVersion.version_number.desc())
-                    )
-                ).scalars().all()
-                for v in ver_rows:
-                    versions_by_shift.setdefault(v.shift_id, []).append(v)
+                        ).scalars().all()
+                    for v in ver_rows:
+                        versions_by_shift.setdefault(v.shift_id, []).append(v)
+                except Exception:
+                    pass
 
         # 4. Holidays (non-archived, including recurring projections) & Optional Holiday Selections
         all_holidays: List[HolidayCalendar] = []
@@ -383,22 +387,26 @@ class ShiftService:
             )
             all_holidays = list((await self.db.execute(hol_stmt)).scalars().all())
 
-            opt_rows = (
-                await self.db.execute(
-                    select(
-                        EmployeeOptionalHolidaySelection.employee_id,
-                        EmployeeOptionalHolidaySelection.holiday_id,
-                    ).where(
-                        and_(
-                            EmployeeOptionalHolidaySelection.company_id == cid,
-                            EmployeeOptionalHolidaySelection.employee_id.in_(emp_ids),
-                            EmployeeOptionalHolidaySelection.status == "APPROVED",
+            try:
+                async with self.db.begin_nested():
+                    opt_rows = (
+                        await self.db.execute(
+                            select(
+                                EmployeeOptionalHolidaySelection.employee_id,
+                                EmployeeOptionalHolidaySelection.holiday_id,
+                            ).where(
+                                and_(
+                                    EmployeeOptionalHolidaySelection.company_id == cid,
+                                    EmployeeOptionalHolidaySelection.employee_id.in_(emp_ids),
+                                    EmployeeOptionalHolidaySelection.status == "APPROVED",
+                                )
+                            )
                         )
-                    )
-                )
-            ).all()
-            for emp_id, hol_id in opt_rows:
-                approved_opt_ids_by_emp.setdefault(emp_id, set()).add(hol_id)
+                    ).all()
+                for emp_id, hol_id in opt_rows:
+                    approved_opt_ids_by_emp.setdefault(emp_id, set()).add(hol_id)
+            except Exception:
+                pass
 
         # 5. Approved leaves
         leaves_by_emp: Dict[uuid.UUID, set[date]] = {}

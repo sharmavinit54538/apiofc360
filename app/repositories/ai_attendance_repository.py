@@ -13,7 +13,7 @@ from sqlalchemy.orm import selectinload
 
 from app.attendance.models.attendance import Attendance
 from app.attendance.services.shift_service import ShiftService
-from app.attendance.utils.timezone import get_company_tz
+from app.attendance.utils.timezone import company_today, get_company_tz, get_employee_tz
 from app.models.calendar.holiday import HolidayCalendar
 from app.models.department import Department
 from app.models.employee import Employee
@@ -416,47 +416,62 @@ class AIAttendanceRepository:
         res = (await self.session.execute(stmt)).all()
 
         watchlist = []
+        comp_tz = await get_company_tz(self.session, str(company_id)) if company_id else None
+        today_ref = company_today(comp_tz) if comp_tz else date.today()
         # Target period = last 30 days
-        start_30d = date.today() - timedelta(days=30)
-        end_30d = date.today()
-        
-        # Get holidays in period for accurate working day calculation
+        start_30d = today_ref - timedelta(days=30)
+        end_30d = today_ref
+
+        # Get non-archived mandatory holidays in period for accurate working day calculation
         holiday_stmt = select(HolidayCalendar.holiday_date).where(
             and_(
                 HolidayCalendar.holiday_date >= start_30d,
                 HolidayCalendar.holiday_date <= end_30d,
+                HolidayCalendar.is_archived == False,  # noqa: E712
+                HolidayCalendar.is_optional == False,  # noqa: E712
             )
         )
         if company_id:
             holiday_stmt = holiday_stmt.where(HolidayCalendar.company_id == company_id)
         holiday_res = await self.session.execute(holiday_stmt)
         holiday_dates = set(holiday_res.scalars().all())
-        
+
         for emp, dept in res:
+            emp_company_id = emp.company_id
+            comp_emp_tz = comp_tz or (await get_company_tz(self.session, str(emp_company_id)) if emp_company_id else None)
+            emp_tz = await get_employee_tz(self.session, emp, fallback_company_tz=comp_emp_tz) if emp_company_id else None
+            emp_end_30d = company_today(emp_tz) if emp_tz else end_30d
+            emp_start_30d = emp_end_30d - timedelta(days=30)
+
             att_cnt_stmt = select(func.count(Attendance.id)).where(
-                and_(Attendance.employee_id == emp.id, Attendance.date >= start_30d)
+                and_(
+                    Attendance.employee_id == emp.id,
+                    Attendance.date >= emp_start_30d,
+                    Attendance.date <= emp_end_30d,
+                )
             )
             att_cnt = (await self.session.execute(att_cnt_stmt)).scalar() or 0
 
             late_cnt_stmt = select(func.count(Attendance.id)).where(
-                and_(Attendance.employee_id == emp.id, Attendance.date >= start_30d, Attendance.is_late == True)
+                and_(
+                    Attendance.employee_id == emp.id,
+                    Attendance.date >= emp_start_30d,
+                    Attendance.date <= emp_end_30d,
+                    Attendance.is_late == True,
+                )
             )
             late_cnt = (await self.session.execute(late_cnt_stmt)).scalar() or 0
 
-            # Calculate expected working days from shifts and holidays
+            # Calculate expected working days from authoritative shift engine
             shift_service = ShiftService(self.session)
-            emp_company_id = emp.company_id
-            tz = await get_company_tz(self.session, str(emp_company_id)) if emp_company_id else None
-            
-            if tz:
-                shifts = await shift_service.resolve_range(emp, start_30d, end_30d, tz)
+            if emp_tz:
+                shifts = await shift_service.resolve_range(emp, emp_start_30d, emp_end_30d, emp_tz)
                 expected_work_days = sum(1 for s in shifts if not s.is_off and not s.is_holiday)
             else:
-                # Fallback: count weekdays excluding holidays
                 expected_work_days = sum(
-                    1 for i in range((end_30d - start_30d).days + 1)
-                    if (start_30d + timedelta(days=i)).weekday() < 5
-                    and (start_30d + timedelta(days=i)) not in holiday_dates
+                    1 for i in range((emp_end_30d - emp_start_30d).days + 1)
+                    if (emp_start_30d + timedelta(days=i)).weekday() < 5
+                    and (emp_start_30d + timedelta(days=i)) not in holiday_dates
                 )
             
             absent_days = max(0, expected_work_days - att_cnt)

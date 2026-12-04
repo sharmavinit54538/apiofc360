@@ -39,7 +39,6 @@ from app.schemas.leave import (
     LeaveRequestResponse,
 )
 from app.services.leave_service import (
-    DEFAULT_LEAVE_ALLOCATIONS,
     LeaveService,
     calculate_leave_days,
 )

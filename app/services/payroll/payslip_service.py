@@ -758,18 +758,27 @@ class PayslipService:
 
         # Batch Attendance / Holiday counts per company & period
         holidays_by_co_ym: dict[tuple[uuid.UUID | None, int, int], int] = {}
+        holidays_by_co: dict[uuid.UUID, list[HolidayCalendar]] = {}
         if company_ids:
             try:
                 async with session.begin_nested():
                     hols = (
                         await session.execute(
-                            select(HolidayCalendar).where(HolidayCalendar.company_id.in_(company_ids))
+                            select(HolidayCalendar).where(
+                                HolidayCalendar.company_id.in_(company_ids),
+                                HolidayCalendar.is_archived == False,  # noqa: E712
+                                HolidayCalendar.is_optional == False,  # noqa: E712
+                            )
                         )
                     ).scalars().all()
+                seen_co_ym_dates: dict[tuple[uuid.UUID | None, int, int], set[date]] = {}
                 for h in hols:
-                    if h.holiday_date:
+                    if h.company_id:
+                        holidays_by_co.setdefault(h.company_id, []).append(h)
+                    if h.holiday_date and not h.branch and not h.branch_id and not h.department and not h.state:
                         k = (h.company_id, h.holiday_date.month, h.holiday_date.year)
-                        holidays_by_co_ym[k] = holidays_by_co_ym.get(k, 0) + 1
+                        seen_co_ym_dates.setdefault(k, set()).add(h.holiday_date)
+                holidays_by_co_ym = {k: len(v) for k, v in seen_co_ym_dates.items()}
             except Exception:
                 pass
 
@@ -788,6 +797,7 @@ class PayslipService:
             "ot_hours_by_key": ot_hours_by_key,
             "ytd_by_payslip_id": ytd_by_payslip_id,
             "holidays_by_co_ym": holidays_by_co_ym,
+            "holidays_by_co": holidays_by_co,
         }
 
     @classmethod
@@ -888,7 +898,30 @@ class PayslipService:
             if cur_d.weekday() not in allowed_idx:
                 weekly_offs += 1
             cur_d = date.fromordinal(cur_d.toordinal() + 1)
-        holidays = int(ctx.get("holidays_by_co_ym", {}).get((ps.company_id, ps.period_month, ps.period_year), 0))
+        co_hols = ctx.get("holidays_by_co", {}).get(ps.company_id) if ps.company_id else None
+        if co_hols is not None:
+            from app.services.calendar_service import _is_holiday_applicable_to_employee, project_holiday_date
+            emp_holiday_dates: set[date] = set()
+            years_in_period = range(p_start.year, p_end.year + 1)
+            for h in co_hols:
+                if h.is_archived or h.is_optional:
+                    continue
+                if emp is not None:
+                    if not _is_holiday_applicable_to_employee(h, emp):
+                        continue
+                elif h.branch or h.branch_id or h.department or h.state:
+                    continue
+                for yr in years_in_period:
+                    eff = (
+                        project_holiday_date(h.holiday_date, yr)
+                        if (h.is_recurring and h.holiday_date.year <= yr)
+                        else h.holiday_date
+                    )
+                    if eff.year == yr and p_start <= eff <= p_end:
+                        emp_holiday_dates.add(eff)
+            holidays = len(emp_holiday_dates)
+        else:
+            holidays = int(ctx.get("holidays_by_co_ym", {}).get((ps.company_id, ps.period_month, ps.period_year), 0))
         scheduled_working = max(0, cal_days - weekly_offs - holidays)
 
         paid_days = to_decimal(run_emp.paid_days if run_emp else ps.paid_days, str(cal_days))

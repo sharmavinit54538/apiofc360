@@ -112,12 +112,12 @@ shift_router = APIRouter(
 
 
 class ShiftPlanRequest(BaseModel):
-    company_id: uuid.UUID
+    company_id: Optional[uuid.UUID] = None
     department: Optional[str] = None
     plan_type: str = Field("WEEKLY", description="WEEKLY | MONTHLY | ROTATION | HOLIDAY")
     period_start: date
     period_end: date
-    employee_ids: list[uuid.UUID]
+    employee_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=500)
     constraints: str = "Standard 8-hour shifts, no overtime without approval."
     model: Optional[str] = None
 
@@ -126,15 +126,22 @@ class ShiftPlanRequest(BaseModel):
     "/plans",
     status_code=status.HTTP_201_CREATED,
     response_model=APIResponse[dict],
-    summary="Generate AI-optimized shift plan",
+    summary="Generate AI-optimized draft shift plan",
 )
 async def create_shift_plan(
     body: ShiftPlanRequest,
     claims: Annotated[dict, Depends(require_admin_or_manager)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
-    plan = await ShiftPlannerService(db).create_shift_plan(
-        body.company_id,
+    claims_cid_str = claims.get("company_id")
+    if not claims_cid_str:
+        raise HTTPException(status_code=403, detail="Company context missing in claims.")
+    claims_company_id = uuid.UUID(str(claims_cid_str))
+    if body.company_id is not None and body.company_id != claims_company_id:
+        raise HTTPException(status_code=403, detail="Cannot create shift plan for another company.")
+
+    plan, entries_count = await ShiftPlannerService(db).create_shift_plan(
+        claims_company_id,
         body.department,
         body.plan_type,
         body.period_start,
@@ -145,10 +152,11 @@ async def create_shift_plan(
     )
     return APIResponse[dict](
         success=True,
-        message="Shift plan created.",
+        message="Draft shift plan created (pending approval and publication).",
         data={
             "plan_id": str(plan.id),
-            "entries_count": len(plan.entries),
+            "status": plan.status.value if hasattr(plan.status, "value") else str(plan.status),
+            "entries_count": entries_count,
             "ai_notes": plan.ai_optimization_notes,
         },
         errors=None,

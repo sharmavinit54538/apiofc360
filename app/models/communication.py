@@ -44,6 +44,7 @@ class Announcement(Base):
     target_employee_ids: Mapped[list | None] = mapped_column(JSONB, nullable=True)
 
     publish_date: Mapped[date] = mapped_column(Date, nullable=False, default=date.today)
+    publish_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 
     is_pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))

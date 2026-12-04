@@ -86,24 +86,28 @@ async def get_employee_tz(
 
     if company_id and work_location:
         loc_low = work_location.lower()
-        loc_tz = (
-            await db.execute(
-                select(OfficeLocation.timezone).where(
-                    and_(
-                        OfficeLocation.company_id == company_id,
-                        OfficeLocation.is_active == True,  # noqa: E712
-                        OfficeLocation.timezone.is_not(None),
-                        or_(
-                            func.lower(func.trim(OfficeLocation.name)) == loc_low,
-                            func.lower(func.trim(OfficeLocation.branch)) == loc_low,
-                        ),
+        try:
+            async with db.begin_nested():
+                loc_tz = (
+                    await db.execute(
+                        select(OfficeLocation.timezone).where(
+                            and_(
+                                OfficeLocation.company_id == company_id,
+                                OfficeLocation.is_active == True,  # noqa: E712
+                                OfficeLocation.timezone.is_not(None),
+                                or_(
+                                    func.lower(func.trim(OfficeLocation.name)) == loc_low,
+                                    func.lower(func.trim(OfficeLocation.branch)) == loc_low,
+                                ),
+                            )
+                        )
                     )
-                )
-            )
-        ).scalars().first()
-        parsed_loc_tz = _safe_zoneinfo(loc_tz, label=f"work_location '{work_location}'")
-        if parsed_loc_tz is not None:
-            return parsed_loc_tz
+                ).scalars().first()
+            parsed_loc_tz = _safe_zoneinfo(loc_tz, label=f"work_location '{work_location}'")
+            if parsed_loc_tz is not None:
+                return parsed_loc_tz
+        except Exception:
+            pass
 
     if company_id and (branch_id is not None or branch_name):
         branch_conds = [Branch.company_id == company_id, Branch.is_active == True, Branch.timezone.is_not(None)]  # noqa: E712
@@ -117,10 +121,14 @@ async def get_employee_tz(
                     func.lower(func.trim(Branch.code)) == b_low,
                 )
             )
-        br_tz = (await db.execute(select(Branch.timezone).where(and_(*branch_conds)))).scalars().first()
-        parsed_br_tz = _safe_zoneinfo(br_tz, label=f"branch '{branch_name or branch_id}'")
-        if parsed_br_tz is not None:
-            return parsed_br_tz
+        try:
+            async with db.begin_nested():
+                br_tz = (await db.execute(select(Branch.timezone).where(and_(*branch_conds)))).scalars().first()
+            parsed_br_tz = _safe_zoneinfo(br_tz, label=f"branch '{branch_name or branch_id}'")
+            if parsed_br_tz is not None:
+                return parsed_br_tz
+        except Exception:
+            pass
 
     if fallback_company_tz is not None:
         return fallback_company_tz

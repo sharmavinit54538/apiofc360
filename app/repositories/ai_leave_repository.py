@@ -218,7 +218,11 @@ class AILeaveRepository:
     ) -> List[Dict[str, Any]]:
         """Fetch real company holidays from HolidayCalendar and Holiday strictly scoped by company_id."""
         cid = self._require_company_id(company_id)
-        hc_filters: List[Any] = [HolidayCalendar.company_id == cid]
+        hc_filters: List[Any] = [
+            HolidayCalendar.company_id == cid,
+            HolidayCalendar.is_archived == False,  # noqa: E712
+            HolidayCalendar.is_optional == False,  # noqa: E712
+        ]
         h_filters: List[Any] = [Holiday.company_id == cid]
         if start_date is not None:
             hc_filters.append(HolidayCalendar.holiday_date >= start_date)

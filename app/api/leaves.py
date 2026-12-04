@@ -213,6 +213,13 @@ async def get_employee_balances(
     target_emp = await service.repo.get_employee_by_id(employee_id)
     if not target_emp or target_emp.company_id != company_id:
         raise NotFoundException(message="Employee profile not found.")
+    if role == "manager":
+        manager_id = await service.repo.get_employee_id_by_user_id(uuid.UUID(str(claims["sub"])))
+        if not manager_id or (
+            target_emp.reporting_manager_id != manager_id
+            and target_emp.manager_id != manager_id
+        ):
+            raise AppException(message="You can only view direct reports' balances.", status_code=403)
 
     balances = await service.get_leave_balances(employee_id)
     return APIResponse[list[LeaveBalanceResponse]](
@@ -256,6 +263,7 @@ async def get_all_requests(
             raise AppException(message="Manager profile not found.", status_code=status.HTTP_404_NOT_FOUND)
     items, total = await service.get_all_leave_requests(
         company_id=company_id,
+        manager_employee_id=manager_employee_id,
         status=status_filter,
         department=department,
         employee_id=employee_id,
@@ -265,28 +273,6 @@ async def get_all_requests(
         page=page,
         limit=limit,
     )
-
-    # For managers, filter to direct reports only
-    if role == "manager" and manager_employee_id:
-        filtered_items = []
-        for item in items:
-            emp = item.employee
-            if emp and (emp.reporting_manager_id == manager_employee_id or emp.manager_id == manager_employee_id):
-                filtered_items.append(item)
-        items = filtered_items
-        # Recalculate total for manager scope
-        total = await service.repo.count_all_leave_requests(
-            company_id=company_id,
-            status=status_filter,
-            department=department,
-            employee_id=employee_id,
-            search=search,
-            from_date=from_date,
-            to_date=to_date,
-        )
-        # This is approximate; proper fix would add manager filter to count query
-        # For now, we rely on the filtered list length
-        total = len(items)
 
     return APIResponse[list[LeaveRequestDetailResponse]](
         success=True,

@@ -37,6 +37,7 @@ class AnnouncementCreate(BaseModel):
     target_designation: str | None = Field(None, max_length=100)
     target_employee_ids: list[uuid.UUID] | None = None
     publish_date: date = Field(default_factory=date.today)
+    publish_at: datetime | None = None
     expiry_date: date | None = None
     is_pinned: bool = False
     status: str = "DRAFT"
@@ -45,6 +46,13 @@ class AnnouncementCreate(BaseModel):
     def validate_dates(self) -> AnnouncementCreate:
         if self.expiry_date is not None and self.expiry_date < self.publish_date:
             raise ValueError("expiry_date cannot be before publish_date")
+        if self.publish_at is not None:
+            if self.publish_at.tzinfo is None:
+                raise ValueError("publish_at must include a timezone")
+            if self.publish_at.date() < self.publish_date:
+                raise ValueError("publish_at cannot be before publish_date")
+            if self.expiry_date is not None and self.expiry_date < self.publish_at.date():
+                raise ValueError("expiry_date cannot be before publish_at")
         return self
 
     @field_validator("priority")
@@ -101,6 +109,7 @@ class AnnouncementResponse(BaseModel):
     target_designation: str | None = None
     target_employee_ids: list[uuid.UUID] | None = None
     publish_date: date
+    publish_at: datetime | None = None
     expiry_date: date | None
     is_pinned: bool
     status: str

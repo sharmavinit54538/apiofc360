@@ -426,6 +426,7 @@ class LeaveRepository:
     async def get_all_leave_requests(
         self,
         company_id: uuid.UUID,
+        manager_employee_id: uuid.UUID | None = None,
         status: str | None = None,
         department: str | None = None,
         employee_id: uuid.UUID | None = None,
@@ -440,6 +441,8 @@ class LeaveRepository:
             Employee.company_id == company_id,
             Employee.is_deleted == False,
         ]
+        if manager_employee_id is not None:
+            conditions.append(or_(Employee.reporting_manager_id == manager_employee_id, Employee.manager_id == manager_employee_id))
         if status:
             conditions.append(LeaveRequest.status == status.upper())
         if department:
@@ -475,6 +478,7 @@ class LeaveRepository:
     async def count_all_leave_requests(
         self,
         company_id: uuid.UUID,
+        manager_employee_id: uuid.UUID | None = None,
         status: str | None = None,
         department: str | None = None,
         employee_id: uuid.UUID | None = None,
@@ -487,6 +491,8 @@ class LeaveRepository:
             Employee.company_id == company_id,
             Employee.is_deleted == False,
         ]
+        if manager_employee_id is not None:
+            conditions.append(or_(Employee.reporting_manager_id == manager_employee_id, Employee.manager_id == manager_employee_id))
         if status:
             conditions.append(LeaveRequest.status == status.upper())
         if department:
