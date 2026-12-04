@@ -42,7 +42,7 @@ from app.models.company import Company
 from app.models.employee import Employee
 from app.models.employee_bank_account import EmployeeBankAccount
 from app.models.user import User, UserRole, UserAccountStatus
-from app.models.payroll import PayCycle, PayrollRun, Payslip
+from app.models.payroll import PayCycle, PayrollRun, Payslip, StatutoryComplianceConfig
 from app.models.payroll_models import (
     Compensation,
     CompensationRevision,
@@ -72,9 +72,15 @@ async def _seed_test_env(role: UserRole = UserRole.HR_ADMIN):
     """Seed company, employee, and user with auth token."""
     company_id = uuid.uuid4()
     user_id = uuid.uuid4()
+    checker_id = uuid.uuid4()
+    owner_id = uuid.uuid4()
     emp_id = uuid.uuid4()
     email = f"hr_{user_id.hex[:6]}@example.com"
+    checker_email = f"fin_{checker_id.hex[:6]}@example.com"
+    owner_email = f"owner_{owner_id.hex[:6]}@example.com"
     phone = f"99{user_id.int % 100000000:08d}"
+    checker_phone = f"98{checker_id.int % 100000000:08d}"
+    owner_phone = f"97{owner_id.int % 100000000:08d}"
 
     async with AsyncSessionLocal() as session:
         comp = Company(id=company_id, name=f"Test Payroll Enterprise {company_id.hex[:4]}")
@@ -109,6 +115,43 @@ async def _seed_test_env(role: UserRole = UserRole.HR_ADMIN):
             is_active=True,
         )
         session.add(user)
+        checker_user = User(
+            id=checker_id,
+            company_id=company_id,
+            name="Finance Checker",
+            email=checker_email,
+            phone=checker_phone,
+            password_hash=hash_password("Password@123"),
+            role=UserRole.FINANCE_ADMIN,
+            account_status=UserAccountStatus.ACTIVE.value,
+            is_active=True,
+        )
+        owner_user = User(
+            id=owner_id,
+            company_id=company_id,
+            name="Org Owner",
+            email=owner_email,
+            phone=owner_phone,
+            password_hash=hash_password("Password@123"),
+            role=UserRole.ORG_OWNER,
+            account_status=UserAccountStatus.ACTIVE.value,
+            is_active=True,
+        )
+        session.add_all([checker_user, owner_user])
+
+        session.add(
+            StatutoryComplianceConfig(
+                company_id=company_id,
+                company_name=f"Test Payroll Enterprise {company_id.hex[:4]}",
+                is_active=True,
+                pf_enabled=True,
+                esi_enabled=True,
+                pt_state="MAHARASHTRA",
+                default_tax_regime="NEW",
+                require_attendance_for_payroll=False,
+                effective_from=date(2020, 1, 1),
+            )
+        )
 
         # Baseline compensation (6,00,000 INR = 60,000,000 paise)
         compensation = Compensation(
@@ -119,7 +162,7 @@ async def _seed_test_env(role: UserRole = UserRole.HR_ADMIN):
             basic_monthly_paise=2500000,
             hra_monthly_paise=1000000,
             special_allowance_monthly_paise=1500000,
-            effective_date=date.today(),
+            effective_date=date(2024, 1, 1),
             status="ACTIVE",
         )
         session.add(compensation)
@@ -144,13 +187,25 @@ async def _seed_test_env(role: UserRole = UserRole.HR_ADMIN):
         await session.commit()
 
     token = create_access_token(user_id=user_id, role=role.value, company_id=company_id, email=email)
+    checker_token = create_access_token(
+        user_id=checker_id, role=UserRole.FINANCE_ADMIN.value, company_id=company_id, email=checker_email
+    )
+    owner_token = create_access_token(
+        user_id=owner_id, role=UserRole.ORG_OWNER.value, company_id=company_id, email=owner_email
+    )
     headers = {"Authorization": f"Bearer {token}"}
+    checker_headers = {"Authorization": f"Bearer {checker_token}"}
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
     return {
         "company_id": company_id,
         "user_id": user_id,
+        "checker_user_id": checker_id,
+        "owner_user_id": owner_id,
         "employee_id": emp_id,
         "token": token,
         "headers": headers,
+        "checker_headers": checker_headers,
+        "owner_headers": owner_headers,
         "company_bank_id": company_bank.id,
     }
 
@@ -255,15 +310,18 @@ async def test_v1_payroll_run_lifecycle(transport):
         prev_res = await ac.get(f"/api/v1/payroll/runs/{run_id}/preview", headers=env["headers"])
         assert prev_res.status_code == 200
 
-        # 5. Validation Check
+        # 5. Validation Check -> Validate -> Process -> Submit for Review
         val_res = await ac.get(f"/api/v1/payroll/runs/{run_id}/validation", headers=env["headers"])
         assert val_res.status_code == 200
+        assert (await ac.post(f"/api/v2/payroll/runs/{run_id}/validate", headers=env["headers"])).status_code == 200
+        assert (await ac.post(f"/api/v2/payroll/runs/{run_id}/calculate", headers=env["headers"])).status_code == 200
+        assert (await ac.post(f"/api/v1/payroll/runs/{run_id}/submit-for-review", json={}, headers=env["headers"])).status_code == 200
 
-        # 6. Approve Run
+        # 6. Approve Run (distinct Finance Checker required by RBAC & maker-checker)
         appr_res = await ac.post(
             f"/api/v1/payroll/runs/{run_id}/approve",
-            json={"comments": "Checked and approved by HR"},
-            headers=env["headers"],
+            json={"comments": "Checked and approved by Finance"},
+            headers=env["checker_headers"],
         )
         assert appr_res.status_code == 200
         assert appr_res.json()["data"]["status"] == "APPROVED"
@@ -272,7 +330,7 @@ async def test_v1_payroll_run_lifecycle(transport):
         fin_res = await ac.post(
             f"/api/v1/payroll/runs/{run_id}/finalize",
             json={"notes": "Finalized for September", "lock": True},
-            headers=env["headers"],
+            headers=env["owner_headers"],
         )
         assert fin_res.status_code == 200
         assert fin_res.json()["data"]["status"] == "FINALIZED"
@@ -354,10 +412,10 @@ async def test_v2_compensation_revision_workflow(transport):
         assert comp_res.status_code == 200
         assert comp_res.json()["data"]["ctc_annual_paise"] == 60000000
 
-        # Propose Revision (60k -> 75k pm CTC)
+        # Propose immediate Revision (60k -> 75k pm CTC, effective today)
         rev_payload = {
             "newCtcAnnualPaise": 90000000,
-            "effectiveDate": str(date.today() + timedelta(days=1)),
+            "effectiveDate": str(date.today()),
             "reason": "Annual Merit Increment",
             "notes": "Performance rating Exceeds Expectations",
         }
@@ -369,11 +427,11 @@ async def test_v2_compensation_revision_workflow(transport):
         assert create_rev.status_code == 201
         rev_id = create_rev.json()["data"]["id"]
 
-        # Approve Revision
+        # Approve Revision (distinct checker user required)
         appr_rev = await ac.post(
             f"/api/v2/payroll/compensation/revisions/{rev_id}/approve",
             json={"remarks": "Approved by Compensation Committee"},
-            headers=env["headers"],
+            headers=env["owner_headers"],
         )
         assert appr_rev.status_code == 200
         assert appr_rev.json()["data"]["status"] == "APPROVED"
@@ -381,6 +439,28 @@ async def test_v2_compensation_revision_workflow(transport):
         # Verify employee active compensation was updated to new CTC
         comp_after = await ac.get(f"/api/v2/payroll/employees/{emp_id}/compensation", headers=env["headers"])
         assert comp_after.json()["data"]["ctc_annual_paise"] == 90000000
+
+        # Propose and approve future revision -> remains SCHEDULED and does not replace active CTC today
+        future_rev = await ac.post(
+            f"/api/v2/payroll/employees/{emp_id}/compensation/revisions",
+            json={
+                "newCtcAnnualPaise": 108000000,
+                "effectiveDate": str(date.today() + timedelta(days=10)),
+                "reason": "Scheduled Future Adjustment",
+            },
+            headers=env["headers"],
+        )
+        assert future_rev.status_code == 201
+        fut_id = future_rev.json()["data"]["id"]
+        appr_fut = await ac.post(
+            f"/api/v2/payroll/compensation/revisions/{fut_id}/approve",
+            json={"remarks": "Approved for future effective date"},
+            headers=env["owner_headers"],
+        )
+        assert appr_fut.status_code == 200
+        assert appr_fut.json()["data"]["status"] == "APPROVED"
+        comp_today = await ac.get(f"/api/v2/payroll/employees/{emp_id}/compensation", headers=env["headers"])
+        assert comp_today.json()["data"]["ctc_annual_paise"] == 90000000
 
 
 @pytest.mark.asyncio
@@ -468,11 +548,24 @@ async def test_v2_full_and_final_lifecycle(transport):
         assert get_res.status_code == 200
         assert get_res.json()["data"]["id"] == fnf_id
 
-        # Approve FnF
+        # Calculate & submit FnF for review before Finance approval
+        calc_res = await ac.post(f"/api/v2/payroll/full-and-final/{fnf_id}/calculate", headers=env["headers"])
+        assert calc_res.status_code == 200
+        assert calc_res.json()["data"]["status"] == "CALCULATED"
+
+        rev_res = await ac.post(
+            f"/api/v2/payroll/full-and-final/{fnf_id}/submit-for-review",
+            json={"remarks": "Ready for settlement review"},
+            headers=env["headers"],
+        )
+        assert rev_res.status_code == 200
+        assert rev_res.json()["data"]["status"] == "UNDER_REVIEW"
+
+        # Approve FnF (independent Finance Checker)
         appr_res = await ac.post(
             f"/api/v2/payroll/full-and-final/{fnf_id}/approve",
-            json={"remarks": "Assets returned and approved by IT"},
-            headers=env["headers"],
+            json={"remarks": "Assets returned and approved by Finance"},
+            headers=env["checker_headers"],
         )
         assert appr_res.status_code == 200
         assert appr_res.json()["data"]["status"] == "APPROVED"
@@ -481,7 +574,7 @@ async def test_v2_full_and_final_lifecycle(transport):
         fin_res = await ac.post(
             f"/api/v2/payroll/full-and-final/{fnf_id}/finalize",
             json={"notes": "All clearances verified"},
-            headers=env["headers"],
+            headers=env["owner_headers"],
         )
         assert fin_res.status_code == 200
         assert fin_res.json()["data"]["status"] == "FINALIZED"
@@ -523,7 +616,10 @@ async def test_v2_payment_batches_and_idempotency(transport):
         )
         run_id = run_res.json()["data"]["id"]
 
-        # The current workflow processes a validated run before submission.
+        # Validate -> Calculate -> Submit -> Approve -> Finalize -> Create Payment Batch
+        val_run = await ac.post(f"/api/v2/payroll/runs/{run_id}/validate", headers=env["headers"])
+        assert val_run.status_code == 200
+
         process_run = await ac.post(
             f"/api/v2/payroll/runs/{run_id}/calculate",
             headers=env["headers"],
@@ -537,11 +633,11 @@ async def test_v2_payment_batches_and_idempotency(transport):
         )
         assert submit_run.status_code == 200
 
-        # Finalize run
-        await ac.post(f"/api/v2/payroll/runs/{run_id}/approve", headers=env["headers"])
-        await ac.post(f"/api/v2/payroll/runs/{run_id}/finalize", headers=env["headers"])
+        # Approve & Finalize run with authorized checker/owner
+        assert (await ac.post(f"/api/v2/payroll/runs/{run_id}/approve", headers=env["checker_headers"])).status_code == 200
+        assert (await ac.post(f"/api/v2/payroll/runs/{run_id}/finalize", headers=env["owner_headers"])).status_code == 200
 
-        # Create Payment Batch from finalized run
+        # Create Payment Batch from finalized run (Owner initiates)
         batch_payload = {
             "sourceAccountId": str(env["company_bank_id"]),
             "paymentMode": "NEFT",
@@ -551,21 +647,26 @@ async def test_v2_payment_batches_and_idempotency(transport):
         b_res = await ac.post(
             f"/api/v2/payroll/runs/{run_id}/payment-batches",
             json=batch_payload,
-            headers=env["headers"],
+            headers=env["owner_headers"],
         )
         assert b_res.status_code == 201
         batch_data = b_res.json()["data"]
         batch_id = batch_data["id"]
 
-        # Validate Batch
-        val_res = await ac.post(f"/api/v2/payroll/payment-batches/{batch_id}/validate", headers=env["headers"])
+        # Validate & Submit Batch for Approval (Owner maker)
+        val_res = await ac.post(f"/api/v2/payroll/payment-batches/{batch_id}/validate", headers=env["owner_headers"])
         assert val_res.status_code == 200
+        assert (await ac.post(
+            f"/api/v2/payroll/payment-batches/{batch_id}/submit-for-approval",
+            json={"remarks": "Ready for Finance approval"},
+            headers=env["owner_headers"],
+        )).status_code == 200
 
-        # Approve Batch
+        # Approve Batch (distinct Finance Checker)
         appr_b = await ac.post(
             f"/api/v2/payroll/payment-batches/{batch_id}/approve",
             json={"remarks": "Approved for disbursal"},
-            headers=env["headers"],
+            headers=env["checker_headers"],
         )
         assert appr_b.status_code == 200
 
@@ -579,14 +680,14 @@ async def test_v2_payment_batches_and_idempotency(transport):
         no_key_res = await ac.post(
             f"/api/v2/payroll/payment-batches/{batch_id}/submit",
             json=sub_payload,
-            headers=env["headers"],
+            headers=env["owner_headers"],
         )
         assert no_key_res.status_code == 400
         assert "Idempotency-Key" in no_key_res.json()["detail"]
 
         # B) Submit with valid Idempotency-Key
         idemp_key = f"idem-submit-{uuid.uuid4()}"
-        headers_with_idemp = dict(env["headers"])
+        headers_with_idemp = dict(env["owner_headers"])
         headers_with_idemp["Idempotency-Key"] = idemp_key
 
         sub_res1 = await ac.post(

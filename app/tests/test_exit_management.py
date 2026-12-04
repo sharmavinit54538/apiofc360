@@ -95,6 +95,7 @@ class MockEmployee:
         self.status = "ACTIVE"
         self.personal_email = None
         self.personal_phone = None
+        self.phone = None
         self.manager_id = None
         self.hra = Decimal("20000")
         self.ctc = Decimal("1200000")
@@ -771,6 +772,8 @@ class TestNoticeDaysCalculation:
         mock_sal_struct.hra_monthly = Decimal("20000")
         mock_sal_struct.conveyance_monthly = Decimal("1600")
         mock_sal_struct.special_allowance_monthly = Decimal("10000")
+        mock_sal_struct.annual_bonus = Decimal("0")
+        mock_sal_struct.other_allowances = {}
         
         mock_session.execute = AsyncMock()
         mock_exit_result = MagicMock()
@@ -863,6 +866,8 @@ class TestPendingSalaryCalculation:
         mock_sal_struct.hra_monthly = Decimal("20000")
         mock_sal_struct.conveyance_monthly = Decimal("1600")
         mock_sal_struct.special_allowance_monthly = Decimal("10000")
+        mock_sal_struct.annual_bonus = Decimal("0")
+        mock_sal_struct.other_allowances = {}
         
         # Create mock loans with outstanding_balance
         mock_loan = MagicMock()
@@ -879,8 +884,16 @@ class TestPendingSalaryCalculation:
         mock_employee_result.scalar_one_or_none.return_value = sample_employee
         mock_statutory_result = MagicMock()
         mock_statutory_result.scalars.return_value.first.return_value = None
+        from app.models.payroll import Payslip
+        mock_paid_payslip = MagicMock(spec=Payslip)
+        mock_paid_payslip.payment_status = "PAID"
+        mock_paid_payslip.payroll_run_id = None
+        from app.models.payroll import Payslip
+        mock_paid_payslip = MagicMock(spec=Payslip)
+        mock_paid_payslip.payment_status = "PAID"
+        mock_paid_payslip.payroll_run_id = None
         mock_payslip_result = MagicMock()
-        mock_payslip_result.all.return_value = []
+        mock_payslip_result.all.return_value = [(mock_paid_payslip, None)]
         mock_session.execute.side_effect = [
             mock_exit_result,
             mock_employee_result,

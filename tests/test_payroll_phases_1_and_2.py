@@ -250,7 +250,7 @@ async def test_end_to_end_payroll_run():
         assert run_res["total_employees"] == 2
         assert run_res["total_gross"] > 0
         assert run_res["total_net"] > 0
-        assert run_res["status"] == "VALIDATED"
+        assert run_res["status"] == "PROCESSED"
 
         # Verify payslip rows in database
         payslips = await service.repo.get_payslips_for_cycle(uuid.UUID(run_res["run_id"]))

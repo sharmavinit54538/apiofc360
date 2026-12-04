@@ -1936,15 +1936,20 @@ class PayrollRunService:
         again on a retry, and the loan balance/installment counter is updated in
         the same transaction as the payslip.
         """
-        loan_stmt = select(AdvanceLoan).where(
-            AdvanceLoan.employee_id == employee_id,
-            AdvanceLoan.status == "ACTIVE",
-        ).with_for_update()
-        if run.company_id is not None:
-            loan_stmt = loan_stmt.where(
-                or_(AdvanceLoan.company_id == run.company_id, AdvanceLoan.company_id.is_(None))
-            )
-        loans = list((await session.execute(loan_stmt)).scalars().all())
+        loans_by_emp_cached = session.info.get("_payroll_preloaded_loans")
+        inst_by_loan_cached = session.info.get("_payroll_preloaded_installments")
+        if loans_by_emp_cached is not None:
+            loans = list(loans_by_emp_cached.get(employee_id, []))
+        else:
+            loan_stmt = select(AdvanceLoan).where(
+                AdvanceLoan.employee_id == employee_id,
+                AdvanceLoan.status == "ACTIVE",
+            ).with_for_update()
+            if run.company_id is not None:
+                loan_stmt = loan_stmt.where(
+                    or_(AdvanceLoan.company_id == run.company_id, AdvanceLoan.company_id.is_(None))
+                )
+            loans = list((await session.execute(loan_stmt)).scalars().all())
         current = (run.period_year, run.period_month)
         total_paise = 0
         for loan in loans:
@@ -1952,13 +1957,16 @@ class PayrollRunService:
                 continue
             if int(loan.installments_paid or 0) >= int(loan.total_installments or 0):
                 continue
-            installment = (await session.execute(
-                select(AdvanceLoanInstallment).where(
-                    AdvanceLoanInstallment.loan_id == loan.id,
-                    AdvanceLoanInstallment.period_month == run.period_month,
-                    AdvanceLoanInstallment.period_year == run.period_year,
-                )
-            )).scalar_one_or_none()
+            if inst_by_loan_cached is not None:
+                installment = inst_by_loan_cached.get(loan.id)
+            else:
+                installment = (await session.execute(
+                    select(AdvanceLoanInstallment).where(
+                        AdvanceLoanInstallment.loan_id == loan.id,
+                        AdvanceLoanInstallment.period_month == run.period_month,
+                        AdvanceLoanInstallment.period_year == run.period_year,
+                    )
+                )).scalar_one_or_none()
             if installment is not None and str(installment.status).upper() == "DEDUCTED":
                 continue
             outstanding = as_decimal(loan.outstanding_balance)
@@ -1976,6 +1984,8 @@ class PayrollRunService:
                     emi_amount=amount, balance_after=balance_after, status="PENDING",
                 )
                 session.add(installment)
+                if inst_by_loan_cached is not None:
+                    inst_by_loan_cached[loan.id] = installment
             installment.emi_amount = amount
             installment.balance_after = balance_after
             installment.status = "DEDUCTED"
@@ -2027,6 +2037,8 @@ class PayrollRunService:
     ) -> PayrollRun:
         """Run one token-fenced, atomic financial transaction after a durable claim."""
         session.info.pop("payroll_claim_token", None)
+        session.info.pop("_payroll_preloaded_loans", None)
+        session.info.pop("_payroll_preloaded_installments", None)
         try:
             return await cls._execute_run_calculation(
                 session, run_id, user_id, user_role, company_id,
@@ -2043,6 +2055,8 @@ class PayrollRunService:
             raise
         finally:
             session.info.pop("payroll_claim_token", None)
+            session.info.pop("_payroll_preloaded_loans", None)
+            session.info.pop("_payroll_preloaded_installments", None)
 
     @classmethod
     async def _lock_processing_claim(cls, session, run_id, token, company_id=None):
@@ -2505,6 +2519,8 @@ class PayrollRunService:
                     )
                     for inst in (await session.execute(inst_q)).scalars().all():
                         installments_by_loan[inst.loan_id] = inst
+            session.info["_payroll_preloaded_loans"] = loans_by_emp
+            session.info["_payroll_preloaded_installments"] = installments_by_loan
 
             if await _table_available(session, "employee_investment_declarations"):
                 decl_q = select(EmployeeInvestmentDeclaration).where(
@@ -2922,47 +2938,8 @@ class PayrollRunService:
                 int(v.amount_paise or 0) for v in var_inputs if str(v.type).lower() in deduction_types
             )
 
-            # Consume due advance/loan EMIs from bulk-preloaded & row-locked loans
-            advance_deduction_paise = 0
-            current_ym = (run.period_year, run.period_month)
-            for loan in loans_by_emp.get(emp.id, []):
-                if current_ym < (loan.start_from_year, loan.start_from_month):
-                    continue
-                if int(loan.installments_paid or 0) >= int(loan.total_installments or 0):
-                    continue
-                inst = installments_by_loan.get(loan.id)
-                if inst is not None and str(inst.status).upper() == "DEDUCTED":
-                    continue
-                outstanding = as_decimal(loan.outstanding_balance)
-                amount = (
-                    as_decimal(inst.emi_amount)
-                    if inst is not None
-                    else min(as_decimal(loan.emi_amount), outstanding)
-                )
-                amount = min(amount, outstanding) if outstanding > 0 else Decimal("0")
-                if amount <= 0:
-                    continue
-                balance_after = max(Decimal("0"), outstanding - amount)
-                if inst is None:
-                    inst = AdvanceLoanInstallment(
-                        id=uuid.uuid4(),
-                        loan_id=loan.id,
-                        period_month=run.period_month,
-                        period_year=run.period_year,
-                        emi_amount=amount,
-                        balance_after=balance_after,
-                        status="PENDING",
-                    )
-                    session.add(inst)
-                    installments_by_loan[loan.id] = inst
-                inst.emi_amount = amount
-                inst.balance_after = balance_after
-                inst.status = "DEDUCTED"
-                loan.outstanding_balance = balance_after
-                loan.installments_paid = int(loan.installments_paid or 0) + 1
-                if balance_after <= 0 or loan.installments_paid >= int(loan.total_installments or 0):
-                    loan.status = "CLOSED"
-                advance_deduction_paise += round_paise(amount * 100)
+            # Consume due advance/loan EMIs using bulk-preloaded & row-locked loans cached on session.info
+            advance_deduction_paise = await cls._advance_deduction_for_employee(session, run, emp.id)
 
             employee_arrears = arrears_by_employee.get(emp.id, [])
             arrear_paise = sum(int(a.amount_paise or 0) for a in employee_arrears)

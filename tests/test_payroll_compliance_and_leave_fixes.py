@@ -46,6 +46,7 @@ import app.models  # noqa: F401
 from app.models.company import Company
 from app.models.department import Department
 from app.models.employee import Employee
+from app.models.employee_leave_policy import EmployeeLeavePolicy
 from app.models.leave import LeaveRequest
 from app.models.payroll import (
     PayrollRun,
@@ -597,6 +598,10 @@ async def test_payroll_dashboard_and_leave_endpoints_end_to_end(pg_session: Asyn
             reviewed_by_id=admin_a.id,
             reviewed_at=datetime.now(timezone.utc),
         ),
+        EmployeeLeavePolicy(id=uuid.uuid4(), employee_id=emp_a1.id, leave_type="Casual Leave", total_days=Decimal("12.0"), used_days=Decimal("1.0")),
+        EmployeeLeavePolicy(id=uuid.uuid4(), employee_id=emp_a1.id, leave_type="Earned Leave", total_days=Decimal("15.0"), used_days=Decimal("0.0")),
+        EmployeeLeavePolicy(id=uuid.uuid4(), employee_id=emp_a1.id, leave_type="Sick Leave", total_days=Decimal("8.0"), used_days=Decimal("1.0")),
+        EmployeeLeavePolicy(id=uuid.uuid4(), employee_id=emp_a1.id, leave_type="Comp Off", total_days=Decimal("2.0"), used_days=Decimal("0.0")),
     ])
     await pg_session.commit()
 

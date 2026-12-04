@@ -243,10 +243,10 @@ async def _seed_payment_fixture():
         await db.commit()
 
     maker_token = create_access_token(
-        user_id=maker_id, role=UserRole.HR_ADMIN.value, company_id=company_id, email=f"maker_{maker_id.hex[:6]}@example.com"
+        user_id=maker_id, role=UserRole.ORG_OWNER.value, company_id=company_id, email=f"maker_{maker_id.hex[:6]}@example.com"
     )
     checker_token = create_access_token(
-        user_id=checker_id, role=UserRole.EXECUTIVE.value, company_id=company_id, email=f"checker_{checker_id.hex[:6]}@example.com"
+        user_id=checker_id, role=UserRole.FINANCE_ADMIN.value, company_id=company_id, email=f"checker_{checker_id.hex[:6]}@example.com"
     )
     other_token = create_access_token(
         user_id=other_user_id, role=UserRole.HR_ADMIN.value, company_id=other_company_id, email=f"other_{other_user_id.hex[:8]}@example.com"
@@ -444,16 +444,16 @@ async def test_payment_batch_complete_lifecycle_summary_and_security(transport):
                         {"itemId": items_list[1]["id"], "status": "FAILED", "errorMessage": "Account frozen"},
                     ]
                 },
-                headers=env["maker_headers"],
+                headers=env["checker_headers"],
             )
             assert rec_res.status_code == 200
             assert rec_res.json()["data"]["status"] == "PARTIAL"
 
-            # Reconcile parent batch
+            # Reconcile parent batch (independent Finance Checker)
             recon_res = await ac.post(
                 f"/api/v2/payroll/payment-batches/{batch_id}/reconcile",
                 json={"notes": "Reconciled with 1 partial failure"},
-                headers=env["maker_headers"],
+                headers=env["checker_headers"],
             )
             assert recon_res.status_code == 200
             recon_data = recon_res.json()["data"]
