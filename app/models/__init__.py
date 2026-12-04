@@ -140,6 +140,10 @@ from app.models.document_ocr import DocumentOCRRecord
 # Communication module models
 from app.models.communication import (
     Announcement,
+    AnnouncementAcknowledgment,
+    AnnouncementAttachment,
+    AnnouncementAuditLog,
+    AnnouncementCategory,
     AnnouncementRead,
     CompanyNews,
     CompanyEvent,
@@ -593,6 +597,10 @@ __all__ = [
     "DocumentExpiryTracking",
     "DocumentAuditLog",
     "Announcement",
+    "AnnouncementAcknowledgment",
+    "AnnouncementAttachment",
+    "AnnouncementAuditLog",
+    "AnnouncementCategory",
     "AnnouncementRead",
     "CompanyNews",
     "CompanyEvent",

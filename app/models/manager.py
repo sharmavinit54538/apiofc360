@@ -189,6 +189,10 @@ class Manager(Base):
         Boolean, nullable=False, default=False, server_default=text("false"),
         comment="Can manage performance"
     )
+    can_manage_announcements: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false"),
+        comment="Can manage team announcements"
+    )
 
     @property
     def reporting_manager_name(self) -> str:

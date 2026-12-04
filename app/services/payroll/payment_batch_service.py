@@ -3099,27 +3099,6 @@ class PaymentBatchService:
         item.reconciliation_status = "HELD"
         await cls.recompute_batch_totals(session, batch)
 
-        # Transition parent payroll run into PAYMENT_PENDING when approved/locked run is submitted to bank
-        parent_run = (
-            await session.execute(select(PayrollRun).where(PayrollRun.id == batch.run_id))
-        ).scalar_one_or_none()
-        if parent_run is not None and parent_run.status in {"FINALIZED", "LOCKED"}:
-            old_run_st = parent_run.status
-            PayrollRunStateMachine.assert_transition(old_run_st, "PAYMENT_PENDING")
-            parent_run.status = "PAYMENT_PENDING"
-            await PayrollAuditService.log_event(
-                session=session,
-                entity_type="PayrollRun",
-                entity_id=parent_run.id,
-                action="PAYMENT_INITIATED",
-                company_id=parent_run.company_id,
-                actor_id=user_id,
-                actor_role=user_role,
-                before_status=old_run_st,
-                after_status="PAYMENT_PENDING",
-                reason=f"Payment batch {batch.batch_number} submitted with bank ref {batch.bank_reference_number}",
-            )
-
         await PayrollAuditService.log_event(
             session=session,
             entity_type="PaymentBatch",
@@ -3161,27 +3140,6 @@ class PaymentBatchService:
         item.remarks = remarks
         item.reconciliation_status = "PENDING"
         await cls.recompute_batch_totals(session, batch)
-
-        # Transition parent payroll run into PAYMENT_PENDING when approved/locked run is submitted to bank
-        parent_run = (
-            await session.execute(select(PayrollRun).where(PayrollRun.id == batch.run_id))
-        ).scalar_one_or_none()
-        if parent_run is not None and parent_run.status in {"FINALIZED", "LOCKED"}:
-            old_run_st = parent_run.status
-            PayrollRunStateMachine.assert_transition(old_run_st, "PAYMENT_PENDING")
-            parent_run.status = "PAYMENT_PENDING"
-            await PayrollAuditService.log_event(
-                session=session,
-                entity_type="PayrollRun",
-                entity_id=parent_run.id,
-                action="PAYMENT_INITIATED",
-                company_id=parent_run.company_id,
-                actor_id=user_id,
-                actor_role=user_role,
-                before_status=old_run_st,
-                after_status="PAYMENT_PENDING",
-                reason=f"Payment batch {batch.batch_number} submitted with bank ref {batch.bank_reference_number}",
-            )
 
         await PayrollAuditService.log_event(
             session=session,
