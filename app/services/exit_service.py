@@ -70,6 +70,24 @@ class ExitService:
         if not result.allowed:
             raise AppException(message=result.reason or f"Invalid status transition from {current_status} to {new_status}", status_code=status.HTTP_400_BAD_REQUEST)
 
+    async def _advance_exit_status(
+        self,
+        exit_obj,
+        target_status: str,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+        **fields,
+    ) -> None:
+        current = str(exit_obj.status or "").upper()
+        target = str(target_status).upper()
+        if current == target:
+            return
+        self._validate_transition(current, target)
+        await self.repo.update_exit_status(
+            exit_obj.id, target, actor_user_id=actor_user_id, **fields
+        )
+        exit_obj.status = target
+
     # ------------------------------------------------------------------
     # Dashboard Metrics
     # ------------------------------------------------------------------
@@ -392,9 +410,7 @@ class ExitService:
                 raise AppException(message="No active resignation request found to cancel.", status_code=status.HTTP_404_NOT_FOUND)
 
             # Validate transition using state machine
-            self._validate_transition(exit_obj.status, ExitStatus.CANCELLED.value)
-
-            await self.repo.update_exit_status(exit_obj.id, ExitStatus.CANCELLED.value)
+            await self._advance_exit_status(exit_obj, ExitStatus.CANCELLED.value, actor_user_id=user_id)
             await self.session.commit()
 
         except AppException:
@@ -412,7 +428,7 @@ class ExitService:
     async def manager_approve(self, exit_uuid: uuid.UUID, remarks: str | None, actor_user_id: uuid.UUID) -> ExitResponse:
         logger.info("manager_approve | exit_id=%s | actor=%s", exit_uuid, actor_user_id)
         try:
-            exit_obj = await self.repo.get_exit_by_id(exit_uuid)
+            exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -437,9 +453,7 @@ class ExitService:
                     raise AppException(message="Access denied: not your direct report and no delegation found.", status_code=status.HTTP_403_FORBIDDEN)
 
             target_status = ExitStatus.PENDING_HR_APPROVAL.value
-            self._validate_transition(exit_obj.status, target_status)
-
-            await self.repo.update_exit_status(exit_uuid, target_status, manager_remarks=remarks)
+            await self._advance_exit_status(exit_obj, target_status, actor_user_id=actor_user_id, manager_remarks=remarks)
             
             # Automatically check manager clearance box
             await self.repo.upsert_clearance(exit_uuid, {"manager_clearance": True})
@@ -458,7 +472,7 @@ class ExitService:
     async def manager_reject(self, exit_uuid: uuid.UUID, remarks: str | None, actor_user_id: uuid.UUID) -> ExitResponse:
         logger.info("manager_reject | exit_id=%s | actor=%s", exit_uuid, actor_user_id)
         try:
-            exit_obj = await self.repo.get_exit_by_id(exit_uuid)
+            exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -482,9 +496,7 @@ class ExitService:
                     raise AppException(message="Access denied: not your direct report and no delegation found.", status_code=status.HTTP_403_FORBIDDEN)
 
             # Validate transition using state machine
-            self._validate_transition(exit_obj.status, ExitStatus.MANAGER_REJECTED.value)
-
-            await self.repo.update_exit_status(exit_uuid, ExitStatus.MANAGER_REJECTED.value, manager_remarks=remarks)
+            await self._advance_exit_status(exit_obj, ExitStatus.MANAGER_REJECTED.value, actor_user_id=actor_user_id, manager_remarks=remarks)
             await self.session.commit()
             full_exit = await self.repo.get_exit_by_id(exit_uuid)
             return ExitResponse.model_validate(full_exit)
@@ -555,17 +567,15 @@ class ExitService:
             logger.exception("get_exit: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def hr_approve(self, exit_uuid: uuid.UUID, remarks: str | None) -> ExitResponse:
+    async def hr_approve(self, exit_uuid: uuid.UUID, remarks: str | None, actor_user_id: uuid.UUID | None = None) -> ExitResponse:
         logger.info("hr_approve | exit_id=%s", exit_uuid)
         try:
-            exit_obj = await self.repo.get_exit_by_id(exit_uuid)
+            exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
             # Validate transition using state machine
-            self._validate_transition(exit_obj.status, ExitStatus.HR_APPROVED.value)
-
-            await self.repo.update_exit_status(exit_uuid, ExitStatus.HR_APPROVED.value, hr_remarks=remarks)
+            await self._advance_exit_status(exit_obj, ExitStatus.HR_APPROVED.value, actor_user_id=actor_user_id, hr_remarks=remarks)
             await self.repo.upsert_clearance(exit_uuid, {"hr_clearance": True})
 
             await self.session.commit()
@@ -579,17 +589,15 @@ class ExitService:
             logger.exception("hr_approve: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def hr_reject(self, exit_uuid: uuid.UUID, remarks: str | None) -> ExitResponse:
+    async def hr_reject(self, exit_uuid: uuid.UUID, remarks: str | None, actor_user_id: uuid.UUID | None = None) -> ExitResponse:
         logger.info("hr_reject | exit_id=%s", exit_uuid)
         try:
-            exit_obj = await self.repo.get_exit_by_id(exit_uuid)
+            exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
             # Validate transition using state machine (HR rejection goes to HR_REJECTED)
-            self._validate_transition(exit_obj.status, ExitStatus.HR_REJECTED.value)
-
-            await self.repo.update_exit_status(exit_uuid, ExitStatus.HR_REJECTED.value, hr_remarks=remarks)
+            await self._advance_exit_status(exit_obj, ExitStatus.HR_REJECTED.value, actor_user_id=actor_user_id, hr_remarks=remarks)
             await self.session.commit()
             full_exit = await self.repo.get_exit_by_id(exit_uuid)
             return ExitResponse.model_validate(full_exit)
@@ -601,17 +609,15 @@ class ExitService:
             logger.exception("hr_reject: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def start_notice_period(self, exit_uuid: uuid.UUID) -> ExitResponse:
+    async def start_notice_period(self, exit_uuid: uuid.UUID, actor_user_id: uuid.UUID | None = None) -> ExitResponse:
         logger.info("start_notice_period | exit_id=%s", exit_uuid)
         try:
-            exit_obj = await self.repo.get_exit_by_id(exit_uuid)
+            exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
             # Validate transition using state machine
-            self._validate_transition(exit_obj.status, ExitStatus.NOTICE_PERIOD.value)
-
-            await self.repo.update_exit_status(exit_uuid, ExitStatus.NOTICE_PERIOD.value)
+            await self._advance_exit_status(exit_obj, ExitStatus.NOTICE_PERIOD.value, actor_user_id=actor_user_id)
             
             # Switch employee status to NOTICE_PERIOD
             from sqlalchemy import update as sa_update
@@ -638,7 +644,7 @@ class ExitService:
 
     async def complete_kt(self, exit_uuid: uuid.UUID, payload: KTCreate) -> KTResponse:
         try:
-            exit_obj = await self.repo.get_exit_by_id(exit_uuid)
+            exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -647,6 +653,13 @@ class ExitService:
                 data["completion_date"] = date.today()
 
             kt = await self.repo.upsert_kt(exit_uuid, data)
+            if exit_obj.status in {ExitStatus.HR_APPROVED.value, ExitStatus.NOTICE_PERIOD.value, ExitStatus.KNOWLEDGE_TRANSFER_PENDING.value}:
+                target_status = (
+                    ExitStatus.ASSET_RETURN_PENDING.value
+                    if payload.is_completed
+                    else ExitStatus.KNOWLEDGE_TRANSFER_PENDING.value
+                )
+                await self._advance_exit_status(exit_obj, target_status)
             await self.session.commit()
             return KTResponse.model_validate(kt)
         except AppException:
@@ -672,7 +685,7 @@ class ExitService:
         and creates an AssetAssignmentHistory entry for audit trail.
         """
         try:
-            exit_obj = await self.repo.get_exit_by_id(exit_uuid)
+            exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -737,6 +750,22 @@ class ExitService:
                     else:
                         logger.warning(f"Asset with tag {asset_tag} not found for exit {exit_uuid}")
 
+            # Move the case forward from the asset stage only when every known
+            # exit asset is returned. Payroll can proceed independently.
+            if exit_obj.status in {
+                ExitStatus.HR_APPROVED.value,
+                ExitStatus.NOTICE_PERIOD.value,
+                ExitStatus.KNOWLEDGE_TRANSFER_PENDING.value,
+                ExitStatus.ASSET_RETURN_PENDING.value,
+            }:
+                return_rows = await self.repo.get_asset_returns_by_exit_id(exit_uuid)
+                target_status = (
+                    ExitStatus.ASSET_RETURN_PENDING.value
+                    if any(item.return_status == "PENDING" for item in return_rows)
+                    else ExitStatus.NO_DUES_PENDING.value
+                )
+                await self._advance_exit_status(exit_obj, target_status, actor_user_id=actor_user_id)
+
             await self.session.commit()
             return AssetReturnResponse.model_validate(asset_return)
         except AppException:
@@ -755,7 +784,7 @@ class ExitService:
         Also updates legacy ClearanceRequest summary fields for backward compatibility.
         """
         try:
-            exit_obj = await self.repo.get_exit_by_id(exit_uuid)
+            exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -805,6 +834,15 @@ class ExitService:
                     legacy_data[field] = value
             
             cl = await self.repo.upsert_clearance(exit_uuid, legacy_data)
+            if cl.overall_status == "CLEARED" and exit_obj.status in {
+                ExitStatus.HR_APPROVED.value,
+                ExitStatus.NOTICE_PERIOD.value,
+                ExitStatus.KNOWLEDGE_TRANSFER_PENDING.value,
+                ExitStatus.ASSET_RETURN_PENDING.value,
+                ExitStatus.NO_DUES_PENDING.value,
+                ExitStatus.EXIT_INTERVIEW_PENDING.value,
+            }:
+                await self._advance_exit_status(exit_obj, ExitStatus.FNF_PENDING.value, actor_user_id=actor_user_id)
             await self.session.commit()
             return ClearanceResponse.model_validate(cl)
         except AppException:
@@ -903,7 +941,7 @@ class ExitService:
         # Deterministic lock order prevents deadlocks when ref and UTR cross-match.
         for lock_id in sorted(lock_ids):
             await self.session.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
-    async def confirm_fnf_payment(
+    async def _confirm_fnf_payment_legacy_disabled(
         self,
         exit_uuid: uuid.UUID,
         payment_reference: str,
@@ -914,11 +952,12 @@ class ExitService:
         bank_utr: str | None = None,
         remarks: str | None = None,
     ) -> FnfResponse:
-        """Confirm FNF payment with full audit trail.
-        
-        This is the ONLY way to set payment_status=PAID.
-        Requires HR/Admin role, payment reference, amount validation, and creates immutable audit log.
-        """
+        """Reject the retired standalone legacy payment path."""
+        raise AppException(
+            message="Standalone legacy FnF payment reconciliation is disabled; use the linked Payroll V2 settlement.",
+            status_code=status.HTTP_409_CONFLICT,
+        )
+        # Kept below temporarily as migration-era source context; unreachable.
         try:
             exit_obj = await self.repo.get_exit_by_id(exit_uuid)
             if not exit_obj:
@@ -1067,6 +1106,87 @@ class ExitService:
             logger.exception("confirm_fnf_payment: db error", exc_info=exc)
             raise DatabaseException() from exc
 
+    async def confirm_fnf_payment(
+        self,
+        exit_uuid: uuid.UUID,
+        payment_reference: str,
+        payment_amount: Decimal,
+        payment_date: date,
+        actor_user_id: uuid.UUID,
+        actor_role: str,
+        bank_utr: str | None = None,
+        remarks: str | None = None,
+    ) -> FnfResponse:
+        """Reconcile payment against the linked authoritative Payroll V2 record."""
+        try:
+            exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
+            if not exit_obj:
+                raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
+            allowed_roles = {"org_owner", "finance_admin", "hr_admin", "payroll_admin", "executive", "admin"}
+            if str(actor_role or "").lower() not in allowed_roles:
+                raise AppException(message="Only authorized Finance or Payroll approvers can reconcile FnF payments.", status_code=403)
+            legacy_fnf = await self.repo.get_fnf_by_exit_id(exit_uuid)
+            clean_ref = str(payment_reference or "").strip()
+            clean_utr = str(bank_utr or "").strip()
+            if len(clean_ref) < 4 or len(clean_utr) < 4:
+                raise AppException(message="Payment reference and bank UTR are required for reconciliation.", status_code=422)
+            if payment_date > datetime.now(INDIA_TIMEZONE).date():
+                raise AppException(message="Payment date cannot be in the future.", status_code=422)
+            if legacy_fnf is not None and str(legacy_fnf.payment_status or "").upper() == "PAID":
+                raise AppException(message="Payment already reconciled for this settlement.", status_code=409)
+            if legacy_fnf is None or legacy_fnf.payroll_settlement_id is None:
+                raise AppException(message="No linked Payroll V2 settlement exists for this exit.", status_code=409)
+
+            from app.models.payroll_models import FullAndFinalSettlement
+            payroll_result = await self.session.execute(
+                select(FullAndFinalSettlement)
+                .where(
+                    FullAndFinalSettlement.id == legacy_fnf.payroll_settlement_id,
+                    FullAndFinalSettlement.exit_id == exit_uuid,
+                    FullAndFinalSettlement.company_id == exit_obj.company_id,
+                )
+                .with_for_update()
+            )
+            payroll_fnf = payroll_result.scalar_one_or_none()
+            if payroll_fnf is None:
+                raise AppException(message="Linked Payroll V2 settlement was not found for this tenant.", status_code=409)
+            if str(payroll_fnf.payment_status or "").upper() == "PAID":
+                raise AppException(message="Payment already reconciled for this settlement.", status_code=409)
+
+            from app.services.payroll.full_and_final_service import FullAndFinalService
+            from app.services.payroll.money import rupees_to_paise
+            payroll_fnf = await FullAndFinalService.confirm_payment(
+                session=self.session,
+                fnf_id=payroll_fnf.id,
+                payment_reference=clean_ref,
+                amount_paise=rupees_to_paise(payment_amount),
+                payment_date_val=payment_date,
+                bank_utr=clean_utr,
+                evidence_notes=remarks,
+                idempotency_key=f"exit-fnf:{exit_uuid}:{clean_utr}",
+                user_id=actor_user_id,
+                user_role=actor_role,
+                company_id=exit_obj.company_id,
+                commit=False,
+            )
+            self._sync_legacy_fnf_projection(legacy_fnf, payroll_fnf)
+            exit_obj.fnf_status = payroll_fnf.payment_status
+            await self.session.commit()
+            return FnfResponse.model_validate(legacy_fnf)
+        except AppException:
+            await self.session.rollback()
+            raise
+        except Exception as exc:
+            from fastapi import HTTPException
+            if isinstance(exc, HTTPException):
+                await self.session.rollback()
+                raise AppException(message=str(exc.detail), status_code=exc.status_code) from exc
+            raise
+        except SQLAlchemyError as exc:
+            await self.session.rollback()
+            logger.exception("confirm_fnf_payment: db error", exc_info=exc)
+            raise DatabaseException() from exc
+
     async def reconcile_fnf_ledgers(self, exit_uuid: uuid.UUID, prefer_legacy: bool | None = None, actor_user_id: uuid.UUID | None = None) -> dict:
         """Inspect legacy and Payroll V2 FnF ledgers without changing money.
 
@@ -1127,6 +1247,20 @@ class ExitService:
             exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
+            eligible_statuses = {
+                ExitStatus.HR_APPROVED.value,
+                ExitStatus.NOTICE_PERIOD.value,
+                ExitStatus.KNOWLEDGE_TRANSFER_PENDING.value,
+                ExitStatus.ASSET_RETURN_PENDING.value,
+                ExitStatus.NO_DUES_PENDING.value,
+                ExitStatus.EXIT_INTERVIEW_PENDING.value,
+                ExitStatus.FNF_PENDING.value,
+                ExitStatus.FNF_FINALIZED.value,
+                ExitStatus.SETTLED.value,
+                ExitStatus.COMPLETED.value,
+            }
+            if exit_obj.status not in eligible_statuses:
+                raise AppException(message="FnF can be submitted only after HR approval.", status_code=status.HTTP_409_CONFLICT)
 
             existing_fnf = await self.repo.get_fnf_by_exit_id(exit_uuid)
             if existing_fnf is not None and existing_fnf.payroll_settlement_id is None:
@@ -1189,9 +1323,15 @@ class ExitService:
             exit_obj.notice_period_days_required = payroll_fnf.notice_period_days_required
             exit_obj.notice_period_days_served = payroll_fnf.notice_period_days_served
             exit_obj.notice_shortfall_days = payroll_fnf.shortfall_days
-            if exit_obj.status != ExitStatus.FNF_PENDING.value:
-                self._validate_transition(exit_obj.status, ExitStatus.FNF_PENDING.value)
-                exit_obj.status = ExitStatus.FNF_PENDING.value
+            if exit_obj.status in {
+                ExitStatus.HR_APPROVED.value,
+                ExitStatus.NOTICE_PERIOD.value,
+                ExitStatus.KNOWLEDGE_TRANSFER_PENDING.value,
+                ExitStatus.ASSET_RETURN_PENDING.value,
+                ExitStatus.NO_DUES_PENDING.value,
+                ExitStatus.EXIT_INTERVIEW_PENDING.value,
+            }:
+                await self._advance_exit_status(exit_obj, ExitStatus.FNF_PENDING.value)
             exit_obj.fnf_status = payroll_fnf.status
             await self.session.commit()
             return FnfResponse.model_validate(existing_fnf)
@@ -1251,15 +1391,12 @@ class ExitService:
     # FNF Final Completion & Account Deactivation
     # ------------------------------------------------------------------
 
-    async def complete_exit(self, exit_uuid: uuid.UUID) -> ExitResponse:
+    async def complete_exit(self, exit_uuid: uuid.UUID, actor_user_id: uuid.UUID | None = None) -> ExitResponse:
         logger.info("complete_exit | exit_id=%s", exit_uuid)
         try:
             exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-            if exit_obj.status == ExitStatus.COMPLETED.value:
-                return ExitResponse.model_validate(exit_obj)
-
             effective_exit_date = exit_obj.effective_date or exit_obj.last_working_date
             if effective_exit_date and datetime.now(INDIA_TIMEZONE).date() < effective_exit_date:
                 raise AppException(
@@ -1267,46 +1404,37 @@ class ExitService:
                     status_code=status.HTTP_409_CONFLICT,
                 )
 
-            # Rule: KT, Assets, clearances, and FNF must be complete
-            kt = await self.repo.get_kt_by_exit_id(exit_uuid)
-            if not kt or not kt.is_completed:
-                raise AppException(message="Knowledge Transfer must be completed first.", status_code=status.HTTP_400_BAD_REQUEST)
+            completed_before = exit_obj.status == ExitStatus.COMPLETED.value
+            if not completed_before:
+                eligible_statuses = {
+                    ExitStatus.HR_APPROVED.value,
+                    ExitStatus.NOTICE_PERIOD.value,
+                    ExitStatus.KNOWLEDGE_TRANSFER_PENDING.value,
+                    ExitStatus.ASSET_RETURN_PENDING.value,
+                    ExitStatus.NO_DUES_PENDING.value,
+                    ExitStatus.EXIT_INTERVIEW_PENDING.value,
+                    ExitStatus.FNF_PENDING.value,
+                    ExitStatus.FNF_FINALIZED.value,
+                    ExitStatus.SETTLED.value,
+                }
+                if exit_obj.status not in eligible_statuses:
+                    raise AppException(message="Exit must be approved before effective-date account deactivation.", status_code=status.HTTP_409_CONFLICT)
+                self._validate_transition(exit_obj.status, ExitStatus.COMPLETED.value)
+                old_status = exit_obj.status
+                exit_obj.status = ExitStatus.COMPLETED.value
 
-            # Check exit clearance asset returns
-            assets = await self.repo.get_asset_returns_by_exit_id(exit_uuid)
-            if any(a.return_status == "PENDING" for a in assets):
-                raise AppException(message="All assigned assets must be returned first.", status_code=status.HTTP_400_BAD_REQUEST)
-
-            # Also verify actual asset management assignments are returned
-            assigned_assets = await self.session.execute(
-                select(Asset).where(
-                    Asset.employee_id == exit_obj.employee_id,
-                    Asset.status == "assigned",
-                    Asset.is_deleted == False
-                )
-            )
-            still_assigned = assigned_assets.scalars().all()
-            if still_assigned:
-                asset_names = ", ".join([f"{a.name} ({a.tag})" for a in still_assigned])
-                raise AppException(
-                    message=f"Employee still has assigned assets in Asset Management: {asset_names}. "
-                            "All assets must be returned via Asset Management before exit completion.",
-                    status_code=status.HTTP_400_BAD_REQUEST
-                )
-
-            cl = await self.repo.get_clearance_by_exit_id(exit_uuid)
-            if not cl or cl.overall_status != "CLEARED":
-                raise AppException(message="All department clearance dues must be cleared first.", status_code=status.HTTP_400_BAD_REQUEST)
-
-            fnf = await self.repo.get_fnf_by_exit_id(exit_uuid)
-            if not fnf or fnf.payment_status != "PAID":
-                raise AppException(message="Full & Final settlement payment must be paid first.", status_code=status.HTTP_400_BAD_REQUEST)
-
-            # Validate transition using state machine (from SETTLED to COMPLETED)
-            self._validate_transition(exit_obj.status, ExitStatus.COMPLETED.value)
-
-            # 1. Update exit status to COMPLETED
-            await self.repo.update_exit_status(exit_uuid, ExitStatus.COMPLETED.value)
+                from app.models.audit_log import create_audit_entry
+                import json
+                self.session.add(create_audit_entry(
+                    action="EXIT_EFFECTIVE_DATE_DEACTIVATION",
+                    company_id=exit_obj.company_id,
+                    user_id=actor_user_id,
+                    actor_id=str(actor_user_id) if actor_user_id else None,
+                    entity_type="EmployeeExit",
+                    entity_id=str(exit_uuid),
+                    details="Employment access deactivated on or after the authorized effective date.",
+                    metadata_json=json.dumps({"from_status": old_status, "to_status": ExitStatus.COMPLETED.value}),
+                ))
 
             # 2. Deactivate and archive employee profile
             from sqlalchemy import update as sa_update
@@ -1331,7 +1459,7 @@ class ExitService:
                 await self.session.execute(
                     sa_update(User)
                     .where(User.id == exit_obj.employee.user_id)
-                    .values(is_active=False)
+                    .values(is_active=False, account_status="DEACTIVATED")
                 )
                 await self.session.execute(
                     sa_update(Manager)
@@ -1339,13 +1467,19 @@ class ExitService:
                     .values(status="ARCHIVED")
                 )
                 await self.auth_repo.revoke_all_user_refresh_tokens(exit_obj.employee.user_id)
-                await redis_client.revoke_user_tokens(exit_obj.employee.user_id)
-                # Invalidate auth active cache
-                if exit_obj.employee.company_id:
-                    from app.middleware.auth import invalidate_auth_active_cache
-                    await invalidate_auth_active_cache(exit_obj.employee.user_id, exit_obj.employee.company_id)
 
             await self.session.commit()
+            if exit_obj.employee.user_id:
+                # DB deactivation is durable before cache/token revocation. An
+                # idempotent retry repeats these external revocations safely.
+                try:
+                    await redis_client.revoke_user_tokens(exit_obj.employee.user_id)
+                    if exit_obj.employee.company_id:
+                        from app.middleware.auth import invalidate_auth_active_cache
+                        await invalidate_auth_active_cache(exit_obj.employee.user_id, exit_obj.employee.company_id)
+                except Exception as exc:
+                    logger.exception("complete_exit: token cache revocation failed", exc_info=exc)
+                    raise AppException(message="Account was deactivated, but session revocation could not be confirmed; retry the completion request.", status_code=status.HTTP_503_SERVICE_UNAVAILABLE) from exc
             logger.info("complete_exit: success | deactivated user_id=%s", exit_obj.employee.user_id)
             full_exit = await self.repo.get_exit_by_id(exit_uuid)
             return ExitResponse.model_validate(full_exit)

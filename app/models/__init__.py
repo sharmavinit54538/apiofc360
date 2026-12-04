@@ -784,3 +784,8 @@ __all__ += [
 from app.models.automation_jobs import NotificationAutomationRule, AutomationExecution
 from app.models.interview_recording import InterviewRecording, RecordingChunk, RecordingAccessLog
 from app.models.visitor import Visitor
+from app.attendance.models.attendance_security import (
+    AttendanceVerificationChallenge,
+    AttendanceIdempotencyRecord,
+)
+__all__ += ["AttendanceVerificationChallenge", "AttendanceIdempotencyRecord"]

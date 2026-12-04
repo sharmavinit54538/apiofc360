@@ -104,7 +104,9 @@ class FnFWorkflowService:
         return status
 
     async def finalize_exit_fnf(self, exit_id: uuid.UUID, *, actor_id: uuid.UUID, actor_role: str | None = None) -> FnfSettlement:
-        """Finalize approved legacy exit FnF only after approval, maker-checker, and clearances."""
+        """Reject the retired standalone legacy FnF finalization path."""
+        raise ValueError("Legacy FnF finalization is disabled; use the linked Payroll V2 settlement workflow.")
+        # Legacy implementation retained below only as historical context.
         from app.services.payroll.state_machine import FnFStateMachine
 
         exit_obj = await self._exit(exit_id)
@@ -195,6 +197,8 @@ class FnFWorkflowService:
         return generated
 
     async def settle_exit_fnf(self, exit_id: uuid.UUID, *, actor_id: uuid.UUID) -> FnfSettlement:
+        raise ValueError("Legacy FnF settlement is disabled; use the linked Payroll V2 settlement workflow.")
+        # Legacy implementation retained below only as historical context.
         exit_obj = await self._exit(exit_id)
         fnf = (await self.session.execute(select(FnfSettlement).where(
             FnfSettlement.exit_id == exit_id
@@ -244,14 +248,18 @@ class FnFWorkflowService:
         self, fnf_id: uuid.UUID, *, actor_id: uuid.UUID, actor_role: str | None = None,
     ) -> FullAndFinalSettlement:
         """Move a payroll FnF from FINALIZED to SETTLED without changing legacy finalize."""
-        settlement = await self.session.get(FullAndFinalSettlement, fnf_id)
+        settlement = (await self.session.execute(
+            select(FullAndFinalSettlement).where(FullAndFinalSettlement.id == fnf_id).with_for_update()
+        )).scalar_one_or_none()
         if settlement is None:
             raise ValueError("Payroll FnF settlement not found.")
         if settlement.status not in {"SETTLED", "FINALIZED", "PAYMENT_PENDING", "PAID"}:
             raise ValueError("Payroll FnF must be FINALIZED/PAID before it can be SETTLED.")
         if settlement.status != "SETTLED" and str(getattr(settlement, "payment_status", "") or "").upper() != "PAID":
             raise ValueError("Payroll FnF payment must be confirmed PAID before closing settlement.")
-        exit_obj = await self.session.get(EmployeeExit, settlement.exit_id) if settlement.exit_id else None
+        exit_obj = (await self.session.execute(
+            select(EmployeeExit).where(EmployeeExit.id == settlement.exit_id).with_for_update()
+        )).scalar_one_or_none() if settlement.exit_id else None
         if exit_obj is None:
             exit_obj = (await self.session.execute(select(EmployeeExit).where(
                 EmployeeExit.employee_id == settlement.employee_id, EmployeeExit.is_deleted == False,  # noqa: E712
@@ -277,21 +285,39 @@ class FnFWorkflowService:
                 exit_obj, employee, actor_id, created_paths=created_paths,
             )
             old_status = settlement.status
+            old_status = settlement.status
+            if settlement.status != "SETTLED":
+                from app.services.payroll.state_machine import FnFStateMachine
+                FnFStateMachine.assert_transition(settlement.status, "SETTLED", context="settle_payroll_fnf")
             settlement.status = "SETTLED"
             settlement.settled_at = datetime.now(timezone.utc)
             settlement.exit_id = exit_obj.id
-            # Validate and update exit status
-            if exit_obj.status != ExitStatus.SETTLED.value:
+            # Employment deactivation is handled by the effective-date exit
+            # action, independently from payment and document completion.
+            if exit_obj.status not in {ExitStatus.SETTLED.value, ExitStatus.COMPLETED.value}:
                 self._validate_exit_transition(exit_obj.status, ExitStatus.SETTLED.value)
-            exit_obj.status = ExitStatus.SETTLED.value
+                old_exit_status = exit_obj.status
+                exit_obj.status = ExitStatus.SETTLED.value
+                from app.models.audit_log import create_audit_entry
+                import json
+                self.session.add(create_audit_entry(
+                    action="EXIT_STATUS_TRANSITION",
+                    company_id=exit_obj.company_id,
+                    user_id=actor_id,
+                    actor_id=str(actor_id),
+                    entity_type="EmployeeExit",
+                    entity_id=str(exit_obj.id),
+                    details="Payroll V2 settlement closed after payment reconciliation.",
+                    metadata_json=json.dumps({"from_status": old_exit_status, "to_status": ExitStatus.SETTLED.value}),
+                ))
             exit_obj.fnf_status = "SETTLED"
-            employee.status = "EXITED"
-            employee.is_active = False
+            from app.services.payroll.full_and_final_service import FullAndFinalService
+            await FullAndFinalService.sync_exit_projection(self.session, settlement)
             from app.services.payroll.audit_service import PayrollAuditService
             await PayrollAuditService.log_event(
                 session=self.session, entity_type="FullAndFinalSettlement", entity_id=settlement.id,
                 action="SETTLE", company_id=settlement.company_id, actor_id=actor_id, actor_role=actor_role,
-                before_status=old_status, after_status="SETTLED", reason="Settlement paid; clearances complete and exit letters generated",
+                before_status=old_status, after_status="SETTLED", reason="Settlement paid; clearance and document workflow completed",
             )
             await self.session.commit()
             return settlement

@@ -16,6 +16,8 @@ runner.DATABASES = (
     "asset_verify_regression",
     "asset_verify_exit_release_clean",
     "asset_verify_exit_release_upgrade",
+    "asset_verify_exit_release_assets",
+    "asset_verify_exit_release_documents",
 )
 original_environment = runner.environment
 
@@ -23,6 +25,8 @@ original_environment = runner.environment
 def environment(database):
     env = original_environment(database)
     env["ASSET_TEST_DISPOSABLE"] = "1"
+    env["UPLOAD_DIR"] = str(runner.STATE / "exit-release-document-storage")
+    env["RESUME_UPLOAD_DIR"] = str(runner.STATE / "exit-release-resume-storage")
     return env
 
 

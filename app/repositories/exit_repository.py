@@ -154,8 +154,26 @@ class ExitRepository:
         return result.scalar_one()
 
     async def update_exit_status(self, exit_uuid: uuid.UUID, status: str, **kwargs: Any) -> None:
+        actor_user_id = kwargs.pop("actor_user_id", None)
         vals = {"status": status.upper()}
         vals.update(kwargs)
+        current = (await self.session.execute(
+            select(EmployeeExit.status, EmployeeExit.company_id)
+            .where(EmployeeExit.id == exit_uuid)
+            .with_for_update()
+        )).one_or_none()
+        if current is not None and str(current.status).upper() != status.upper():
+            import json
+            from app.models.audit_log import create_audit_entry
+            self.session.add(create_audit_entry(
+                action="EXIT_STATUS_TRANSITION",
+                company_id=current.company_id,
+                user_id=actor_user_id,
+                actor_id=str(actor_user_id) if actor_user_id else None,
+                entity_type="EmployeeExit",
+                entity_id=str(exit_uuid),
+                metadata_json=json.dumps({"from_status": current.status, "to_status": status.upper()}),
+            ))
         await self.session.execute(
             update(EmployeeExit).where(EmployeeExit.id == exit_uuid).values(**vals)
         )

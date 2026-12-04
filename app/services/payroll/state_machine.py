@@ -140,7 +140,9 @@ class FnFStateMachine(_BaseStateMachine):
     FINALIZED_STATUSES = frozenset({"FINALIZED"})
     PAYMENT_ELIGIBLE_STATUSES = frozenset({"FINALIZED", "PAYMENT_PENDING", "PARTIALLY_PAID"})
     MUTATION_LOCKED_STATUSES = frozenset({"APPROVED", "FINALIZED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID", "SETTLED"})
-    TERMINAL_STATUSES = frozenset({"PAID", "SETTLED", "CANCELLED"})
+    # PAID locks financial mutation but settlement close remains a separate,
+    # idempotent workflow transition used for exit documents and audit.
+    TERMINAL_STATUSES = frozenset({"SETTLED", "CANCELLED"})
 
     TRANSITIONS: dict[str, frozenset[str]] = {
         "DRAFT": frozenset({"CALCULATED", "CANCELLED"}),
@@ -152,7 +154,7 @@ class FnFStateMachine(_BaseStateMachine):
         "FINALIZED": frozenset({"PAYMENT_PENDING", "PARTIALLY_PAID", "PAID", "SETTLED"}),
         "PAYMENT_PENDING": frozenset({"PARTIALLY_PAID", "PAID", "SETTLED", "FINALIZED"}),
         "PARTIALLY_PAID": frozenset({"PAYMENT_PENDING", "PAID", "SETTLED"}),
-        "PAID": frozenset(),
+        "PAID": frozenset({"SETTLED"}),
         "SETTLED": frozenset(),
         "CANCELLED": frozenset(),
     }

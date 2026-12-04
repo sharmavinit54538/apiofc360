@@ -65,15 +65,15 @@ ALLOWED_TRANSITIONS: dict[ExitStatus, FrozenSet[ExitStatus]] = {
     ExitStatus.MANAGER_APPROVED: frozenset({ExitStatus.PENDING_HR_APPROVAL, ExitStatus.CANCELLED}),
     ExitStatus.MANAGER_REJECTED: frozenset({ExitStatus.SUBMITTED}),  # Allow re-application
     ExitStatus.PENDING_HR_APPROVAL: frozenset({ExitStatus.HR_APPROVED, ExitStatus.HR_REJECTED, ExitStatus.CANCELLED}),
-    ExitStatus.HR_APPROVED: frozenset({ExitStatus.NOTICE_PERIOD, ExitStatus.CANCELLED}),
+    ExitStatus.HR_APPROVED: frozenset({ExitStatus.NOTICE_PERIOD, ExitStatus.KNOWLEDGE_TRANSFER_PENDING, ExitStatus.ASSET_RETURN_PENDING, ExitStatus.FNF_PENDING, ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
     ExitStatus.HR_REJECTED: frozenset({ExitStatus.SUBMITTED}),  # Allow re-application
-    ExitStatus.NOTICE_PERIOD: frozenset({ExitStatus.KNOWLEDGE_TRANSFER_PENDING, ExitStatus.CANCELLED}),
-    ExitStatus.KNOWLEDGE_TRANSFER_PENDING: frozenset({ExitStatus.ASSET_RETURN_PENDING, ExitStatus.CANCELLED}),
-    ExitStatus.ASSET_RETURN_PENDING: frozenset({ExitStatus.NO_DUES_PENDING, ExitStatus.CANCELLED}),
-    ExitStatus.NO_DUES_PENDING: frozenset({ExitStatus.EXIT_INTERVIEW_PENDING, ExitStatus.CANCELLED}),
-    ExitStatus.EXIT_INTERVIEW_PENDING: frozenset({ExitStatus.FNF_PENDING, ExitStatus.CANCELLED}),
-    ExitStatus.FNF_PENDING: frozenset({ExitStatus.FNF_FINALIZED, ExitStatus.CANCELLED}),
-    ExitStatus.FNF_FINALIZED: frozenset({ExitStatus.SETTLED, ExitStatus.CANCELLED}),
+    ExitStatus.NOTICE_PERIOD: frozenset({ExitStatus.KNOWLEDGE_TRANSFER_PENDING, ExitStatus.ASSET_RETURN_PENDING, ExitStatus.NO_DUES_PENDING, ExitStatus.FNF_PENDING, ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
+    ExitStatus.KNOWLEDGE_TRANSFER_PENDING: frozenset({ExitStatus.ASSET_RETURN_PENDING, ExitStatus.NO_DUES_PENDING, ExitStatus.FNF_PENDING, ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
+    ExitStatus.ASSET_RETURN_PENDING: frozenset({ExitStatus.NO_DUES_PENDING, ExitStatus.FNF_PENDING, ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
+    ExitStatus.NO_DUES_PENDING: frozenset({ExitStatus.EXIT_INTERVIEW_PENDING, ExitStatus.FNF_PENDING, ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
+    ExitStatus.EXIT_INTERVIEW_PENDING: frozenset({ExitStatus.FNF_PENDING, ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
+    ExitStatus.FNF_PENDING: frozenset({ExitStatus.FNF_FINALIZED, ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
+    ExitStatus.FNF_FINALIZED: frozenset({ExitStatus.SETTLED, ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
     ExitStatus.SETTLED: frozenset({ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
     ExitStatus.COMPLETED: frozenset(),  # Terminal
     ExitStatus.CANCELLED: frozenset(),  # Terminal

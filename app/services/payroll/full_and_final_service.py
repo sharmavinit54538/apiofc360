@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime
 from typing import Any, Optional
 
 from fastapi import HTTPException, status
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import desc, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.employee import Employee
@@ -31,6 +31,22 @@ logger = logging.getLogger(__name__)
 
 class FullAndFinalService:
     """Business logic for employee exit Full & Final settlements (P-04 & P-05)."""
+
+    @staticmethod
+    async def sync_exit_projection(session: AsyncSession, settlement: FullAndFinalSettlement) -> None:
+        """Keep an existing compatibility row synchronized to Payroll V2."""
+        if settlement.exit_id is None:
+            return
+        from app.models.exit import FnfSettlement
+        legacy = (await session.execute(
+            select(FnfSettlement).where(FnfSettlement.exit_id == settlement.exit_id).with_for_update()
+        )).scalar_one_or_none()
+        if legacy is None:
+            return
+        if legacy.payroll_settlement_id not in (None, settlement.id):
+            raise HTTPException(status_code=409, detail="Exit FnF projection points to a different Payroll V2 settlement.")
+        from app.services.exit_service import ExitService
+        ExitService._sync_legacy_fnf_projection(legacy, settlement)
 
     @classmethod
     async def get_settlement(
@@ -278,6 +294,7 @@ class FullAndFinalService:
         settlement.status = "CALCULATED"
         if user_id is not None:
             settlement.processed_by = user_id
+        await cls.sync_exit_projection(session, settlement)
 
         await PayrollAuditService.log_event(
             session=session,
@@ -315,6 +332,7 @@ class FullAndFinalService:
         settlement.reviewed_at = datetime.now(UTC)
         if remarks:
             settlement.remarks = remarks
+        await cls.sync_exit_projection(session, settlement)
         if user_id is not None and settlement.processed_by is None:
             settlement.processed_by = user_id
 
@@ -363,6 +381,7 @@ class FullAndFinalService:
         settlement.approved_at = datetime.now(UTC)
         if remarks:
             settlement.remarks = remarks
+        await cls.sync_exit_projection(session, settlement)
 
         await PayrollAuditService.log_event(
             session=session,
@@ -408,6 +427,37 @@ class FullAndFinalService:
         settlement.finalized_by = user_id
         settlement.finalized_at = datetime.now(UTC)
         settlement.notes = notes
+
+        if settlement.exit_id is not None:
+            from app.models.exit import EmployeeExit
+            from app.core.exit_state_machine import ExitStatus, validate_transition
+            exit_obj = (await session.execute(
+                select(EmployeeExit).where(EmployeeExit.id == settlement.exit_id).with_for_update()
+            )).scalar_one_or_none()
+            if exit_obj is not None and exit_obj.status not in (
+                ExitStatus.FNF_FINALIZED.value,
+                ExitStatus.SETTLED.value,
+                ExitStatus.COMPLETED.value,
+            ):
+                transition = validate_transition(exit_obj.status, ExitStatus.FNF_FINALIZED.value)
+                if not transition.allowed:
+                    raise HTTPException(status_code=409, detail=transition.reason or "Exit cannot advance to FNF_FINALIZED.")
+                old_exit_status = exit_obj.status
+                exit_obj.status = ExitStatus.FNF_FINALIZED.value
+                if await _table_available(session, "audit_logs"):
+                    from app.models.audit_log import create_audit_entry
+                    import json
+                    session.add(create_audit_entry(
+                        action="EXIT_STATUS_TRANSITION",
+                        company_id=exit_obj.company_id,
+                        user_id=user_id,
+                        actor_id=str(user_id) if user_id else None,
+                        entity_type="EmployeeExit",
+                        entity_id=str(exit_obj.id),
+                        details="Payroll V2 Full & Final settlement finalized.",
+                        metadata_json=json.dumps({"from_status": old_exit_status, "to_status": ExitStatus.FNF_FINALIZED.value}),
+                    ))
+        await cls.sync_exit_projection(session, settlement)
 
         # Lock eligible variable inputs & mark pending arrears settled so regular payroll cannot double-pay
         if await _table_available(session, "variable_inputs"):
@@ -481,6 +531,7 @@ class FullAndFinalService:
             settlement.payment_reference = payment_reference.strip()
         if notes:
             settlement.notes = notes
+        await cls.sync_exit_projection(session, settlement)
 
         await PayrollAuditService.log_event(
             session=session,
@@ -513,6 +564,7 @@ class FullAndFinalService:
         user_id: Optional[uuid.UUID] = None,
         user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
+        commit: bool = True,
     ) -> FullAndFinalSettlement:
         """Confirm bank payment for FINALIZED/PAYMENT_PENDING FnF settlement with UTR, exact amount & maker-checker."""
         settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
@@ -560,13 +612,27 @@ class FullAndFinalService:
                 detail=f"FnF payment amount mismatch: expected {expected_paise} paise, got {paid_now_paise} paise.",
             )
 
+        # Cross-field duplicates (a new reference matching an old UTR, or vice
+        # versa) are duplicates too. Transaction advisory locks serialize the
+        # check across concurrent settlements on PostgreSQL.
+        import hashlib
+        lock_values = sorted({clean_ref, clean_utr})
+        if session.get_bind().dialect.name == "postgresql":
+            for value in lock_values:
+                lock_id = int.from_bytes(
+                    hashlib.sha256(("payroll-fnf-payment:" + value).encode("utf-8")).digest()[:8],
+                    "big",
+                    signed=True,
+                )
+                await session.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
+
         dup_ref = (
             await session.execute(
                 select(FullAndFinalSettlement.id).where(
                     FullAndFinalSettlement.company_id == settlement.company_id,
                     or_(
-                        FullAndFinalSettlement.payment_reference == clean_ref,
-                        FullAndFinalSettlement.payment_utr == clean_utr,
+                        FullAndFinalSettlement.payment_reference.in_(lock_values),
+                        FullAndFinalSettlement.payment_utr.in_(lock_values),
                     ),
                     FullAndFinalSettlement.id != settlement.id,
                     FullAndFinalSettlement.payment_status == "PAID",
@@ -601,6 +667,7 @@ class FullAndFinalService:
         settlement.payment_confirmed_by = user_id
         settlement.payment_confirmed_at = now
         settlement.settled_at = now
+        await cls.sync_exit_projection(session, settlement)
 
         if has_ppt and settlement.company_id is not None:
             session.add(
@@ -641,8 +708,9 @@ class FullAndFinalService:
             reason=evidence_notes or f"Confirmed FnF payment ref={clean_ref}",
             extra_data={"utr": clean_utr, "amount_paise": paid_now_paise},
         )
-        await session.commit()
-        await session.refresh(settlement)
+        if commit:
+            await session.commit()
+            await session.refresh(settlement)
         return settlement
 
     @classmethod
@@ -662,6 +730,7 @@ class FullAndFinalService:
         settlement.rejected_by = user_id
         settlement.rejected_at = datetime.now(UTC)
         settlement.rejection_reason = reason
+        await cls.sync_exit_projection(session, settlement)
 
         await PayrollAuditService.log_event(
             session=session,

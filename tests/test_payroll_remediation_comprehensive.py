@@ -116,6 +116,7 @@ TEST_TABLES = (
     "employee_ytd_salaries",
     "pay_components",
     "payroll_audit_logs",
+    "audit_logs",
     "security_audit_logs",
     "user_notifications",
     "notification_automation_rules",

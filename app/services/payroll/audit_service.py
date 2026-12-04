@@ -65,9 +65,10 @@ class PayrollAuditService:
             reason=reason,
             extra_data=extra_data or {},
         )
-        session.add(entry)
         try:
-            await session.flush()
+            async with session.begin_nested():
+                session.add(entry)
+                await session.flush()
         except Exception as e:
             logger.warning("Failed to flush audit log entry: %s", e)
         return entry

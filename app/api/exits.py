@@ -276,7 +276,8 @@ async def hr_approve(
     if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
         raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
     
-    res = await service.hr_approve(id, remarks)
+    actor_id = uuid.UUID(str(claims["sub"])) if claims.get("sub") else None
+    res = await service.hr_approve(id, remarks, actor_user_id=actor_id)
     return APIResponse[ExitResponse](
         success=True,
         message="Exit request approved by HR successfully.",
@@ -308,7 +309,8 @@ async def hr_reject(
     if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
         raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
     
-    res = await service.hr_reject(id, remarks)
+    actor_id = uuid.UUID(str(claims["sub"])) if claims.get("sub") else None
+    res = await service.hr_reject(id, remarks, actor_user_id=actor_id)
     return APIResponse[ExitResponse](
         success=True,
         message="Exit request rejected by HR.",
@@ -339,7 +341,8 @@ async def start_notice_period(
     if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
         raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
     
-    res = await service.start_notice_period(id)
+    actor_id = uuid.UUID(str(claims["sub"])) if claims.get("sub") else None
+    res = await service.start_notice_period(id, actor_user_id=actor_id)
     return APIResponse[ExitResponse](
         success=True,
         message="Notice period started successfully.",
@@ -370,10 +373,11 @@ async def complete_exit(
     if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
         raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
     
-    res = await service.complete_exit(id)
+    actor_id = uuid.UUID(str(claims["sub"])) if claims.get("sub") else None
+    res = await service.complete_exit(id, actor_user_id=actor_id)
     return APIResponse[ExitResponse](
         success=True,
-        message="Offboarding completed. Employee account deactivated and archived.",
+        message="Employment access was deactivated on the authorized effective date. Payroll settlement and optional offboarding tasks continue independently.",
         data=res,
         errors=None,
     )

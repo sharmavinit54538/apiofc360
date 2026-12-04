@@ -8,7 +8,7 @@ from datetime import date, datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
-    Boolean, Date, DateTime, ForeignKey, Index, String, UniqueConstraint, func, text, CheckConstraint,
+    Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, UniqueConstraint, func, text, CheckConstraint,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -100,6 +100,8 @@ class Attendance(Base):
 
     scheduled_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     scheduled_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    scheduled_break_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    scheduled_net_hours: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     is_early_checkout: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     early_minutes: Mapped[int] = mapped_column(nullable=False, default=0, server_default=text("0"))

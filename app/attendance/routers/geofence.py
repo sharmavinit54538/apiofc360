@@ -13,6 +13,7 @@ from app.attendance.repositories.attendance_repository import AttendanceReposito
 from app.attendance.schemas.face import GeofenceVerifyRequest, GeofenceVerifyResponse
 from app.attendance.services.geofence_service import GeofenceService
 from app.core.exceptions import AppException
+from app.core.rbac import reject_super_admin_operational_access
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 
@@ -49,6 +50,7 @@ async def verify_geofence(
     - Queries assigned office/branch from database
     - Rejects low or suspicious GPS accuracy
     """
+    reject_super_admin_operational_access(claims)
     user_id = _get_user_id(claims)
     company_id = _get_company_id(claims)
 
@@ -67,6 +69,7 @@ async def verify_geofence(
         latitude=payload.latitude,
         longitude=payload.longitude,
         accuracy=payload.accuracy,
+        work_mode=payload.work_mode,
     )
 
     return {

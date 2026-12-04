@@ -160,7 +160,7 @@ async def test_end_to_end_fnf_preview_and_submission():
             personal_email="senior@test.com",
             personal_phone="9876543299",
             last_working_date=date(2024, 9, 15),
-            status="SUBMITTED",
+            status="NOTICE_PERIOD",
             created_at=datetime(2024, 8, 15, 10, 0, 0, tzinfo=timezone.utc),
         )
         db.add(exit_obj)

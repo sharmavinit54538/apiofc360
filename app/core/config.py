@@ -378,6 +378,61 @@ class Settings(BaseSettings):
     SHIFT_PLAN_MAX_DAYS: int = 92
     SHIFT_PLAN_MAX_EMPLOYEES: int = 200
 
+    # ── Biometric Security, Liveness & Bounded Concurrency ───────────────────
+    BIOMETRIC_ENCRYPTION_KEY: SecretStr = Field(
+        default=SecretStr(""),
+        description="Dedicated Fernet key (or comma-separated rotation ring, active key first) for biometric embeddings.",
+    )
+    BIOMETRIC_LEGACY_ENCRYPTION_KEYS: SecretStr = Field(
+        default=SecretStr(""),
+        description="Optional comma-separated legacy Fernet keys/passphrases used strictly for controlled read-migration.",
+    )
+    FACE_LIVENESS_MODEL_PATH: str = Field(
+        default="",
+        description="Path to an evaluated presentation-attack detection ONNX model.",
+    )
+    FACE_LIVENESS_REQUIRED: bool | None = Field(
+        default=None,
+        description="Require evaluated neural liveness model; defaults to True in production/staging.",
+    )
+    FACE_PROCESSING_MAX_WORKERS: int = Field(
+        default=4,
+        ge=1,
+        le=32,
+        description="Maximum concurrent face processing worker threads.",
+    )
+    FACE_PROCESSING_TIMEOUT_SECONDS: float = Field(
+        default=15.0,
+        ge=1.0,
+        le=120.0,
+        description="Timeout in seconds for bounded face processing worker execution.",
+    )
+    FACE_CHALLENGE_TTL_SECONDS: int = Field(
+        default=120,
+        ge=30,
+        le=600,
+        description="TTL in seconds for single-use biometric verification challenges.",
+    )
+    ATTENDANCE_IDEMPOTENCY_TTL_HOURS: int = Field(
+        default=24,
+        ge=1,
+        le=168,
+        description="Retention hours for attendance mutation idempotency records.",
+    )
+    ATTENDANCE_MAX_IMAGE_BASE64_BYTES: int = Field(
+        default=14 * 1024 * 1024,
+        ge=65536,
+        le=32 * 1024 * 1024,
+        description="Maximum accepted raw Base64 payload byte length for face attendance.",
+    )
+
+    @property
+    def is_neural_liveness_required(self) -> bool:
+        """Whether an evaluated neural PAD model must be available (fails closed in production)."""
+        if self.FACE_LIVENESS_REQUIRED is not None:
+            return bool(self.FACE_LIVENESS_REQUIRED)
+        return self.is_production
+
     # ── Cloudinary settings ──────────────────────────────────────────────────
     CLOUDINARY_CLOUD_NAME: str = ""
     CLOUDINARY_API_KEY: str = ""
@@ -701,6 +756,9 @@ class Settings(BaseSettings):
             secret_key_val = self.BIOMETRIC_STORAGE_SECRET_KEY.get_secret_value()
             if not secret_key_val or not secret_key_val.strip():
                 raise ValueError("BIOMETRIC_STORAGE_SECRET_KEY must be set via environment variable in production")
+            bio_enc_key = self.BIOMETRIC_ENCRYPTION_KEY.get_secret_value().strip()
+            if not bio_enc_key:
+                raise ValueError("BIOMETRIC_ENCRYPTION_KEY must be set via environment variable in production")
             # Super Admin password: if provided in production, ensure it is strong and not default
             sa_pwd = self.SUPER_ADMIN_PASSWORD.get_secret_value()
             if sa_pwd and (sa_pwd == "SuperAdmin@2026" or len(sa_pwd) < 12):
