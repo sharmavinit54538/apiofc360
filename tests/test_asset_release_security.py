@@ -48,12 +48,19 @@ async def test_inventory_mutations_require_administrator(api_client, role):
         assert response.status_code == 403, response.text
 
 
-@pytest.mark.parametrize('role', ['hr_admin', 'it_admin', 'super_admin'])
+@pytest.mark.parametrize('role', ['hr_admin', 'it_admin'])
 async def test_inventory_admin_roles_can_create(api_client, role):
     client, claims = api_client
     claims['role'] = role
     response = await client.post('/assets', json={'tag': 'ALLOWED', 'name': 'Allowed', 'category': 'laptop'})
     assert response.status_code == 201, response.text
+
+
+async def test_super_admin_cannot_create_tenant_inventory(api_client):
+    client, claims = api_client
+    claims['role'] = 'super_admin'
+    response = await client.post('/assets', json={'tag': 'DENIED-SA', 'name': 'Denied', 'category': 'laptop'})
+    assert response.status_code == 403, response.text
 
 
 async def test_request_api_resolves_user_and_scopes_employee(api_client, test_employee, test_employee2):

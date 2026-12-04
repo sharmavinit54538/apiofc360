@@ -91,6 +91,7 @@ async def _create_test_user_and_emp(
         role=user_role_enum,
         is_active=True,
         is_verified=True,
+        account_status="ACTIVE",
     )
     session.add(user)
     await session.flush()

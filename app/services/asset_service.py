@@ -790,8 +790,28 @@ class AssetService:
         if request.status != "APPROVED":
             raise BadRequestException(f"Request cannot be fulfilled: current status is '{request.status}'. Must be APPROVED first.")
 
-        await self.assign_asset(asset_id, AssetAssignRequest(employee_id=request.employee_id),
-                                request.employee.user_id, company_id, _commit=False)
+        # Do not lazy-load request.employee.user_id here: this is an async
+        # session, and a detached/deferred relationship can trigger
+        # MissingGreenlet during concurrent fulfillment. Resolve the actor's
+        # user id explicitly inside the current async transaction instead.
+        from app.models.employee import Employee
+        employee_user_id = await self.session.scalar(
+            select(Employee.user_id).where(
+                Employee.id == request.employee_id,
+                Employee.company_id == company_id,
+                Employee.is_deleted.is_(False),
+            )
+        )
+        if employee_user_id is None:
+            raise NotFoundException("Asset request employee not found.")
+
+        await self.assign_asset(
+            asset_id,
+            AssetAssignRequest(employee_id=request.employee_id),
+            employee_user_id,
+            company_id,
+            _commit=False,
+        )
 
         await self.repo.update_asset_request(
             request,

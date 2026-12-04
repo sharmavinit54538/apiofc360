@@ -419,10 +419,10 @@ class AttendanceSecurityService:
                 },
             )
 
-        if existing.status == "COMPLETED" and existing.response_body is not None:
-            replayed_body = dict(existing.response_body)
+        if existing.status == "COMPLETED" and existing.response_json is not None:
+            replayed_body = dict(existing.response_json)
             replayed_body["idempotent_replay"] = True
-            return None, (int(existing.response_status or 200), replayed_body)
+            return None, (int(existing.status_code or 200), replayed_body)
 
         raise HTTPException(
             status_code=409,
@@ -438,16 +438,20 @@ class AttendanceSecurityService:
         *,
         status_code: int,
         response_body: dict[str, Any],
+        attendance_id: Optional[uuid.UUID] = None,
     ) -> None:
         """Mark claimed idempotency record COMPLETED inside caller's committing transaction."""
         if claim_id is None:
             return
+        values: dict[str, Any] = {
+            "status": "COMPLETED",
+            "status_code": int(status_code),
+            "response_json": response_body,
+        }
+        if attendance_id is not None:
+            values["attendance_id"] = attendance_id
         await self.db.execute(
             update(AttendanceIdempotencyRecord)
             .where(AttendanceIdempotencyRecord.id == claim_id)
-            .values(
-                status="COMPLETED",
-                response_status=status_code,
-                response_body=response_body,
-            )
+            .values(**values)
         )

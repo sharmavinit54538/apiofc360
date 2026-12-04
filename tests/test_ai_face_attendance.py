@@ -36,6 +36,16 @@ def generate_unit_vector(dim=128, seed=None) -> list[float]:
     return vec.tolist()
 
 
+async def _issue_challenge(client: AsyncClient, headers: dict, operation: str) -> str:
+    resp = await client.post(
+        "/api/v1/attendance/face/challenge",
+        headers=headers,
+        json={"operation": operation},
+    )
+    assert resp.status_code == 200, f"Challenge failed ({operation}): {resp.status_code} {resp.text}"
+    return resp.json()["data"]["challenge_token"]
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # UNIT TESTS: FaceRecognitionService
 # ─────────────────────────────────────────────────────────────────────────────
@@ -181,30 +191,33 @@ async def test_face_attendance_full_lifecycle():
         assert status_data["enrolled_at"] is None
 
         # Step 2: Attempt check-in before enrollment -> Expect 403 FACE_NOT_ENROLLED
+        ch_in_before = await _issue_challenge(client, headers, "FACE_CHECK_IN")
         checkin_before_resp = await client.post(
             "/api/v1/attendance/face/check-in",
             headers=headers,
-            json={"image_base64": dummy_image_b64, "notes": "Early checkin attempt"},
+            json={"image_base64": dummy_image_b64, "notes": "Early checkin attempt", "challenge_token": ch_in_before},
         )
         assert checkin_before_resp.status_code == 403
         err_json = checkin_before_resp.json()
         assert err_json.get("code") == "FACE_NOT_ENROLLED" or (isinstance(err_json.get("detail"), dict) and err_json["detail"].get("code") == "FACE_NOT_ENROLLED")
 
         # Step 3: Attempt enrollment with solid image (0 faces detected) -> Expect 400
+        ch_enr_bad = await _issue_challenge(client, headers, "FACE_ENROLL")
         enroll_fail_resp = await client.post(
             "/api/v1/attendance/face-enroll",
             headers=headers,
-            json={"image_base64": dummy_image_b64},
+            json={"image_base64": dummy_image_b64, "challenge_token": ch_enr_bad},
         )
         # Should fail with 400 No face detected
         assert enroll_fail_resp.status_code == 400
 
         # Step 4: Enroll face using valid face embedding
+        ch_enr_ok = await _issue_challenge(client, headers, "FACE_ENROLL")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(registered_embedding, 0.95)):
             enroll_success_resp = await client.post(
                 "/api/v1/attendance/face-enroll",
                 headers=headers,
-                json={"image_base64": dummy_image_b64},
+                json={"image_base64": dummy_image_b64, "challenge_token": ch_enr_ok},
             )
             assert enroll_success_resp.status_code == 200
             enroll_result = enroll_success_resp.json()
@@ -219,11 +232,12 @@ async def test_face_attendance_full_lifecycle():
         assert status_after_data["enrolled_at"] is not None
 
         # Step 6: Check-in with mismatched face embedding -> Expect 400 FACE_MISMATCH
+        ch_in_mis = await _issue_challenge(client, headers, "FACE_CHECK_IN")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(different_embedding, 0.95)):
             mismatch_resp = await client.post(
                 "/api/v1/attendance/face/check-in",
                 headers=headers,
-                json={"image_base64": dummy_image_b64},
+                json={"image_base64": dummy_image_b64, "challenge_token": ch_in_mis},
             )
             assert mismatch_resp.status_code == 400
             mismatch_data = mismatch_resp.json()
@@ -235,6 +249,7 @@ async def test_face_attendance_full_lifecycle():
         matching_embedding /= np.linalg.norm(matching_embedding)
         matching_embedding = matching_embedding.tolist()
 
+        ch_in_ok = await _issue_challenge(client, headers, "FACE_CHECK_IN")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
             match_resp = await client.post(
                 "/api/v1/attendance/face/check-in",
@@ -243,6 +258,7 @@ async def test_face_attendance_full_lifecycle():
                     "image_base64": dummy_image_b64,
                     "location": {"latitude": 28.6139, "longitude": 77.2090},
                     "notes": "Verified morning checkin",
+                    "challenge_token": ch_in_ok,
                 },
             )
             assert match_resp.status_code in (200, 201)
@@ -316,8 +332,8 @@ async def test_checkin_auto_closes_stale_previous_day_session():
             employment_status="CONFIRMED",
             joining_date=date.today(),
             is_active=True,
-            is_face_enrolled=True,
-            face_embedding=b"dummy_encrypted_embedding",
+            is_face_enrolled=False,
+            face_embedding=None,
         )
         session.add(employee)
 
@@ -363,15 +379,17 @@ async def test_checkin_auto_closes_stale_previous_day_session():
 
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         # Enroll face first
+        ch_enr = await _issue_challenge(client, headers, "FACE_ENROLL")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(registered_embedding, 0.95)):
             enroll_resp = await client.post(
                 "/api/v1/attendance/face-enroll",
                 headers=headers,
-                json={"image_base64": dummy_image_b64},
+                json={"image_base64": dummy_image_b64, "challenge_token": ch_enr},
             )
             assert enroll_resp.status_code == 200
 
         # Check-in with matching face - should AUTO-CLOSE stale session and succeed
+        ch_in = await _issue_challenge(client, headers, "FACE_CHECK_IN")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
             checkin_resp = await client.post(
                 "/api/v1/attendance/face/check-in",
@@ -380,6 +398,7 @@ async def test_checkin_auto_closes_stale_previous_day_session():
                     "image_base64": dummy_image_b64,
                     "location": {"latitude": 28.6139, "longitude": 77.2090},
                     "notes": "New day checkin",
+                    "challenge_token": ch_in,
                 },
             )
             # Should succeed (200 or 201) - stale session was auto-closed
@@ -461,8 +480,8 @@ async def test_checkin_same_day_active_session_returns_session_details():
             employment_status="CONFIRMED",
             joining_date=date.today(),
             is_active=True,
-            is_face_enrolled=True,
-            face_embedding=b"dummy_encrypted_embedding",
+            is_face_enrolled=False,
+            face_embedding=None,
         )
         session.add(employee)
 
@@ -510,15 +529,17 @@ async def test_checkin_same_day_active_session_returns_session_details():
 
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         # Enroll face first
+        ch_enr = await _issue_challenge(client, headers, "FACE_ENROLL")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(registered_embedding, 0.95)):
             enroll_resp = await client.post(
                 "/api/v1/attendance/face-enroll",
                 headers=headers,
-                json={"image_base64": dummy_image_b64},
+                json={"image_base64": dummy_image_b64, "challenge_token": ch_enr},
             )
             assert enroll_resp.status_code == 200
 
         # Attempt check-in again - should return 409 with active_session details
+        ch_in = await _issue_challenge(client, headers, "FACE_CHECK_IN")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
             checkin_resp = await client.post(
                 "/api/v1/attendance/face/check-in",
@@ -527,6 +548,7 @@ async def test_checkin_same_day_active_session_returns_session_details():
                     "image_base64": dummy_image_b64,
                     "location": {"latitude": 28.6139, "longitude": 77.2090},
                     "notes": "Duplicate checkin attempt",
+                    "challenge_token": ch_in,
                 },
             )
             # Should return 409 with active_session details
@@ -597,8 +619,8 @@ async def test_checkin_expired_shift_session_auto_closes():
             employment_status="CONFIRMED",
             joining_date=date.today(),
             is_active=True,
-            is_face_enrolled=True,
-            face_embedding=b"dummy_encrypted_embedding",
+            is_face_enrolled=False,
+            face_embedding=None,
         )
         session.add(employee)
 
@@ -642,15 +664,17 @@ async def test_checkin_expired_shift_session_auto_closes():
     matching_embedding = matching_embedding.tolist()
 
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        ch_enr = await _issue_challenge(client, headers, "FACE_ENROLL")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(registered_embedding, 0.95)):
-            await client.post("/api/v1/attendance/face-enroll", headers=headers, json={"image_base64": dummy_image_b64})
+            await client.post("/api/v1/attendance/face-enroll", headers=headers, json={"image_base64": dummy_image_b64, "challenge_token": ch_enr})
 
         # Check-in should auto-close the expired shift session and succeed
+        ch_in = await _issue_challenge(client, headers, "FACE_CHECK_IN")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
             checkin_resp = await client.post(
                 "/api/v1/attendance/face/check-in",
                 headers=headers,
-                json={"image_base64": dummy_image_b64},
+                json={"image_base64": dummy_image_b64, "challenge_token": ch_in},
             )
             assert checkin_resp.status_code in (200, 201), f"Expected 200/201, got {checkin_resp.status_code}: {checkin_resp.text}"
 
@@ -718,8 +742,8 @@ async def test_http_exception_not_logged_as_dbapi_error(caplog):
             employment_status="CONFIRMED",
             joining_date=date.today(),
             is_active=True,
-            is_face_enrolled=True,
-            face_embedding=b"dummy_encrypted_embedding",
+            is_face_enrolled=False,
+            face_embedding=None,
         )
         session.add(employee)
 
@@ -762,16 +786,18 @@ async def test_http_exception_not_logged_as_dbapi_error(caplog):
     matching_embedding = matching_embedding.tolist()
 
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        ch_enr = await _issue_challenge(client, headers, "FACE_ENROLL")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(registered_embedding, 0.95)):
-            await client.post("/api/v1/attendance/face-enroll", headers=headers, json={"image_base64": dummy_image_b64})
+            await client.post("/api/v1/attendance/face-enroll", headers=headers, json={"image_base64": dummy_image_b64, "challenge_token": ch_enr})
 
         # Capture logs during the duplicate check-in attempt
+        ch_in = await _issue_challenge(client, headers, "FACE_CHECK_IN")
         with caplog.at_level(logging.ERROR, logger="app.db.database"):
             with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
                 checkin_resp = await client.post(
                     "/api/v1/attendance/face/check-in",
                     headers=headers,
-                    json={"image_base64": dummy_image_b64},
+                    json={"image_base64": dummy_image_b64, "challenge_token": ch_in},
                 )
                 assert checkin_resp.status_code == 409
 
