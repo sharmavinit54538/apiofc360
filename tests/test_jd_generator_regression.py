@@ -460,6 +460,48 @@ async def test_jd_generation_timeout_is_bounded(monkeypatch):
 
 def test_recruiter_benefit_typo_normalization():
     assert JDGeneratorService._parse_company_benefits("Tea Coffe") == ["Tea and coffee"]
+    assert JDGeneratorService._parse_company_benefits(["Tea cofee"]) == ["Tea and coffee"]
+
+
+@pytest.mark.asyncio
+async def test_exact_fresher_payload_returns_valid_jd_without_repair():
+    request = JobDescriptionStructuredRequest.model_validate({
+        "job_title": "forented dev", "category": "Engineering", "department": "Engineering",
+        "company_benefits": ["Tea cofee"], "currency": "INR", "employment_type": "Full-time",
+        "experience_level": "Fresher", "experience_min": 0, "length": "Standard",
+        "location": "Hydrababd", "salary_max": 80000, "salary_min": 30000,
+        "skills": [], "tone": "Professional", "work_mode": "On-site",
+    })
+    model_output = _llm_ok({
+        "job_title": "forented dev", "location": "Hydrababd", "work_mode": "On-site",
+        "job_overview": "Build accessible frontend applications with the engineering team in Hyderabad.",
+        "key_responsibilities": [
+            "Implement responsive user interfaces.",
+            "Test frontend components and fix defects.",
+            "Collaborate with engineers on product requirements.",
+        ],
+        "qualifications": ["Fresh graduates with academic projects or internships are welcome to apply."],
+        "required_skills": [], "recommended_skills": ["JavaScript", "React.js"],
+        "benefits": ["Tea and coffee"],
+    })
+    mock_chat = AsyncMock(return_value=model_output)
+    service = _fresh_jd_service(mock_chat)
+    result = await service.generate_structured_jd(request)
+    assert mock_chat.await_count == 1
+    assert result.job_title == "Frontend Developer"
+    assert result.location == "Hyderabad"
+    assert result.experience.min_years == 0
+    assert result.experience.max_years is None
+    assert result.required_skills == []
+    assert "JavaScript" in result.recommended_skills
+    assert result.benefits == ["Tea and coffee"]
+    assert result.suggested_salary_range == {"currency": "INR", "min": 30000.0, "max": 80000.0}
+    assert "30000" not in result.formatted_jd
+
+
+def test_invalid_salary_range_is_rejected():
+    with pytest.raises(ValueError):
+        JobDescriptionStructuredRequest(job_title="Developer", salary_min=80000, salary_max=30000)
 
 
 def test_compound_required_skills_are_atomic_and_deduplicated():

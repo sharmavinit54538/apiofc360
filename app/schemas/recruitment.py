@@ -323,6 +323,12 @@ class JobDescriptionStructuredRequest(BaseModel):
                 raise ValueError(f"experience_max ({v}) cannot be less than experience_min ({min_val}).")
         return v
 
+    @model_validator(mode="after")
+    def validate_salary_range(self) -> "JobDescriptionStructuredRequest":
+        if self.salary_min is not None and self.salary_max is not None and self.salary_max < self.salary_min:
+            raise ValueError("salary_max cannot be less than salary_min.")
+        return self
+
 
 class JobDescriptionExperienceSchema(BaseModel):
     min_years: float = 0.0
