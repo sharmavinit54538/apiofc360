@@ -176,9 +176,11 @@ class PayComponentService:
 
     @classmethod
     async def get_component(
-        cls, session: AsyncSession, component_id: uuid.UUID
+        cls, session: AsyncSession, component_id: uuid.UUID, company_id: Optional[uuid.UUID] = None
     ) -> PayComponent:
         stmt = select(PayComponent).where(PayComponent.id == component_id)
+        if company_id is not None:
+            stmt = stmt.where((PayComponent.company_id == company_id) | (PayComponent.company_id.is_(None)))
         comp = (await session.execute(stmt)).scalar_one_or_none()
         if not comp:
             raise HTTPException(
@@ -233,8 +235,14 @@ class PayComponentService:
         session: AsyncSession,
         component_id: uuid.UUID,
         payload: dict[str, Any],
+        company_id: Optional[uuid.UUID] = None,
     ) -> PayComponent:
-        comp = await cls.get_component(session, component_id)
+        comp = await cls.get_component(session, component_id, company_id=company_id)
+        if company_id is not None and comp.company_id is not None and comp.company_id != company_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Pay component '{component_id}' not found.",
+            )
 
         if "formula_expr" in payload and payload.get("calculation_method") == "formula":
             expr = payload.get("formula_expr") or ""
@@ -255,9 +263,14 @@ class PayComponentService:
 
     @classmethod
     async def delete_component(
-        cls, session: AsyncSession, component_id: uuid.UUID
+        cls, session: AsyncSession, component_id: uuid.UUID, company_id: Optional[uuid.UUID] = None
     ) -> dict[str, str]:
-        comp = await cls.get_component(session, component_id)
+        comp = await cls.get_component(session, component_id, company_id=company_id)
+        if company_id is not None and comp.company_id is not None and comp.company_id != company_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Pay component '{component_id}' not found.",
+            )
         comp.is_active = False
         await session.commit()
         return {"message": f"Component {comp.code} deactivated successfully."}

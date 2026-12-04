@@ -353,6 +353,7 @@ async def test_pending_reservation_blocks_overbooking():
         used_days=Decimal("0.0"),
     )
     service.repo.get_employee_leave_policy_by_type = AsyncMock(return_value=policy)
+    service.repo.get_employee_leave_policy_by_type_for_date = AsyncMock(return_value=policy)
 
     # 7 days are already reserved in other PENDING requests
     service.repo.get_pending_leave_days_by_type = AsyncMock(return_value=Decimal("7.0"))
@@ -365,8 +366,8 @@ async def test_pending_reservation_blocks_overbooking():
         # Requesting 4 days: Available is 10 - 0 - 7 = 3 days. 4 > 3 -> Should fail!
         req = LeaveRequestCreate(
             leave_type="Casual Leave",
-            start_date=date(2026, 11, 10),
-            end_date=date(2026, 11, 13),  # 4 calendar days
+            start_date=date.today() + timedelta(days=10),
+            end_date=date.today() + timedelta(days=13),  # 4 calendar days
             reason="Family vacation",
         )
 

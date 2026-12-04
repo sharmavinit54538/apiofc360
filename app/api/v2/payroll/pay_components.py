@@ -9,7 +9,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
-from app.api.payroll.permissions import _require_admin_or_manager
+from app.api.payroll.permissions import (
+    PAYROLL_CALCULATE,
+    PAYROLL_READ,
+    PAYROLL_SALARY_MANAGE,
+    PAYROLL_SETTINGS_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+)
 from app.db.database import get_db_session
 from app.schemas.payroll_v2.pay_components import PayComponentCreateRequest
 from app.services.payroll.formula_evaluator import SafeFormulaEvaluator
@@ -67,8 +74,8 @@ async def list_pay_components(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     components = await PayComponentService.list_components(db, company_id=c_uuid)
     return _ok([_comp_dict(c) for c in components], "Pay components retrieved successfully")
 
@@ -80,9 +87,8 @@ async def create_pay_component(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     component = await PayComponentService.create_component(db, payload=payload, company_id=c_uuid)
     return _ok(_comp_dict(component), f"Pay component '{component.code}' created successfully")
 
@@ -95,9 +101,10 @@ async def update_pay_component(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     update_data = payload.model_dump(exclude_unset=True)
-    component = await PayComponentService.update_component(db, component_id=id, payload=update_data)
+    component = await PayComponentService.update_component(db, component_id=id, payload=update_data, company_id=c_uuid)
     return _ok(_comp_dict(component), f"Pay component '{component.code}' updated successfully")
 
 
@@ -108,8 +115,9 @@ async def delete_pay_component(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    res = await PayComponentService.delete_component(db, component_id=id)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    res = await PayComponentService.delete_component(db, component_id=id, company_id=c_uuid)
     return _ok(res, "Pay component deactivated successfully")
 
 
@@ -119,7 +127,8 @@ async def evaluate_formula(
     payload: EvaluateFormulaRequest,
     claims: Claims = None,
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE, PAYROLL_CALCULATE)
+    _require_tenant_id(claims)
     ctx = {
         "basic": 50000.0,
         "ctc": 1200000.0,
@@ -150,8 +159,7 @@ async def seed_defaults(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     components = await PayComponentService.seed_default_indian_components(db, company_id=c_uuid)
     return _ok([_comp_dict(c) for c in components], "Standard Indian salary components initialized successfully")
