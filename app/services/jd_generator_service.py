@@ -569,6 +569,14 @@ class JDGeneratorService:
                     provider=getattr(resp, "provider", "ollama"),
                     model=getattr(resp, "model", "unknown"),
                 )
+            timing = getattr(resp, "raw", None) or {}
+            if isinstance(timing, dict):
+                logger.info(
+                    "ai_jd_stage stage=ollama_metrics load_ms=%.1f prompt_eval_ms=%.1f eval_ms=%.1f",
+                    float(timing.get("load_duration") or 0) / 1_000_000,
+                    float(timing.get("prompt_eval_duration") or 0) / 1_000_000,
+                    float(timing.get("eval_duration") or 0) / 1_000_000,
+                )
             return content, {
                 "model": getattr(resp, "model", None),
                 "provider": getattr(resp, "provider", None),
