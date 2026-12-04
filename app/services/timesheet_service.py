@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import date, datetime
-from typing import Any
+from datetime import date, datetime, timezone
+from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import NotFoundException, BadRequestException
+from app.core.exceptions import NotFoundException, BadRequestException, ConflictException, ForbiddenException
 from app.models.employee import Employee
 from app.models.timesheet import Timesheet
 from app.repositories.timesheet_repository import TimesheetRepository
@@ -24,18 +24,42 @@ class TimesheetService:
         self.session = session
         self.repo = TimesheetRepository(session)
 
+    @staticmethod
+    def _validate_week(week_start_date: date) -> None:
+        if week_start_date.weekday() != 0:
+            raise BadRequestException(message="Week start date must be a Monday.")
+
+    @staticmethod
+    def _validate_entries(entries_data: list[TimesheetEntryCreate]) -> None:
+        totals = [Decimal("0")] * 7
+        projects: set[str] = set()
+        for entry in entries_data:
+            project = entry.project_id.strip()
+            if not project or project in projects:
+                raise BadRequestException(message="Each project must appear once per week.")
+            projects.add(project)
+            for index, hours in enumerate((entry.monday_hours, entry.tuesday_hours, entry.wednesday_hours,
+                                            entry.thursday_hours, entry.friday_hours, entry.saturday_hours,
+                                            entry.sunday_hours)):
+                if not hours.is_finite() or hours < 0 or hours > 24:
+                    raise BadRequestException(message="Daily hours must be between 0 and 24.")
+                totals[index] += hours
+        if any(hours > 24 for hours in totals):
+            raise BadRequestException(message="Combined project hours cannot exceed 24 per day.")
+
     async def get_or_create_weekly_timesheet(
         self,
         employee_id: uuid.UUID,
         week_start_date: date,
         company_id: uuid.UUID
     ) -> Timesheet:
+        self._validate_week(week_start_date)
         # Verify employee belongs to company
         emp_stmt = select(Employee).where(
             Employee.id == employee_id,
             Employee.company_id == company_id,
             Employee.is_deleted == False
-        )
+        ).with_for_update(of=Employee)
         emp_res = await self.session.execute(emp_stmt)
         employee = emp_res.scalar_one_or_none()
         if not employee:
@@ -59,18 +83,20 @@ class TimesheetService:
         entries_data: list[TimesheetEntryCreate],
         company_id: uuid.UUID
     ) -> Timesheet:
+        self._validate_week(week_start_date)
+        self._validate_entries(entries_data)
         # Verify employee belongs to company
         emp_stmt = select(Employee).where(
             Employee.id == employee_id,
             Employee.company_id == company_id,
             Employee.is_deleted == False
-        )
+        ).with_for_update(of=Employee)
         emp_res = await self.session.execute(emp_stmt)
         employee = emp_res.scalar_one_or_none()
         if not employee:
             raise NotFoundException(message="Employee not found in this company.")
 
-        timesheet = await self.repo.get_timesheet_by_week(employee_id, week_start_date, company_id)
+        timesheet = await self.repo.get_timesheet_by_week(employee_id, week_start_date, company_id, for_update=True)
         if not timesheet:
             timesheet = await self.repo.create_timesheet(
                 employee_id=employee_id,
@@ -80,21 +106,11 @@ class TimesheetService:
             # Fetch back or flush to ensure timesheet.id is generated
             await self.session.flush()
         else:
-            if timesheet.status in ("PENDING", "APPROVED"):
-                raise BadRequestException(message="Cannot edit timesheet after submission.")
+            if timesheet.status not in ("DRAFT", "REJECTED"):
+                raise ConflictException(message="Cannot edit timesheet after submission.")
 
             # Delete old entries
-            await self.repo.delete_timesheet_entries(timesheet.id)
-
-        # Validate hours (no day > 24, total week reasonable)
-        for entry in entries_data:
-            for day_hours in [
-                entry.monday_hours, entry.tuesday_hours, entry.wednesday_hours,
-                entry.thursday_hours, entry.friday_hours, entry.saturday_hours,
-                entry.sunday_hours
-            ]:
-                if day_hours < 0 or day_hours > 24:
-                    raise BadRequestException(message="Daily hours must be between 0 and 24.")
+            await self.repo.delete_timesheet_entries(timesheet.id, company_id)
 
         # Create new entries
         for entry in entries_data:
@@ -122,6 +138,7 @@ class TimesheetService:
         week_start_date: date,
         company_id: uuid.UUID
     ) -> Timesheet:
+        self._validate_week(week_start_date)
         # Verify employee belongs to company
         emp_stmt = select(Employee).where(
             Employee.id == employee_id,
@@ -133,27 +150,38 @@ class TimesheetService:
         if not employee:
             raise NotFoundException(message="Employee not found in this company.")
 
-        timesheet = await self.repo.get_timesheet_by_week(employee_id, week_start_date, company_id)
+        timesheet = await self.repo.get_timesheet_by_week(employee_id, week_start_date, company_id, for_update=True)
         if not timesheet:
             raise NotFoundException(message="Timesheet not found.")
 
-        if timesheet.status in ("PENDING", "APPROVED"):
-            raise BadRequestException(message="Timesheet is already submitted or approved.")
+        if timesheet.status not in ("DRAFT", "REJECTED"):
+            raise ConflictException(message="Timesheet is already submitted or approved.")
 
         # Validate total hours > 0
-        total_hours = 0
+        total_hours = Decimal("0")
+        daily_totals = [Decimal("0")] * 7
+        projects: set[str] = set()
         for entry in timesheet.entries:
+            if entry.project_id in projects:
+                raise BadRequestException(message="Duplicate project entry.")
+            projects.add(entry.project_id)
+            for index, hours in enumerate((entry.monday_hours, entry.tuesday_hours, entry.wednesday_hours,
+                                            entry.thursday_hours, entry.friday_hours, entry.saturday_hours,
+                                            entry.sunday_hours)):
+                daily_totals[index] += hours
             total_hours += (
                 entry.monday_hours + entry.tuesday_hours + entry.wednesday_hours +
                 entry.thursday_hours + entry.friday_hours + entry.saturday_hours +
                 entry.sunday_hours
             )
 
+        if any(hours < 0 or hours > 24 for hours in daily_totals):
+            raise BadRequestException(message="Combined project hours must be between 0 and 24 per day.")
         if total_hours == 0:
             raise BadRequestException(message="Cannot submit an empty timesheet.")
 
         timesheet.status = "PENDING"
-        timesheet.submitted_at = datetime.utcnow()
+        timesheet.submitted_at = datetime.now(timezone.utc)
         await self.session.commit()
         await self.session.refresh(timesheet)
         return timesheet
@@ -188,6 +216,13 @@ class TimesheetService:
             reviewer_role=reviewer_role
         )
 
+    async def get_pending_timesheets_page(self, company_id: uuid.UUID, reviewer_employee_id: uuid.UUID,
+                                          reviewer_role: str, offset: int, limit: int) -> tuple[list[Timesheet], int]:
+        rows = await self.repo.get_timesheets_for_review(company_id, reviewer_employee_id, reviewer_role,
+                                                         offset=offset, limit=limit)
+        total = await self.repo.count_pending_timesheets(company_id, reviewer_employee_id, reviewer_role)
+        return rows, total
+
     async def review_timesheet(
         self,
         timesheet_id: uuid.UUID,
@@ -198,44 +233,38 @@ class TimesheetService:
         reviewer_employee_id: uuid.UUID | None = None,
         reviewer_role: str | None = None
     ) -> Timesheet:
+        if not company_id or not reviewer_employee_id or reviewer_role not in ("hr_admin", "manager"):
+            raise ForbiddenException(message="Timesheet review access denied.")
         # Fetch with tenant isolation
-        timesheet = await self.repo.get_timesheet_by_id(timesheet_id, company_id)
+        timesheet = await self.repo.get_timesheet_by_id(timesheet_id, company_id, for_update=True)
         if not timesheet:
             raise NotFoundException(message="Timesheet not found.")
 
         # Verify the timesheet's employee belongs to the company
-        if company_id is not None:
-            emp_stmt = select(Employee).where(
-                Employee.id == timesheet.employee_id,
-                Employee.company_id == company_id,
-                Employee.is_deleted == False
-            )
-            emp_res = await self.session.execute(emp_stmt)
-            if not emp_res.scalar_one_or_none():
-                raise NotFoundException(message="Timesheet not found in this company.")
+        emp_stmt = select(Employee).where(
+            Employee.id == timesheet.employee_id,
+            Employee.company_id == company_id,
+            Employee.is_deleted.is_(False),
+            Employee.is_active.is_(True),
+        )
+        emp_res = await self.session.execute(emp_stmt)
+        target_employee = emp_res.scalar_one_or_none()
+        if not target_employee:
+            raise NotFoundException(message="Timesheet not found in this company.")
 
         if timesheet.status != "PENDING":
-            raise BadRequestException(message="Timesheet is not in PENDING state.")
+            raise ConflictException(message="Timesheet is not in PENDING state.")
 
         # Prevent self-approval
         if reviewer_employee_id and timesheet.employee_id == reviewer_employee_id:
-            raise BadRequestException(message="Cannot approve or reject your own timesheet.")
+            raise ForbiddenException(message="Cannot approve or reject your own timesheet.")
 
         # Validate reviewer authority
-        if reviewer_role and reviewer_employee_id:
-            if reviewer_role.lower() == "manager":
-                # Check if reviewer is manager of the employee
-                emp_stmt = select(Employee).where(Employee.id == timesheet.employee_id)
-                emp_res = await self.session.execute(emp_stmt)
-                target_employee = emp_res.scalar_one_or_none()
-                if target_employee:
-                    is_manager = (
-                        target_employee.manager_id == reviewer_employee_id or
-                        target_employee.reporting_manager_id == reviewer_employee_id
-                    )
-                    if not is_manager:
-                        raise BadRequestException(message="Not authorized to review this employee's timesheet.")
-            # HR Admin, Super Admin, Executive can review all in company (already filtered by tenant)
+        if reviewer_role == "manager" and not (
+            target_employee.manager_id == reviewer_employee_id or
+            target_employee.reporting_manager_id == reviewer_employee_id
+        ):
+            raise ForbiddenException(message="Not authorized to review this employee's timesheet.")
 
         # Validate status
         if status not in ("APPROVED", "REJECTED"):
@@ -243,11 +272,6 @@ class TimesheetService:
 
         if status == "REJECTED" and not rejection_reason:
             raise BadRequestException(message="Rejection reason is required.")
-
-        # Concurrency protection: re-check status after potential concurrent modification
-        await self.session.refresh(timesheet)
-        if timesheet.status != "PENDING":
-            raise BadRequestException(message="Timesheet state changed during review. Please refresh and try again.")
 
         timesheet.status = status
         if status == "APPROVED":

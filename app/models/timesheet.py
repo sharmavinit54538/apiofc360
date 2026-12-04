@@ -28,6 +28,7 @@ class Timesheet(Base):
         Index("ix_timesheets_employee_id", "employee_id"),
         Index("ix_timesheets_week_start_date", "week_start_date"),
         Index("ix_timesheets_status", "status"),
+        Index("uq_timesheets_employee_week", "employee_id", "week_start_date", unique=True),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

@@ -9,7 +9,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query, status
 
 from app.core.exceptions import AppException
-from app.core.rbac import require_admin_or_manager, RoleEnum
+from app.core.rbac import RoleEnum
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims, get_current_employee, get_current_company
 from app.repositories.employee_repository import EmployeeRepository
@@ -21,6 +21,17 @@ from app.schemas.timesheet import TimesheetResponse, TimesheetEntryCreate, Times
 from app.services.timesheet_service import TimesheetService
 
 router = APIRouter(prefix="/timesheets", tags=["Timesheet Management"])
+
+
+def _authorize_timesheet_actor(claims: dict, employee: Employee, company: Company, *, review: bool = False) -> str:
+    """Bind the token, employee profile, and tenant before accessing timesheets."""
+    role = RoleEnum.from_str(claims.get("role"), strict=True)
+    allowed = {RoleEnum.HR_ADMIN, RoleEnum.MANAGER} if review else {
+        RoleEnum.HR_ADMIN, RoleEnum.MANAGER, RoleEnum.EMPLOYEE, RoleEnum.INTERN
+    }
+    if role not in allowed or str(employee.user_id) != str(claims.get("sub")) or employee.company_id != company.id or str(claims.get("company_id")) != str(company.id):
+        raise AppException(message="Timesheet access denied.", status_code=status.HTTP_403_FORBIDDEN)
+    return role.value
 
 
 async def _get_current_employee_id(claims: dict, db: AsyncSession) -> uuid.UUID:
@@ -50,6 +61,7 @@ async def get_weekly_timesheet(
     current_employee: Employee = Depends(get_current_employee),
     current_company: Company = Depends(get_current_company),
 ) -> APIResponse[TimesheetResponse]:
+    _authorize_timesheet_actor(claims, current_employee, current_company)
     employee_id = current_employee.id
     company_id = current_company.id
     service = TimesheetService(db)
@@ -75,6 +87,7 @@ async def save_weekly_entries(
     current_employee: Employee = Depends(get_current_employee),
     current_company: Company = Depends(get_current_company),
 ) -> APIResponse[TimesheetResponse]:
+    _authorize_timesheet_actor(claims, current_employee, current_company)
     employee_id = current_employee.id
     company_id = current_company.id
     service = TimesheetService(db)
@@ -99,6 +112,7 @@ async def submit_weekly_timesheet(
     current_employee: Employee = Depends(get_current_employee),
     current_company: Company = Depends(get_current_company),
 ) -> APIResponse[TimesheetResponse]:
+    _authorize_timesheet_actor(claims, current_employee, current_company)
     employee_id = current_employee.id
     company_id = current_company.id
     service = TimesheetService(db)
@@ -122,6 +136,7 @@ async def get_history(
     current_employee: Employee = Depends(get_current_employee),
     current_company: Company = Depends(get_current_company),
 ) -> APIResponse[list[TimesheetResponse]]:
+    _authorize_timesheet_actor(claims, current_employee, current_company)
     employee_id = current_employee.id
     company_id = current_company.id
     service = TimesheetService(db)
@@ -144,19 +159,20 @@ async def get_pending(
     db: Annotated[Any, Depends(get_db_session)] = None,
     current_employee: Employee = Depends(get_current_employee),
     current_company: Company = Depends(get_current_company),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
 ) -> APIResponse[list[TimesheetResponse]]:
-    role = (claims.get("role") or "").lower().strip()
-    if role not in (RoleEnum.SUPER_ADMIN.value, RoleEnum.HR_ADMIN.value, RoleEnum.MANAGER.value, RoleEnum.EXECUTIVE.value):
-        raise AppException(message="Access denied. Managers or Admins only.", status_code=status.HTTP_403_FORBIDDEN)
+    role = _authorize_timesheet_actor(claims, current_employee, current_company, review=True)
 
     company_id = current_company.id
     reviewer_employee_id = current_employee.id
     service = TimesheetService(db)
-    pending = await service.get_pending_timesheets_for_review(company_id, reviewer_employee_id, role)
+    pending, total = await service.get_pending_timesheets_page(company_id, reviewer_employee_id, role, offset, limit)
     return APIResponse[list[TimesheetResponse]](
         success=True,
         message="Pending timesheets retrieved.",
-        data=[TimesheetResponse.model_validate(t) for t in pending]
+        data=[TimesheetResponse.model_validate(t) for t in pending],
+        meta={"total": total, "offset": offset, "limit": limit},
     )
 
 
@@ -174,9 +190,7 @@ async def review_timesheet(
     current_employee: Employee = Depends(get_current_employee),
     current_company: Company = Depends(get_current_company),
 ) -> APIResponse[TimesheetResponse]:
-    role = (claims.get("role") or "").lower().strip()
-    if role not in (RoleEnum.SUPER_ADMIN.value, RoleEnum.HR_ADMIN.value, RoleEnum.MANAGER.value, RoleEnum.EXECUTIVE.value):
-        raise AppException(message="Access denied. Managers or Admins only.", status_code=status.HTTP_403_FORBIDDEN)
+    role = _authorize_timesheet_actor(claims, current_employee, current_company, review=True)
 
     user_id = uuid.UUID(claims["sub"])
     company_id = current_company.id

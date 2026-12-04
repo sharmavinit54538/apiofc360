@@ -19,7 +19,7 @@ from app.models.attendance import Attendance as AttendanceRecord
 from app.models.payroll import PayCycle
 from app.models.recruitment import Job, Application
 from app.models.exit import EmployeeExit as ExitRequest
-from app.models.timesheet import TimesheetEntry
+from app.models.timesheet import Timesheet, TimesheetEntry
 from app.models.document import DocumentTemplate, EmployeeDocument
 from app.models.connect import ConnectChannel as Channel, ConnectChannelMember as ChannelMember
 from app.schemas.auth import APIResponse
@@ -458,71 +458,63 @@ async def get_ai_timesheet_suggestions(
     company_id = await _get_company_id(claims)
     current_user_id = await _get_user_id(claims)
 
-    # Determine target employee
-    target_employee_id = employee_id
-    if target_employee_id is None:
-        emp_stmt = select(Employee).where(
-            Employee.user_id == current_user_id,
-            Employee.company_id == company_id,
-            Employee.is_deleted == False,
-        )
-        emp_res = await db.execute(emp_stmt)
-        employee = emp_res.scalar_one_or_none()
-        if not employee:
-            raise HTTPException(status_code=404, detail="Employee profile not found")
-        target_employee_id = employee.id
-    else:
-        # Verify access
-        if claims.get("role", "").lower() not in {"super_admin", "hr_admin", "hr_manager", "manager"}:
-            emp_stmt = select(Employee).where(
-                Employee.user_id == current_user_id,
-                Employee.company_id == company_id,
-            )
-            emp_res = await db.execute(emp_stmt)
-            current_emp = emp_res.scalar_one_or_none()
-            if not current_emp or current_emp.id != target_employee_id:
-                raise HTTPException(status_code=403, detail="Access denied")
+    if claims.get("role", "").lower() in {"super_admin", "superadmin"}:
+        raise HTTPException(status_code=403, detail="Timesheet access denied")
+    current_emp = (await db.execute(select(Employee).where(
+        Employee.user_id == current_user_id,
+        Employee.company_id == company_id,
+        Employee.is_deleted.is_(False),
+        Employee.is_active.is_(True),
+    ))).scalar_one_or_none()
+    if not current_emp:
+        raise HTTPException(status_code=403, detail="Active employee profile required")
+    target_employee_id = employee_id or current_emp.id
+    target_emp = (await db.execute(select(Employee).where(
+        Employee.id == target_employee_id,
+        Employee.company_id == company_id,
+        Employee.is_deleted.is_(False),
+        Employee.is_active.is_(True),
+    ))).scalar_one_or_none()
+    if not target_emp:
+        raise HTTPException(status_code=404, detail="Employee profile not found")
+    if target_employee_id != current_emp.id:
+        role = claims.get("role", "").lower()
+        if role not in {"hr_admin", "hr_manager", "admin", "company_admin"} and not (
+            role == "manager" and (target_emp.manager_id == current_emp.id or
+                                   target_emp.reporting_manager_id == current_emp.id)
+        ):
+            raise HTTPException(status_code=403, detail="Timesheet access denied")
 
     if date_from is None:
         date_from = date.today() - timedelta(days=7)
     if date_to is None:
         date_to = date.today()
+    if date_from > date_to or (date_to - date_from).days > 31:
+        raise HTTPException(status_code=422, detail="Date range must be at most 31 days")
 
     # Get existing timesheets for pattern analysis
-    ts_stmt = select(TimesheetEntry).where(
-        TimesheetEntry.employee_id == target_employee_id,
-        TimesheetEntry.entry_date >= date_from,
-        TimesheetEntry.entry_date <= date_to,
+    ts_stmt = select(TimesheetEntry, Timesheet.week_start_date).join(
+        Timesheet, TimesheetEntry.timesheet_id == Timesheet.id
+    ).join(Employee, Timesheet.employee_id == Employee.id).where(
+        Employee.id == target_employee_id,
+        Employee.company_id == company_id,
+        Timesheet.week_start_date <= date_to,
+        Timesheet.week_start_date >= date_from - timedelta(days=6),
     )
     ts_res = await db.execute(ts_stmt)
-    existing_entries = ts_res.scalars().all()
-
-    # Simple pattern-based suggestions (in production, use ML model)
     suggestions = []
-    for entry in existing_entries:
-        suggestions.append({
-            "date": entry.entry_date.isoformat(),
-            "project_id": entry.project_id,
-            "task_description": entry.task_description,
-            "hours": float(entry.hours_worked),
-            "confidence": 0.85,
-            "source": "historical_pattern",
-        })
-
-    # Add default suggestions for missing days
-    existing_dates = {e.entry_date for e in existing_entries}
-    current = date_from
-    while current <= date_to:
-        if current not in existing_dates and current.weekday() < 5:  # Weekdays only
-            suggestions.append({
-                "date": current.isoformat(),
-                "project_id": existing_entries[0].project_id if existing_entries else None,
-                "task_description": "Regular work",
-                "hours": 8.0,
-                "confidence": 0.6,
-                "source": "default_workday",
-            })
-        current += timedelta(days=1)
+    for entry, week_start in ts_res.all():
+        for offset, hours in enumerate((entry.monday_hours, entry.tuesday_hours,
+                                        entry.wednesday_hours, entry.thursday_hours,
+                                        entry.friday_hours, entry.saturday_hours,
+                                        entry.sunday_hours)):
+            entry_date = week_start + timedelta(days=offset)
+            if date_from <= entry_date <= date_to and hours > 0:
+                suggestions.append({
+                    "date": entry_date.isoformat(), "project_id": entry.project_id,
+                    "task_description": entry.description, "hours": float(hours),
+                    "source": "existing_timesheet",
+                })
 
     return APIResponse[dict](
         success=True,
@@ -531,7 +523,7 @@ async def get_ai_timesheet_suggestions(
             "employee_id": str(target_employee_id),
             "date_range": {"from": date_from.isoformat(), "to": date_to.isoformat()},
             "suggestions": suggestions,
-            "disclaimer": "Suggestions are AI-generated and require review before submission.",
+            "disclaimer": "Suggestions reflect existing entries and require review before submission.",
         },
         errors=None,
     )

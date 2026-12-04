@@ -170,7 +170,7 @@ class EmployeeOptionalHolidaySelection(Base):
         UniqueConstraint("company_id", "employee_id", "holiday_id", name="uq_opt_holiday_emp_holiday"),
         CheckConstraint(
             "status IN ('PENDING', 'APPROVED', 'REJECTED', 'CANCELLED')",
-            name="ck_opt_holiday_status_valid",
+            name="status_valid",
         ),
         Index("ix_opt_holiday_company_emp_year", "company_id", "employee_id", "holiday_year"),
         Index("ix_opt_holiday_company_status", "company_id", "status"),
@@ -184,7 +184,9 @@ class EmployeeOptionalHolidaySelection(Base):
         PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="CASCADE"), nullable=False
     )
     holiday_id: Mapped[uuid.UUID] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("holiday_calendar.id", ondelete="CASCADE"), nullable=False
+        PG_UUID(as_uuid=True),
+        ForeignKey("holiday_calendar.id", ondelete="CASCADE", name="fk_emp_opt_holiday_sel_holiday_id"),
+        nullable=False,
     )
     holiday_year: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING", server_default=text("'PENDING'"))

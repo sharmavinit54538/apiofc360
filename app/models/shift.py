@@ -240,12 +240,12 @@ class ShiftChangeRequest(Base):
     end_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     target_roster_entry_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
-        ForeignKey("shift_plan_entries.id", ondelete="SET NULL"),
+        ForeignKey("shift_plan_entries.id", ondelete="SET NULL", name="fk_shift_change_req_target_roster"),
         nullable=True,
     )
     applied_assignment_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
-        ForeignKey("employee_shift_assignments.id", ondelete="SET NULL"),
+        ForeignKey("employee_shift_assignments.id", ondelete="SET NULL", name="fk_shift_change_req_applied_assign"),
         nullable=True,
     )
     reason: Mapped[str] = mapped_column(Text, nullable=False)

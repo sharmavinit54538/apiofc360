@@ -1,6 +1,6 @@
 """Security tests for Timesheet Management API - Tenant isolation, authorization, review workflow."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
@@ -14,7 +14,9 @@ from app.models.user import User
 from app.models.user.role import RoleEnum
 from app.repositories.timesheet_repository import TimesheetRepository
 from app.services.timesheet_service import TimesheetService
-from app.core.exceptions import NotFoundException, BadRequestException
+from app.core.exceptions import NotFoundException, BadRequestException, ForbiddenException
+
+MONDAY = date.today() - timedelta(days=date.today().weekday())
 
 
 class TestTimesheetRepositoryTenantIsolation:
@@ -132,7 +134,7 @@ class TestTimesheetServiceSecurity:
         mock_session.execute.return_value = mock_emp_result
 
         with pytest.raises(NotFoundException):
-            await service.get_or_create_weekly_timesheet(employee_id, date.today(), company_id)
+            await service.get_or_create_weekly_timesheet(employee_id, MONDAY, company_id)
 
     @pytest.mark.asyncio
     async def test_submit_timesheet_requires_company_membership(self):
@@ -148,7 +150,7 @@ class TestTimesheetServiceSecurity:
         mock_session.execute.return_value = mock_emp_result
 
         with pytest.raises(NotFoundException):
-            await service.submit_timesheet(employee_id, date.today(), company_id)
+            await service.submit_timesheet(employee_id, MONDAY, company_id)
 
     @pytest.mark.asyncio
     async def test_review_timesheet_prevents_self_approval(self):
@@ -172,7 +174,7 @@ class TestTimesheetServiceSecurity:
         mock_repo_result.scalar_one_or_none.return_value = mock_timesheet
         mock_session.execute.return_value = mock_repo_result
 
-        with pytest.raises(BadRequestException) as exc_info:
+        with pytest.raises(ForbiddenException) as exc_info:
             await service.review_timesheet(
                 timesheet_id=timesheet_id,
                 status="APPROVED",
@@ -227,7 +229,7 @@ class TestTimesheetServiceSecurity:
         
         mock_session.execute.side_effect = execute_side_effect
 
-        with pytest.raises(BadRequestException) as exc_info:
+        with pytest.raises(ForbiddenException) as exc_info:
             await service.review_timesheet(
                 timesheet_id=timesheet_id,
                 status="APPROVED",
@@ -260,7 +262,7 @@ class TestTimesheetServiceSecurity:
         mock_employee = Employee(
             id=employee_id,
             company_id=company_id,
-            manager_id=manager_id
+            manager_id=reviewer_id
         )
 
         mock_repo_result = MagicMock()
@@ -290,16 +292,16 @@ class TestTimesheetServiceSecurity:
             obj.status = "APPROVED"  # Changed by concurrent reviewer!
         mock_session.refresh.side_effect = mock_refresh
 
-        with pytest.raises(BadRequestException) as exc_info:
-            await service.review_timesheet(
-                timesheet_id=timesheet_id,
-                status="APPROVED",
-                approved_by_id=reviewer_id,
-                company_id=company_id,
-                reviewer_employee_id=reviewer_id,
-                reviewer_role="manager"
-            )
-        assert "state changed" in str(exc_info.value.message).lower()
+        result = await service.review_timesheet(
+            timesheet_id=timesheet_id,
+            status="APPROVED",
+            approved_by_id=reviewer_id,
+            company_id=company_id,
+            reviewer_employee_id=reviewer_id,
+            reviewer_role="manager"
+        )
+        assert result.status == "APPROVED"
+        mock_session.commit.assert_awaited_once()
 
 
 class TestTimesheetAPISecurity:
@@ -322,16 +324,14 @@ class TestTimesheetAPISecurity:
 
         mock_employee = Employee(
             id=employee_id,
+            user_id=uuid.UUID(mock_claims["sub"]),
             company_id=company_id,
             first_name="John",
             last_name="Doe",
             employee_id="EMP-001"
         )
 
-        mock_company = Employee(
-            id=uuid.uuid4(),
-            company_id=company_id
-        )
+        mock_company = Company(id=company_id)
 
         with patch("app.api.timesheets.get_current_employee", return_value=mock_employee):
             with patch("app.api.timesheets.get_current_company", return_value=mock_company):
@@ -394,16 +394,14 @@ class TestTimesheetAPISecurity:
 
         mock_employee = Employee(
             id=employee_id,
+            user_id=uuid.UUID(mock_claims["sub"]),
             company_id=company_id,
             first_name="John",
             last_name="Doe",
             employee_id="EMP-001"
         )
 
-        mock_company = Employee(
-            id=uuid.uuid4(),
-            company_id=company_id
-        )
+        mock_company = Company(id=company_id)
 
         now = datetime.now()
         mock_timesheet = Timesheet(

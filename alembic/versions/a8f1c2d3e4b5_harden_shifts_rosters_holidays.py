@@ -240,7 +240,7 @@ def upgrade() -> None:
             sa.UniqueConstraint("company_id", "employee_id", "holiday_id", name="uq_opt_holiday_emp_holiday"),
             sa.CheckConstraint(
                 "status IN ('PENDING', 'APPROVED', 'REJECTED', 'CANCELLED')",
-                name="ck_employee_optional_holiday_selections_ck_opt_holiday_status_valid",
+                name="ck_employee_optional_holiday_selections_status_valid",
             ),
             sa.ForeignKeyConstraint(
                 ["company_id"], ["companies.id"], name="fk_employee_optional_holiday_selections_company_id_companies", ondelete="CASCADE"
@@ -249,7 +249,7 @@ def upgrade() -> None:
                 ["employee_id"], ["employees.id"], name="fk_employee_optional_holiday_selections_employee_id_employees", ondelete="CASCADE"
             ),
             sa.ForeignKeyConstraint(
-                ["holiday_id"], ["holiday_calendar.id"], name="fk_employee_optional_holiday_selections_holiday_id_holiday_calendar", ondelete="CASCADE"
+                ["holiday_id"], ["holiday_calendar.id"], name="fk_emp_opt_holiday_sel_holiday_id", ondelete="CASCADE"
             ),
             sa.ForeignKeyConstraint(
                 ["selected_by"], ["users.id"], name="fk_employee_optional_holiday_selections_selected_by_users", ondelete="SET NULL"
@@ -365,7 +365,7 @@ def upgrade() -> None:
                     s.id, s.company_id, s.id, COALESCE(s.version, 1), DATE '1970-01-01', NULL,
                     s.code, s.name, s.start_time, s.end_time, s.is_overnight, s.duration_minutes,
                     s.grace_period_minutes, s.break_duration_minutes, s.work_hours,
-                    s.is_night_shift, s.night_premium_percent, s.working_days, s.is_active,
+                    s.is_night_shift, s.night_premium_percent, s.working_days::json, s.is_active,
                     'Initial snapshot backfilled by migration', s.created_at
                 FROM shifts s
                 WHERE NOT EXISTS (
@@ -412,7 +412,7 @@ def upgrade() -> None:
         "shift_change_requests", sa.Column("applied_assignment_id", postgresql.UUID(as_uuid=True), nullable=True)
     )
     safe_create_foreign_key(
-        "fk_shift_change_requests_target_roster_entry_id_shift_p_bb41",
+        "fk_shift_change_req_target_roster",
         "shift_change_requests",
         "shift_plan_entries",
         ["target_roster_entry_id"],
@@ -420,7 +420,7 @@ def upgrade() -> None:
         ondelete="SET NULL",
     )
     safe_create_foreign_key(
-        "fk_shift_change_requests_applied_assignment_id_employee_37e9",
+        "fk_shift_change_req_applied_assign",
         "shift_change_requests",
         "employee_shift_assignments",
         ["applied_assignment_id"],
@@ -607,8 +607,8 @@ def downgrade() -> None:
         safe_drop_column("shift_plans", col)
 
     safe_drop_constraint("ck_shift_change_requests_ck_shift_change_req_dates", "shift_change_requests", "check")
-    safe_drop_constraint("fk_shift_change_requests_applied_assignment_id_employee_37e9", "shift_change_requests", "foreignkey")
-    safe_drop_constraint("fk_shift_change_requests_target_roster_entry_id_shift_p_bb41", "shift_change_requests", "foreignkey")
+    safe_drop_constraint("fk_shift_change_req_applied_assign", "shift_change_requests", "foreignkey")
+    safe_drop_constraint("fk_shift_change_req_target_roster", "shift_change_requests", "foreignkey")
     for col in ("applied_assignment_id", "target_roster_entry_id", "end_date"):
         safe_drop_column("shift_change_requests", col)
 
