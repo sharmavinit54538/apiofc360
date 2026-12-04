@@ -147,7 +147,9 @@ class JDGeneratorService:
     @staticmethod
     def _llm_timeout_seconds() -> float:
         if _background_jd.get():
-            return min(float(settings.AI_JD_JOB_TIMEOUT_SECONDS), 300.0)
+            # Background jobs have their own deadline. A cold model or a repair
+            # pass must not be cut off by the interactive request timeout.
+            return float(settings.AI_JD_JOB_TIMEOUT_SECONDS)
         # JD inference has its own deadline; the shared chat timeout is too short
         # for a cold Ollama model and must not constrain this endpoint.
         return max(10.0, min(float(settings.AI_JD_TIMEOUT_SECONDS), 105.0))

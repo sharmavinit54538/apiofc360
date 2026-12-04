@@ -163,14 +163,21 @@ async def run_jd_job(job_id: str) -> None:
             await _save(latest)
         raise
     except Exception as exc:
+        logger.exception(
+            "ai_jd_job stage=failed error_type=%s error_code=%s duration_ms=%.1f",
+            type(exc).__name__, getattr(exc, "code", "AI_GENERATION_FAILED"),
+            (time.perf_counter() - started) * 1000,
+        )
         latest = await _load(job_id)
         if latest and latest["state"] != "CANCELLED":
             latest["state"] = "FAILED"
-            latest["error"] = {"code": getattr(exc, "code", "AI_GENERATION_FAILED"), "message": "AI generation failed. Please retry or use the manual JD template."}
+            latest["error"] = {
+                "code": getattr(exc, "code", "AI_GENERATION_FAILED"),
+                "message": str(exc) if isinstance(exc, AppException) else "AI generation failed. Please retry or use the manual JD template.",
+            }
             latest["payload"] = None
             latest["company_context"] = None
             await _save(latest)
-        logger.warning("ai_jd_job stage=failed error_type=%s duration_ms=%.1f", type(exc).__name__, (time.perf_counter() - started) * 1000)
     finally:
         latest = await _load(job_id)
         if latest:

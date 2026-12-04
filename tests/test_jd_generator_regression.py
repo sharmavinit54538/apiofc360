@@ -362,6 +362,18 @@ async def test_ai_timeout_and_unavailable_raise_504_and_503():
     assert getattr(exc_d.value, "status_code", None) == 503
 
 
+def test_background_jd_uses_configured_job_timeout(monkeypatch):
+    from app.core.config import settings
+    from app.services.jd_generator_service import reset_background_jd, set_background_jd
+
+    monkeypatch.setattr(settings, "AI_JD_JOB_TIMEOUT_SECONDS", 600)
+    token = set_background_jd(True)
+    try:
+        assert JDGeneratorService._llm_timeout_seconds() == 600
+    finally:
+        reset_background_jd(token)
+
+
 @pytest.mark.asyncio
 async def test_duplicate_concurrent_requests_deduplicate_to_single_llm_call():
     async def slow_llm(*args, **kwargs):
