@@ -7,7 +7,16 @@ from fastapi import APIRouter, Body, HTTPException, status
 from pydantic import BaseModel
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _uid, _as_uuid
+from app.api.payroll.permissions import (
+    PAYROLL_APPROVE,
+    PAYROLL_CALCULATE,
+    PAYROLL_PROCESS,
+    PAYROLL_READ,
+    PAYROLL_SALARY_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+    _uid,
+)
 from app.api.payroll.responses import success_response
 from app.api.payroll.services.overtime_service import OvertimeService
 from app.schemas.auth import APIResponse
@@ -25,8 +34,8 @@ async def list_overtime(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_PROCESS, PAYROLL_CALCULATE)
+    cid = _require_tenant_id(claims)
     service = OvertimeService(db, company_id=cid, actor_id=_uid(claims))
     items = await service.list_overtime(employee_id)
     return success_response({"items": items, "total": len(items)}, "Overtime entries retrieved.")
@@ -38,8 +47,8 @@ async def create_overtime(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_PROCESS, PAYROLL_CALCULATE, PAYROLL_SALARY_MANAGE)
+    cid = _require_tenant_id(claims)
     service = OvertimeService(db, company_id=cid, actor_id=_uid(claims))
     try:
         res = await service.create_overtime(payload)
@@ -57,8 +66,8 @@ async def approve_overtime(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_APPROVE, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
+    cid = _require_tenant_id(claims)
     service = OvertimeService(db, company_id=cid, actor_id=_uid(claims))
     try:
         res = await service.approve_overtime(overtime_id)
@@ -75,8 +84,8 @@ async def reject_overtime(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_APPROVE, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
+    cid = _require_tenant_id(claims)
     service = OvertimeService(db, company_id=cid, actor_id=_uid(claims))
     reason = payload.get("reason", "Overtime request rejected by management")
     try:
@@ -93,8 +102,8 @@ async def copilot_chat(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_PROCESS, PAYROLL_CALCULATE)
+    cid = _require_tenant_id(claims)
     service = OvertimeService(db, company_id=cid, actor_id=_uid(claims))
     res = await service.copilot_chat(payload.query)
     return success_response(res, "Copilot reply generated.")

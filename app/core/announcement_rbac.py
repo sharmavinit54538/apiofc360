@@ -350,17 +350,27 @@ async def get_announcement_actor(
         )
     ).scalar_one_or_none()
 
-    candidate_roles = {r for r in (raw_role, op_role) if r}
-    if employee and employee.role:
-        candidate_roles.add(str(employee.role).strip().lower())
+    custom_role_from_emp = (
+        str(employee.role).strip().lower()
+        if employee and employee.role and str(employee.role).strip()
+        else ""
+    )
+    custom_claim_role = ""
     for claim_key in ("custom_role_code", "role_code"):
         val = claims.get(claim_key)
         if isinstance(val, str) and val.strip():
-            candidate_roles.add(val.strip().lower())
+            custom_claim_role = val.strip().lower()
+            break
+
+    # Prioritize explicit custom enterprise role (e.g. hr_business_partner, legal_admin) over base enum role
+    prioritized_roles = {r for r in (custom_claim_role, custom_role_from_emp) if r}
+    candidate_roles = prioritized_roles or {r for r in (raw_role, op_role) if r}
 
     is_org_admin = (
         (raw_role in ORG_ADMIN_ANNOUNCEMENT_ROLES or op_role in ORG_ADMIN_ANNOUNCEMENT_ROLES)
         and raw_role not in NON_DELEGATED_ENTERPRISE_ROLES
+        and custom_role_from_emp not in NON_DELEGATED_ENTERPRISE_ROLES
+        and custom_claim_role not in NON_DELEGATED_ENTERPRISE_ROLES
     )
 
     is_manager_role = (raw_role == "manager" or op_role == "manager") and not is_org_admin

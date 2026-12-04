@@ -18,8 +18,12 @@ from sqlalchemy.orm import contains_eager, load_only, selectinload
 from app.api.payroll.constants import ADMIN_ROLES
 from app.api.payroll.dependencies import Claims, OptionalClaims
 from app.api.payroll.permissions import (
+    PAYROLL_PAYSLIP_SELF,
+    PAYROLL_PROCESS,
+    PAYROLL_READ,
+    PAYROLL_SETTINGS_MANAGE,
     _is_payslip_admin_authorized,
-    _reject_super_admin,
+    _require_payroll_permission,
     _require_payslip_manager_or_admin,
     _require_tenant_id,
     _role,
@@ -82,13 +86,7 @@ async def _resolve_current_employee_id(
 
 
 def _require_payslip_settings_admin(claims: Claims) -> None:
-    verified = _reject_super_admin(claims)
-    role = _role(verified)
-    if role not in (*ADMIN_ROLES, RoleEnum.EXECUTIVE.value):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only authorized Organization/HR Admins can modify company payslip branding settings.",
-        )
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
 
 
 class PayslipDeliveryRequest(BaseModel):
@@ -202,6 +200,7 @@ async def get_my_ytd_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ)
     c_uuid = _require_tenant_id(claims)
     emp_id = await _resolve_current_employee_id(db, claims, company_id=c_uuid)
     if not emp_id:
@@ -232,6 +231,7 @@ async def get_my_payslips_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ)
     c_uuid = _require_tenant_id(claims)
     emp_id = await _resolve_current_employee_id(db, claims, company_id=c_uuid)
     if not emp_id:
@@ -292,6 +292,7 @@ async def download_my_payslip_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ)
     c_uuid = _require_tenant_id(claims)
     emp_id = await _resolve_current_employee_id(db, claims, company_id=c_uuid)
     if not emp_id:
@@ -325,6 +326,7 @@ async def get_my_provision_slips_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ)
     c_uuid = _require_tenant_id(claims)
     emp_id = await _resolve_current_employee_id(db, claims, company_id=c_uuid)
     if not emp_id:
@@ -694,6 +696,7 @@ async def _load_authorized_payslip(
     action_label: str = "payslip",
     signed_token: Optional[str] = None,
 ) -> tuple[Payslip, uuid.UUID]:
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_PROCESS)
     c_uuid = _require_tenant_id(claims)
     stmt = (
         select(Payslip)
@@ -894,6 +897,7 @@ async def get_payslip_detail_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_PROCESS)
     c_uuid = _require_tenant_id(claims)
     if not await _is_payslip_admin_authorized(db, claims, c_uuid):
         caller_emp_id = await _resolve_current_employee_id(db, claims, company_id=c_uuid)
@@ -924,6 +928,7 @@ async def download_provision_slip_pdf(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_PROCESS)
     c_uuid = _require_tenant_id(claims)
     employee_id: Optional[uuid.UUID] = None
     if not await _is_payslip_admin_authorized(db, claims, c_uuid):

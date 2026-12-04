@@ -371,5 +371,5 @@ class BonusService:
         elif "formula" in lower or "rating" in lower:
             reply = "💰 Formula Calculator: Ratings above 4.5 earn 15% to 20% annual basic salary multipliers."
         else:
-            reply = "🤖 Aurix AI Bonus Intelligence: All bonus allocations are 100% integrated with monthly payroll runs under Company Compensation Policy."
+            reply = "🤖 OFC360 AI Bonus Intelligence: All bonus allocations are 100% integrated with monthly payroll runs under Company Compensation Policy."
         return {"query": query, "reply": reply}

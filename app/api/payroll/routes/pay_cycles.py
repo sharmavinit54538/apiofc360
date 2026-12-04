@@ -9,7 +9,15 @@ from sqlalchemy import select, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_admin, _require_tenant_id
+from app.api.payroll.permissions import (
+    PAYROLL_CALCULATE,
+    PAYROLL_FINALIZE,
+    PAYROLL_PROCESS,
+    PAYROLL_READ,
+    PAYROLL_SETTINGS_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+)
 from app.api.payroll.responses import success_response
 from app.models.payroll import PayrollAuditLog
 from app.schemas.auth import APIResponse
@@ -57,9 +65,8 @@ async def list_payroll_cycles(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     res = await PayrollCycleService.list_cycles(db, company_id=c_uuid, status_filter=status_filter, page=page, page_size=page_size)
     items = [_period_to_dict(c) for c in res["items"]]
     return success_response({"items": items, "total": res["total"], "page": res["page"], "page_size": res["page_size"]}, "Payroll periods retrieved successfully.")
@@ -70,7 +77,8 @@ async def get_payroll_cycle_logs(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ)
+    _require_tenant_id(claims)
     logs = await PayrollCycleService.get_logs(db)
     return success_response(logs, "Payroll period logs retrieved successfully.")
 
@@ -80,7 +88,8 @@ async def get_payroll_cycle_history(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ)
+    _require_tenant_id(claims)
     logs = await PayrollCycleService.get_logs(db)
     return success_response(logs, "Payroll period history retrieved successfully.")
 
@@ -91,8 +100,8 @@ async def get_payroll_cycle_details(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     period = await PayrollCycleService.get_cycle(db, cycle_id, company_id=c_uuid)
     return success_response(_period_to_dict(period), "Payroll period details retrieved.")
 
@@ -104,8 +113,8 @@ async def create_payroll_cycle(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_CALCULATE, PAYROLL_PROCESS, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     user_id = uuid.UUID(claims.get("sub")) if claims.get("sub") else None
     user_role = claims.get("role")
 
@@ -135,8 +144,8 @@ async def update_payroll_cycle(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_PROCESS)
+    c_uuid = _require_tenant_id(claims)
     period = await PayrollCycleService.get_cycle(db, cycle_id, company_id=c_uuid)
     # Simple update - just update allowed fields
     for field in ["name", "remarks", "start_date", "end_date", "processing_date", "payment_date"]:
@@ -157,8 +166,8 @@ async def delete_payroll_cycle(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_FINALIZE)
+    c_uuid = _require_tenant_id(claims)
     period = await PayrollCycleService.get_cycle(db, cycle_id, company_id=c_uuid)
     if period.status not in ("OPEN", "DRAFT"):
         raise HTTPException(status_code=400, detail="Only OPEN/DRAFT periods can be deleted.")
@@ -173,8 +182,8 @@ async def lock_payroll_cycle(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_FINALIZE, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     user_id = uuid.UUID(claims.get("sub")) if claims.get("sub") else None
     user_role = claims.get("role")
     locked = await PayrollCycleService.lock_cycle(db, cycle_id, user_id=user_id, user_role=user_role, company_id=c_uuid)
@@ -189,8 +198,8 @@ async def unlock_payroll_cycle(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_FINALIZE, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     user_id = uuid.UUID(claims.get("sub")) if claims.get("sub") else None
     user_role = claims.get("role")
     unlocked = await PayrollCycleService.reopen_cycle(db, cycle_id, reason="Unlocked by admin", user_id=user_id, user_role=user_role, company_id=c_uuid)
@@ -205,8 +214,8 @@ async def void_payroll_cycle(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_FINALIZE, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     user_id = uuid.UUID(claims.get("sub")) if claims.get("sub") else None
     user_role = claims.get("role")
     voided = await PayrollCycleService.void_cycle(db, cycle_id, reason="Voided by admin", user_id=user_id, user_role=user_role, company_id=c_uuid)

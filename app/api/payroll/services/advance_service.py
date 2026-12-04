@@ -359,5 +359,5 @@ class AdvanceService:
         elif "emi" in lower or "calculator" in lower:
             reply = "💰 EMI Calculation: Salary advance EMIs are calculated with 0% interest for emergency requests, auto-deducted during monthly salary processing."
         else:
-            reply = "🤖 Aurix AI Financial Assistant: Salary advance repayments are 100% integrated with monthly payroll runs under Company Policy."
+            reply = "🤖 OFC360 AI Financial Assistant: Salary advance repayments are 100% integrated with monthly payroll runs under Company Policy."
         return {"query": query, "reply": reply}

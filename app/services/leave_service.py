@@ -513,11 +513,8 @@ class LeaveService:
                     message=f"Leave cannot be applied for dates more than {LEAVE_BACKDATE_DAYS} days in the past."
                 )
 
-        # Payroll cut-off applies to new leave applications
-        await assert_attendance_period_editable(
-            self.session, company_id, data.start_date,
-            action="apply for leave",
-        )
+        # Payroll cut-off applies to new leave applications - check ALL affected periods
+        await self.validate_payroll_periods_not_locked(company_id, data.start_date, data.end_date, role)
 
         # Check for active or pending overlapping leaves
         has_overlap = await self.repo.check_leave_overlap(employee_id, data.start_date, data.end_date)
@@ -559,6 +556,7 @@ class LeaveService:
         emp = await self.session.get(Employee, employee_id)
         if emp and emp.company_id:
             from app.services import notification_service
+            from app.models.user import User
 
             manager_user_id = None
             mgr_id = emp.reporting_manager_id or emp.manager_id
@@ -730,6 +728,11 @@ class LeaveService:
         if leave.status != "PENDING":
             raise BadRequestException(message="Leave request is not in PENDING state.")
 
+        # Check all affected payroll periods for retroactive approval
+        await self.validate_payroll_periods_not_locked(
+            reviewer_company_id, leave.start_date, leave.end_date, reviewer_role
+        )
+        
         period = await assert_attendance_period_editable(
             self.session, reviewer_company_id, leave.start_date,
             action="review leave for a closed payroll period",
@@ -907,6 +910,11 @@ class LeaveService:
         if not emp or emp.company_id != caller_company_id:
             raise NotFoundException(message="Leave request not found.")
 
+        # Check all affected payroll periods for cancellation
+        await self.validate_payroll_periods_not_locked(
+            caller_company_id, leave.start_date, leave.end_date, caller_role
+        )
+
         await assert_attendance_period_editable(
             self.session, caller_company_id, leave.start_date,
             action="modify or cancel leave",
@@ -1053,3 +1061,124 @@ class LeaveService:
             to_date=to_date,
         )
         return items, total
+
+    async def calculate_leave_allocation_per_period(
+        self,
+        employee_id: uuid.UUID,
+        leave_type: str,
+        start_date: date,
+        end_date: date,
+        duration_type: LeaveDurationType = "FULL_DAY",
+        half_day_dates: list[date] | None = None,
+    ) -> list[dict]:
+        """Calculate leave days allocated per entitlement period (year).
+        
+        Returns a list of dicts with: period_start, period_end, leave_days, policy_id
+        """
+        from app.models.payroll_models import PayrollPeriod
+        
+        applicant = await self.session.get(Employee, employee_id)
+        if not applicant or not applicant.company_id:
+            return []
+        
+        company_id = applicant.company_id
+        allocation = []
+        current_date = start_date
+        
+        while current_date <= end_date:
+            # Get the payroll period for this date
+            period_stmt = select(PayrollPeriod).where(
+                PayrollPeriod.company_id == company_id,
+                PayrollPeriod.start_date <= current_date,
+                PayrollPeriod.end_date >= current_date,
+            ).order_by(PayrollPeriod.start_date.desc()).limit(1)
+            period_result = await self.session.execute(period_stmt)
+            period = period_result.scalars().first()
+            
+            if period:
+                period_end = min(end_date, period.end_date)
+            else:
+                # Fallback to calendar year
+                period_end = min(end_date, date(current_date.year, 12, 31))
+            
+            # Calculate days for this period segment
+            segment_days = await calculate_leave_duration(
+                self.session,
+                employee_id,
+                company_id,
+                leave_type,
+                current_date,
+                period_end,
+                duration_type=duration_type if current_date == start_date else "FULL_DAY",
+                half_day_dates=half_day_dates,
+            )
+            
+            if segment_days > 0:
+                # Get policy for this period
+                policy = await self.repo.get_employee_leave_policy_by_type_for_date(
+                    employee_id, leave_type, target_date=current_date
+                )
+                allocation.append({
+                    "period_start": current_date,
+                    "period_end": period_end,
+                    "leave_days": segment_days,
+                    "policy_id": policy.id if policy else None,
+                    "payroll_period_id": period.id if period else None,
+                })
+            
+            current_date = period_end + timedelta(days=1)
+        
+        return allocation
+
+    async def check_all_affected_payroll_periods(
+        self,
+        company_id: uuid.UUID,
+        start_date: date,
+        end_date: date,
+    ) -> list:
+        """Check all payroll periods affected by a leave date range.
+        
+        Returns list of affected PayrollPeriod objects.
+        """
+        from app.models.payroll_models import PayrollPeriod
+        
+        stmt = select(PayrollPeriod).where(
+            PayrollPeriod.company_id == company_id,
+            PayrollPeriod.start_date <= end_date,
+            PayrollPeriod.end_date >= start_date,
+        ).order_by(PayrollPeriod.start_date)
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def validate_payroll_periods_not_locked(
+        self,
+        company_id: uuid.UUID,
+        start_date: date,
+        end_date: date,
+        actor_role: str = "employee",
+    ) -> None:
+        """Validate that all affected payroll periods are editable.
+        
+        Raises BadRequestException if any period is locked and actor doesn't have retroactive permission.
+        """
+        from app.attendance.services.validation_service import (
+            assert_attendance_period_editable, attendance_period_block_reason,
+        )
+        from app.models.payroll_models import PayrollPeriod
+        
+        periods = await self.check_all_affected_payroll_periods(company_id, start_date, end_date)
+        
+        for period in periods:
+            reason = attendance_period_block_reason(period)
+            if reason is not None:
+                # Check if actor has retroactive permission
+                if actor_role.lower() not in ("hr_admin", "manager") or not actor_role:
+                    raise BadRequestException(
+                        message=f"Cannot modify leave: payroll period {period.period_month}/{period.period_year} is locked ({reason})."
+                    )
+                # For authorized roles, we still need to check if retroactive is allowed
+                await assert_attendance_period_editable(
+                    self.session, company_id, period.start_date,
+                    action="modify leave for a locked payroll period",
+                    allow_retroactive=True, actor_role=actor_role,
+                )

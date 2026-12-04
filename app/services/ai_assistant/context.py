@@ -35,6 +35,12 @@ _PAYROLL_PERM_CODES = (
     "payroll:view_salaries",
     "payroll:view_payslips",
     "payroll:manage_payslips",
+    "payroll.read",
+    "payroll.reports",
+    "payroll.salary.manage",
+    "payroll.process",
+    "payroll.approve",
+    "payroll.finalize",
 )
 
 _DIRECTORY_PERM_CODES = (
@@ -296,44 +302,50 @@ class AISecurityContext:
         return self.operational_role in ("hr_admin", "executive", "it_admin", "recruiter")
 
     def can_access_payroll_org(self) -> bool:
-        """Org-level payroll status/metrics access (strictly excludes Super Admin)."""
+        """Org-level payroll status/metrics access (strictly excludes Super Admin & IT Admin)."""
         if self.is_super_admin or self.operational_role == "super_admin":
+            return False
+        if self.operational_role == "it_admin":
             return False
         if self._is_payroll_custom_restricted():
             return False
-        if self.operational_role == "hr_admin":
+        if self.operational_role in ("org_owner", "hr_admin", "payroll_admin", "finance_admin"):
             return True
         if self.operational_role == "manager":
             return bool(self.manager_flags.get("can_view_payroll")) and self.has_permission(
-                "PAYROLL_VIEW", "payroll:view", "payroll:read", "SALARY_VIEW", "payroll:manage"
+                "PAYROLL_VIEW", "payroll:view", "payroll:read", "payroll.read", "SALARY_VIEW", "payroll:manage"
             )
         if self.operational_role == "executive":
             return self.has_permission(
-                "PAYROLL_VIEW", "payroll:view", "payroll:read", "payroll:summary", "SALARY_VIEW", "payroll:manage"
+                "PAYROLL_VIEW", "payroll:view", "payroll:read", "payroll.read", "payroll:summary", "SALARY_VIEW", "payroll:manage"
             )
-        return self.has_permission("PAYROLL_VIEW", "payroll:view", "payroll:read", "SALARY_VIEW", "payroll:manage")
+        return self.has_permission("PAYROLL_VIEW", "payroll:view", "payroll:read", "payroll.read", "SALARY_VIEW", "payroll:manage")
 
     def can_access_individual_salaries(self) -> bool:
-        """Individual employee salary access (strictly excludes Super Admin)."""
+        """Individual employee salary access (strictly excludes Super Admin & IT Admin)."""
         if self.is_super_admin or self.operational_role == "super_admin":
+            return False
+        if self.operational_role == "it_admin":
             return False
         if self._is_payroll_custom_restricted():
             return False
-        if self.operational_role == "hr_admin":
+        if self.operational_role in ("org_owner", "hr_admin", "payroll_admin"):
             return True
         if self.operational_role == "manager":
             return bool(self.manager_flags.get("can_view_payroll")) and self.has_permission(
-                "SALARY_VIEW", "payroll:view_salaries", "payroll:manage"
+                "SALARY_VIEW", "payroll:view_salaries", "payroll.salary.manage", "payroll:manage"
             )
-        return self.has_permission("SALARY_VIEW", "payroll:view_salaries", "payroll:manage")
+        return self.has_permission("SALARY_VIEW", "payroll:view_salaries", "payroll.salary.manage", "payroll:manage")
 
     def can_access_manager_payslips(self) -> bool:
         """Payslip access aligned with app/api/payroll/permissions.py."""
         if self.is_super_admin or self.operational_role == "super_admin":
             return False
+        if self.operational_role == "it_admin":
+            return False
         if self._is_payroll_custom_restricted():
             return False
-        if self.operational_role == "hr_admin":
+        if self.operational_role in ("org_owner", "hr_admin", "payroll_admin"):
             return True
         if self.operational_role == "manager":
             return bool(self.allow_manager_payslip_access) and self.has_permission(

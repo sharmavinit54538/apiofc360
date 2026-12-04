@@ -9,8 +9,14 @@ from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import select, func
 from datetime import datetime, timedelta
 
-from app.api.payroll.dependencies import DB, Claims, OptionalClaims
-from app.api.payroll.permissions import _require_admin_or_manager, _is_admin_or_manager, _require_tenant_id
+from app.api.payroll.dependencies import DB, Claims
+from app.api.payroll.permissions import (
+    PAYROLL_APPROVE,
+    PAYROLL_READ,
+    PAYROLL_SALARY_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+)
 from app.api.payroll.responses import success_response
 from app.api.payroll.serializers import _salary_dict
 from app.api.payroll.services.salary_service import SalaryService
@@ -64,7 +70,9 @@ async def get_employee_salary_structure(
     claims: Claims,
     db: DB,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    company_id = _require_tenant_id(claims)
+    await _owned_employee(db, employee_id, company_id)
     service = SalaryService(db)
     data = await service.get_by_employee(employee_id)
     return success_response(data, "Salary structure retrieved.")
@@ -72,44 +80,39 @@ async def get_employee_salary_structure(
 
 @router.get("/salary-structures", response_model=APIResponse[dict], summary="List all salary structures")
 async def list_salary_structures_alias(
-    claims: OptionalClaims,
+    claims: Claims,
     db: DB,
     search: Optional[str] = Query(None),
     department: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
 ) -> APIResponse[dict]:
-    if not _is_admin_or_manager(claims):
-        return success_response({"items": [], "total": 0, "page": page, "page_size": page_size}, "Salary structures retrieved.")
-    try:
-        company_id = uuid.UUID(str(claims.get("company_id"))) if claims and claims.get("company_id") else None
-        stmt = select(SalaryStructure).where(SalaryStructure.is_active == True)
-        if company_id:
-            stmt = stmt.where(SalaryStructure.company_id == company_id)
-        result = await db.execute(stmt.offset((page - 1) * page_size).limit(page_size))
-        structures = result.scalars().all()
-        items = [_salary_dict(s) for s in structures]
-    except Exception:
-        items = []
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    company_id = _require_tenant_id(claims)
+    stmt = select(SalaryStructure).where(
+        SalaryStructure.company_id == company_id,
+        SalaryStructure.is_active == True,  # noqa: E712
+    )
+    result = await db.execute(stmt.offset((page - 1) * page_size).limit(page_size))
+    structures = result.scalars().all()
+    items = [_salary_dict(s) for s in structures]
     return success_response({"items": items, "total": len(items), "page": page, "page_size": page_size}, "Salary structures retrieved.")
 
 
 @router.get("/salary-structures/audit", response_model=APIResponse[dict], summary="Get salary structures audit log")
 async def get_salary_structures_audit(
-    claims: OptionalClaims,
+    claims: Claims,
     db: DB,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    company_id = None
-    if claims and claims.get("company_id"):
-        try:
-            company_id = uuid.UUID(str(claims["company_id"]))
-        except (ValueError, TypeError):
-            company_id = None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    company_id = _require_tenant_id(claims)
 
-    stmt = select(AuditLog).where(AuditLog.action.ilike("%salary%")).order_by(AuditLog.created_at.desc()).limit(100)
-    if company_id is not None:
-        stmt = stmt.where(AuditLog.company_id == company_id)
+    stmt = (
+        select(AuditLog)
+        .where(AuditLog.company_id == company_id, AuditLog.action.ilike("%salary%"))
+        .order_by(AuditLog.created_at.desc())
+        .limit(100)
+    )
 
     result = await db.execute(stmt)
     logs = result.scalars().all()
@@ -133,18 +136,11 @@ async def get_salary_structures_audit(
 
 @router.get("/salary-structures/ai-insights", response_model=APIResponse[dict], summary="Get salary structure AI insights")
 async def get_salary_structures_ai_insights(
-    claims: OptionalClaims,
+    claims: Claims,
     db: DB,
 ) -> APIResponse[dict]:
-    if not _is_admin_or_manager(claims):
-        return success_response({"items": [], "total": 0}, "Salary structure AI insights retrieved.")
-
-    company_id = None
-    if claims and claims.get("company_id"):
-        try:
-            company_id = uuid.UUID(str(claims["company_id"]))
-        except (ValueError, TypeError):
-            company_id = None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    company_id = _require_tenant_id(claims)
 
     insights = []
 
@@ -241,17 +237,13 @@ async def get_salary_structure_by_id(
     structure that does not exist) answers ``404 Not Found`` — never ``403``, so
     the existence of another tenant's record is never disclosed.
     """
-    _require_admin_or_manager(claims)
-    company_id = None
-    if claims and claims.get("company_id"):
-        try:
-            company_id = uuid.UUID(str(claims["company_id"]))
-        except (ValueError, TypeError):
-            company_id = None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    company_id = _require_tenant_id(claims)
 
-    stmt = select(SalaryStructure).where(SalaryStructure.id == structure_id)
-    if company_id is not None:
-        stmt = stmt.where(SalaryStructure.company_id == company_id)
+    stmt = select(SalaryStructure).where(
+        SalaryStructure.id == structure_id,
+        SalaryStructure.company_id == company_id,
+    )
 
     structure = (await db.execute(stmt)).scalar_one_or_none()
     if not structure:
@@ -268,7 +260,7 @@ async def create_salary_structure(
     db: DB,
     body: dict = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE)
     company_id = _require_tenant_id(claims)
     payload = body or {}
     try:
@@ -298,7 +290,7 @@ async def update_salary_structure(
     db: DB,
     body: dict = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE)
     company_id = _require_tenant_id(claims)
     structure = (await db.execute(select(SalaryStructure).where(
         SalaryStructure.id == structure_id, SalaryStructure.company_id == company_id,
@@ -319,7 +311,8 @@ async def clone_salary_structure(
     db: DB,
     body: dict = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     new_id = str(uuid.uuid4())
     name = (body or {}).get("name", "Cloned Structure")
     return success_response({"id": new_id, "name": name, "status": "DRAFT"}, "Salary structure cloned.")
@@ -332,7 +325,7 @@ async def assign_salary_structure(
     db: DB,
     body: dict = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE)
     company_id = _require_tenant_id(claims)
     source = (await db.execute(select(SalaryStructure).where(
         SalaryStructure.id == structure_id, SalaryStructure.company_id == company_id,
@@ -369,7 +362,8 @@ async def approve_salary_structure(
     db: DB,
     body: dict = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_APPROVE)
+    _require_tenant_id(claims)
     decision = (body or {}).get("decision", "APPROVE")
     status_str = "ACTIVE" if decision == "APPROVE" else "REJECTED"
     return success_response({"id": str(structure_id), "status": status_str}, f"Salary structure {decision.lower()}d.")
@@ -382,7 +376,8 @@ async def rollback_salary_structure_version(
     db: DB,
     body: dict = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_APPROVE)
+    _require_tenant_id(claims)
     version_id = (body or {}).get("versionId", "v1.0")
     return success_response({"id": str(structure_id), "version": version_id, "status": "ACTIVE"}, "Salary structure rolled back.")
 

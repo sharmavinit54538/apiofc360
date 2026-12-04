@@ -245,6 +245,8 @@ class PayrollRun(Base):
     __table_args__ = (
         UniqueConstraint("company_id", "legal_entity_id", "period_month", "period_year", name="uq_payroll_run_company_period", postgresql_nulls_not_distinct=True),
         Index("ix_payroll_runs_company_id", "company_id"),
+        Index("ix_payroll_runs_company_period", "company_id", "period_year", "period_month"),
+        Index("ix_payroll_runs_company_status", "company_id", "status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -328,6 +330,7 @@ class Payslip(Base):
         Index("ix_payslips_run_employee", "payroll_run_id", "employee_id"),
         Index("ix_payslips_company_created", "company_id", "created_at"),
         Index("ix_payslips_company_period_created", "company_id", "period_year", "period_month", "created_at"),
+        Index("ix_payslips_company_run_payment", "company_id", "payroll_run_id", "payment_status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

@@ -10,7 +10,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, Field
 
 from app.api.payroll.dependencies import Claims
-from app.api.payroll.permissions import _require_admin, _require_admin_or_manager, _role, _uid
+from app.api.payroll.permissions import (
+    PAYROLL_CALCULATE,
+    PAYROLL_PROCESS,
+    PAYROLL_READ,
+    PAYROLL_REPORTS,
+    PAYROLL_SALARY_MANAGE,
+    PAYROLL_SETTINGS_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+    _role,
+    _uid,
+)
 from app.db.database import get_db_session
 from app.schemas.payroll_v2.statutory import (
     ChallanRecordRequest,
@@ -92,9 +103,8 @@ async def get_statutory_config(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_REPORTS)
+    c_uuid = _require_tenant_id(claims)
     config = await StatutoryService.get_config(db, company_id=c_uuid)
     return _ok(_config_dict(config), "Statutory configuration retrieved successfully")
 
@@ -107,9 +117,8 @@ async def update_statutory_config(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     update_data = payload.model_dump(exclude_unset=True)
     cfg = await StatutoryService.update_config(db, update_data, company_id=c_uuid)
     return _ok(_config_dict(cfg), "Statutory configuration updated successfully")
@@ -127,25 +136,11 @@ async def ca_signoff_statutory_config(
 ):
     """Clear the ``needs_ca_validation_*`` flags once a CA has validated the rates.
 
-    Restricted to admin roles (super_admin / hr_admin / it_admin) of the owning
-    organization; the configuration row is always resolved from the verified JWT
-    ``company_id`` claim, so a sign-off can never touch another tenant's config
-    (an unknown tenant answers 404, never 403).
+    Restricted to authorized tenant payroll-settings roles; platform Super Admin
+    and IT Admin are blocked.
     """
-    _require_admin(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    if not company_id_str:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Statutory configuration not found for this organization.",
-        )
-    try:
-        c_uuid = uuid.UUID(str(company_id_str))
-    except (ValueError, TypeError):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Statutory configuration not found for this organization.",
-        )
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
 
     result = await StatutoryService.ca_signoff(
         db,
@@ -167,8 +162,8 @@ async def simulate_statutory(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_CALCULATE, PAYROLL_REPORTS)
+    c_uuid = _require_tenant_id(claims)
     config = await StatutoryService.get_config(db, company_id=c_uuid)
 
     result = StatutoryService.simulate_statutory_calculation(
@@ -196,7 +191,8 @@ async def generate_statutory_report(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_PROCESS)
+    _require_tenant_id(claims)
     comp_upper = component.upper().strip()
     if comp_upper not in ("PF", "ESI", "PT", "TDS"):
         raise HTTPException(
@@ -221,9 +217,8 @@ async def get_statutory_summary(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     summary = await StatutoryService.get_summary(
         session=db, period_id=periodId, component=component, company_id=c_uuid
     )
@@ -239,9 +234,8 @@ async def get_pf_ecr(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
 
     ecr_data = await StatutoryService.generate_pf_ecr(
         session=db, period_id=period_id, company_id=c_uuid,
@@ -268,9 +262,8 @@ async def get_pf_summary(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
 
     summary = await StatutoryService.get_pf_summary(
         session=db, period_id=period_id, company_id=c_uuid
@@ -285,9 +278,8 @@ async def get_filing_calendar(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
 
     calendar = await StatutoryService.get_filing_calendar(
         session=db, company_id=c_uuid, year=year
@@ -302,9 +294,8 @@ async def record_challan(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_PROCESS, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
 
     result = await StatutoryService.record_challan(
         session=db, company_id=c_uuid, payload=payload.model_dump()
@@ -321,9 +312,8 @@ async def upload_challan_receipt(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_PROCESS, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
 
     result = await StatutoryService.upload_challan_file(
         session=db,
@@ -341,9 +331,8 @@ async def get_uan_validation_audit(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
 
     report = await StatutoryService.get_uan_validation_report(session=db, company_id=c_uuid)
     return _ok(report, "Employee UAN and PF compliance validation report generated successfully")
@@ -357,9 +346,8 @@ async def update_employee_pf_settings(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     result = await StatutoryService.update_employee_pf_settings(
         session=db,
         employee_id=employee_id,
@@ -378,9 +366,8 @@ async def download_pf_ecr(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     result = await StatutoryService.generate_pf_ecr(
         session=db, period_id=period_id, company_id=c_uuid,
         delimiter="#~#", include_invalid=False, apply_admin_minimum=False, strict=strict,
@@ -403,9 +390,8 @@ async def get_esi_return(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     result = await StatutoryService.generate_esi_return(db, period_id, c_uuid, format.lower())
     if format.lower() == "json":
         result.pop("content", None)
@@ -423,9 +409,8 @@ async def generate_esi_challan(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     result = await StatutoryService.generate_esi_challan(db, period_id, c_uuid)
     result.pop("content", None)
     result.pop("csv_text", None)
@@ -438,9 +423,8 @@ async def download_esi_challan(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     result = await StatutoryService.generate_esi_challan(db, period_id, c_uuid)
     return Response(
         content=result["csv_text"], media_type="text/csv; charset=utf-8",
@@ -454,9 +438,8 @@ async def get_lwf_summary(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     result = await StatutoryService.get_lwf_summary(db, period_id, c_uuid)
     return _ok(result, "LWF summary generated successfully")
 
@@ -479,10 +462,9 @@ async def create_form138_draft(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_PROCESS)
     period_id, fy, quarter, details = _form_payload_ids(payload)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    c_uuid = _require_tenant_id(claims)
     result = await StatutoryService.generate_form138_draft(
         db, period_id=period_id, company_id=c_uuid, quarter=quarter,
         financial_year=fy, challan_details=details, generated_by=_uid(claims),
@@ -502,9 +484,8 @@ async def download_form138(
     db: AsyncSession = Depends(get_db_session),
     format: str = Query("csv", description="csv or pdf"),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     details = {"bsr_code": bsr_code, "challan_serial_number": challan_serial_number, "challan_date": challan_date}
     result = await StatutoryService.generate_form138_draft(
         db, period_id=period_id, company_id=c_uuid, quarter=quarter,
@@ -533,9 +514,8 @@ async def download_form130(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     today = date.today()
     start_year = today.year if today.month >= 4 else today.year - 1
     fy = financial_year or f"{start_year}-{start_year + 1}"
@@ -555,7 +535,7 @@ async def generate_form130(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_PROCESS)
     raw_employee = payload.get("employee_id") or payload.get("employeeId")
     if not raw_employee:
         raise HTTPException(status_code=422, detail="employee_id is required")
@@ -566,8 +546,7 @@ async def generate_form130(
     today = date.today()
     start_year = today.year if today.month >= 4 else today.year - 1
     fy = payload.get("financial_year") or payload.get("financialYear") or f"{start_year}-{start_year + 1}"
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    c_uuid = _require_tenant_id(claims)
     result = await StatutoryService.generate_form130(
         db, employee_id=employee_id, financial_year=fy, company_id=c_uuid,
         generated_by=_uid(claims), declarations=payload.get("declarations"),
@@ -601,9 +580,8 @@ async def calculate_statutory_tds(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_CALCULATE, PAYROLL_READ, PAYROLL_REPORTS)
+    c_uuid = _require_tenant_id(claims)
     fy = payload.get("financial_year") or payload.get("financialYear") or "2024-2025"
     regime = payload.get("tax_regime") or payload.get("taxRegime") or "NEW"
     gross_paise = payload.get("annual_gross_paise") or payload.get("annualGrossPaise")
@@ -642,9 +620,8 @@ async def calculate_statutory_tds(
 
 @router.get("/statutory/tax-rules/{financial_year}/{regime}", summary="Get configurable FY tax slabs")
 async def get_fy_tax_rule(financial_year: str, regime: str, claims: Claims = None, db: AsyncSession = Depends(get_db_session)):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_REPORTS)
+    c_uuid = _require_tenant_id(claims)
     rule = await StatutoryService.get_financial_year_tax_rule(db, financial_year, regime, c_uuid)
     if rule is None:
         data = StatutoryService._default_tax_rule(financial_year, "OLD" if regime.upper().startswith("OLD") else "NEW")
@@ -658,18 +635,16 @@ async def get_fy_tax_rule(financial_year: str, regime: str, claims: Claims = Non
 
 @router.put("/statutory/tax-rules/{financial_year}/{regime}", summary="Configure FY tax slabs and deduction limits")
 async def put_fy_tax_rule(financial_year: str, regime: str, payload: dict[str, Any] = Body(default={}), claims: Claims = None, db: AsyncSession = Depends(get_db_session)):
-    _require_admin(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     rule = await StatutoryService.upsert_financial_year_tax_rule(db, financial_year, regime, payload, c_uuid)
     return _ok({"id": str(rule.id), "financial_year": rule.financial_year, "regime": rule.regime, "slabs_json": rule.slabs_json, "standard_deduction_paise": rule.standard_deduction_paise, "needs_ca_validation": rule.needs_ca_validation}, "FY tax rule saved successfully")
 
 
 @router.get("/statutory/state-rules/{state}", summary="Get effective state PT/LWF rules")
 async def get_state_rule(state: str, as_of: Optional[date] = Query(None), claims: Claims = None, db: AsyncSession = Depends(get_db_session)):
-    _require_admin_or_manager(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_REPORTS)
+    c_uuid = _require_tenant_id(claims)
     rule = await StatutoryService.get_state_statutory_rule(db, state, c_uuid, as_of)
     source = rule or StatutoryService._default_rule(StatutoryService._state_code(state))
     data = {
@@ -690,18 +665,16 @@ async def get_state_rule(state: str, as_of: Optional[date] = Query(None), claims
 
 @router.put("/statutory/state-rules/{state}", summary="Configure versioned state PT/LWF rules")
 async def put_state_rule(state: str, payload: dict[str, Any] = Body(default={}), claims: Claims = None, db: AsyncSession = Depends(get_db_session)):
-    _require_admin(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     rule = await StatutoryService.upsert_state_statutory_rule(db, state, payload, c_uuid)
     return _ok({"id": str(rule.id), "state_code": rule.state_code, "effective_from": rule.effective_from, "pt_slabs_json": rule.pt_slabs_json, "lwf_employee_paise": rule.lwf_employee_paise, "lwf_employer_paise": rule.lwf_employer_paise, "needs_ca_validation": rule.needs_ca_validation}, "State statutory rule saved successfully")
 
 
 @router.post("/statutory/state-rules/seed", summary="Idempotently seed default state PT/LWF rules")
 async def seed_state_rules(claims: Claims = None, db: AsyncSession = Depends(get_db_session)):
-    _require_admin(claims)
-    company_id_str = claims.get("company_id") if claims else None
-    c_uuid = uuid.UUID(company_id_str) if company_id_str else None
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     created = await StatutoryService.seed_state_statutory_rules(db, c_uuid)
     return _ok({"created": created, "states": list(StatutoryService.DEFAULT_STATE_RULES)}, "State statutory rules seeded successfully")
 
@@ -715,10 +688,7 @@ class StatutoryFilingTrackRequest(BaseModel):
 
 
 def _required_company(claims: dict) -> uuid.UUID:
-    value = claims.get("company_id") if claims else None
-    if not value:
-        raise HTTPException(status_code=403, detail="Tenant claim is required")
-    return uuid.UUID(str(value))
+    return _require_tenant_id(claims)
 
 
 @router.get("/statutory/compliance-calendar", summary="Unified monthly/quarterly/annual statutory compliance calendar")
@@ -726,7 +696,7 @@ async def get_compliance_calendar(
     year: int = Query(..., ge=2000, le=2200), frequency: Optional[str] = Query(None),
     claims: Claims = None, db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
     try:
         rows = await ComplianceMonitorService(db).get_statutory_calendar(
             company_id=_required_company(claims), year=year, frequency=frequency,
@@ -741,7 +711,7 @@ async def track_statutory_filing(
     due_date_id: uuid.UUID, payload: StatutoryFilingTrackRequest,
     claims: Claims = None, db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_PROCESS, PAYROLL_SETTINGS_MANAGE)
     try:
         row = await ComplianceMonitorService(db).track_statutory_filing(
             due_date_id, company_id=_required_company(claims), **payload.model_dump(),
@@ -758,7 +728,7 @@ async def get_statutory_challan_archive(
     challan_type: Optional[str] = Query(None), claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
     rows = await ComplianceMonitorService(db).get_challan_archive(
         company_id=_required_company(claims), year=year, month=month, challan_type=challan_type,
     )
@@ -772,7 +742,7 @@ async def generate_statutory_register_api(
     output_format: str = Query("json", alias="format"), claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
     try:
         result = await ComplianceMonitorService(db).generate_statutory_register(
             register_type, company_id=_required_company(claims), year=year, month=month,
@@ -798,7 +768,7 @@ async def download_statutory_report_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
     res = await StatutoryService.generate_report_file(
         db,
         component=component,

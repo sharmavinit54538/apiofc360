@@ -8,7 +8,14 @@ from pydantic import BaseModel
 from sqlalchemy import select
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _uid, _as_uuid
+from app.api.payroll.permissions import (
+    PAYROLL_PAYMENT_INITIATE,
+    PAYROLL_PAYMENT_RECONCILE,
+    PAYROLL_READ,
+    _require_payroll_permission,
+    _require_tenant_id,
+    _uid,
+)
 from app.api.payroll.responses import success_response
 from app.api.payroll.services.bank_service import BankService
 from app.models.payroll import BankAdviceFile
@@ -43,8 +50,8 @@ async def list_bank_transfers(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_PAYMENT_INITIATE, PAYROLL_PAYMENT_RECONCILE)
+    cid = _require_tenant_id(claims)
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     items = await service.get_transfers(search=search, department=department, bank=bank, payment_status=payment_status)
     return success_response({"items": items, "total": len(items)}, "Bank transfers retrieved.")
@@ -55,8 +62,8 @@ async def get_dashboard_metrics(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_PAYMENT_INITIATE, PAYROLL_PAYMENT_RECONCILE)
+    cid = _require_tenant_id(claims)
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     metrics = await service.get_dashboard_metrics()
     return success_response(metrics, "Bank transfer dashboard metrics retrieved.")
@@ -67,8 +74,8 @@ async def get_audit_logs(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_PAYMENT_INITIATE, PAYROLL_PAYMENT_RECONCILE)
+    cid = _require_tenant_id(claims)
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     logs = await service.get_audit_logs()
     return success_response({"items": logs, "total": len(logs)}, "Bank transfer audit logs retrieved.")
@@ -80,11 +87,9 @@ async def download_bank_file(
     claims: Claims = None,
     db: DB = None,
 ):
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
-    stmt = select(BankAdviceFile).where(BankAdviceFile.id == file_id)
-    if cid:
-        stmt = stmt.where(BankAdviceFile.company_id == cid)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_PAYMENT_INITIATE, PAYROLL_PAYMENT_RECONCILE)
+    cid = _require_tenant_id(claims)
+    stmt = select(BankAdviceFile).where(BankAdviceFile.id == file_id, BankAdviceFile.company_id == cid)
     res = await db.execute(stmt)
     record = res.scalars().first()
     if not record or not record.file_content:
@@ -103,8 +108,8 @@ async def get_transfer_detail(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_PAYMENT_INITIATE, PAYROLL_PAYMENT_RECONCILE)
+    cid = _require_tenant_id(claims)
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     data = await service.get_transfer_detail(transfer_id)
     if not data:
@@ -118,8 +123,8 @@ async def create_transfer_batch(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
+    cid = _require_tenant_id(claims)
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     res = await service.create_transfer_batch(payload.dict())
     return success_response(res, "Transfer batch created.")
@@ -131,8 +136,8 @@ async def generate_bank_file(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
+    cid = _require_tenant_id(claims)
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     res = await service.generate_bank_file(payload.format)
     return success_response(res, "Bank file generated.")
@@ -143,8 +148,8 @@ async def initiate_payments(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
+    cid = _require_tenant_id(claims)
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     res = await service.initiate_payments()
     return success_response(res, "Payments initiated.")
@@ -155,8 +160,8 @@ async def reconcile_payments(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE)
+    cid = _require_tenant_id(claims)
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     res = await service.reconcile_payments()
     return success_response(res, "Payments reconciled.")
@@ -168,8 +173,8 @@ async def retry_transfer(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE, PAYROLL_PAYMENT_RECONCILE)
+    cid = _require_tenant_id(claims)
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     try:
         res = await service.retry_transfer(transfer_id)
@@ -188,8 +193,8 @@ async def mark_as_paid(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE)
+    cid = _require_tenant_id(claims)
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     ref = payload.reference_number if payload else None
     remarks = payload.remarks if payload else None

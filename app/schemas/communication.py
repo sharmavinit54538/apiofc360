@@ -233,11 +233,43 @@ class AnnouncementCreate(BaseModel):
         return _trim_str_list(v)
 
     @model_validator(mode="after")
-    def validate_dates(self) -> "AnnouncementCreate":
+    def validate_dates_and_audience(self) -> "AnnouncementCreate":
         if self.publish_date and self.expiry_date and self.expiry_date < self.publish_date:
             raise ValueError("expiry_date cannot be earlier than publish_date.")
         if self.publish_at and self.expires_at and self.expires_at <= self.publish_at:
             raise ValueError("expires_at must be later than publish_at.")
+        vis = (self.visibility or "ALL_EMPLOYEES").upper()
+        if vis == "DEPARTMENT" and not (self.department or self.target_departments):
+            raise ValueError("Select at least one department for DEPARTMENT visibility.")
+        if vis == "BRANCH" and not (self.branch or self.target_branches):
+            raise ValueError("Select at least one branch for BRANCH visibility.")
+        if vis == "ROLE" and not (self.target_role or self.target_roles):
+            raise ValueError("Select at least one role for ROLE visibility.")
+        if vis == "DESIGNATION" and not (self.target_designation or self.target_designations):
+            raise ValueError("Select at least one designation for DESIGNATION visibility.")
+        if vis == "TEAM" and not self.target_teams:
+            raise ValueError("Select at least one team for TEAM visibility.")
+        if vis == "LOCATION" and not (self.target_locations or self.branch or self.target_branches):
+            raise ValueError("Select at least one location for LOCATION visibility.")
+        if vis == "CUSTOM" and not (self.target_employee_ids or self.audience_groups):
+            raise ValueError("Select at least one employee for CUSTOM visibility.")
+        if vis == "MULTI" and not any(
+            [
+                self.department,
+                self.target_departments,
+                self.branch,
+                self.target_branches,
+                self.target_role,
+                self.target_roles,
+                self.target_designation,
+                self.target_designations,
+                self.target_teams,
+                self.target_locations,
+                self.target_employee_ids,
+                self.audience_groups,
+            ]
+        ):
+            raise ValueError("Select at least one audience group for MULTI visibility.")
         return self
 
 

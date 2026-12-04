@@ -7,7 +7,15 @@ from fastapi import APIRouter, Query, Body, HTTPException, status
 from pydantic import BaseModel
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _uid, _as_uuid
+from app.api.payroll.permissions import (
+    PAYROLL_APPROVE,
+    PAYROLL_PROCESS,
+    PAYROLL_READ,
+    PAYROLL_SALARY_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+    _uid,
+)
 from app.api.payroll.responses import success_response
 from app.api.payroll.services.bonus_service import BonusService
 from app.schemas.auth import APIResponse
@@ -28,8 +36,8 @@ async def list_bonus_plans(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
+    cid = _require_tenant_id(claims)
     service = BonusService(db, company_id=cid, actor_id=_uid(claims))
     items = await service.list_plans()
     return success_response({"items": items, "total": len(items)}, "Bonus plans retrieved.")
@@ -45,8 +53,8 @@ async def list_bonuses(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
+    cid = _require_tenant_id(claims)
     service = BonusService(db, company_id=cid, actor_id=_uid(claims))
     items = await service.list_bonuses(employee_id=employee_id, status=status, search=search)
     return success_response({"items": items, "total": len(items), "page": page, "page_size": page_size}, "Bonuses retrieved.")
@@ -58,8 +66,8 @@ async def create_bonus(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
+    cid = _require_tenant_id(claims)
     service = BonusService(db, company_id=cid, actor_id=_uid(claims))
     try:
         res = await service.create_bonus(payload)
@@ -77,8 +85,8 @@ async def approve_bonus(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_APPROVE)
+    cid = _require_tenant_id(claims)
     service = BonusService(db, company_id=cid, actor_id=_uid(claims))
     try:
         res = await service.approve_bonus(bonus_id)
@@ -97,8 +105,8 @@ async def reject_bonus(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_APPROVE)
+    cid = _require_tenant_id(claims)
     service = BonusService(db, company_id=cid, actor_id=_uid(claims))
     reason = payload.reason if payload and payload.reason else "Rejected by HR/Management"
     try:
@@ -117,8 +125,8 @@ async def copilot_chat(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    cid = _require_tenant_id(claims)
     service = BonusService(db, company_id=cid, actor_id=_uid(claims))
     res = await service.copilot_chat(payload.query)
     return success_response(res, "Copilot reply generated.")

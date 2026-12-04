@@ -6,7 +6,12 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_admin, _require_tenant_id
+from app.api.payroll.permissions import (
+    PAYROLL_READ,
+    PAYROLL_SETTINGS_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+)
 from app.api.payroll.responses import success_response
 from app.core.proxy import client_ip
 from app.schemas.auth import APIResponse
@@ -27,7 +32,7 @@ async def list_security_roles(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     roles = await SecuritySettingService.list_roles(db, co_id)
     return success_response(roles, "Security roles retrieved successfully.")
@@ -39,7 +44,7 @@ async def get_security_policy(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     policy = await SecuritySettingService.get_security_policy(db, co_id)
     return success_response(policy, "Security policy retrieved successfully.")
@@ -52,7 +57,7 @@ async def update_security_policy(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     actor_email = (claims.get("email") if claims else None) or "system_admin@ofc360.local"
     updated = await SecuritySettingService.update_security_policy(
@@ -71,7 +76,7 @@ async def get_active_sessions(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     sessions = await SecuritySettingService.list_active_sessions(db, co_id)
     return success_response(sessions, "Active user sessions retrieved.")
@@ -84,7 +89,7 @@ async def revoke_user_session(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     actor_email = (claims.get("email") if claims else None) or "system_admin@ofc360.local"
     revoked = await SecuritySettingService.revoke_session(
@@ -106,7 +111,7 @@ async def force_logout_all(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     actor_email = (claims.get("email") if claims else None) or "system_admin@ofc360.local"
     count = await SecuritySettingService.logout_all_sessions(
@@ -124,7 +129,7 @@ async def get_ip_whitelist(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     items = await SecuritySettingService.list_ip_whitelist(db, co_id)
     return success_response(items, "IP whitelist retrieved.")
@@ -137,7 +142,7 @@ async def add_ip_whitelist(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     actor_email = (claims.get("email") if claims else None) or "system_admin@ofc360.local"
     added = await SecuritySettingService.add_ip_whitelist(
@@ -159,7 +164,7 @@ async def delete_ip_whitelist(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     actor_email = (claims.get("email") if claims else None) or "system_admin@ofc360.local"
     deleted = await SecuritySettingService.delete_ip_whitelist(
@@ -182,7 +187,7 @@ async def get_security_audit(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     logs = await SecuritySettingService.list_audit_logs(db, co_id, limit=limit, offset=offset)
     return success_response(logs, "Security audit log retrieved.")

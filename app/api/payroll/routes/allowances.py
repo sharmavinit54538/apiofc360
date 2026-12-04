@@ -8,7 +8,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_admin
+from app.api.payroll.permissions import (
+    PAYROLL_READ,
+    PAYROLL_SALARY_MANAGE,
+    PAYROLL_SETTINGS_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+)
 from app.api.payroll.responses import success_response
 from app.schemas.auth import APIResponse
 from app.schemas.allowance import (
@@ -67,7 +73,8 @@ async def list_allowances(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     allowances = await AllowanceService.list_allowances(db, category_filter=category_filter)
     items = [_allowance_to_dict(a) for a in allowances]
     return success_response({"items": items, "total": len(items)}, "Allowances retrieved successfully.")
@@ -78,7 +85,8 @@ async def get_allowance_audit(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
+    _require_tenant_id(claims)
     logs = await AllowanceService.get_audit_logs(db)
     return success_response(logs, "Allowance audit log retrieved.")
 
@@ -88,7 +96,8 @@ async def get_allowance_history(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
+    _require_tenant_id(claims)
     logs = await AllowanceService.get_audit_logs(db)
     return success_response(logs, "Allowance version history retrieved.")
 
@@ -98,7 +107,8 @@ async def export_allowances(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
+    _require_tenant_id(claims)
     allowances = await AllowanceService.list_allowances(db)
     items = [_allowance_to_dict(a) for a in allowances]
     return success_response({"items": items, "exported_at": datetime.utcnow().isoformat()}, "Allowances export snapshot generated.")
@@ -110,7 +120,8 @@ async def get_allowance_details(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     item = await AllowanceService.get_allowance_by_id(db, allowance_id)
     if not item:
         raise HTTPException(status_code=404, detail="Allowance definition not found.")
@@ -124,8 +135,9 @@ async def create_allowance(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    actor_email = claims.get("email") if claims else "admin@aurix.ai"
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
+    actor_email = (claims.get("email") if claims else None) or ""
     ip_address = request.client.host if request.client else "127.0.0.1"
     browser = request.headers.get("user-agent", "Dashboard Web")
 
@@ -151,8 +163,9 @@ async def update_allowance(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    actor_email = claims.get("email") if claims else "admin@aurix.ai"
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
+    actor_email = (claims.get("email") if claims else None) or ""
     ip_address = request.client.host if request.client else "127.0.0.1"
     browser = request.headers.get("user-agent", "Dashboard Web")
 
@@ -175,7 +188,8 @@ async def delete_allowance(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     try:
         deleted = await AllowanceService.delete_allowance(db, allowance_id)
         if not deleted:
@@ -191,7 +205,8 @@ async def duplicate_allowance(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     duplicated = await AllowanceService.duplicate_allowance(db, allowance_id)
     if not duplicated:
         raise HTTPException(status_code=404, detail="Allowance definition not found.")
@@ -204,7 +219,8 @@ async def activate_allowance(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     activated = await AllowanceService.toggle_active(db, allowance_id, active_state=True)
     if not activated:
         raise HTTPException(status_code=404, detail="Allowance definition not found.")
@@ -217,7 +233,8 @@ async def deactivate_allowance(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     deactivated = await AllowanceService.toggle_active(db, allowance_id, active_state=False)
     if not deactivated:
         raise HTTPException(status_code=404, detail="Allowance definition not found.")

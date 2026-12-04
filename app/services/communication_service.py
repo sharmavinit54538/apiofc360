@@ -172,9 +172,9 @@ def _coalesce_target_fields(data: dict[str, Any]) -> None:
 
 
 class CommunicationService:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, repo: CommunicationRepository | None = None) -> None:
         self.session = session
-        self.repo = CommunicationRepository(session)
+        self.repo = repo or CommunicationRepository(session)
 
     # =========================================================================
     # ORGANIZATION TIMEZONE HELPERS

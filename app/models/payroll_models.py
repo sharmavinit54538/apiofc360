@@ -265,6 +265,7 @@ class Compensation(Base):
     __table_args__ = (
         Index("ix_compensations_employee_id", "employee_id"),
         Index("ix_compensations_company_id", "company_id"),
+        Index("ix_compensations_company_emp_eff", "company_id", "employee_id", "effective_date"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -747,6 +748,7 @@ class FullAndFinalSettlement(Base):
     __table_args__ = (
         Index("ix_fnf_settlements_employee_id", "employee_id"),
         Index("ix_fnf_settlements_company_id", "company_id"),
+        Index("ix_fnf_company_status", "company_id", "status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

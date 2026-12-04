@@ -474,11 +474,26 @@ class PayrollRunService:
     async def sync_run_payment_status(
         cls,
         session: AsyncSession,
-        run: PayrollRun,
+        run_or_id: PayrollRun | uuid.UUID | None,
         *,
         paid_at: Optional[datetime] = None,
+        actor_id: Optional[uuid.UUID] = None,
+        actor_role: Optional[str] = None,
+        reason: Optional[str] = None,
     ) -> str:
         """Synchronize PayrollRun status (PAYMENT_PENDING / PARTIALLY_PAID / PAID) strictly from verified payslips."""
+        if run_or_id is None:
+            return ""
+        run = (
+            run_or_id
+            if isinstance(run_or_id, PayrollRun)
+            else (
+                await session.execute(select(PayrollRun).where(PayrollRun.id == run_or_id))
+            ).scalar_one_or_none()
+        )
+        if run is None:
+            return ""
+        old_status = run.status
         payslips = list(
             (await session.execute(select(Payslip).where(Payslip.payroll_run_id == run.id))).scalars().all()
         )
@@ -488,7 +503,19 @@ class PayrollRunService:
             if all_settled:
                 run.status = "PAID"
                 run.paid_at = paid_at or run.paid_at or datetime.now(UTC)
-                return "PAID"
+            if run.status != old_status and reason:
+                await PayrollAuditService.log_event(
+                    session=session,
+                    entity_type="PayrollRun",
+                    entity_id=run.id,
+                    action="PAYMENT_STATUS_SYNC",
+                    company_id=run.company_id,
+                    actor_id=actor_id,
+                    actor_role=actor_role,
+                    before_status=old_status,
+                    after_status=run.status,
+                    reason=reason,
+                )
             return run.status
 
         paid_count = sum(1 for p in payable_slips if str(p.payment_status or "").upper() == "PAID")
@@ -504,6 +531,20 @@ class PayrollRunService:
         else:
             if run.status in {"FINALIZED", "LOCKED"}:
                 run.status = "PAYMENT_PENDING"
+
+        if run.status != old_status and reason:
+            await PayrollAuditService.log_event(
+                session=session,
+                entity_type="PayrollRun",
+                entity_id=run.id,
+                action="PAYMENT_STATUS_SYNC",
+                company_id=run.company_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                before_status=old_status,
+                after_status=run.status,
+                reason=reason,
+            )
         return run.status
 
     @classmethod

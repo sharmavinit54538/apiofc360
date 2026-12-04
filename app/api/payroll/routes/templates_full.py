@@ -6,7 +6,12 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_admin, _require_tenant_id
+from app.api.payroll.permissions import (
+    PAYROLL_READ,
+    PAYROLL_SETTINGS_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+)
 from app.api.payroll.responses import success_response
 from app.core.proxy import client_ip
 from app.schemas.auth import APIResponse
@@ -52,7 +57,7 @@ async def list_payroll_templates(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     templates = await PayrollTemplateService.list_templates(db, company_id=co_id, category_filter=category_filter)
     items = [_tmpl_to_dict(t) for t in templates]
@@ -64,7 +69,7 @@ async def get_template_audit(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     logs = await PayrollTemplateService.get_audit_logs(db, company_id=co_id)
     return success_response(logs, "Template audit log retrieved.")
@@ -75,7 +80,7 @@ async def get_template_history(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     logs = await PayrollTemplateService.get_audit_logs(db, company_id=co_id)
     return success_response(logs, "Template version history retrieved.")
@@ -87,7 +92,7 @@ async def get_template_details(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     tmpl = await PayrollTemplateService.get_template_by_id(db, template_id, company_id=co_id)
     if not tmpl:
@@ -102,9 +107,9 @@ async def create_template(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
-    actor_email = claims.get("email") if claims else "admin@aurix.ai"
+    actor_email = (claims.get("email") if claims else None) or ""
     ip_address = client_ip(request)
     browser = request.headers.get("user-agent", "Dashboard Web") if request else "Dashboard Web"
 
@@ -131,9 +136,9 @@ async def update_template(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
-    actor_email = claims.get("email") if claims else "admin@aurix.ai"
+    actor_email = (claims.get("email") if claims else None) or ""
     ip_address = client_ip(request)
     browser = request.headers.get("user-agent", "Dashboard Web") if request else "Dashboard Web"
 
@@ -157,7 +162,7 @@ async def duplicate_template(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     cloned = await PayrollTemplateService.duplicate_template(db, template_id, company_id=co_id)
     if not cloned:
@@ -172,7 +177,7 @@ async def preview_template(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     tmpl = await PayrollTemplateService.get_template_by_id(db, template_id, company_id=co_id)
     if not tmpl:
@@ -187,7 +192,7 @@ async def publish_template(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     tmpl = await PayrollTemplateService.get_template_by_id(db, template_id, company_id=co_id)
     if not tmpl:
@@ -203,7 +208,7 @@ async def archive_template(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     tmpl = await PayrollTemplateService.get_template_by_id(db, template_id, company_id=co_id)
     if not tmpl:

@@ -3793,6 +3793,7 @@ class PaymentBatchService:
         now = datetime.now(timezone.utc)
         paid_count = failed_count = 0
         failed_items: list[PaymentBatchItem] = []
+        has_ppt = await _table_available(session, "payroll_payment_transactions")
         for item, canonical_status, utr, reference, error_message in resolved:
             item.status = canonical_status
             item.utr_number = utr
@@ -3816,6 +3817,43 @@ class PaymentBatchService:
                 payslip.payment_status = canonical_status
                 payslip.payment_reference = utr
                 payslip.payment_date = date.today() if canonical_status == "PAID" else None
+
+            if has_ppt and batch.company_id is not None:
+                ppt_idem = f"feed:{batch.id}:item:{item.id}:{canonical_status}:{utr or 'NONE'}"
+                existing_ppt = (
+                    await session.execute(
+                        select(PayrollPaymentTransaction.id).where(
+                            PayrollPaymentTransaction.company_id == batch.company_id,
+                            PayrollPaymentTransaction.idempotency_key == ppt_idem,
+                        ).limit(1)
+                    )
+                ).scalar_one_or_none()
+                if existing_ppt is None:
+                    session.add(
+                        PayrollPaymentTransaction(
+                            id=uuid.uuid4(),
+                            company_id=batch.company_id,
+                            run_id=batch.run_id,
+                            payslip_id=payslip.id if payslip else None,
+                            employee_id=item.employee_id,
+                            payment_batch_id=batch.id,
+                            payment_batch_item_id=item.id,
+                            idempotency_key=ppt_idem,
+                            payment_mode=batch.payment_mode,
+                            amount_paise=int(item.amount_paise or 0),
+                            currency=batch.currency or "INR",
+                            status="VERIFIED_PAID" if canonical_status == "PAID" else "FAILED",
+                            transaction_reference=utr or reference or item.transaction_ref,
+                            bank_utr=utr,
+                            evidence_notes=f"Bank UTR reverse feed applied to batch {batch.batch_number}",
+                            failure_reason=item.error_message if canonical_status == "FAILED" else None,
+                            initiated_by=batch.submitted_by or batch.created_by,
+                            initiated_at=batch.submitted_at or now,
+                            verified_by=user_id,
+                            verified_at=now if canonical_status == "PAID" else None,
+                            is_reconciled=bool(canonical_status == "PAID"),
+                        )
+                    )
 
         retry_batch = None
         pending_retry = [item for item in failed_items if item.repayout_batch_id is None]

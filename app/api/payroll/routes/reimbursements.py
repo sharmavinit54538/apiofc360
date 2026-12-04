@@ -7,7 +7,15 @@ from fastapi import APIRouter, Body, HTTPException, status
 from pydantic import BaseModel
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _uid, _as_uuid
+from app.api.payroll.permissions import (
+    PAYROLL_APPROVE,
+    PAYROLL_PROCESS,
+    PAYROLL_READ,
+    PAYROLL_SALARY_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+    _uid,
+)
 from app.api.payroll.responses import success_response
 from app.api.payroll.services.reimbursement_service import ReimbursementService
 from app.schemas.auth import APIResponse
@@ -40,8 +48,8 @@ async def list_reimbursements(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
+    cid = _require_tenant_id(claims)
     service = ReimbursementService(db, company_id=cid, actor_id=_uid(claims))
     items = await service.list_claims(employee_id)
     return success_response({"items": items, "total": len(items)}, "Reimbursement claims retrieved.")
@@ -53,8 +61,8 @@ async def create_reimbursement(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
+    cid = _require_tenant_id(claims)
     service = ReimbursementService(db, company_id=cid, actor_id=_uid(claims))
     try:
         res = await service.create_claim(payload)
@@ -72,8 +80,8 @@ async def approve_reimbursement(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_APPROVE)
+    cid = _require_tenant_id(claims)
     service = ReimbursementService(db, company_id=cid, actor_id=_uid(claims))
     try:
         res = await service.approve_claim(claim_id)
@@ -90,8 +98,8 @@ async def reject_reimbursement(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_APPROVE)
+    cid = _require_tenant_id(claims)
     service = ReimbursementService(db, company_id=cid, actor_id=_uid(claims))
     reason = payload.get("reason", "Out of policy")
     try:
@@ -108,8 +116,8 @@ async def bulk_approve_reimbursements(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_APPROVE)
+    cid = _require_tenant_id(claims)
     service = ReimbursementService(db, company_id=cid, actor_id=_uid(claims))
     ids = payload.get("ids", [])
     res = await service.bulk_approve(ids)
@@ -121,8 +129,8 @@ async def get_audit_logs(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    cid = _require_tenant_id(claims)
     service = ReimbursementService(db, company_id=cid, actor_id=_uid(claims))
     logs = await service.get_audit_logs()
     return success_response({"items": logs}, "Audit logs retrieved.")
@@ -133,8 +141,8 @@ async def get_ai_insights(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    cid = _require_tenant_id(claims)
     service = ReimbursementService(db, company_id=cid, actor_id=_uid(claims))
     insights = await service.get_ai_insights()
     return success_response({"items": insights}, "AI insights retrieved.")
@@ -146,8 +154,8 @@ async def copilot_chat(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    cid = _as_uuid(claims.get("company_id")) if claims else None
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    cid = _require_tenant_id(claims)
     service = ReimbursementService(db, company_id=cid, actor_id=_uid(claims))
     res = await service.copilot_chat(payload.query)
     return success_response(res, "Copilot reply generated.")

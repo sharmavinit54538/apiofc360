@@ -8,7 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_admin, _require_tenant_id
+from app.api.payroll.permissions import (
+    PAYROLL_CALCULATE,
+    PAYROLL_READ,
+    PAYROLL_REPORTS,
+    PAYROLL_SETTINGS_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+)
 from app.api.payroll.responses import success_response
 from app.core.proxy import client_ip
 from app.schemas.auth import APIResponse
@@ -68,7 +75,7 @@ async def list_tax_settings(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_REPORTS)
     co_id = _require_tenant_id(claims)
     taxes = await TaxSettingService.list_tax_settings(db, company_id=co_id, type_filter=type_filter)
     items = [_tax_to_dict(t) for t in taxes]
@@ -80,7 +87,7 @@ async def get_tax_audit(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     logs = await TaxSettingService.get_audit_logs(db, company_id=co_id)
     return success_response(logs, "Tax audit log retrieved.")
@@ -91,7 +98,7 @@ async def get_tax_history(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     logs = await TaxSettingService.get_audit_logs(db, company_id=co_id)
     return success_response(logs, "Tax version history retrieved.")
@@ -102,7 +109,7 @@ async def export_tax_settings(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_REPORTS)
     co_id = _require_tenant_id(claims)
     taxes = await TaxSettingService.list_tax_settings(db, company_id=co_id)
     items = [_tax_to_dict(t) for t in taxes]
@@ -115,7 +122,7 @@ async def import_tax_settings(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     _require_tenant_id(claims)
     items = payload.get("items", [])
     imported_count = len(items)
@@ -128,7 +135,7 @@ async def recalculate_tax_liabilities(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_CALCULATE, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     from sqlalchemy import func, select
     from app.models.employee import Employee
@@ -161,7 +168,7 @@ async def get_tax_details(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_REPORTS)
     co_id = _require_tenant_id(claims)
     item = await TaxSettingService.get_tax_setting_by_id(db, tax_id, company_id=co_id)
     if not item:
@@ -176,9 +183,9 @@ async def create_tax_setting(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
-    actor_email = claims.get("email") if claims else "admin@aurix.ai"
+    actor_email = (claims.get("email") if claims else None) or ""
     ip_address = client_ip(request)
     browser = request.headers.get("user-agent", "Dashboard Web") if request else "Dashboard Web"
 
@@ -205,9 +212,9 @@ async def update_tax_setting(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
-    actor_email = claims.get("email") if claims else "admin@aurix.ai"
+    actor_email = (claims.get("email") if claims else None) or ""
     ip_address = client_ip(request)
     browser = request.headers.get("user-agent", "Dashboard Web") if request else "Dashboard Web"
 
@@ -231,7 +238,7 @@ async def delete_tax_setting(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     deleted = await TaxSettingService.delete_tax_setting(db, tax_id, company_id=co_id)
     if not deleted:
@@ -245,7 +252,7 @@ async def activate_tax_setting(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     activated = await TaxSettingService.toggle_active(db, tax_id, active_state=True, company_id=co_id)
     if not activated:
@@ -259,7 +266,7 @@ async def deactivate_tax_setting(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     deactivated = await TaxSettingService.toggle_active(db, tax_id, active_state=False, company_id=co_id)
     if not deactivated:

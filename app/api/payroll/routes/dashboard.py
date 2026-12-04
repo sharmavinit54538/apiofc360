@@ -6,7 +6,7 @@ from typing import Optional
 from fastapi import APIRouter, Query
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_tenant_id
+from app.api.payroll.permissions import PAYROLL_READ, _require_payroll_permission, _require_tenant_id
 from app.api.payroll.services.dashboard_service import DashboardService
 from app.schemas.auth import APIResponse
 from app.schemas.payroll_dashboard import PayrollDashboardResponse
@@ -24,8 +24,8 @@ async def get_payroll_dashboard(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[PayrollDashboardResponse]:
-    _require_admin_or_manager(claims)
-    company_id = _require_tenant_id(claims, allow_super_admin_global=True)
+    _require_payroll_permission(claims, PAYROLL_READ)
+    company_id = _require_tenant_id(claims)
     target_cycle_id = cycle_id or period_id
     service = DashboardService(db)
     dashboard = await service.get_full_dashboard(

@@ -8,7 +8,14 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_admin, _require_tenant_id
+from app.api.payroll.permissions import (
+    PAYROLL_CALCULATE,
+    PAYROLL_PROCESS,
+    PAYROLL_READ,
+    PAYROLL_SETTINGS_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+)
 from app.api.payroll.responses import success_response
 from app.core.proxy import client_ip
 from app.schemas.auth import APIResponse
@@ -58,7 +65,7 @@ async def get_overtime_settings(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     setting = await OvertimeSettingService.get_settings(db, company_id=co_id)
     return success_response(_setting_to_dict(setting), "Overtime policy settings retrieved.")
@@ -71,9 +78,9 @@ async def update_overtime_settings(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
-    actor_email = claims.get("email") if claims else "admin@aurix.ai"
+    actor_email = (claims.get("email") if claims else None) or ""
     ip_address = client_ip(request)
     browser = request.headers.get("user-agent", "Dashboard Web") if request else "Dashboard Web"
 
@@ -97,7 +104,7 @@ async def calculate_overtime(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_CALCULATE, PAYROLL_READ)
     co_id = _require_tenant_id(claims)
     result = await OvertimeSettingService.calculate_overtime_pay(
         db=db,
@@ -117,7 +124,7 @@ async def create_overtime_request(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_PROCESS, PAYROLL_CALCULATE)
     company_id = _require_tenant_id(claims)
     try:
         employee_id = uuid.UUID(str(payload.get("employee_id") or payload.get("employeeId")))
@@ -155,7 +162,7 @@ async def get_overtime_history(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     logs = await OvertimeSettingService.get_audit_logs(db, company_id=co_id)
     return success_response(logs, "Overtime policy history retrieved.")
@@ -166,7 +173,7 @@ async def get_overtime_audit(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
     co_id = _require_tenant_id(claims)
     logs = await OvertimeSettingService.get_audit_logs(db, company_id=co_id)
     return success_response(logs, "Overtime policy audit logs retrieved.")

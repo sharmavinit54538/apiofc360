@@ -7,7 +7,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import DB, Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_admin
+from app.api.payroll.permissions import (
+    PAYROLL_READ,
+    PAYROLL_SALARY_MANAGE,
+    PAYROLL_SETTINGS_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+)
 from app.api.payroll.responses import success_response
 from app.schemas.auth import APIResponse
 from app.schemas.salary_component import (
@@ -63,7 +69,8 @@ async def list_salary_components(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     comps = await SalaryComponentService.list_components(db, category_filter=type_filter)
     items = [_comp_to_dict(c) for c in comps]
     return success_response({"items": items, "total": len(items)}, "Salary components retrieved successfully.")
@@ -74,7 +81,8 @@ async def get_salary_component_audit(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
+    _require_tenant_id(claims)
     logs = await SalaryComponentService.get_audit_logs(db)
     return success_response(logs, "Salary component audit log retrieved.")
 
@@ -84,7 +92,8 @@ async def get_salary_component_history(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[List[dict]]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE)
+    _require_tenant_id(claims)
     logs = await SalaryComponentService.get_audit_logs(db)
     return success_response(logs, "Salary component history retrieved.")
 
@@ -95,7 +104,8 @@ async def get_salary_component_details(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     comp = await SalaryComponentService.get_component_by_id(db, component_id)
     if not comp:
         raise HTTPException(status_code=404, detail="Salary component not found.")
@@ -109,8 +119,9 @@ async def create_salary_component(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    actor_email = claims.get("email") if claims else "admin@aurix.ai"
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
+    actor_email = (claims.get("email") if claims else None) or ""
     ip_address = request.client.host if request.client else "127.0.0.1"
     browser = request.headers.get("user-agent", "Dashboard Web")
 
@@ -136,8 +147,9 @@ async def update_salary_component(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
-    actor_email = claims.get("email") if claims else "admin@aurix.ai"
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
+    actor_email = (claims.get("email") if claims else None) or ""
     ip_address = request.client.host if request.client else "127.0.0.1"
     browser = request.headers.get("user-agent", "Dashboard Web")
 
@@ -160,7 +172,8 @@ async def delete_salary_component(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     try:
         deleted = await SalaryComponentService.delete_component(db, component_id)
         if not deleted:
@@ -176,7 +189,8 @@ async def duplicate_salary_component(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     duplicated = await SalaryComponentService.duplicate_component(db, component_id)
     if not duplicated:
         raise HTTPException(status_code=404, detail="Salary component not found.")
@@ -189,7 +203,8 @@ async def activate_salary_component(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     activated = await SalaryComponentService.toggle_active(db, component_id, active_state=True)
     if not activated:
         raise HTTPException(status_code=404, detail="Salary component not found.")
@@ -202,7 +217,8 @@ async def deactivate_salary_component(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     deactivated = await SalaryComponentService.toggle_active(db, component_id, active_state=False)
     if not deactivated:
         raise HTTPException(status_code=404, detail="Salary component not found.")
@@ -215,7 +231,8 @@ async def reorder_salary_components(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
+    _require_tenant_id(claims)
     for item in payload.items:
         comp = await SalaryComponentService.get_component_by_id(db, uuid.UUID(item.id))
         if comp:

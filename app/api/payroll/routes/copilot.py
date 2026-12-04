@@ -15,7 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.exceptions import ForbiddenException, UnauthorizedException
-from app.api.payroll.permissions import _require_tenant_id, _uid
+from app.api.payroll.permissions import PAYROLL_READ, _require_payroll_permission, _require_tenant_id, _uid
 from app.db.database import get_db_session
 from app.llm.client import get_llm_client
 from app.middleware.auth import get_current_user_claims
@@ -391,7 +391,7 @@ def _generate_copilot_answer(prompt: str, ctx: Dict[str, Any]) -> Dict[str, Any]
     if any(k in p_lower for k in ["run", "period", "status", "payslip", "processed", "cycle"]):
         content = (
             f"⚙️ Recent Payroll Runs & Processing Status\n\n"
-            f"Summary of historical and active payroll cycles in Aurix HRMS:"
+            f"Summary of historical and active payroll cycles in OFC360 HRMS:"
         )
         headers = ["Cycle Period", "Status", "Employees", "Total Gross (₹)", "Total Net (₹)"]
         rows = [
@@ -431,7 +431,7 @@ def _generate_copilot_answer(prompt: str, ctx: Dict[str, Any]) -> Dict[str, Any]
     # Default / General Question Response
     safe_prompt = sanitize_untrusted_text(prompt, max_len=200)
     content = (
-        f"✨ Aurix AI Payroll Copilot\n\n"
+        f"✨ OFC360 AI Payroll Copilot\n\n"
         f"I analyzed your request regarding: \"{safe_prompt}\" against your active HR database ({total_emp} employees across {len(dept_breakdown)} departments).\n\n"
         f"Key System Stats:\n"
         f"• Active Staff: {total_emp}\n"
@@ -449,6 +449,7 @@ def _generate_copilot_answer(prompt: str, ctx: Dict[str, Any]) -> Dict[str, Any]
 
 async def _authorize_payroll_copilot(session: AsyncSession, claims: dict | None) -> tuple[uuid.UUID, uuid.UUID, str]:
     """Enforce authentication, tenant isolation, and payroll access authorization."""
+    _require_payroll_permission(claims, PAYROLL_READ)
     company_id = _require_tenant_id(claims)
     user_id = _uid(claims)
     if user_id is None:

@@ -377,5 +377,5 @@ class OvertimeService:
         elif "rate" in lower or "multiplier" in lower:
             reply = "💰 Overtime Rate Structure: Weekday OT is paid at 1.5x, Weekend OT at 2.0x, and National Holiday OT at 3.0x."
         else:
-            reply = "🤖 Aurix AI Overtime Copilot: All overtime calculations are verified against statutory rules."
+            reply = "🤖 OFC360 AI Overtime Copilot: All overtime calculations are verified against statutory rules."
         return {"query": query, "reply": reply}

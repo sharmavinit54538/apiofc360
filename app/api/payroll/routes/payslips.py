@@ -16,7 +16,11 @@ from sqlalchemy.orm import contains_eager, load_only, selectinload
 from app.api.payroll.dependencies import DB, Claims
 from app.api.payroll.exceptions import NotFoundException
 from app.api.payroll.permissions import (
+    PAYROLL_PAYSLIP_SELF,
+    PAYROLL_PROCESS,
+    PAYROLL_READ,
     _is_payslip_admin_authorized,
+    _require_payroll_permission,
     _require_payslip_manager_or_admin,
     _require_tenant_id,
     _role,
@@ -432,6 +436,7 @@ async def download_payslip_pdf(
     claims: Claims = None,
     db: DB = None,
 ) -> Response:
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_PROCESS)
     c_uuid = _require_tenant_id(claims)
     stmt = (
         select(Payslip)
@@ -595,6 +600,7 @@ async def get_payslip(
     claims: Claims = None,
     db: DB = None,
 ) -> APIResponse[dict]:
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_PROCESS)
     c_uuid = _require_tenant_id(claims)
     p = (
         await db.execute(
