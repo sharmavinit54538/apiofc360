@@ -851,6 +851,42 @@ class ExitService:
             logger.exception("get_fnf_preview error", exc_info=exc)
             raise AppException(message=f"Failed to calculate FNF preview: {str(exc)}", status_code=status.HTTP_400_BAD_REQUEST)
 
+    @staticmethod
+    def _sync_legacy_fnf_projection(legacy_fnf: FnfSettlement, payroll_fnf) -> None:
+        """Copy display fields from Payroll V2; never calculate or pay here."""
+        breakup = payroll_fnf.settlement_breakup if isinstance(payroll_fnf.settlement_breakup, dict) else {}
+
+        def amount(key: str) -> Decimal:
+            return Decimal(str(breakup.get(key, 0) or 0))
+
+        legacy_fnf.payroll_settlement_id = payroll_fnf.id
+        legacy_fnf.last_salary = amount("last_salary")
+        legacy_fnf.pending_salary = amount("pending_salary")
+        legacy_fnf.leave_encashment = amount("leave_encashment")
+        legacy_fnf.gratuity = amount("gratuity")
+        legacy_fnf.bonus = amount("bonus")
+        legacy_fnf.incentives = amount("incentives")
+        legacy_fnf.recoveries = Decimal("0.00")
+        legacy_fnf.notice_recovery = amount("notice_recovery")
+        legacy_fnf.asset_recovery = amount("asset_recovery")
+        legacy_fnf.loan_recovery = amount("total_loan_recovery_paise") / Decimal("100")
+        legacy_fnf.other_deductions = sum(
+            (amount(key) for key in ("salary_advance_recovery", "statutory_pf", "statutory_esi", "professional_tax", "tds", "other_deductions")),
+            Decimal("0.00"),
+        )
+        legacy_fnf.net_payable_amount = Decimal(int(payroll_fnf.net_payable_paise or 0)) / Decimal("100")
+        legacy_fnf.payment_status = "PAID" if str(payroll_fnf.payment_status or "").upper() == "PAID" else "PENDING"
+        legacy_fnf.payment_date = payroll_fnf.payment_date
+        legacy_fnf.status = payroll_fnf.status
+        legacy_fnf.payment_reference = payroll_fnf.payment_reference
+        legacy_fnf.payment_utr = payroll_fnf.payment_utr
+        legacy_fnf.payment_confirmed_by = payroll_fnf.payment_confirmed_by
+        legacy_fnf.payment_confirmed_at = payroll_fnf.payment_confirmed_at
+        legacy_fnf.statement_path = payroll_fnf.statement_path
+        legacy_fnf.settlement_breakup = breakup
+        legacy_fnf.settled_at = payroll_fnf.settled_at
+        legacy_fnf.generated_letters_json = payroll_fnf.generated_letters_json
+
     async def _lock_fnf_payment_identifiers(self, identifiers: set[str]) -> None:
         """Serialize payment-reference/UTR checks across settlements on PostgreSQL."""
         import hashlib
@@ -1031,13 +1067,12 @@ class ExitService:
             logger.exception("confirm_fnf_payment: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def reconcile_fnf_ledgers(self, exit_uuid: uuid.UUID, prefer_legacy: bool = True, actor_user_id: uuid.UUID | None = None) -> dict:
-        """Reconcile legacy FnfSettlement with v2 FullAndFinalSettlement.
-        
-        Creates missing record from existing one, or updates both to match.
-        Uses prefer_legacy to decide which source is authoritative for conflicts.
-        
-        Returns reconciliation result with actions taken.
+    async def reconcile_fnf_ledgers(self, exit_uuid: uuid.UUID, prefer_legacy: bool | None = None, actor_user_id: uuid.UUID | None = None) -> dict:
+        """Inspect legacy and Payroll V2 FnF ledgers without changing money.
+
+        Historical mismatches require an authorized, evidence-backed resolution;
+        this method deliberately never selects a winner, creates a shadow
+        settlement, or overwrites either ledger.
         """
         try:
             exit_obj = await self.repo.get_exit_by_id(exit_uuid)
@@ -1045,106 +1080,39 @@ class ExitService:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
             legacy_fnf = await self.repo.get_fnf_by_exit_id(exit_uuid)
-            
             from app.models.payroll_models import FullAndFinalSettlement
-            from sqlalchemy import select
             v2_fnf_res = await self.session.execute(
                 select(FullAndFinalSettlement).where(
-                    FullAndFinalSettlement.exit_id == exit_uuid
-                )
+                    FullAndFinalSettlement.exit_id == exit_uuid,
+                    FullAndFinalSettlement.company_id == exit_obj.company_id,
+                ).with_for_update(read=True)
             )
-            v2_fnf = v2_fnf_res.scalars().first()
-
-            actions = []
-
-            if legacy_fnf and not v2_fnf:
-                # Create v2 from legacy
-                from app.services.payroll.full_and_final_service import FullAndFinalService
-                from app.schemas.payroll_v2.full_and_final import ExitDetails
-                
-                exit_details = ExitDetails(
-                    resignationDate=exit_obj.created_at.date(),
-                    lastWorkingDate=exit_obj.last_working_date,
-                    exitType="resignation",
-                    reason=exit_obj.reason,
-                    noticePeriodDaysRequired=exit_obj.notice_period_days_required or 30,
-                    noticePeriodDaysServed=exit_obj.notice_period_days_served or 0,
-                    shortfallDays=exit_obj.notice_shortfall_days or 0,
-                )
-                
-                v2_fnf = await FullAndFinalService.create_settlement(
-                    session=self.session,
-                    employee_id=exit_obj.employee_id,
-                    exit_details=exit_details,
-                    remarks="Auto-created from legacy FNF during reconciliation",
-                    company_id=exit_obj.company_id,
-                    user_id=actor_user_id or exit_obj.employee.user_id,
-                    user_role="hr_admin",
-                )
-                
-                # Update v2 with legacy financial data
-                v2_fnf.net_payable_paise = int(legacy_fnf.net_payable_amount * 100)
-                v2_fnf.settlement_breakup = legacy_fnf.settlement_breakup
-                v2_fnf.status = legacy_fnf.status
-                if legacy_fnf.payment_status == "PAID":
-                    v2_fnf.status = "SETTLED"
-                if legacy_fnf.statement_path:
-                    v2_fnf.statement_path = legacy_fnf.statement_path
-                if legacy_fnf.generated_letters_json:
-                    v2_fnf.generated_letters_json = legacy_fnf.generated_letters_json
-                
-                actions.append("created_v2_from_legacy")
-
-            elif v2_fnf and not legacy_fnf:
-                # Create legacy from v2
-                legacy_fnf = FnfSettlement(exit_id=exit_uuid)
-                self.session.add(legacy_fnf)
-                
-                legacy_fnf.net_payable_amount = Decimal(str(v2_fnf.net_payable_paise / 100.0))
-                legacy_fnf.settlement_breakup = v2_fnf.settlement_breakup
-                legacy_fnf.status = v2_fnf.status
-                legacy_fnf.payment_status = "PAID" if v2_fnf.status == "SETTLED" else "PENDING"
-                if v2_fnf.statement_path:
-                    legacy_fnf.statement_path = v2_fnf.statement_path
-                if v2_fnf.generated_letters_json:
-                    legacy_fnf.generated_letters_json = v2_fnf.generated_letters_json
-                
-                actions.append("created_legacy_from_v2")
-
-            elif legacy_fnf and v2_fnf:
-                # Both exist - reconcile differences
-                if prefer_legacy:
-                    # Update v2 from legacy
-                    v2_fnf.net_payable_paise = int(legacy_fnf.net_payable_amount * 100)
-                    v2_fnf.settlement_breakup = legacy_fnf.settlement_breakup
-                    v2_fnf.status = legacy_fnf.status
-                    if legacy_fnf.payment_status == "PAID":
-                        v2_fnf.status = "SETTLED"
-                    if legacy_fnf.statement_path:
-                        v2_fnf.statement_path = legacy_fnf.statement_path
-                    if legacy_fnf.generated_letters_json:
-                        v2_fnf.generated_letters_json = legacy_fnf.generated_letters_json
-                    actions.append("updated_v2_from_legacy")
-                else:
-                    # Update legacy from v2
-                    legacy_fnf.net_payable_amount = Decimal(str(v2_fnf.net_payable_paise / 100.0))
-                    legacy_fnf.settlement_breakup = v2_fnf.settlement_breakup
-                    legacy_fnf.status = v2_fnf.status
-                    legacy_fnf.payment_status = "PAID" if v2_fnf.status == "SETTLED" else "PENDING"
-                    if v2_fnf.statement_path:
-                        legacy_fnf.statement_path = v2_fnf.statement_path
-                    if v2_fnf.generated_letters_json:
-                        legacy_fnf.generated_letters_json = v2_fnf.generated_letters_json
-                    actions.append("updated_legacy_from_v2")
-
-            await self.session.commit()
-            
+            v2_rows = v2_fnf_res.scalars().all()
+            v2_fnf = v2_rows[0] if len(v2_rows) == 1 else None
+            conflicts: list[str] = []
+            if len(v2_rows) > 1:
+                conflicts.append("multiple_payroll_settlements_for_exit")
+            if legacy_fnf is not None and v2_fnf is None:
+                conflicts.append("legacy_settlement_has_no_payroll_link")
+            if legacy_fnf is None and v2_fnf is not None:
+                conflicts.append("payroll_settlement_has_no_legacy_projection")
+            if legacy_fnf is not None and v2_fnf is not None:
+                if legacy_fnf.payroll_settlement_id != v2_fnf.id:
+                    conflicts.append("settlement_link_mismatch")
+                if int(Decimal(str(legacy_fnf.net_payable_amount or 0)) * 100) != int(v2_fnf.net_payable_paise or 0):
+                    conflicts.append("payable_amount_mismatch")
+                legacy_paid = str(legacy_fnf.payment_status or "").upper() == "PAID"
+                payroll_paid = str(v2_fnf.payment_status or "").upper() == "PAID"
+                if legacy_paid != payroll_paid:
+                    conflicts.append("payment_status_mismatch")
             return {
                 "exit_id": str(exit_uuid),
-                "actions": actions,
+                "actions": [],
                 "legacy_id": str(legacy_fnf.id) if legacy_fnf else None,
                 "v2_id": str(v2_fnf.id) if v2_fnf else None,
-                "reconciled": True,
+                "reconciled": not conflicts,
+                "needs_review": bool(conflicts),
+                "conflicts": conflicts,
             }
         except AppException:
             await self.session.rollback()
@@ -1156,49 +1124,77 @@ class ExitService:
 
     async def submit_fnf(self, exit_uuid: uuid.UUID, payload: FnfCreate) -> FnfResponse:
         try:
-            exit_obj = await self.repo.get_exit_by_id(exit_uuid)
+            exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
             existing_fnf = await self.repo.get_fnf_by_exit_id(exit_uuid)
-            if existing_fnf is not None and str(existing_fnf.status or "").upper() in {
-                "APPROVED", "FINALIZED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID", "SETTLED"
-            }:
+            if existing_fnf is not None and existing_fnf.payroll_settlement_id is None:
                 raise AppException(
-                    message=f"FNF settlement in '{existing_fnf.status}' status is immutable and cannot be modified.",
+                    message="A historical legacy FnF exists without a Payroll V2 link; authorized reconciliation is required before continuing.",
                     status_code=status.HTTP_409_CONFLICT,
                 )
 
-            # Financial components are derived from the payroll-backed preview only.
-            # The client may request a recalculation, but cannot set settlement amounts.
-            from app.services.fnf_calculation_service import FnfCalculationService
-            preview = await FnfCalculationService(self.session).calculate_fnf_preview(exit_uuid)
-            data = {
-                "last_salary": Decimal(str(preview["last_salary"])),
-                "pending_salary": Decimal(str(preview["pending_salary"])),
-                "leave_encashment": Decimal(str(preview["leave_encashment"])),
-                "gratuity": Decimal(str(preview["gratuity"])),
-                "bonus": Decimal(str(preview["bonus"])),
-                "incentives": Decimal(str(preview["incentives"])),
-                "recoveries": Decimal("0.00"),
-                "notice_recovery": Decimal(str(preview["notice_recovery"])),
-                "asset_recovery": Decimal(str(preview.get("asset_recovery", 0))),
-                "loan_recovery": Decimal(str(preview["loan_recovery"])),
-                "other_deductions": sum((Decimal(str(preview.get(key, 0))) for key in ("salary_advance_recovery", "statutory_pf", "statutory_esi", "professional_tax", "tds", "other_deductions")), Decimal("0.00")),
-                "settlement_breakup": preview,
-                "payment_status": "PENDING",
-                "payment_date": None,
-                "status": "CALCULATED",
-            }
-            exit_obj.notice_period_days_required = preview["required_notice_days"]
-            exit_obj.notice_period_days_served = preview["actual_notice_days"]
-            exit_obj.notice_shortfall_days = preview["notice_shortfall_days"]
-            exit_obj.notice_buyout = preview["notice_buyout"]
-            exit_obj.notice_waived = preview["notice_waived"]
+            from app.models.payroll_models import FullAndFinalSettlement
+            payroll_result = await self.session.execute(
+                select(FullAndFinalSettlement)
+                .where(
+                    FullAndFinalSettlement.exit_id == exit_uuid,
+                    FullAndFinalSettlement.company_id == exit_obj.company_id,
+                )
+                .with_for_update()
+            )
+            payroll_fnf = payroll_result.scalar_one_or_none()
 
-            fnf = await self.repo.upsert_fnf(exit_uuid, data)
+            if payroll_fnf is None:
+                if existing_fnf is not None:
+                    raise AppException(
+                        message="Legacy FnF and Payroll V2 records conflict; an authorized reconciliation is required.",
+                        status_code=status.HTTP_409_CONFLICT,
+                    )
+                from app.schemas.payroll_v2.full_and_final import ExitDetails
+                from app.services.payroll.full_and_final_service import FullAndFinalService
+
+                exit_details = ExitDetails(
+                    resignationDate=exit_obj.created_at.date(),
+                    lastWorkingDate=exit_obj.last_working_date,
+                    exitType=exit_obj.exit_type,
+                    reason=exit_obj.reason,
+                    noticePeriodDaysRequired=exit_obj.notice_period_days_required or 0,
+                    noticePeriodDaysServed=exit_obj.notice_period_days_served or 0,
+                    shortfallDays=exit_obj.notice_shortfall_days or 0,
+                )
+                payroll_fnf = await FullAndFinalService.create_settlement(
+                    session=self.session,
+                    employee_id=exit_obj.employee_id,
+                    exit_details=exit_details,
+                    remarks="Created from Exit Management using the authoritative Payroll V2 calculator.",
+                    company_id=exit_obj.company_id,
+                    user_id=exit_obj.initiated_by,
+                    user_role=exit_obj.initiated_by_role,
+                    exit_id=exit_uuid,
+                    initial_status="CALCULATED",
+                    commit=False,
+                )
+            elif existing_fnf is not None and existing_fnf.payroll_settlement_id != payroll_fnf.id:
+                raise AppException(
+                    message="Exit FnF link does not match the Payroll V2 settlement; authorized reconciliation is required.",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
+
+            if existing_fnf is None:
+                existing_fnf = FnfSettlement(exit_id=exit_uuid)
+                self.session.add(existing_fnf)
+            self._sync_legacy_fnf_projection(existing_fnf, payroll_fnf)
+            exit_obj.notice_period_days_required = payroll_fnf.notice_period_days_required
+            exit_obj.notice_period_days_served = payroll_fnf.notice_period_days_served
+            exit_obj.notice_shortfall_days = payroll_fnf.shortfall_days
+            if exit_obj.status != ExitStatus.FNF_PENDING.value:
+                self._validate_transition(exit_obj.status, ExitStatus.FNF_PENDING.value)
+                exit_obj.status = ExitStatus.FNF_PENDING.value
+            exit_obj.fnf_status = payroll_fnf.status
             await self.session.commit()
-            return FnfResponse.model_validate(fnf)
+            return FnfResponse.model_validate(existing_fnf)
         except AppException:
             await self.session.rollback()
             raise

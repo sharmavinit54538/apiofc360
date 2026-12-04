@@ -583,15 +583,26 @@ class TestFnFLedgerConsolidation:
         mock_session.execute = AsyncMock()
         mock_result = MagicMock()
         mock_result.scalars.return_value.first.return_value = v2_fnf
+        mock_result.scalars.return_value.all.return_value = [v2_fnf]
         mock_session.execute.return_value = mock_result
         
+        original_v2_amount = v2_fnf.net_payable_paise
+        original_v2_status = v2_fnf.status
+        original_legacy_amount = legacy_fnf.net_payable_amount
         result = await service.reconcile_fnf_ledgers(sample_exit_id)
         
-        # The method returns actions taken, not discrepancies
-        assert result["reconciled"] is True
+        # Conflicts are reported for authorized review; neither ledger is overwritten.
+        assert result["reconciled"] is False
+        assert result["needs_review"] is True
+        assert "payable_amount_mismatch" in result["conflicts"]
+        assert "settlement_link_mismatch" in result["conflicts"]
+        assert v2_fnf.net_payable_paise == original_v2_amount
+        assert v2_fnf.status == original_v2_status
+        assert legacy_fnf.net_payable_amount == original_legacy_amount
         assert "actions" in result
         assert result["legacy_id"] is not None
         assert result["v2_id"] is not None
+        mock_session.commit.assert_not_awaited()
 
 
 # ============================================================================
