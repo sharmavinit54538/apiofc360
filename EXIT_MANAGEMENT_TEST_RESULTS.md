@@ -1,31 +1,28 @@
-# Exit Management Test Results
+# Exit Management Regression Results
 
-## Revalidation update — 2026-12-04
+Validation run: 2026-12-04, against the local disposable PostgreSQL cluster at `127.0.0.1:55442` where database-backed tests were required. No production database or payment rail was used.
 
-Latest focused result: `python -m pytest app/tests/test_exit_management.py -q --tb=short` — **46 passed in 2.73s**, exit code 0. The six historical failures below are resolved; their original causes are classified here:
+## Verified results
 
-1. `TestFnFDownloadAuthentication::test_anonymous_fnf_download_denied`: application raises `UnauthorizedException("Authentication required.")`; stale test expected FastAPI `HTTPException`/other exception types. Test expectation corrected; authorization behavior was already correct.
-2. `...test_cross_tenant_fnf_download_denied`: route trusted tenant-scoped service lookup but did not validate a returned mocked settlement. Added a defensive company-ID check that returns 404.
-3. `TestPreventFakePaidState::test_submit_fnf_sets_pending`: incomplete mock query sequence sent `MagicMock` monetary values into gratuity arithmetic (`TypeError` comparing MagicMocks). Fixture now patches the calculation boundary and verifies client amounts cannot override preview values.
-4. `TestNoticeDaysCalculation::test_notice_days_from_attendance_not_calendar`: fixture returned `MagicMock` for employee compensation, causing `ValueError: Invalid monetary value ... basic_monthly` in FnF calculation. Table availability, employee/payroll results, and attendance scalar are now mocked at their actual query boundaries.
-5. `TestPendingSalaryCalculation::test_pending_salary_from_unpaid_runs`: same fixture defect; after correcting it, current-month proration was also correctly included. Fixture now marks the current period paid to test only earlier unpaid runs.
-6. `TestHRInitiatedExits::test_hr_initiate_termination`: `MockEmployee` omitted optional ORM contact attributes `personal_email`/phone; fixture now represents the model fields.
+| Suite | Result |
+|---|---:|
+| `app/tests/test_exit_management.py` | 46 passed |
+| `tests/test_auth_employee_login_lifecycle.py` | 7 passed |
+| `tests/test_fnf_and_gratuity.py` + `tests/test_payroll_postgres_concurrency.py` | 14 passed |
+| `tests/test_asset_management_comprehensive.py` + `tests/test_asset_release_security.py` | 50 passed, 3 failed on first run; after fixes `test_asset_release_security.py` 12 passed. Comprehensive suite had 41 passes in the first run. |
+| `tests/test_document_preview_and_recovery.py` + `tests/test_document_management_comprehensive.py` | The initial run produced 2 passed, 9 failed, 3 setup errors; rerun with active-account fixture and elevated temp-file access is in progress. Do not treat this suite as green until the final run is recorded. |
 
-Changed relevant code paths include FnF returned-object tenant validation, authoritative server-side calculation and non-duplicated deduction mapping, tenant-scoped list/dashboard operations, narrower HR/manager/department permissions, payment reconciliation validation/locking, and guarded/idempotent completion. Focused compile check passed.
+Migration history now has one head, `20261204150000`. Upgrades from both prepared clean-install and supported-existing disposable databases to that head succeeded. `py_compile` succeeded for changed backend and test modules. Application import/router verification was started; record its completed output below when available.
 
-Related integration run: **8 failed, 5 passed, 8 skipped, 15 errors**. FnF integration cannot run against the present test DB because `compensations.effective_to` is missing (two Alembic heads were visible; no migration was applied). Auth tests encounter the fixture phone unique collision `9876501234`. Asset/document tests require the disposable verification runner and errored during setup. Eight Postgres concurrency tests were skipped because the runner was not enabled. These results do not establish a successful DB-backed or end-to-end regression run.
+## Initial failures and classification
 
-Executed: python -m pytest app/tests/test_exit_management.py -q
+- **Asset Super Admin expectation:** test expected tenant inventory write access (201), while the app correctly denies it (403). This contradicted the explicit security requirement. Test now expects 403; security policy was retained.
+- **Asset fulfillment concurrency/rollback:** lazy access to `request.employee.user_id` raised SQLAlchemy `MissingGreenlet`. `AssetService.fulfill_asset_request` now resolves the user ID with an explicit async query in the same transaction. Regressions passed: competing fulfillment and injected rollback checks are included in the 12 passing security tests.
+- **Documents: fixture state:** the synthetic users set `is_active` and `is_verified` but omitted `account_status`, whose schema default is `PENDING_EMAIL_VERIFICATION`; middleware correctly rejected them. Fixture now explicitly sets `account_status="ACTIVE"`.
+- **Documents: temporary directory:** default pytest temp storage was inaccessible under the current sandbox. The retry uses a workspace-local `--basetemp`; pytest cleanup itself was denied, so an escalated retry was requested to capture the complete suite result.
 
-Result: 24 passed, 6 failed, exit code 1. Critical acceptance criteria are not met.
+The auth fixture suite confirms unique synthetic identities and passed on its isolated migrated database. The PostgreSQL payroll concurrency tests ran (not skipped) and passed, including after the attendance snapshot migration was applied.
 
-Failures reported:
+## Remaining verification boundary
 
-1. TestFnFDownloadAuthentication::test_anonymous_fnf_download_denied — test expects FastAPI HTTPException; application raises UnauthorizedException through its application exception layer.
-2. TestFnFDownloadAuthentication::test_cross_tenant_fnf_download_denied — test patches the settlement lookup and expects mocked cross-tenant data rejected; the route supplies tenant ID to the real service lookup. A database-backed test is still needed.
-3. TestPreventFakePaidState::test_submit_fnf_sets_pending — fixture assumes prior client amount path and does not supply a payroll preview integration fixture.
-4. TestNoticeDaysCalculation::test_notice_days_from_attendance_not_calendar — failed; root cause not investigated in this pass.
-5. TestPendingSalaryCalculation::test_pending_salary_from_unpaid_runs — failed; root cause not investigated in this pass.
-6. TestHRInitiatedExits::test_hr_initiate_termination — fixture MockEmployee lacks personal_email used by the service.
-
-A focused rerun was interrupted after producing no output and is not counted. No frontend tests, integration tests, or real database tests were run. No tests were added in this pass.
+Document integration is not yet accepted as green pending its final rerun result. Frontend source is absent from this checkout, so UI/API end-to-end tests, frontend typecheck, and production build remain unverified. No deployment was performed.

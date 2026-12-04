@@ -127,6 +127,8 @@ TEST_TABLES = (
 async def suite_env():
     if not hasattr(SQLiteTypeCompiler, "visit_JSONB"):
         SQLiteTypeCompiler.visit_JSONB = lambda self, type_, **kw: "JSON"
+    orig_visit_uuid = getattr(SQLiteTypeCompiler, "visit_UUID", None)
+    SQLiteTypeCompiler.visit_UUID = lambda self, type_, **kw: "CHAR(32)"
     tables = [Base.metadata.tables[name] for name in TEST_TABLES]
     restore_defaults = []
     restore_indexes = []
@@ -148,6 +150,8 @@ async def suite_env():
         async with engine.begin() as conn:
             await conn.run_sync(lambda sync: Base.metadata.create_all(sync, tables=tables))
     finally:
+        if orig_visit_uuid is not None:
+            SQLiteTypeCompiler.visit_UUID = orig_visit_uuid
         for column, default in restore_defaults:
             column.server_default = default
         for table, idx in restore_indexes:

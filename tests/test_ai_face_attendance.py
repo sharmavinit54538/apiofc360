@@ -20,6 +20,57 @@ from app.utils.jwt import create_access_token
 from sqlalchemy import insert
 
 
+@pytest.fixture(scope="module", autouse=True)
+async def _isolated_pg18_for_face_ai():
+    """Run integration tests cleanly against disposable migrated PG18 unless opted out."""
+    import os
+    from cryptography.fernet import Fernet
+    import app.attendance.utils.biometric_storage as storage_mod
+    from app.core.config import settings
+    import app.db.database as db_mod
+    from tests.attendance_pg_harness import (
+        bind_app_to_database,
+        run_alembic,
+        start_temp_postgres18,
+        stop_temp_postgres18,
+    )
+
+    if os.getenv("TEST_USE_EXISTING_DB") == "1":
+        yield
+        return
+
+    cluster = start_temp_postgres18()
+    run_alembic(["upgrade", "head"], cluster["sync_url"])
+    old_key = settings.BIOMETRIC_ENCRYPTION_KEY
+    old_req = settings.FACE_LIVENESS_REQUIRED
+    settings.BIOMETRIC_ENCRYPTION_KEY = Fernet.generate_key().decode("ascii")
+    settings.FACE_LIVENESS_REQUIRED = False
+    old_url, old_engine, iso_engine = await bind_app_to_database(cluster["async_url"])
+
+    async def _fake_up(self, image_base64: str, prefix: str = "face", metadata=None):
+        return {"object_key": f"biometric/face_attendance/{prefix}/{uuid.uuid4().hex}.jpg", "bucket": "test"}
+
+    async def _fake_del(self, object_key: str) -> bool:
+        return True
+
+    with (
+        patch.object(storage_mod.BiometricStorage, "upload_base64", new=_fake_up),
+        patch.object(storage_mod.BiometricStorage, "delete_object", new=_fake_del),
+        patch.object(storage_mod.BiometricStorage, "generate_presigned_url", return_value="https://signed.local/obj.jpg"),
+    ):
+        try:
+            yield cluster
+        finally:
+            await iso_engine.dispose()
+            db_mod.engine = old_engine
+            db_mod.AsyncSessionLocal.configure(bind=old_engine)
+            settings.DATABASE_URL = old_url
+            os.environ["DATABASE_URL"] = old_url
+            settings.BIOMETRIC_ENCRYPTION_KEY = old_key
+            settings.FACE_LIVENESS_REQUIRED = old_req
+            stop_temp_postgres18(cluster)
+
+
 def make_dummy_base64_image(color=(255, 0, 0), size=(100, 100)) -> str:
     """Create a valid PNG image as base64 string."""
     img = Image.new("RGB", size, color=color)

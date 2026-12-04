@@ -42,7 +42,8 @@ from app.models.audit_log import AuditLog
 from app.models.company import Company
 from app.models.employee import Employee
 from app.models.exit import EmployeeExit
-from app.models.shift_plan import Shift, ShiftPlan, ShiftPlanEntry
+from app.models.shift import Shift
+from app.models.shift_plan import ShiftPlan, ShiftPlanEntry
 from app.models.user import User, UserRole
 from app.schemas.employee.profile import EmployeeResponse
 from app.schemas.employee.update import EmployeeListItem
@@ -302,16 +303,18 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
                     # Shift 9h gross, 60m break -> 8.0h net; and Night Shift 22:00-06:00
                     day_shift_id, night_shift_id = uuid.uuid4(), uuid.uuid4()
                     s.add(Shift(
-                        id=day_shift_id, company_id=cid_b, name="Day Shift 9-6",
+                        id=day_shift_id, company_id=cid_b, code="DAY-96", name="Day Shift 9-6",
                         start_time=dt_time(9, 0), end_time=dt_time(18, 0),
-                        grace_period_minutes=15, break_duration_minutes=60,
-                        is_overnight=False, is_active=True,
+                        is_overnight=False, duration_minutes=540, grace_period_minutes=15,
+                        break_duration_minutes=60, work_hours=8.0, is_night_shift=False,
+                        night_premium_percent=0, is_active=True, is_default=True,
                     ))
                     s.add(Shift(
-                        id=night_shift_id, company_id=cid_a, name="Night Shift",
+                        id=night_shift_id, company_id=cid_a, code="NIGHT-226", name="Night Shift",
                         start_time=dt_time(22, 0), end_time=dt_time(6, 0),
-                        grace_period_minutes=15, break_duration_minutes=60,
-                        is_overnight=True, is_active=True,
+                        is_overnight=True, duration_minutes=480, grace_period_minutes=15,
+                        break_duration_minutes=60, work_hours=7.0, is_night_shift=True,
+                        night_premium_percent=15, is_active=True, is_default=True,
                     ))
 
                     # HR Admin A, HR Admin B, Super Admin
@@ -368,6 +371,7 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
                     s.add(EmployeeExit(
                         id=uuid.uuid4(), employee_id=e_exit, company_id=cid_a,
                         exit_type="RESIGNATION", status="APPROVED",
+                        reason="Personal", personal_email="ex@ex.com", personal_phone="9000000004",
                         last_working_date=date.today() - timedelta(days=2), is_deleted=False,
                     ))
                     await s.commit()
@@ -438,13 +442,17 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
 
                 # Authorized via DB approved WFH roster -> now permitted!
                 async with db_mod.AsyncSessionLocal() as s:
-                    plan = ShiftPlan(id=uuid.uuid4(), company_id=cid_a, name="WfhPlan", week_start_date=date.today(), week_end_date=date.today(), status="PUBLISHED")
+                    plan = ShiftPlan(
+                        id=uuid.uuid4(), company_id=cid_a, plan_type="WEEKLY",
+                        period_start=date.today(), period_end=date.today(),
+                        status="PUBLISHED", source="MANUAL",
+                    )
                     s.add(plan)
                     await s.flush()
                     s.add(ShiftPlanEntry(
-                        id=uuid.uuid4(), company_id=cid_a, shift_plan_id=plan.id, employee_id=e_a1,
-                        roster_date=date.today(), day_type="WORK", work_type="WFH", is_wfh=True,
-                        is_approved=True, approval_status="APPROVED", is_published=True,
+                        id=uuid.uuid4(), company_id=cid_a, plan_id=plan.id, employee_id=e_a1,
+                        shift_date=date.today(), shift_type="WORK", work_location="WFH",
+                        approval_status="APPROVED", is_published_active=True,
                     ))
                     await s.commit()
                 r_rem_ok = await client.post(
