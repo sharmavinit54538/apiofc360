@@ -81,13 +81,17 @@ def _auth_header(token: str) -> dict[str, str]:
 async def pg_test_env():
     """Initialize a fresh isolated PostgreSQL database schema once for the test module."""
     db_url = _isolated_test_db_url()
-    engine = create_async_engine(db_url, echo=False, pool_pre_ping=True)
+    # Recreate clean public schema on isolated test DB using AUTOCOMMIT to avoid PG max_locks_per_transaction limit
+    ddl_engine = create_async_engine(db_url, echo=False, isolation_level="AUTOCOMMIT")
+    try:
+        async with ddl_engine.connect() as conn:
+            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
+            await conn.execute(text("CREATE SCHEMA public"))
+            await conn.run_sync(Base.metadata.create_all)
+    finally:
+        await ddl_engine.dispose()
 
-    # Load all models cleanly via Base metadata and recreate clean public schema on isolated test DB
-    async with engine.begin() as conn:
-        await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-        await conn.execute(text("CREATE SCHEMA public"))
-        await conn.run_sync(Base.metadata.create_all)
+    engine = create_async_engine(db_url, echo=False, pool_pre_ping=True)
 
     session_factory = async_sessionmaker(
         bind=engine,
