@@ -32,7 +32,7 @@ from app.models.communication import (
     AnnouncementCategory,
     AnnouncementRead,
 )
-from app.models.company import Branch, Company
+from app.models.company import Branch, Company, LegalEntity
 from app.models.department import Department
 from app.models.employee import Employee
 from app.models.manager import Manager
@@ -121,14 +121,12 @@ async def pg_test_env():
         comp_a = Company(
             id=comp_a_id,
             name="Acme India Pvt Ltd",
-            slug="acme-india",
             timezone="Asia/Kolkata",
             is_active=True,
         )
         comp_b = Company(
             id=comp_b_id,
             name="Beta US Corp",
-            slug="beta-us",
             timezone="America/New_York",
             is_active=True,
         )
@@ -138,6 +136,16 @@ async def pg_test_env():
         # Tenant A context
         tok_a = tenant_id_ctx.set(comp_a_id)
         try:
+            le_a = LegalEntity(
+                id=uuid.uuid4(),
+                company_id=comp_a_id,
+                name="Acme India Legal Entity",
+                code="ACME-IN",
+                is_active=True,
+            )
+            db.add(le_a)
+            await db.flush()
+
             dept_eng = Department(
                 id=uuid.uuid4(),
                 company_id=comp_a_id,
@@ -145,6 +153,7 @@ async def pg_test_env():
                 department_name="Engineering",
                 normalized_code="eng",
                 normalized_name="engineering",
+                location="Mumbai HQ",
             )
             dept_sales = Department(
                 id=uuid.uuid4(),
@@ -153,6 +162,7 @@ async def pg_test_env():
                 department_name="Sales",
                 normalized_code="sls",
                 normalized_name="sales",
+                location="Bengaluru Hub",
             )
             dept_hr = Department(
                 id=uuid.uuid4(),
@@ -161,10 +171,12 @@ async def pg_test_env():
                 department_name="Human Resources",
                 normalized_code="hr",
                 normalized_name="human resources",
+                location="Mumbai HQ",
             )
             branch_mum = Branch(
                 id=uuid.uuid4(),
                 company_id=comp_a_id,
+                legal_entity_id=le_a.id,
                 name="Mumbai",
                 code="MUM",
                 timezone="Asia/Kolkata",
@@ -173,6 +185,7 @@ async def pg_test_env():
             branch_blr = Branch(
                 id=uuid.uuid4(),
                 company_id=comp_a_id,
+                legal_entity_id=le_a.id,
                 name="Bengaluru",
                 code="BLR",
                 timezone="Asia/Kolkata",
@@ -181,12 +194,19 @@ async def pg_test_env():
             db.add_all([dept_eng, dept_sales, dept_hr, branch_mum, branch_blr])
             await db.flush()
 
+            phone_seq = [1000]
+
+            def next_phone() -> str:
+                phone_seq[0] += 1
+                return f"+9199000{phone_seq[0]:05d}"
+
             def make_user(email: str, role: RoleEnum, company_id: uuid.UUID | None, name: str) -> User:
                 return User(
                     id=uuid.uuid4(),
                     company_id=company_id,
                     name=name,
                     email=email,
+                    phone=next_phone(),
                     password_hash="not-used-in-jwt-tests",
                     role=role,
                     is_active=True,
@@ -236,10 +256,13 @@ async def pg_test_env():
                 manager_id="MGR-001",
                 first_name="Rohan",
                 last_name="Manager",
+                personal_email="mgr.auth.p@acme.in",
+                phone=next_phone(),
                 department="Engineering",
                 department_id=dept_eng.id,
                 branch="Mumbai",
                 designation="Engineering Manager",
+                joining_date=date(2024, 1, 1),
                 can_manage_announcements=True,
                 is_deleted=False,
             )
@@ -250,10 +273,13 @@ async def pg_test_env():
                 manager_id="MGR-002",
                 first_name="Suresh",
                 last_name="Lead",
+                personal_email="mgr.unauth.p@acme.in",
+                phone=next_phone(),
                 department="Sales",
                 department_id=dept_sales.id,
                 branch="Bengaluru",
                 designation="Sales Manager",
+                joining_date=date(2024, 1, 1),
                 can_manage_announcements=False,
                 is_deleted=False,
             )
@@ -264,176 +290,54 @@ async def pg_test_env():
             dept_eng.manager_id = mgr_auth_rec.id
 
             # Employee profiles
-            emp_hr = Employee(
-                id=uuid.uuid4(),
-                user_id=u_hr.id,
-                company_id=comp_a_id,
-                employee_id="EMP-HR-01",
-                first_name="Priya",
-                last_name="Sharma",
-                department="Human Resources",
-                department_id=dept_hr.id,
-                branch="Mumbai",
-                branch_id=branch_mum.id,
-                designation="HR Director",
-                role="hr_admin",
-                team="People Ops",
-                is_active=True,
-                is_deleted=False,
-            )
-            emp_mgr_auth = Employee(
-                id=uuid.uuid4(),
-                user_id=u_mgr_auth.id,
-                company_id=comp_a_id,
-                employee_id="EMP-MGR-01",
-                first_name="Rohan",
-                last_name="Manager",
-                department="Engineering",
-                department_id=dept_eng.id,
-                branch="Mumbai",
-                branch_id=branch_mum.id,
-                designation="Engineering Manager",
-                role="manager",
-                team="Platform",
-                is_active=True,
-                is_deleted=False,
-            )
-            emp_eng = Employee(
-                id=uuid.uuid4(),
-                user_id=u_emp_eng_mum.id,
-                company_id=comp_a_id,
-                employee_id="EMP-ENG-01",
-                first_name="Aarav",
-                last_name="Dev",
-                department="Engineering",
-                department_id=dept_eng.id,
-                branch="Mumbai",
-                branch_id=branch_mum.id,
-                work_location="Mumbai HQ",
-                designation="Software Engineer",
-                role="employee",
-                team="Platform",
-                reporting_manager_id=mgr_auth_rec.id,
-                manager_id=mgr_auth_rec.id,
-                is_active=True,
-                is_deleted=False,
-            )
-            emp_sales = Employee(
-                id=uuid.uuid4(),
-                user_id=u_emp_sales_blr.id,
-                company_id=comp_a_id,
-                employee_id="EMP-SLS-01",
-                first_name="Neha",
-                last_name="Sales",
-                department="Sales",
-                department_id=dept_sales.id,
-                branch="Bengaluru",
-                branch_id=branch_blr.id,
-                work_location="Bengaluru Hub",
-                designation="Account Executive",
-                role="employee",
-                team="Enterprise Sales",
-                reporting_manager_id=mgr_unauth_rec.id,
-                manager_id=mgr_unauth_rec.id,
-                is_active=True,
-                is_deleted=False,
-            )
-            emp_it = Employee(
-                id=uuid.uuid4(),
-                user_id=u_it.id,
-                company_id=comp_a_id,
-                employee_id="EMP-IT-01",
-                first_name="Karan",
-                last_name="IT",
-                department="Engineering",
-                department_id=dept_eng.id,
-                branch="Mumbai",
-                branch_id=branch_mum.id,
-                designation="IT Administrator",
-                role="it_admin",
-                is_active=True,
-                is_deleted=False,
-            )
-            emp_fin = Employee(
-                id=uuid.uuid4(),
-                user_id=u_fin.id,
-                company_id=comp_a_id,
-                employee_id="EMP-FIN-01",
-                first_name="Meera",
-                last_name="Finance",
-                department="Human Resources",
-                department_id=dept_hr.id,
-                branch="Bengaluru",
-                branch_id=branch_blr.id,
-                designation="Finance Controller",
-                role="finance_admin",
-                is_active=True,
-                is_deleted=False,
-            )
-            emp_hrbp = Employee(
-                id=uuid.uuid4(),
-                user_id=u_hrbp.id,
-                company_id=comp_a_id,
-                employee_id="EMP-HRBP-01",
-                first_name="Anita",
-                last_name="HRBP",
-                department="Human Resources",
-                department_id=dept_hr.id,
-                branch="Mumbai",
-                branch_id=branch_mum.id,
-                designation="HR Business Partner",
-                role="hr_business_partner",
-                is_active=True,
-                is_deleted=False,
-            )
-            emp_legal = Employee(
-                id=uuid.uuid4(),
-                user_id=u_legal.id,
-                company_id=comp_a_id,
-                employee_id="EMP-LEG-01",
-                first_name="Deepak",
-                last_name="Legal",
-                department="Human Resources",
-                department_id=dept_hr.id,
-                branch="Mumbai",
-                branch_id=branch_mum.id,
-                designation="Legal Counsel",
-                role="legal_admin",
-                is_active=True,
-                is_deleted=False,
-            )
-            emp_comp = Employee(
-                id=uuid.uuid4(),
-                user_id=u_comp.id,
-                company_id=comp_a_id,
-                employee_id="EMP-CMP-01",
-                first_name="Ritu",
-                last_name="Compliance",
-                department="Human Resources",
-                department_id=dept_hr.id,
-                branch="Mumbai",
-                branch_id=branch_mum.id,
-                designation="Compliance Officer",
-                role="compliance_officer",
-                is_active=True,
-                is_deleted=False,
-            )
-            emp_posh = Employee(
-                id=uuid.uuid4(),
-                user_id=u_posh.id,
-                company_id=comp_a_id,
-                employee_id="EMP-POSH-01",
-                first_name="Kavita",
-                last_name="POSH",
-                department="Human Resources",
-                department_id=dept_hr.id,
-                branch="Mumbai",
-                branch_id=branch_mum.id,
-                designation="Ethics & POSH Officer",
-                role="posh_officer",
-                is_active=True,
-                is_deleted=False,
-            )
+            def make_emp(
+                u: User,
+                code: str,
+                fn: str,
+                ln: str,
+                dept: Department,
+                br: Branch,
+                desig: str,
+                role_str: str,
+                *,
+                team: str | None = None,
+                work_location: str | None = None,
+                mgr: Manager | None = None,
+            ) -> Employee:
+                return Employee(
+                    id=uuid.uuid4(),
+                    user_id=u.id,
+                    company_id=u.company_id,
+                    employee_id=code,
+                    first_name=fn,
+                    last_name=ln,
+                    personal_email=f"{code.lower()}@personal.test",
+                    phone=next_phone(),
+                    joining_date=date(2024, 1, 1),
+                    department=dept.department_name,
+                    department_id=dept.id,
+                    branch=br.name,
+                    branch_id=br.id,
+                    work_location=work_location,
+                    designation=desig,
+                    role=role_str,
+                    team=team,
+                    reporting_manager_id=mgr.id if mgr else None,
+                    manager_id=mgr.id if mgr else None,
+                    is_active=True,
+                    is_deleted=False,
+                )
+
+            emp_hr = make_emp(u_hr, "EMP-HR-01", "Priya", "Sharma", dept_hr, branch_mum, "HR Director", "hr_admin", team="People Ops")
+            emp_mgr_auth = make_emp(u_mgr_auth, "EMP-MGR-01", "Rohan", "Manager", dept_eng, branch_mum, "Engineering Manager", "manager", team="Platform")
+            emp_eng = make_emp(u_emp_eng_mum, "EMP-ENG-01", "Aarav", "Dev", dept_eng, branch_mum, "Software Engineer", "employee", team="Platform", work_location="Mumbai HQ", mgr=mgr_auth_rec)
+            emp_sales = make_emp(u_emp_sales_blr, "EMP-SLS-01", "Neha", "Sales", dept_sales, branch_blr, "Account Executive", "employee", team="Enterprise Sales", work_location="Bengaluru Hub", mgr=mgr_unauth_rec)
+            emp_it = make_emp(u_it, "EMP-IT-01", "Karan", "IT", dept_eng, branch_mum, "IT Administrator", "it_admin")
+            emp_fin = make_emp(u_fin, "EMP-FIN-01", "Meera", "Finance", dept_hr, branch_blr, "Finance Controller", "finance_admin")
+            emp_hrbp = make_emp(u_hrbp, "EMP-HRBP-01", "Anita", "HRBP", dept_hr, branch_mum, "HR Business Partner", "hr_business_partner")
+            emp_legal = make_emp(u_legal, "EMP-LEG-01", "Deepak", "Legal", dept_hr, branch_mum, "Legal Counsel", "legal_admin")
+            emp_comp = make_emp(u_comp, "EMP-CMP-01", "Ritu", "Compliance", dept_hr, branch_mum, "Compliance Officer", "compliance_officer")
+            emp_posh = make_emp(u_posh, "EMP-POSH-01", "Kavita", "POSH", dept_hr, branch_mum, "Ethics & POSH Officer", "posh_officer")
             db.add_all(
                 [
                     emp_hr,
@@ -495,6 +399,15 @@ async def pg_test_env():
         # Tenant B context
         tok_b = tenant_id_ctx.set(comp_b_id)
         try:
+            le_b = LegalEntity(
+                id=uuid.uuid4(),
+                company_id=comp_b_id,
+                name="Beta US Legal Entity",
+                code="BETA-US",
+                is_active=True,
+            )
+            db.add(le_b)
+            await db.flush()
             b_dept = Department(
                 id=uuid.uuid4(),
                 company_id=comp_b_id,
@@ -502,10 +415,12 @@ async def pg_test_env():
                 department_name="Operations US",
                 normalized_code="ops",
                 normalized_name="operations us",
+                location="New York Office",
             )
             b_branch = Branch(
                 id=uuid.uuid4(),
                 company_id=comp_b_id,
+                legal_entity_id=le_b.id,
                 name="New York",
                 code="NYC",
                 timezone="America/New_York",
@@ -516,6 +431,7 @@ async def pg_test_env():
                 company_id=comp_b_id,
                 name="Jane Beta HR",
                 email="hr@betacorp.com",
+                phone=next_phone(),
                 password_hash="x",
                 role=RoleEnum.HR_ADMIN,
                 is_active=True,
@@ -532,6 +448,9 @@ async def pg_test_env():
                 employee_id="B-HR-01",
                 first_name="Jane",
                 last_name="Beta",
+                personal_email="b_hr@personal.test",
+                phone=next_phone(),
+                joining_date=date(2024, 1, 1),
                 department="Operations US",
                 department_id=b_dept.id,
                 branch="New York",
@@ -1140,13 +1059,22 @@ async def test_search_pagination_concurrent_reads_ack_attachments_tenant_audit(p
 
 @pytest.mark.asyncio
 async def test_whatsapp_announcement_retrieval_is_disabled():
-    # Provide lightweight stub if botocore is absent in local verify venv
+    # Provide lightweight package stubs if botocore/boto3 are absent in local verify venv
     if "botocore" not in sys.modules:
         botocore_mod = types.ModuleType("botocore")
+        botocore_mod.__path__ = []
         config_mod = types.ModuleType("botocore.config")
         setattr(config_mod, "Config", object)
+        exc_mod = types.ModuleType("botocore.exceptions")
+        setattr(exc_mod, "BotoCoreError", Exception)
+        setattr(exc_mod, "ClientError", Exception)
         sys.modules["botocore"] = botocore_mod
         sys.modules["botocore.config"] = config_mod
+        sys.modules["botocore.exceptions"] = exc_mod
+    if "boto3" not in sys.modules:
+        boto3_mod = types.ModuleType("boto3")
+        setattr(boto3_mod, "client", lambda *a, **k: None)
+        sys.modules["boto3"] = boto3_mod
 
     from app.services.whatsapp_bot_service import HELP, WhatsAppBotService
 

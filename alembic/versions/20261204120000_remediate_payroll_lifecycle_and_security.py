@@ -76,7 +76,12 @@ def upgrade() -> None:
 
     # 1. Add granular payroll roles to PostgreSQL user_role enum
     if bind.dialect.name == "postgresql":
-        with op.get_context().autocommit_block():
+        ctx = op.get_context()
+        if getattr(ctx, "_transaction", None) is not None:
+            with ctx.autocommit_block():
+                for role_val in ("org_owner", "payroll_admin", "finance_admin"):
+                    op.execute(sa.text(f"ALTER TYPE user_role ADD VALUE IF NOT EXISTS '{role_val}'"))
+        else:
             for role_val in ("org_owner", "payroll_admin", "finance_admin"):
                 op.execute(sa.text(f"ALTER TYPE user_role ADD VALUE IF NOT EXISTS '{role_val}'"))
 
@@ -205,14 +210,14 @@ def upgrade() -> None:
             sa.Column("metadata_json", sa.JSON(), nullable=True),
             sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
             sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-            sa.ForeignKeyConstraint(["company_id"], ["companies.id"], name="fk_payroll_payment_transactions_company_id_companies", ondelete="CASCADE"),
-            sa.ForeignKeyConstraint(["run_id"], ["payroll_runs.id"], name="fk_payroll_payment_transactions_run_id_payroll_runs", ondelete="SET NULL"),
-            sa.ForeignKeyConstraint(["payslip_id"], ["payslips.id"], name="fk_payroll_payment_transactions_payslip_id_payslips", ondelete="SET NULL"),
-            sa.ForeignKeyConstraint(["fnf_id"], ["full_and_final_settlements.id"], name="fk_payroll_payment_transactions_fnf_id_full_and_final_settlements", ondelete="SET NULL"),
-            sa.ForeignKeyConstraint(["employee_id"], ["employees.id"], name="fk_payroll_payment_transactions_employee_id_employees", ondelete="SET NULL"),
-            sa.ForeignKeyConstraint(["payment_batch_id"], ["payment_batches.id"], name="fk_payroll_payment_transactions_payment_batch_id_payment_batches", ondelete="SET NULL"),
-            sa.ForeignKeyConstraint(["initiated_by"], ["users.id"], name="fk_payroll_payment_transactions_initiated_by_users", ondelete="SET NULL"),
-            sa.ForeignKeyConstraint(["reconciled_by"], ["users.id"], name="fk_payroll_payment_transactions_reconciled_by_users", ondelete="SET NULL"),
+            sa.ForeignKeyConstraint(["company_id"], ["companies.id"], name="fk_ppt_company_id_companies", ondelete="CASCADE"),
+            sa.ForeignKeyConstraint(["run_id"], ["payroll_runs.id"], name="fk_ppt_run_id_payroll_runs", ondelete="SET NULL"),
+            sa.ForeignKeyConstraint(["payslip_id"], ["payslips.id"], name="fk_ppt_payslip_id_payslips", ondelete="SET NULL"),
+            sa.ForeignKeyConstraint(["fnf_id"], ["full_and_final_settlements.id"], name="fk_ppt_fnf_id_fnf", ondelete="SET NULL"),
+            sa.ForeignKeyConstraint(["employee_id"], ["employees.id"], name="fk_ppt_employee_id_employees", ondelete="SET NULL"),
+            sa.ForeignKeyConstraint(["payment_batch_id"], ["payment_batches.id"], name="fk_ppt_batch_id_payment_batches", ondelete="SET NULL"),
+            sa.ForeignKeyConstraint(["initiated_by"], ["users.id"], name="fk_ppt_initiated_by_users", ondelete="SET NULL"),
+            sa.ForeignKeyConstraint(["reconciled_by"], ["users.id"], name="fk_ppt_reconciled_by_users", ondelete="SET NULL"),
             sa.PrimaryKeyConstraint("id", name="pk_payroll_payment_transactions"),
         )
     safe_create_index("ix_ppt_company_run", "payroll_payment_transactions", ["company_id", "run_id"])
