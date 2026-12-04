@@ -946,22 +946,28 @@ class ExitService:
             exit_obj.fnf_status = "SETTLED"
 
             if exit_obj.company_id is not None and await _table_available(self.session, "payroll_payment_transactions"):
+                now_ts = datetime.now(timezone.utc)
                 self.session.add(
                     PayrollPaymentTransaction(
                         id=uuid.uuid4(),
                         company_id=exit_obj.company_id,
+                        entity_type="FNF",
                         employee_id=exit_obj.employee_id,
                         idempotency_key=f"exit-fnf:{fnf.id}:{clean_ref}",
                         payment_mode="BANK_TRANSFER",
-                        amount_paise=actual_paise,
-                        currency="INR",
-                        status="VERIFIED_PAID",
+                        expected_amount_paise=actual_paise,
+                        paid_amount_paise=actual_paise,
+                        status="PAID",
                         transaction_reference=clean_ref,
-                        bank_utr=clean_utr,
+                        utr_number=clean_utr,
                         evidence_notes=remarks or "Verified Exit FnF payment",
-                        verified_by=actor_user_id,
-                        verified_at=datetime.now(timezone.utc),
-                        is_reconciled=True,
+                        initiated_by=actor_user_id,
+                        initiated_at=now_ts,
+                        reconciled_by=actor_user_id,
+                        reconciled_at=now_ts,
+                        payment_date=now_ts.date(),
+                        is_immutable=True,
+                        metadata_json={"currency": "INR", "legacy_fnf_id": str(fnf.id)},
                     )
                 )
 

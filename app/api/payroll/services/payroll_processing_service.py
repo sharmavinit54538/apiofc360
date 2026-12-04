@@ -573,26 +573,30 @@ class PayrollProcessingService:
             slip.updated_at = now
             if has_ppt:
                 ppt_key = f"{idempotency_key or tx_ref}:{slip.id}"
+                slip_paise = int(round(Decimal(str(slip.net_pay or 0)) * 100))
                 self.db.add(
                     PayrollPaymentTransaction(
                         id=uuid.uuid4(),
                         company_id=company_id,
+                        entity_type="PAYROLL_RUN",
                         run_id=slip.payroll_run_id,
                         payslip_id=slip.id,
                         employee_id=slip.employee_id,
                         idempotency_key=ppt_key,
                         payment_mode=str(body.get("payment_mode") or "MANUAL_BANK"),
-                        amount_paise=int(round(Decimal(str(slip.net_pay or 0)) * 100)),
-                        currency=getattr(slip, "currency", "INR") or "INR",
-                        status="VERIFIED_PAID",
+                        expected_amount_paise=slip_paise,
+                        paid_amount_paise=slip_paise,
+                        status="PAID",
                         transaction_reference=per_ref,
-                        bank_utr=tx_ref,
+                        utr_number=tx_ref,
                         evidence_notes=evidence or "Authorized manual reconciliation",
                         initiated_by=actor_id,
                         initiated_at=now,
-                        verified_by=actor_id,
-                        verified_at=now,
-                        is_reconciled=True,
+                        reconciled_by=actor_id,
+                        reconciled_at=now,
+                        payment_date=now.date(),
+                        is_immutable=True,
+                        metadata_json={"currency": getattr(slip, "currency", "INR") or "INR"},
                     )
                 )
 

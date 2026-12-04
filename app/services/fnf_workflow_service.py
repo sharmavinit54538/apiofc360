@@ -224,7 +224,8 @@ class FnFWorkflowService:
             fnf.settled_at = datetime.now(timezone.utc)
             exit_obj.fnf_status = "SETTLED"
             # Validate and update exit status
-            self._validate_exit_transition(exit_obj.status, ExitStatus.SETTLED.value)
+            if exit_obj.status != ExitStatus.SETTLED.value:
+                self._validate_exit_transition(exit_obj.status, ExitStatus.SETTLED.value)
             exit_obj.status = ExitStatus.SETTLED.value
             employee.status = "EXITED"
             employee.is_active = False
@@ -280,7 +281,8 @@ class FnFWorkflowService:
             settlement.settled_at = datetime.now(timezone.utc)
             settlement.exit_id = exit_obj.id
             # Validate and update exit status
-            self._validate_exit_transition(exit_obj.status, ExitStatus.SETTLED.value)
+            if exit_obj.status != ExitStatus.SETTLED.value:
+                self._validate_exit_transition(exit_obj.status, ExitStatus.SETTLED.value)
             exit_obj.status = ExitStatus.SETTLED.value
             exit_obj.fnf_status = "SETTLED"
             employee.status = "EXITED"

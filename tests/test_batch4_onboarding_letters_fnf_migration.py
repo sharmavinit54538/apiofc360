@@ -57,7 +57,8 @@ TEST_TABLES = [
     "employee_exits", "asset_returns", "clearance_requests", "departmental_clearances", "fnf_settlements",
     "exit_documents", "assets", "leave_balances", "data_migration_batches",
     "data_migration_records", "employee_ytd_salaries", "payroll_runs", "payslips",
-    "payroll_run_employees", "full_and_final_settlements", "payroll_audit_logs",
+    "payroll_run_employees", "full_and_final_settlements", "payroll_payment_transactions",
+    "payment_batches", "payroll_audit_logs",
 ]
 
 
@@ -298,7 +299,7 @@ async def test_fnf_clearance_settlement_sheet_and_payroll_settled_transition(db)
     exit_obj = EmployeeExit(
         id=uuid.uuid4(), company_id=company.id, employee_id=employee.id, reason="Resignation",
         personal_email=employee.personal_email, personal_phone=employee.phone,
-        last_working_date=date(2026, 10, 31), status="NOTICE_PERIOD",
+        last_working_date=date(2026, 10, 31), status="FNF_FINALIZED",
         notice_period_days_required=30, notice_period_days_served=30,
     )
     db.add(exit_obj)
@@ -341,7 +342,18 @@ async def test_fnf_clearance_settlement_sheet_and_payroll_settled_transition(db)
     assert finalized.status == "FINALIZED"
     legacy_statement, legacy_filename = await FullAndFinalService.generate_statement(db, payroll_fnf.id)
     assert legacy_filename.endswith(".txt") and b"FULL & FINAL SETTLEMENT STATEMENT" in legacy_statement
-    payroll_settled = await workflow.settle_payroll_fnf(payroll_fnf.id, actor_id=actor.id, actor_role="hr_admin")
+    # Authorized Finance checker confirms verified payment before closing exit settlement
+    finance_checker = await _user(db, company, "finance")
+    await FullAndFinalService.confirm_payment(
+        db,
+        payroll_fnf.id,
+        payment_reference="UTR-B4-FNF-001",
+        amount_paise=5_000_000,
+        evidence_notes="Verified settlement bank transfer",
+        user_id=finance_checker.id,
+        user_role="finance_admin",
+    )
+    payroll_settled = await workflow.settle_payroll_fnf(payroll_fnf.id, actor_id=finance_checker.id, actor_role="finance_admin")
     assert payroll_settled.status == "SETTLED"
     assert payroll_settled.settlement_sheet_hash
 
