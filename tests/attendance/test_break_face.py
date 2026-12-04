@@ -30,6 +30,7 @@ from app.attendance.services.face_service import (
     FaceRecognitionService,
     MATCH_DISTANCE_THRESHOLD,
 )
+from app.attendance.utils.biometric_crypto import encrypt_face_embedding
 from app.db.database import AsyncSessionLocal
 from app.main import create_app
 from app.models.company import Company
@@ -58,6 +59,16 @@ def generate_unit_vector(dim=128, seed=None) -> list[float]:
     vec = rng.standard_normal(dim)
     vec /= np.linalg.norm(vec)
     return vec.tolist()
+
+
+async def _issue_challenge(client: AsyncClient, headers: dict, operation: str) -> str:
+    resp = await client.post(
+        "/api/v1/attendance/face/challenge",
+        headers=headers,
+        json={"operation": operation},
+    )
+    assert resp.status_code == 200, f"Challenge failed ({operation}): {resp.status_code} {resp.text}"
+    return resp.json()["data"]["challenge_token"]
 
 
 def get_error_code(res_json: dict) -> str:
@@ -133,7 +144,7 @@ async def create_test_employee(
             joining_date=date.today(),
             is_active=True,
             is_face_enrolled=is_face_enrolled,
-            face_embedding=registered_embedding if is_face_enrolled else None,
+            face_embedding=encrypt_face_embedding(registered_embedding) if (is_face_enrolled and registered_embedding) else None,
         )
         session.add(employee)
 
@@ -217,10 +228,11 @@ async def test_break_start_without_checkin_returns_400():
     dummy_b64 = make_dummy_base64_image()
 
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        ch = await _issue_challenge(client, data["headers"], "BREAK_START")
         resp = await client.post(
             "/api/v1/attendance/break/start",
             headers=data["headers"],
-            json={"image_base64": dummy_b64, "notes": "Break before checkin"},
+            json={"image_base64": dummy_b64, "notes": "Break before checkin", "challenge_token": ch},
         )
         assert resp.status_code == 400
         res_json = resp.json()
@@ -239,11 +251,12 @@ async def test_break_start_with_mismatched_face_returns_400():
     different_embedding = generate_unit_vector(128, seed=999)
 
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        ch = await _issue_challenge(client, data["headers"], "BREAK_START")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(different_embedding, 0.95)):
             resp = await client.post(
                 "/api/v1/attendance/break/start",
                 headers=data["headers"],
-                json={"image_base64": dummy_b64, "notes": "Imposter break"},
+                json={"image_base64": dummy_b64, "notes": "Imposter break", "challenge_token": ch},
             )
             assert resp.status_code == 400
             res_json = resp.json()
@@ -271,6 +284,7 @@ async def test_break_start_and_end_lifecycle_success():
 
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         # 1. Start break with valid face
+        ch_start = await _issue_challenge(client, data["headers"], "BREAK_START")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
             start_resp = await client.post(
                 "/api/v1/attendance/break/start",
@@ -279,6 +293,7 @@ async def test_break_start_and_end_lifecycle_success():
                     "image_base64": dummy_b64,
                     "location": {"latitude": 28.6139, "longitude": 77.2090, "accuracy": 5.0},
                     "notes": "Coffee break",
+                    "challenge_token": ch_start,
                 },
             )
             assert start_resp.status_code == 200
@@ -307,11 +322,12 @@ async def test_break_start_and_end_lifecycle_success():
             assert db_break.start_longitude == 77.2090
 
         # 2. Attempt double start -> 409 BREAK_ACTIVE
+        ch_dbl = await _issue_challenge(client, data["headers"], "BREAK_START")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
             double_resp = await client.post(
                 "/api/v1/attendance/break/start",
                 headers=data["headers"],
-                json={"image_base64": dummy_b64, "notes": "Double start"},
+                json={"image_base64": dummy_b64, "notes": "Double start", "challenge_token": ch_dbl},
             )
             assert double_resp.status_code == 409
             assert get_error_code(double_resp.json()) == "BREAK_ACTIVE"
@@ -326,6 +342,7 @@ async def test_break_start_and_end_lifecycle_success():
         assert get_error_code(end_no_img.json()) == "FACE_QUALITY_LOW"
 
         # 4. End break with valid face -> 200 COMPLETED
+        ch_end = await _issue_challenge(client, data["headers"], "BREAK_END")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
             end_resp = await client.post(
                 "/api/v1/attendance/break/end",
@@ -333,6 +350,7 @@ async def test_break_start_and_end_lifecycle_success():
                 json={
                     "image_base64": dummy_b64,
                     "location": {"latitude": 28.6140, "longitude": 77.2091},
+                    "challenge_token": ch_end,
                 },
             )
             assert end_resp.status_code == 200
@@ -364,11 +382,12 @@ async def test_break_start_and_end_lifecycle_success():
             assert att_row.break_duration >= 0.0
 
         # 5. Attempt second end without active break -> 400 NO_ACTIVE_BREAK
+        ch_end2 = await _issue_challenge(client, data["headers"], "BREAK_END")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
             second_end_resp = await client.post(
                 "/api/v1/attendance/break/end",
                 headers=data["headers"],
-                json={"image_base64": dummy_b64},
+                json={"image_base64": dummy_b64, "challenge_token": ch_end2},
             )
             assert second_end_resp.status_code == 400
             assert get_error_code(second_end_resp.json()) == "NO_ACTIVE_BREAK"
@@ -391,16 +410,18 @@ async def test_checkout_auto_ends_open_break_without_break_image():
 
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         # 1. Start break with face
+        ch_start = await _issue_challenge(client, data["headers"], "BREAK_START")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
             start_resp = await client.post(
                 "/api/v1/attendance/break/start",
                 headers=data["headers"],
-                json={"image_base64": dummy_b64, "notes": "Lunch before checkout"},
+                json={"image_base64": dummy_b64, "notes": "Lunch before checkout", "challenge_token": ch_start},
             )
             assert start_resp.status_code == 200
             break_id = uuid.UUID(start_resp.json()["data"]["id"])
 
         # 2. Perform checkout (only provides checkout face, NOT break face)
+        ch_out = await _issue_challenge(client, data["headers"], "FACE_CHECK_OUT")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
             checkout_resp = await client.post(
                 "/api/v1/attendance/face/check-out",
@@ -409,6 +430,7 @@ async def test_checkout_auto_ends_open_break_without_break_image():
                     "image_base64": dummy_b64,
                     "location": {"latitude": 28.6139, "longitude": 77.2090},
                     "notes": "Leaving office",
+                    "challenge_token": ch_out,
                 },
             )
             assert checkout_resp.status_code == 200
@@ -440,6 +462,7 @@ async def test_break_multipart_form_data_support():
 
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         # 1. Multipart break start
+        ch_start = await _issue_challenge(client, data["headers"], "BREAK_START")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
             files = {"file": ("face_start.jpg", img_bytes, "image/jpeg")}
             form_data = {
@@ -447,6 +470,7 @@ async def test_break_multipart_form_data_support():
                 "latitude": "28.6139",
                 "longitude": "77.2090",
                 "accuracy": "8.5",
+                "challenge_token": ch_start,
             }
             start_resp = await client.post(
                 "/api/v1/attendance/break/start",
@@ -462,11 +486,13 @@ async def test_break_multipart_form_data_support():
             assert start_data["data"]["notes"] == "Multipart start test"
 
         # 2. Multipart break end
+        ch_end = await _issue_challenge(client, data["headers"], "BREAK_END")
         with patch.object(FaceRecognitionService, "extract_face_embedding", return_value=(matching_embedding, 0.95)):
             files = {"file": ("face_end.jpg", img_bytes, "image/jpeg")}
             form_data = {
                 "latitude": "28.6141",
                 "longitude": "77.2092",
+                "challenge_token": ch_end,
             }
             end_resp = await client.post(
                 "/api/v1/attendance/break/end",
