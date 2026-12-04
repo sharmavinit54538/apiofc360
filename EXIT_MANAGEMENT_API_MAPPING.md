@@ -1,5 +1,11 @@
 # Exit Management API Mapping
 
+## Revalidation update — 2026-12-04
+
+Focused backend regression status: **46/46 exit-management tests pass**. Contract updates to reflect in clients: list and statistics are tenant-scoped HR Admin operations; FnF payment reconciliation requires a 4–100 character payment reference and bank UTR, rejects future payment dates and duplicate identifiers, validates the reconciled amount against the settlement, and records reconciliation rather than initiating a transfer. Completion is idempotent for completed cases and rejects attempts before the effective/last-working date. The full route/request/response handoff is in `EXIT_FRONTEND_INTEGRATION_HANDOFF.md`.
+
+Integration caveat: payroll/FnF DB-backed validation is blocked by missing `compensations.effective_to` in the shared test DB; test DB inspection reported two Alembic heads and no migration was applied. The latest related integration batch had 8 failures, 5 passes, 8 skips, and 15 setup errors. Do not mark the integration mapping production-verified. Legacy exit FnF and `/api/v2/payroll/full-and-final` settlements retain separate IDs pending an explicit mapping decision.
+
 Router: app/api/exits.py, prefix /exits. Confirm application router registration for the deployed /api/v1 prefix.
 
 | Operation | Method and route | Backend status |

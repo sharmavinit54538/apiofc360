@@ -368,15 +368,18 @@ def _seed_attendance(db: AsyncSession, company_id: uuid.UUID, emp_id: uuid.UUID,
     days_in_month = calendar.monthrange(year, month)[1]
     for d in range(1, days_in_month + 1):
         dt = date(year, month, d)
-        st = "WEEKLY_OFF" if dt.weekday() == 6 else "PRESENT"
+        if dt.weekday() == 6:
+            continue
         db.add(
             Attendance(
                 id=uuid.uuid4(),
                 company_id=company_id,
                 employee_id=emp_id,
-                attendance_date=dt,
-                status=st,
-                working_hours=8.0 if st == "PRESENT" else 0.0,
+                date=dt,
+                check_in_time=datetime(year, month, d, 9, 0, tzinfo=UTC),
+                attendance_state="CHECKED_OUT",
+                status="Present",
+                working_hours=8.0,
             )
         )
 
@@ -692,6 +695,7 @@ async def test_p04_p05_fnf_calculation_accuracy_maker_checker_and_double_pay_gua
             id=uuid.uuid4(),
             company_id=comp.id,
             employee_id=emp1.id,
+            loan_type="LOAN",
             principal_amount=Decimal("20000.00"),
             outstanding_balance=Decimal("8000.00"),
             emi_amount=Decimal("4000.00"),
@@ -878,7 +882,20 @@ async def test_p06_p07_p08_p09_p10_variable_inputs_eligibility_revisions_and_att
     _seed_attendance(db, comp.id, emp1.id, 2026, 11)
     _seed_attendance(db, comp.id, emp2.id, 2026, 11)
     for d in range(16, 31):
-        db.add(Attendance(id=uuid.uuid4(), company_id=comp.id, employee_id=mid_joiner.id, attendance_date=date(2026, 11, d), status="PRESENT", working_hours=8.0))
+        dt = date(2026, 11, d)
+        if dt.weekday() != 6:
+            db.add(
+                Attendance(
+                    id=uuid.uuid4(),
+                    company_id=comp.id,
+                    employee_id=mid_joiner.id,
+                    date=dt,
+                    check_in_time=datetime(2026, 11, d, 9, 0, tzinfo=UTC),
+                    attendance_state="CHECKED_OUT",
+                    status="Present",
+                    working_hours=8.0,
+                )
+            )
     run_nov = PayrollRun(id=uuid.uuid4(), company_id=comp.id, period_id=period_nov.id, run_number="PR-202611", period_month=11, period_year=2026, status="VALIDATED")
     db.add(run_nov)
     await db.commit()

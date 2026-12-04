@@ -1,5 +1,11 @@
 # Exit Management RBAC Matrix
 
+## Revalidation update — 2026-12-04
+
+The older rows below describing IT Admin access to HR list/termination routes are superseded. Current exit API dependencies use HR-specific authorization for HR initiation, listing/dashboard, HR decisions, notice start, completion, interviews, and document generation. Manager approval is limited to the designated manager role and direct-report relationship. Clearance updates are department scoped: HR, IT/security, Finance, manager (direct report), and administration have separate field permissions. Super Admin operational access is denied. FnF operations require the corresponding payroll permission and tenant claim. The latest focused RBAC/exit suite passed as part of **46 passed**.
+
+These are unit-level regressions; the related DB-backed integration run did not pass due test-environment schema/fixture/runner issues (see `EXIT_MANAGEMENT_TEST_RESULTS.md`). Validate actual tenant role grants in a correctly migrated disposable environment before release.
+
 Backend implementation snapshot; verify against actual tenant assignments before release.
 
 | Operation | Employee | Manager | HR Admin | IT Admin | Finance/Payroll | Super Admin |

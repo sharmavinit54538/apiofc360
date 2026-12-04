@@ -1,5 +1,13 @@
 # Exit Management Fix Report
 
+## Revalidation update — 2026-12-04
+
+The earlier report is superseded where it describes six unresolved exit-suite failures. The latest `python -m pytest app/tests/test_exit_management.py -q --tb=short` run passed **46 tests** (exit code 0); `py_compile` passed for the changed API, service, repository, and test modules. The six earlier failures were investigated individually: anonymous FnF download correctly raised the app's `UnauthorizedException` and its test now expects that; cross-tenant FnF download gained a defensive returned-settlement company check; the fake-paid-state test now mocks the preview-calculation boundary and verifies server-computed amounts; notice-days and pending-salary tests now use corrected DB fixtures (the latter isolates prior unpaid runs by marking the current period paid); and the HR-initiation mock now includes the real optional contact fields. These are test and defensive-backend corrections, not evidence of a live database deployment.
+
+Related integration command `python -m pytest tests/test_fnf_and_gratuity.py tests/test_payroll_postgres_concurrency.py tests/test_auth_employee_login_lifecycle.py tests/test_asset_release_security.py tests/test_document_preview_and_recovery.py -q --tb=short` did **not** pass: 8 failed, 5 passed, 8 skipped, 15 errors. The FnF integration failure is a test-database schema mismatch (`compensations.effective_to` absent); auth lifecycle fixtures collide on unique phone `9876501234`; asset/document setup requires the disposable asset verification runner. Alembic inspection found two heads (`20261204100001` and `20261204120000`) while the checked test DB reported only `20261204100001`; no migration was applied. Postgres concurrency checks were skipped because the required runner was not enabled.
+
+The original six failure roots are preserved in `EXIT_MANAGEMENT_TEST_RESULTS.md`. Remaining release risks: post-notice mutations do not consistently advance every FSM stage; legacy exit FnF and payroll v2 Full & Final use separate IDs and are not fully reconciled; completion requires fully paid FnF; asset-return API supports only PENDING/RETURNED; no frontend source is present. No production data was used and nothing was deployed.
+
 Date: 2026-12-04 (Asia/Kolkata)
 
 ## Scope and result

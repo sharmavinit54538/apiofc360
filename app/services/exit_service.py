@@ -6,7 +6,7 @@ import logging
 import math
 import uuid
 from decimal import Decimal
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import Depends, status
 from sqlalchemy.exc import SQLAlchemyError
@@ -47,6 +47,7 @@ from app.schemas.exit import (
 from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
+INDIA_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 
 
 class ExitService:
@@ -435,16 +436,8 @@ class ExitService:
                 if not is_delegated:
                     raise AppException(message="Access denied: not your direct report and no delegation found.", status_code=status.HTTP_403_FORBIDDEN)
 
-            # Validate transition using state machine (allow both granular and simplified flows)
-            # Simplified: PENDING_MANAGER_APPROVAL/SUBMITTED -> PENDING_HR_APPROVAL
-            # Granular: PENDING_MANAGER_APPROVAL -> MANAGER_APPROVED -> PENDING_HR_APPROVAL
-            if exit_obj.status in {ExitStatus.SUBMITTED.value, ExitStatus.PENDING_MANAGER_APPROVAL.value}:
-                target_status = ExitStatus.PENDING_HR_APPROVAL.value
-            elif exit_obj.status == ExitStatus.MANAGER_APPROVED.value:
-                target_status = ExitStatus.PENDING_HR_APPROVAL.value
-            else:
-                self._validate_transition(exit_obj.status, ExitStatus.PENDING_HR_APPROVAL.value)
-                target_status = ExitStatus.PENDING_HR_APPROVAL.value
+            target_status = ExitStatus.PENDING_HR_APPROVAL.value
+            self._validate_transition(exit_obj.status, target_status)
 
             await self.repo.update_exit_status(exit_uuid, target_status, manager_remarks=remarks)
             
@@ -917,7 +910,7 @@ class ExitService:
             clean_utr = str(bank_utr or "").strip()
             if len(clean_ref) < 4 or len(clean_utr) < 4:
                 raise AppException(message="Payment reference and bank UTR are required for manual reconciliation.", status_code=status.HTTP_400_BAD_REQUEST)
-            if payment_date > date.today():
+            if payment_date > datetime.now(INDIA_TIMEZONE).date():
                 raise AppException(message="Payment date cannot be in the future.", status_code=status.HTTP_400_BAD_REQUEST)
 
             from app.services.payroll.money import rupees_to_paise
@@ -1272,7 +1265,7 @@ class ExitService:
                 return ExitResponse.model_validate(exit_obj)
 
             effective_exit_date = exit_obj.effective_date or exit_obj.last_working_date
-            if effective_exit_date and date.today() < effective_exit_date:
+            if effective_exit_date and datetime.now(INDIA_TIMEZONE).date() < effective_exit_date:
                 raise AppException(
                     message="Exit cannot be completed before the authorized effective exit date.",
                     status_code=status.HTTP_409_CONFLICT,

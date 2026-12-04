@@ -718,6 +718,7 @@ class TestSecureDeactivation:
         
         mock_exit = create_mock_exit(sample_exit_id, sample_employee.id, "SETTLED")
         mock_exit.employee = sample_employee
+        mock_exit.last_working_date = date.today()
         
         mock_kt = MagicMock()
         mock_kt.is_completed = True
@@ -1350,6 +1351,31 @@ class TestExitSecurityAndPaymentGuards:
         assert exc.value.status_code == 409
 
     @pytest.mark.asyncio
+    async def test_duplicate_payment_reference_or_utr_is_rejected(self, mock_session, sample_employee, sample_exit_id):
+        from app.core.exceptions import AppException
+        repo = ExitRepository(mock_session)
+        service = ExitService(session=mock_session, repo=repo, auth_repo=MagicMock(), employee_repo=MagicMock())
+        exit_obj = create_mock_exit(sample_exit_id, sample_employee.id, "FNF_FINALIZED", company_id=sample_employee.company_id)
+        fnf = create_mock_fnf(uuid.uuid4(), sample_exit_id, status="FINALIZED", payment_status="PENDING", net_payable_amount=Decimal("100"))
+        repo.get_exit_by_id = AsyncMock(return_value=exit_obj)
+        repo.get_fnf_by_exit_id = AsyncMock(return_value=fnf)
+        duplicate_result = MagicMock()
+        duplicate_result.scalars.return_value.first.return_value = create_mock_fnf(uuid.uuid4(), uuid.uuid4())
+        mock_session.execute.return_value = duplicate_result
+        with pytest.raises(AppException) as exc:
+            await service.confirm_fnf_payment(sample_exit_id, "REF-1234", Decimal("100"), date.today(), uuid.uuid4(), "finance_admin", bank_utr="UTR-1234")
+        assert exc.value.status_code == 409
+        assert "already used" in exc.value.message
+        assert fnf.payment_status == "PENDING"
+        mock_session.commit.assert_not_awaited()
+
+    def test_payment_payload_requires_reference_and_utr(self):
+        from pydantic import ValidationError
+        from app.api.exits import FnfPaymentConfirmRequest
+        with pytest.raises(ValidationError):
+            FnfPaymentConfirmRequest(payment_reference="REF-1234", payment_amount=Decimal("1"), payment_date=date.today())
+
+    @pytest.mark.asyncio
     async def test_settlement_lookup_requests_row_lock(self, mock_session, sample_exit_id):
         repo = ExitRepository(mock_session)
         result = MagicMock()
@@ -1400,3 +1426,44 @@ class TestExitTenantScopingAndRouteRoles:
         with pytest.raises(HTTPException) as exc:
             require_tenant_hr_admin(claims)
         assert exc.value.status_code == 403
+
+
+class TestExitCompletionGuards:
+    @pytest.mark.asyncio
+    async def test_exit_cannot_complete_before_effective_date(self, mock_session, sample_employee, sample_exit_id):
+        from app.core.exceptions import AppException
+        repo = ExitRepository(mock_session)
+        service = ExitService(session=mock_session, repo=repo, auth_repo=MagicMock(), employee_repo=MagicMock())
+        exit_obj = create_mock_exit(
+            sample_exit_id,
+            sample_employee.id,
+            "SETTLED",
+            last_working_date=date.today() + timedelta(days=2),
+        )
+        repo.get_exit_by_id = AsyncMock(return_value=exit_obj)
+        repo.update_exit_status = AsyncMock()
+        with pytest.raises(AppException) as exc:
+            await service.complete_exit(sample_exit_id)
+        assert exc.value.status_code == 409
+        assert "effective exit date" in exc.value.message
+        repo.update_exit_status.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_completed_exit_is_idempotent(self, mock_session, sample_employee, sample_exit_id):
+        repo = ExitRepository(mock_session)
+        service = ExitService(session=mock_session, repo=repo, auth_repo=MagicMock(), employee_repo=MagicMock())
+        exit_obj = create_mock_exit(sample_exit_id, sample_employee.id, "COMPLETED")
+        repo.get_exit_by_id = AsyncMock(return_value=exit_obj)
+        result = await service.complete_exit(sample_exit_id)
+        assert result.status == "COMPLETED"
+        mock_session.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_exit_repository_requests_lock_for_completion(self, mock_session, sample_exit_id):
+        repo = ExitRepository(mock_session)
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = create_mock_exit(sample_exit_id, uuid.uuid4(), "SETTLED")
+        mock_session.execute.return_value = result
+        await repo.get_exit_by_id(sample_exit_id, for_update=True)
+        stmt = mock_session.execute.call_args.args[0]
+        assert stmt._for_update_arg is not None

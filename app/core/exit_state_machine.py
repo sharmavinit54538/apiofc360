@@ -60,7 +60,8 @@ ACTIVE_STATUSES: FrozenSet[ExitStatus] = frozenset({
 ALLOWED_TRANSITIONS: dict[ExitStatus, FrozenSet[ExitStatus]] = {
     ExitStatus.DRAFT: frozenset({ExitStatus.SUBMITTED, ExitStatus.CANCELLED}),
     ExitStatus.SUBMITTED: frozenset({ExitStatus.PENDING_MANAGER_APPROVAL, ExitStatus.PENDING_HR_APPROVAL, ExitStatus.CANCELLED}),
-    ExitStatus.PENDING_MANAGER_APPROVAL: frozenset({ExitStatus.MANAGER_APPROVED, ExitStatus.MANAGER_REJECTED, ExitStatus.CANCELLED}),
+    # Manager approval is a single business action that advances directly to HR review.
+    ExitStatus.PENDING_MANAGER_APPROVAL: frozenset({ExitStatus.MANAGER_APPROVED, ExitStatus.PENDING_HR_APPROVAL, ExitStatus.MANAGER_REJECTED, ExitStatus.CANCELLED}),
     ExitStatus.MANAGER_APPROVED: frozenset({ExitStatus.PENDING_HR_APPROVAL, ExitStatus.CANCELLED}),
     ExitStatus.MANAGER_REJECTED: frozenset({ExitStatus.SUBMITTED}),  # Allow re-application
     ExitStatus.PENDING_HR_APPROVAL: frozenset({ExitStatus.HR_APPROVED, ExitStatus.HR_REJECTED, ExitStatus.CANCELLED}),

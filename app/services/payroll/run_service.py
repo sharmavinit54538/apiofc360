@@ -3484,11 +3484,21 @@ class PayrollRunService:
             payslip.hra = paise_to_rupees(emp_hra_paise)
             payslip.special_allowance = paise_to_rupees(emp_special_paise)
             payslip.conveyance = paise_to_rupees(emp_conveyance_paise)
+            var_bonus_paise = sum(
+                int(v.amount_paise or 0)
+                for v in var_inputs
+                if str(v.type).lower() in {"bonus", "one_time_bonus", "statutory_bonus"}
+            )
+            var_other_earnings_paise = max(0, variable_earnings_paise - var_bonus_paise)
             payslip.other_allowances_total = paise_to_rupees(
-                emp_lta_paise + sum(emp_other_fixed_paise.values()) + emp_reimbursement_paise + custom_earnings_paise
+                emp_lta_paise
+                + sum(emp_other_fixed_paise.values())
+                + emp_reimbursement_paise
+                + custom_earnings_paise
+                + var_other_earnings_paise
             )
             payslip.arrears = paise_to_rupees(total_arrear_paise)
-            payslip.bonus = paise_to_rupees(emp_statutory_bonus_paise + one_time_bonus_paise)
+            payslip.bonus = paise_to_rupees(emp_statutory_bonus_paise + one_time_bonus_paise + var_bonus_paise)
             payslip.lop_deduction = paise_to_rupees(
                 max(
                     0,
