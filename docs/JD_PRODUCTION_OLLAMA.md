@@ -25,3 +25,13 @@ docker compose exec ollama ollama pull llama3.2:3b
 ```
 
 Then redeploy/restart the API and JD worker with the updated environment. For a failed asynchronous JD, inspect `docker compose logs jd_worker --tail=100`; it now records the underlying exception and returns the specific safe error message in the job status.
+
+## Slow generation
+
+The synchronous recruitment endpoint has a 105-second deadline and can time out behind a browser or reverse proxy. The production UI should request the existing background flow:
+
+1. `POST /api/v1/recruitment/jobs/generate-description` with `Prefer: respond-async`.
+2. Read the `job_id` from the `202 Accepted` response.
+3. Poll `GET /api/v1/recruitment/jobs/generate-description/{job_id}` until `COMPLETED` or `FAILED` (allow at least 10 minutes).
+
+The background worker now allows the configured `AI_JD_JOB_TIMEOUT_SECONDS` for both the JD task and its Ollama HTTP read. Ensure `jd_worker` is running and consuming the `jd_generation` queue. A frontend still using the synchronous POST will retain the 105-second limit even after this backend fix.

@@ -14,10 +14,12 @@ Supports local LLMs (Llama 3.1, Qwen, Mistral, DeepSeek, Gemma, Phi, etc.) with:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import random
 import time
+from contextlib import contextmanager
 from typing import Any, AsyncGenerator
 
 import httpx
@@ -34,6 +36,17 @@ from app.llm.providers.base import (
 )
 
 logger = logging.getLogger(__name__)
+_chat_read_timeout = contextvars.ContextVar("ollama_chat_read_timeout", default=None)
+
+
+@contextmanager
+def ollama_chat_read_timeout(seconds: float):
+    """Set a read deadline for one chat call without changing the shared client."""
+    token = _chat_read_timeout.set(seconds)
+    try:
+        yield
+    finally:
+        _chat_read_timeout.reset(token)
 
 # Auto-recovery configuration
 HEALTH_PING_INTERVAL_SECONDS = 30
@@ -111,6 +124,18 @@ class OllamaProvider(LLMProviderBase):
         # Background health ping for auto-recovery
         self._health_ping_task: asyncio.Task | None = None
         self._health_ping_interval = HEALTH_PING_INTERVAL_SECONDS
+
+    def _chat_timeout(self) -> httpx.Timeout:
+        requested = _chat_read_timeout.get()
+        if requested is None:
+            return self._client.timeout
+        return httpx.Timeout(
+            max(self._read_timeout, requested),
+            connect=self._connect_timeout,
+            read=max(self._read_timeout, requested),
+            write=self._write_timeout,
+            pool=self._pool_timeout,
+        )
 
     def start_health_ping(self) -> None:
         """Start background health ping task for auto-recovery."""
@@ -448,7 +473,7 @@ class OllamaProvider(LLMProviderBase):
 
         for attempt in range(1, max_retries + 1):
             try:
-                res = await self._client.post("/api/chat", json=payload)
+                res = await self._client.post("/api/chat", json=payload, timeout=self._chat_timeout())
 
                 if res.status_code == 200:
                     try:

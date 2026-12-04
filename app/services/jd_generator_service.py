@@ -16,6 +16,7 @@ from app.core.config import settings
 from app.core.exceptions import AppException, LLMUnavailableError
 from app.llm.client import get_llm_client
 from app.llm.providers.base import ProviderRequestError
+from app.llm.providers.ollama_provider import ollama_chat_read_timeout
 from app.llm.response_parser import ResponseParser
 from app.llm.response_parser.security import SecurityMixin
 from app.middleware.request_id import get_current_request_id
@@ -640,15 +641,16 @@ class JDGeneratorService:
         ]
 
         if hasattr(self.llm, "chat_full") and callable(self.llm.chat_full):
-            resp = await asyncio.wait_for(
-                self.llm.chat_full(
-                    messages,
-                    temperature=temperature,
-                    max_tokens=num_predict,
-                    json_mode=True,
-                ),
-                timeout=timeout_sec,
-            )
+            with ollama_chat_read_timeout(timeout_sec):
+                resp = await asyncio.wait_for(
+                    self.llm.chat_full(
+                        messages,
+                        temperature=temperature,
+                        max_tokens=num_predict,
+                        json_mode=True,
+                    ),
+                    timeout=timeout_sec,
+                )
             if getattr(resp, "finish_reason", None) == "error_fallback":
                 raw_meta = getattr(resp, "raw", None) or {}
                 raise ProviderRequestError(

@@ -374,6 +374,24 @@ def test_background_jd_uses_configured_job_timeout(monkeypatch):
         reset_background_jd(token)
 
 
+def test_jd_read_timeout_does_not_change_other_ollama_calls():
+    import httpx
+    from app.llm.providers.ollama_provider import OllamaProvider, ollama_chat_read_timeout
+
+    provider = OllamaProvider.__new__(OllamaProvider)
+    provider._client = SimpleNamespace(timeout=httpx.Timeout(120))
+    provider._read_timeout = 120
+    provider._connect_timeout = 5
+    provider._write_timeout = 10
+    provider._pool_timeout = 5
+
+    assert provider._chat_timeout().read == 120
+    with ollama_chat_read_timeout(600):
+        assert provider._chat_timeout().read == 600
+        assert provider._chat_timeout().connect == 5
+    assert provider._chat_timeout().read == 120
+
+
 @pytest.mark.asyncio
 async def test_duplicate_concurrent_requests_deduplicate_to_single_llm_call():
     async def slow_llm(*args, **kwargs):
