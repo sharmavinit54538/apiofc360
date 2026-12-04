@@ -8,7 +8,12 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Query, status, Request, Response, HTTPException
 from pydantic import BaseModel
 
-from app.core.rbac import require_admin, require_tenant_admin, require_tenant_admin_or_manager
+from app.core.rbac import (
+    reject_super_admin_operational_access,
+    require_recruitment_reader,
+    require_recruitment_writer,
+    require_tenant_admin,
+)
 from app.middleware.auth import get_current_user_claims, get_current_user_claims_optional
 from app.db.database import get_db_session
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,13 +33,16 @@ from app.schemas.recruitment import (
 )
 from app.services.recruitment_service import RecruitmentService, get_recruitment_service
 
-# Helper dependency to enforce Recruiter or HR or Admin
-async def require_recruiter_or_higher(claims: Annotated[dict, Depends(get_current_user_claims)]) -> dict:
-    role = claims.get("role", "").lower()
-    if role not in {"super_admin", "hr_admin", "manager"}:
-        from app.core.exceptions import AppException
-        raise AppException(message="Access denied. Recruiter, HR or Admin permission required.", status_code=status.HTTP_403_FORBIDDEN)
-    return claims
+def _extract_company_id(claims: dict | None) -> uuid.UUID | None:
+    if not isinstance(claims, dict):
+        return None
+    raw = claims.get("company_id")
+    if not raw:
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except (ValueError, TypeError):
+        return None
 
 
 router = APIRouter(prefix="/jobs", tags=["Job Management"])
@@ -47,13 +55,12 @@ router = APIRouter(prefix="/jobs", tags=["Job Management"])
 )
 async def create_job(
     payload: JobCreate,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[JobResponse]:
-    """Create a new job posting in DRAFT state. Admin and HR only."""
+    """Create a new job posting (Draft or Published). HR Admin, Recruiter, or permitted Manager only; Super Admin excluded."""
     user_id = uuid.UUID(claims["sub"])
-    company_id_raw = claims.get("company_id")
-    company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+    company_id = _extract_company_id(claims)
     job = await service.create_job(user_id, payload, company_id)
     return APIResponse[JobResponse](
         success=True,
@@ -70,22 +77,24 @@ async def create_job(
 )
 async def list_jobs(
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
-    claims: Annotated[dict | None, Depends(get_current_user_claims_optional)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     status_filter: str | None = Query(None, alias="status", description="Filter by status (DRAFT/PUBLISHED/CLOSED)"),
     search: str | None = Query(None, description="Search by title or department"),
     department: str | None = Query(None, description="Filter by department"),
+    category: str | None = Query(None, description="Filter by category"),
     location: str | None = Query(None, description="Filter by location"),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
 ) -> APIResponse[JobListResponse]:
-    """List job postings with pagination and filters. Public for candidates (published only) or Admin/HR/Manager."""
-    if claims is None and status_filter is None:
-        status_filter = "PUBLISHED"
+    """List job postings scoped strictly to caller's organization."""
+    company_id = _extract_company_id(claims)
     result = await service.list_jobs(
         status=status_filter,
         search=search,
         department=department,
         location=location,
+        category=category,
+        company_id=company_id,
         page=page,
         limit=limit,
     )
@@ -104,11 +113,12 @@ async def list_jobs(
 )
 async def get_job(
     id: uuid.UUID,
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
-    claims: Annotated[dict | None, Depends(get_current_user_claims_optional)] = None,
 ) -> APIResponse[JobResponse]:
-    """Retrieve details of a job posting."""
-    job = await service.get_job(id)
+    """Retrieve details of a job posting within the caller's organization."""
+    company_id = _extract_company_id(claims)
+    job = await service.get_job(id, company_id=company_id)
     return APIResponse[JobResponse](
         success=True,
         message="Job details retrieved successfully.",
@@ -125,12 +135,13 @@ async def get_job(
 async def update_job(
     id: uuid.UUID,
     payload: JobUpdate,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[JobResponse]:
-    """Update details of a job posting. Admin and HR only."""
+    """Update details of a job posting."""
     user_id = uuid.UUID(claims["sub"])
-    job = await service.update_job(user_id, id, payload)
+    company_id = _extract_company_id(claims)
+    job = await service.update_job(user_id, id, payload, company_id=company_id)
     return APIResponse[JobResponse](
         success=True,
         message="Job posting updated successfully.",
@@ -146,12 +157,13 @@ async def update_job(
 )
 async def delete_job(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(require_admin)],
+    claims: Annotated[dict, Depends(require_tenant_admin)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[None]:
-    """Soft delete a job posting. Admin only."""
+    """Soft delete a job posting. Tenant HR/IT Admin only."""
     user_id = uuid.UUID(claims["sub"])
-    await service.delete_job(user_id, id)
+    company_id = _extract_company_id(claims)
+    await service.delete_job(user_id, id, company_id=company_id)
     return APIResponse[None](
         success=True,
         message="Job posting deleted successfully.",
@@ -167,11 +179,12 @@ async def delete_job(
 )
 async def get_publish_channels(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(require_recruiter_or_higher)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[list[JobPublishResponse]]:
-    """Retrieve all publish channels for a job posting. Recruiter, HR and Admin."""
-    channels = await service.get_job_publish_channels(id)
+    """Retrieve all publish channels for a job posting."""
+    company_id = _extract_company_id(claims)
+    channels = await service.get_job_publish_channels(id, company_id=company_id)
     return APIResponse[list[JobPublishResponse]](
         success=True,
         message="Job publish channels retrieved successfully.",
@@ -189,12 +202,13 @@ async def publish_job(
     id: uuid.UUID,
     payload: JobPublishRequest,
     request: Request,
-    claims: Annotated[dict, Depends(require_recruiter_or_higher)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[JobPublishResponse]:
-    """Publish a job posting to a specific channel. Recruiter, HR and Admin."""
-    chan = await service.publish_job_channel(id, payload.channel_name, payload.is_active)
+    """Publish a job posting to a specific channel."""
+    company_id = _extract_company_id(claims)
+    chan = await service.publish_job_channel(id, payload.channel_name, payload.is_active, company_id=company_id)
     
     # Sync job status based on active channels
     from app.models.recruitment import JobPublishChannel
@@ -206,11 +220,12 @@ async def publish_job(
     res = await db.execute(stmt)
     active_chans = res.scalars().all()
     
-    job = await service.repo.get_job_by_id(id)
-    if active_chans and job.status != "PUBLISHED":
-        await service.update_job_status(id, "PUBLISHED")
-    elif not active_chans and job.status == "PUBLISHED":
-        await service.update_job_status(id, "DRAFT")
+    job = await service.repo.get_job_by_id(id, company_id=company_id)
+    if job:
+        if active_chans and job.status != "PUBLISHED":
+            await service.update_job_status(id, "PUBLISHED", company_id=company_id)
+        elif not active_chans and job.status == "PUBLISHED":
+            await service.update_job_status(id, "DRAFT", company_id=company_id)
 
     # Log audit entry
     ip_address = request.client.host if request.client else None
@@ -245,13 +260,14 @@ async def publish_job(
 async def close_job(
     id: uuid.UUID,
     request: Request,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[JobResponse]:
-    """Transition job status to CLOSED and deactivate publish links. Admin and HR only."""
-    await service.close_job_position(id)
-    job = await service.repo.get_job_by_id(id)
+    """Transition job status to CLOSED and deactivate publish links."""
+    company_id = _extract_company_id(claims)
+    await service.close_job_position(id, company_id=company_id)
+    job = await service.repo.get_job_by_id(id, company_id=company_id)
     
     # Log audit entry
     ip_address = request.client.host if request.client else None
@@ -284,11 +300,12 @@ async def close_job(
 )
 async def draft_job(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[JobResponse]:
-    """Transition job status to DRAFT. Admin and HR only."""
-    job = await service.update_job_status(id, "DRAFT")
+    """Transition job status to DRAFT."""
+    company_id = _extract_company_id(claims)
+    job = await service.update_job_status(id, "DRAFT", company_id=company_id)
     return APIResponse[JobResponse](
         success=True,
         message="Job posting set to draft successfully.",
@@ -310,13 +327,14 @@ class JobStatusUpdateRequest(BaseModel):
 async def patch_job_status(
     id: uuid.UUID,
     payload: JobStatusUpdateRequest,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[JobResponse]:
-    """Update job status (DRAFT, PUBLISHED, CLOSED). Admin and HR only."""
+    """Update job status (DRAFT, PUBLISHED, CLOSED)."""
+    company_id = _extract_company_id(claims)
     raw_status = payload.status.upper()
-    valid_status = "PUBLISHED" if raw_status == "OPEN" else raw_status
-    job = await service.update_job_status(id, valid_status)
+    valid_status = "PUBLISHED" if raw_status in {"OPEN", "ACTIVE"} else raw_status
+    job = await service.update_job_status(id, valid_status, company_id=company_id)
     return APIResponse[JobResponse](
         success=True,
         message=f"Job posting status updated to {valid_status} successfully.",
@@ -342,7 +360,7 @@ async def _extract_company_context(db: AsyncSession, claims: dict) -> dict | Non
             prof = comp.company_profile or {}
             return {
                 "name": comp.name,
-                "industry": prof.get("industry") or "Technology",
+                "industry": prof.get("industry") or "",
                 "domain": prof.get("domain"),
             }
     except Exception:
@@ -360,13 +378,14 @@ async def duplicate_job(
     id: uuid.UUID,
     payload: JobDuplicateRequest,
     request: Request,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[JobResponse]:
-    """Duplicate an existing job posting with optional overrides. Admin and HR only."""
+    """Duplicate an existing job posting with optional overrides."""
     user_id = uuid.UUID(claims["sub"])
-    job = await service.duplicate_job_custom(user_id, id, payload)
+    company_id = _extract_company_id(claims)
+    job = await service.duplicate_job_custom(user_id, id, payload, company_id=company_id)
     
     # Log audit entry
     ip_address = request.client.host if request.client else None
@@ -399,10 +418,10 @@ async def duplicate_job(
 )
 async def generate_description(
     payload: JobDescriptionStructuredRequest,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[JobDescriptionStructuredResponse]:
-    """Generate a structured, ATS-optimized job description using AI. Admin and HR only."""
+    """Generate a structured, role-specific job description using AI."""
     from app.services.jd_generator_service import get_jd_generator_service
     company_ctx = await _extract_company_context(db, claims)
     generator = get_jd_generator_service()
@@ -526,12 +545,13 @@ async def modify_description(
 async def get_sourcing_link(
     id: uuid.UUID,
     request: Request,
-    claims: Annotated[dict, Depends(require_recruiter_or_higher)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
-    """Retrieve or automatically generate a unique sourcing link. Recruiter, HR and Admin."""
-    link = await service.get_or_create_sourcing_link(id)
+    """Retrieve or automatically generate a unique sourcing link."""
+    company_id = _extract_company_id(claims)
+    link, unique_key = await service.get_or_create_sourcing_link(id, company_id=company_id)
     
     # Log audit entry
     ip_address = request.client.host if request.client else None
@@ -550,7 +570,9 @@ async def get_sourcing_link(
     await db.commit()
 
     return {
-        "url": link
+        "url": link,
+        "apply_url": link,
+        "unique_key": unique_key,
     }
 
 
@@ -561,36 +583,38 @@ async def get_sourcing_link(
 async def generate_qr(
     id: uuid.UUID,
     request: Request,
-    claims: Annotated[dict, Depends(require_recruiter_or_higher)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
-    """Generate PNG and SVG QR codes for the job application URL. Recruiter, HR and Admin."""
-    job = await service.repo.get_job_by_id(id)
+    """Generate real scannable PNG (base64 data URL) and SVG QR codes for the job public application URL."""
+    company_id = _extract_company_id(claims)
+    job = await service.repo.get_job_by_id(id, company_id=company_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    apply_url = await service.get_or_create_sourcing_link(id)
+    apply_url, unique_key = await service.get_or_create_sourcing_link(id, company_id=company_id)
 
+    import base64
+    import io
     import qrcode
     import qrcode.image.svg
-    import os
 
-    os.makedirs("uploads/qrcodes", exist_ok=True)
-    png_path = f"uploads/qrcodes/{id}.png"
-    svg_path = f"uploads/qrcodes/{id}.svg"
-
-    # Save PNG
+    # Generate PNG in memory (no broken unmounted static path dependencies)
     qr = qrcode.QRCode(version=1, box_size=10, border=4)
     qr.add_data(apply_url)
     qr.make(fit=True)
     img_png = qr.make_image(fill_color="black", back_color="white")
-    img_png.save(png_path)
+    png_buf = io.BytesIO()
+    img_png.save(png_buf, format="PNG")
+    png_b64 = base64.b64encode(png_buf.getvalue()).decode("ascii")
 
-    # Save SVG
-    factory = qrcode.image.svg.SvgImage
+    # Generate SVG in memory
+    factory = qrcode.image.svg.SvgPathImage
     img_svg = qrcode.make(apply_url, image_factory=factory)
-    img_svg.save(svg_path)
+    svg_buf = io.BytesIO()
+    img_svg.save(svg_buf)
+    svg_markup = svg_buf.getvalue().decode("utf-8")
 
     # Log audit entry
     ip_address = request.client.host if request.client else None
@@ -609,9 +633,10 @@ async def generate_qr(
     await db.commit()
 
     return {
-        "qr_png_url": f"/uploads/qrcodes/{id}.png",
-        "qr_svg_url": f"/uploads/qrcodes/{id}.svg",
-        "apply_url": apply_url
+        "apply_url": apply_url,
+        "unique_key": unique_key,
+        "qr_data_url": f"data:image/png;base64,{png_b64}",
+        "qr_svg": svg_markup,
     }
 
 
@@ -622,17 +647,18 @@ async def generate_qr(
 async def export_applicants(
     id: uuid.UUID,
     request: Request,
-    claims: Annotated[dict, Depends(require_recruiter_or_higher)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     format: str = Query("csv", description="Format (csv, excel, pdf)"),
     filter: str = Query("all", description="Filter stage (all, shortlisted, interviewed, rejected, selected)"),
 ):
-    """Export the list of applicants for a job posting. Recruiter, HR and Admin."""
+    """Export the list of applicants for a job posting within caller's organization."""
     from app.models.recruitment import Application
     from sqlalchemy import select
     
-    job = await service.repo.get_job_by_id(id)
+    company_id = _extract_company_id(claims)
+    job = await service.repo.get_job_by_id(id, company_id=company_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 

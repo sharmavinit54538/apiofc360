@@ -97,7 +97,7 @@ class ShiftPlanEntry(Base):
     __table_args__ = (
         CheckConstraint(
             "break_duration_minutes IS NULL OR (break_duration_minutes >= 0 AND break_duration_minutes <= 180)",
-            name="ck_shift_plan_entry_break",
+            name="break",
         ),
         Index(
             "uq_shift_plan_entry_authoritative",

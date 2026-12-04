@@ -1709,7 +1709,7 @@ class RosterService:
         elif not include_drafts:
             stmt = stmt.where(cast(ShiftPlan.status, String) == ShiftPlanStatus.PUBLISHED.value)
 
-        total = (await self.db.execute(select(func.count(ShiftPlanEntry.id)).select_from(stmt.subquery()))).scalar() or 0
+        total = (await self.db.execute(select(func.count()).select_from(stmt.subquery()))).scalar() or 0
         rows = (
             await self.db.execute(
                 stmt.order_by(ShiftPlanEntry.shift_date.asc(), Employee.first_name.asc())

@@ -39,6 +39,10 @@ class Job(Base):
     department: Mapped[str] = mapped_column(String(100), nullable=False)
     designation: Mapped[str] = mapped_column(String(100), nullable=False)
     employment_type: Mapped[str] = mapped_column(String(30), nullable=False, default="FULL_TIME", server_default=text("'FULL_TIME'"))
+    category: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    work_mode: Mapped[str] = mapped_column(String(30), nullable=False, default="On-site", server_default=text("'On-site'"))
+    currency: Mapped[str] = mapped_column(String(10), nullable=False, default="INR", server_default=text("'INR'"))
+    experience_level: Mapped[str | None] = mapped_column(String(60), nullable=True)
 
     experience_required: Mapped[str | None] = mapped_column(String(100), nullable=True)
     min_experience: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -46,6 +50,7 @@ class Job(Base):
 
     min_salary: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
     max_salary: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    salary_visible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
 
     location: Mapped[str] = mapped_column(String(100), nullable=False)
     vacancies: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
@@ -57,6 +62,16 @@ class Job(Base):
 
     application_deadline: Mapped[date | None] = mapped_column(Date, nullable=True)
     interview_process_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # Employee Referral Configuration
+    referral_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    referral_bonus_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    referral_deadline: Mapped[date | None] = mapped_column(Date, nullable=True)
+    referral_eligibility: Mapped[str | None] = mapped_column(Text, nullable=True)
+    referral_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # Configurable Public Application Form Fields
+    application_form_config: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="DRAFT", server_default=text("'DRAFT'"))
 
@@ -109,9 +124,22 @@ class Application(Base):
     last_name: Mapped[str] = mapped_column(String(100), nullable=False)
     email: Mapped[str] = mapped_column(String(255), nullable=False)
     phone: Mapped[str] = mapped_column(String(20), nullable=False)
-    country: Mapped[str] = mapped_column(String(100), nullable=False)
-    state: Mapped[str] = mapped_column(String(100), nullable=False)
-    city: Mapped[str] = mapped_column(String(100), nullable=False)
+    country: Mapped[str | None] = mapped_column(String(100), nullable=True, default="", server_default=text("''"))
+    state: Mapped[str | None] = mapped_column(String(100), nullable=True, default="", server_default=text("''"))
+    city: Mapped[str | None] = mapped_column(String(100), nullable=True, default="", server_default=text("''"))
+    current_location: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    skills: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+
+    referral_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("candidate_referrals.id", ondelete="SET NULL", use_alter=True, name="fk_applications_referral_id"),
+        nullable=True,
+    )
+    referral_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    referred_by_employee_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="SET NULL"), nullable=True
+    )
+    source: Mapped[str | None] = mapped_column(String(50), nullable=True, default="CAREER_SITE", server_default=text("'CAREER_SITE'"))
 
     current_company: Mapped[str | None] = mapped_column(String(150), nullable=True)
     current_designation: Mapped[str | None] = mapped_column(String(150), nullable=True)
@@ -437,19 +465,54 @@ class CandidateReferral(Base):
     """Employee referral tracker."""
 
     __tablename__ = "candidate_referrals"
+    __table_args__ = (
+        Index("ix_candidate_referrals_company_id", "company_id"),
+        Index("ix_candidate_referrals_job_emp", "job_id", "employee_id"),
+        Index("ix_candidate_referrals_referral_code", "referral_code"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=True)
     candidate_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("candidates.id", ondelete="CASCADE"), nullable=False)
     employee_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="CASCADE"), nullable=False)
     job_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="SUBMITTED")  # SUBMITTED, UNDER_REVIEW, HIRED, REJECTED
+    application_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("applications.id", ondelete="SET NULL"), nullable=True)
+    referral_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    candidate_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    candidate_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    candidate_phone: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="SUBMITTED")  # SUBMITTED, UNDER_REVIEW, SHORTLISTED, HIRED, REJECTED
     reward_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=0.0)
-    reward_status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")  # PENDING, PAID, VOIDED
+    reward_status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")  # PENDING, APPROVED, PAID, VOIDED
+    bonus_eligible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     candidate: Mapped[Candidate] = relationship("Candidate", lazy="select")
     employee: Mapped[Employee] = relationship("Employee", lazy="select")
     job: Mapped[Job | None] = relationship("Job", lazy="select")
+
+
+class EmployeeReferralLink(Base):
+    """Unique opaque referral link generated per employee and referral-enabled job."""
+
+    __tablename__ = "employee_referral_links"
+    __table_args__ = (
+        UniqueConstraint("employee_id", "job_id", name="uq_employee_referral_link_emp_job"),
+        Index("ix_employee_referral_links_code", "referral_code", unique=True),
+        Index("ix_employee_referral_links_company_id", "company_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False)
+    employee_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="CASCADE"), nullable=False)
+    job_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False)
+    referral_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    employee: Mapped[Employee] = relationship("Employee", lazy="select")
+    job: Mapped[Job] = relationship("Job", lazy="select")
 
 
 class RecruitmentAutomationRule(Base):

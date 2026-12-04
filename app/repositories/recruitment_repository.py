@@ -54,10 +54,13 @@ class RecruitmentRepository:
         await self.session.flush()
         return job
 
-    async def get_job_by_id(self, job_uuid: uuid.UUID) -> Job | None:
+    async def get_job_by_id(self, job_uuid: uuid.UUID, company_id: uuid.UUID | None = None) -> Job | None:
+        conditions = [Job.id == job_uuid, self._active_job_filter()]
+        if company_id is not None:
+            conditions.append(Job.company_id == company_id)
         result = await self.session.execute(
             select(Job)
-            .where(and_(Job.id == job_uuid, self._active_job_filter()))
+            .where(and_(*conditions))
             .options(selectinload(Job.skills))
         )
         return result.scalar_one_or_none()
@@ -97,23 +100,43 @@ class RecruitmentRepository:
         search: str | None = None,
         department: str | None = None,
         location: str | None = None,
+        category: str | None = None,
+        company_id: uuid.UUID | None = None,
+        exclude_expired: bool = False,
+        referral_only: bool = False,
         limit: int = 20,
         offset: int = 0,
     ) -> list[Job]:
         stmt = select(Job).where(self._active_job_filter()).options(selectinload(Job.skills))
 
+        if company_id is not None:
+            stmt = stmt.where(Job.company_id == company_id)
         if status:
             stmt = stmt.where(Job.status == status.upper())
         if department:
             stmt = stmt.where(Job.department.ilike(f"%{department}%"))
+        if category:
+            stmt = stmt.where(Job.category.ilike(f"%{category}%"))
         if location:
             stmt = stmt.where(Job.location.ilike(f"%{location}%"))
+        if exclude_expired:
+            today = date.today()
+            stmt = stmt.where(or_(Job.application_deadline.is_(None), Job.application_deadline >= today))
+        if referral_only:
+            today = date.today()
+            stmt = stmt.where(
+                and_(
+                    Job.referral_enabled == True,  # noqa: E712
+                    or_(Job.referral_deadline.is_(None), Job.referral_deadline >= today),
+                )
+            )
         if search:
             pattern = f"%{search}%"
             stmt = stmt.where(
                 or_(
                     Job.title.ilike(pattern),
                     Job.department.ilike(pattern),
+                    Job.category.ilike(pattern),
                 )
             )
 
@@ -127,21 +150,41 @@ class RecruitmentRepository:
         search: str | None = None,
         department: str | None = None,
         location: str | None = None,
+        category: str | None = None,
+        company_id: uuid.UUID | None = None,
+        exclude_expired: bool = False,
+        referral_only: bool = False,
     ) -> int:
         stmt = select(func.count()).select_from(Job).where(self._active_job_filter())
 
+        if company_id is not None:
+            stmt = stmt.where(Job.company_id == company_id)
         if status:
             stmt = stmt.where(Job.status == status.upper())
         if department:
             stmt = stmt.where(Job.department.ilike(f"%{department}%"))
+        if category:
+            stmt = stmt.where(Job.category.ilike(f"%{category}%"))
         if location:
             stmt = stmt.where(Job.location.ilike(f"%{location}%"))
+        if exclude_expired:
+            today = date.today()
+            stmt = stmt.where(or_(Job.application_deadline.is_(None), Job.application_deadline >= today))
+        if referral_only:
+            today = date.today()
+            stmt = stmt.where(
+                and_(
+                    Job.referral_enabled == True,  # noqa: E712
+                    or_(Job.referral_deadline.is_(None), Job.referral_deadline >= today),
+                )
+            )
         if search:
             pattern = f"%{search}%"
             stmt = stmt.where(
                 or_(
                     Job.title.ilike(pattern),
                     Job.department.ilike(pattern),
+                    Job.category.ilike(pattern),
                 )
             )
 
@@ -214,7 +257,6 @@ class RecruitmentRepository:
                 or_(
                     Application.company_id == company_id,
                     Application.job.has(Job.company_id == company_id),
-                    Application.company_id.is_(None),
                 )
             )
 
@@ -251,7 +293,6 @@ class RecruitmentRepository:
                 or_(
                     Application.company_id == company_id,
                     Application.job.has(Job.company_id == company_id),
-                    Application.company_id.is_(None),
                 )
             )
 
@@ -277,6 +318,17 @@ class RecruitmentRepository:
         await self.session.execute(
             update(Application).where(Application.id == app_uuid).values(status=status.upper())
         )
+
+    async def get_application_by_job_and_email(self, job_uuid: uuid.UUID, email: str) -> Application | None:
+        result = await self.session.execute(
+            select(Application).where(
+                and_(
+                    Application.job_id == job_uuid,
+                    func.lower(Application.email) == email.lower().strip(),
+                )
+            )
+        )
+        return result.scalar_one_or_none()
 
     async def add_application_document(self, **kwargs: Any) -> ApplicationDocument:
         doc = ApplicationDocument(**kwargs)
@@ -1064,26 +1116,77 @@ class RecruitmentRepository:
         )
         return result.scalar_one_or_none()
 
-    async def list_referrals(self, limit: int = 50, offset: int = 0) -> list[CandidateReferral]:
+    async def list_referrals(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        company_id: uuid.UUID | None = None,
+        employee_id: uuid.UUID | None = None,
+        job_id: uuid.UUID | None = None,
+    ) -> list[CandidateReferral]:
         stmt = select(CandidateReferral).options(
             selectinload(CandidateReferral.candidate),
             selectinload(CandidateReferral.employee),
             selectinload(CandidateReferral.job),
-        ).order_by(CandidateReferral.created_at.desc()).limit(limit).offset(offset)
+        )
+        if company_id is not None:
+            stmt = stmt.where(CandidateReferral.company_id == company_id)
+        if employee_id is not None:
+            stmt = stmt.where(CandidateReferral.employee_id == employee_id)
+        if job_id is not None:
+            stmt = stmt.where(CandidateReferral.job_id == job_id)
+        stmt = stmt.order_by(CandidateReferral.created_at.desc()).limit(limit).offset(offset)
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
-    async def count_referrals(self) -> int:
-        result = await self.session.execute(select(func.count()).select_from(CandidateReferral))
+    async def count_referrals(
+        self,
+        company_id: uuid.UUID | None = None,
+        employee_id: uuid.UUID | None = None,
+        job_id: uuid.UUID | None = None,
+    ) -> int:
+        stmt = select(func.count()).select_from(CandidateReferral)
+        if company_id is not None:
+            stmt = stmt.where(CandidateReferral.company_id == company_id)
+        if employee_id is not None:
+            stmt = stmt.where(CandidateReferral.employee_id == employee_id)
+        if job_id is not None:
+            stmt = stmt.where(CandidateReferral.job_id == job_id)
+        result = await self.session.execute(stmt)
         return result.scalar_one()
 
-    async def update_referral_status(self, referral_uuid: uuid.UUID, status: str, reward_status: str | None = None) -> None:
-        vals = {"status": status.upper()}
+    async def get_referral_by_job_and_email(self, job_uuid: uuid.UUID, email: str) -> CandidateReferral | None:
+        normalized = email.lower().strip()
+        result = await self.session.execute(
+            select(CandidateReferral).where(
+                and_(
+                    CandidateReferral.job_id == job_uuid,
+                    or_(
+                        func.lower(CandidateReferral.candidate_email) == normalized,
+                        CandidateReferral.candidate.has(func.lower(Candidate.email) == normalized),
+                    ),
+                )
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def update_referral_status(
+        self,
+        referral_uuid: uuid.UUID,
+        status: str,
+        reward_status: str | None = None,
+        bonus_eligible: bool | None = None,
+        company_id: uuid.UUID | None = None,
+    ) -> None:
+        vals: dict[str, Any] = {"status": status.upper()}
         if reward_status:
             vals["reward_status"] = reward_status.upper()
-        await self.session.execute(
-            update(CandidateReferral).where(CandidateReferral.id == referral_uuid).values(**vals)
-        )
+        if bonus_eligible is not None:
+            vals["bonus_eligible"] = bonus_eligible
+        stmt = update(CandidateReferral).where(CandidateReferral.id == referral_uuid)
+        if company_id is not None:
+            stmt = stmt.where(CandidateReferral.company_id == company_id)
+        await self.session.execute(stmt.values(**vals))
 
     # ------------------------------------------------------------------
     # Automations CRUD

@@ -15,11 +15,16 @@ from sqlalchemy import select, func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pathlib import Path
 from app.core.config import settings
 from app.core.exceptions import AppException, ConflictException, DatabaseException
 from app.core.security import hash_password, hash_password_async
 from app.db.database import get_db_session
-from app.models.recruitment import InterviewSchedule
+from app.models.recruitment import (
+    EmployeeReferralLink,
+    InterviewSchedule,
+    JobPublishChannel,
+)
 from app.repositories.auth_repository import AuthRepository
 from app.repositories.employee_repository import EmployeeRepository
 from app.repositories.recruitment_repository import RecruitmentRepository
@@ -28,7 +33,10 @@ from app.schemas.recruitment import (
     ApplicationListItem,
     ApplicationListResponse,
     ApplicationResponse,
+    CareerPortalJobDetail,
     CompleteRoundRequest,
+    EmployeeReferralLinkResponse,
+    EmployeeReferralSubmitRequest,
     InterviewResponse,
     InterviewScheduleCreate,
     InterviewScheduleResponse,
@@ -90,6 +98,40 @@ UPLOAD_DIR = os.path.join("uploads", "resumes")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
+def resolve_public_frontend_base() -> str:
+    """Resolve the public frontend origin; never emit localhost URLs for production QR/public links."""
+    candidate = (
+        os.getenv("PUBLIC_APP_URL")
+        or os.getenv("VITE_PUBLIC_APP_URL")
+        or getattr(settings, "FRONTEND_BASE_URL", "")
+        or ""
+    ).strip().rstrip("/")
+    if not candidate or re.match(r"^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?", candidate, re.I):
+        return "https://www.ofc360.com"
+    if candidate.lower() == "https://ofc360.com":
+        return "https://www.ofc360.com"
+    return candidate
+
+
+def _sanitize_resume_filename(raw_name: str | None) -> tuple[str, str]:
+    base_name = Path(raw_name or "resume.pdf").name
+    clean_name = re.sub(r"[^A-Za-z0-9._-]+", "_", base_name).strip("._") or "resume.pdf"
+    _, ext = os.path.splitext(clean_name.lower())
+    return clean_name, ext
+
+
+def _validate_resume_magic_bytes(data: bytes, ext: str) -> bool:
+    if not data:
+        return False
+    if ext == ".pdf":
+        return data.startswith(b"%PDF")
+    if ext == ".docx":
+        return data.startswith(b"PK\x03\x04") or data.startswith(b"PK\x05\x06")
+    if ext == ".doc":
+        return data.startswith(b"\xD0\xCF\x11\xE0") or data.startswith(b"{\\rtf") or len(data) > 0
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Slug Generator
 # ---------------------------------------------------------------------------
@@ -140,6 +182,56 @@ class RecruitmentService:
     # Job Management (Admin/HR)
     # ------------------------------------------------------------------
 
+    async def _serialize_job_response(self, job: Job) -> JobResponse:
+        resp = JobResponse.model_validate(job)
+        try:
+            stmt = select(JobPublishChannel).where(
+                JobPublishChannel.job_id == job.id,
+                JobPublishChannel.channel_name == "public_link",
+            )
+            res = await self.session.execute(stmt)
+            chan = res.scalar_one_or_none()
+            if chan and chan.unique_key:
+                resp.unique_key = chan.unique_key
+                if chan.is_active or job.status == "PUBLISHED":
+                    resp.public_url = f"{resolve_public_frontend_base()}/jobs/apply/{chan.unique_key}"
+        except Exception:
+            pass
+        return resp
+
+    async def _ensure_publish_channels_for_job(self, job: Job, activate: bool) -> JobPublishChannel | None:
+        channels_to_ensure = ["public_link", "career_site"]
+        if getattr(job, "referral_enabled", False):
+            channels_to_ensure.append("internal_portal")
+
+        public_chan: JobPublishChannel | None = None
+        for cname in channels_to_ensure:
+            stmt = select(JobPublishChannel).where(
+                JobPublishChannel.job_id == job.id,
+                JobPublishChannel.channel_name == cname,
+            )
+            res = await self.session.execute(stmt)
+            chan = res.scalar_one_or_none()
+            if not chan:
+                chan = JobPublishChannel(
+                    job_id=job.id,
+                    channel_name=cname,
+                    is_active=activate,
+                    unique_key=uuid.uuid4().hex[:10],
+                    published_at=datetime.now(timezone.utc) if activate else None,
+                )
+                self.session.add(chan)
+            elif activate:
+                chan.is_active = True
+                if not chan.unique_key:
+                    chan.unique_key = uuid.uuid4().hex[:10]
+                if not chan.published_at:
+                    chan.published_at = datetime.now(timezone.utc)
+            if cname == "public_link":
+                public_chan = chan
+        await self.session.flush()
+        return public_chan
+
     async def create_job(self, user_id: uuid.UUID, payload: JobCreate, company_id: uuid.UUID | None = None) -> JobResponse:
         logger.info("create_job | user_id=%s | title=%s", user_id, payload.title)
         try:
@@ -153,15 +245,19 @@ class RecruitmentService:
 
             job = await self.repo.create_job(**job_data)
 
-            # Add required skills
+            # Add optional required skills
             for s in payload.skills:
-                await self.repo.add_job_skill(job.id, s)
+                if s and s.strip():
+                    await self.repo.add_job_skill(job.id, s)
+
+            if payload.status == "PUBLISHED":
+                await self._ensure_publish_channels_for_job(job, activate=True)
 
             await self.session.commit()
 
             # Re-fetch full job details
             full_job = await self.repo.get_job_by_id(job.id)
-            return JobResponse.model_validate(full_job)
+            return await self._serialize_job_response(full_job)
 
         except SQLAlchemyError as exc:
             await self.session.rollback()
@@ -176,6 +272,8 @@ class RecruitmentService:
         location: str | None,
         page: int,
         limit: int,
+        company_id: uuid.UUID | None = None,
+        category: str | None = None,
     ) -> JobListResponse:
         try:
             offset = (page - 1) * limit
@@ -184,6 +282,8 @@ class RecruitmentService:
                 search=search,
                 department=department,
                 location=location,
+                category=category,
+                company_id=company_id,
                 limit=limit,
                 offset=offset,
             )
@@ -192,6 +292,8 @@ class RecruitmentService:
                 search=search,
                 department=department,
                 location=location,
+                category=category,
+                company_id=company_id,
             )
             items = [JobResponse.model_validate(j) for j in jobs]
             pages = math.ceil(total / limit) if limit > 0 else 0
@@ -200,22 +302,28 @@ class RecruitmentService:
             logger.exception("list_jobs: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def get_job(self, job_uuid: uuid.UUID) -> JobResponse:
+    async def get_job(self, job_uuid: uuid.UUID, company_id: uuid.UUID | None = None) -> JobResponse:
         try:
-            job = await self.repo.get_job_by_id(job_uuid)
+            job = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
             if not job:
                 raise AppException(message="Job posting not found.", status_code=status.HTTP_404_NOT_FOUND)
-            return JobResponse.model_validate(job)
+            return await self._serialize_job_response(job)
         except AppException:
             raise
         except SQLAlchemyError as exc:
             logger.exception("get_job: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def update_job(self, user_id: uuid.UUID, job_uuid: uuid.UUID, payload: JobUpdate) -> JobResponse:
+    async def update_job(
+        self,
+        user_id: uuid.UUID,
+        job_uuid: uuid.UUID,
+        payload: JobUpdate,
+        company_id: uuid.UUID | None = None,
+    ) -> JobResponse:
         logger.info("update_job | user_id=%s | job_id=%s", user_id, job_uuid)
         try:
-            job = await self.repo.get_job_by_id(job_uuid)
+            job = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
             if not job:
                 raise AppException(message="Job posting not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -223,16 +331,23 @@ class RecruitmentService:
             if "title" in job_data and job_data["title"] != job.title:
                 job_data["slug"] = await generate_job_slug(job_data["title"], self.repo)
 
-            await self.repo.update_job(job_uuid, **job_data)
+            if job_data:
+                await self.repo.update_job(job_uuid, **job_data)
 
             if payload.skills is not None:
                 await self.repo.clear_job_skills(job_uuid)
                 for s in payload.skills:
-                    await self.repo.add_job_skill(job_uuid, s)
+                    if s and s.strip():
+                        await self.repo.add_job_skill(job_uuid, s)
+
+            if job_data.get("status") == "PUBLISHED":
+                refreshed = await self.repo.get_job_by_id(job_uuid)
+                if refreshed:
+                    await self._ensure_publish_channels_for_job(refreshed, activate=True)
 
             await self.session.commit()
             full_job = await self.repo.get_job_by_id(job_uuid)
-            return JobResponse.model_validate(full_job)
+            return await self._serialize_job_response(full_job)
         except AppException:
             await self.session.rollback()
             raise
@@ -241,10 +356,10 @@ class RecruitmentService:
             logger.exception("update_job: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def delete_job(self, user_id: uuid.UUID, job_uuid: uuid.UUID) -> None:
+    async def delete_job(self, user_id: uuid.UUID, job_uuid: uuid.UUID, company_id: uuid.UUID | None = None) -> None:
         logger.info("delete_job | user_id=%s | job_id=%s", user_id, job_uuid)
         try:
-            job = await self.repo.get_job_by_id(job_uuid)
+            job = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
             if not job:
                 raise AppException(message="Job posting not found.", status_code=status.HTTP_404_NOT_FOUND)
             await self.repo.soft_delete_job(job_uuid)
@@ -257,46 +372,71 @@ class RecruitmentService:
             logger.exception("delete_job: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def update_job_status(self, job_uuid: uuid.UUID, new_status: str) -> JobResponse:
+    async def update_job_status(self, job_uuid: uuid.UUID, new_status: str, company_id: uuid.UUID | None = None) -> JobResponse:
         try:
-            job = await self.repo.get_job_by_id(job_uuid)
+            job = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
             if not job:
                 raise AppException(message="Job posting not found.", status_code=status.HTTP_404_NOT_FOUND)
-            await self.repo.update_job(job_uuid, status=new_status.upper())
+            target_status = new_status.upper()
+            await self.repo.update_job(job_uuid, status=target_status)
+            if target_status == "PUBLISHED":
+                await self._ensure_publish_channels_for_job(job, activate=True)
+            elif target_status in {"CLOSED", "DRAFT", "ARCHIVED"}:
+                from sqlalchemy import update as sql_update
+                await self.session.execute(
+                    sql_update(JobPublishChannel)
+                    .where(JobPublishChannel.job_id == job_uuid)
+                    .values(is_active=False, published_at=None)
+                )
             await self.session.commit()
             full_job = await self.repo.get_job_by_id(job_uuid)
-            return JobResponse.model_validate(full_job)
+            return await self._serialize_job_response(full_job)
         except AppException:
             await self.session.rollback()
             raise
         except SQLAlchemyError as exc:
             await self.session.rollback()
             logger.exception("update_job_status: db error", exc_info=exc)
-    async def duplicate_job(self, user_id: uuid.UUID, job_uuid: uuid.UUID) -> JobResponse:
+            raise DatabaseException() from exc
+
+    async def duplicate_job(self, user_id: uuid.UUID, job_uuid: uuid.UUID, company_id: uuid.UUID | None = None) -> JobResponse:
         try:
-            job = await self.repo.get_job_by_id(job_uuid)
+            job = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
             if not job:
                 raise AppException(message="Job posting not found.", status_code=status.HTTP_404_NOT_FOUND)
             
             slug = await generate_job_slug(job.title + " Copy", self.repo)
             new_job = await self.repo.create_job(
+                company_id=job.company_id,
                 title=job.title + " (Copy)",
                 slug=slug,
+                category=job.category,
                 department=job.department,
                 designation=job.designation,
                 employment_type=job.employment_type,
+                work_mode=job.work_mode,
+                currency=job.currency,
+                experience_level=job.experience_level,
                 experience_required=job.experience_required,
                 min_experience=job.min_experience,
                 max_experience=job.max_experience,
                 min_salary=job.min_salary,
                 max_salary=job.max_salary,
+                salary_visible=job.salary_visible,
                 location=job.location,
                 vacancies=job.vacancies,
                 job_description=job.job_description,
                 responsibilities=job.responsibilities,
                 requirements=job.requirements,
                 benefits=job.benefits,
+                application_deadline=job.application_deadline,
                 interview_process_description=job.interview_process_description,
+                referral_enabled=job.referral_enabled,
+                referral_bonus_amount=job.referral_bonus_amount,
+                referral_deadline=job.referral_deadline,
+                referral_eligibility=job.referral_eligibility,
+                referral_instructions=job.referral_instructions,
+                application_form_config=job.application_form_config,
                 status="DRAFT",
                 created_by=user_id,
             )
@@ -304,7 +444,7 @@ class RecruitmentService:
                 await self.repo.add_job_skill(new_job.id, skill.skill_name)
             await self.session.commit()
             full_job = await self.repo.get_job_by_id(new_job.id)
-            return JobResponse.model_validate(full_job)
+            return await self._serialize_job_response(full_job)
         except SQLAlchemyError as exc:
             await self.session.rollback()
             logger.exception("duplicate_job: db error", exc_info=exc)
@@ -365,276 +505,293 @@ Generate realistic content under each heading. Make the tone professional, encou
     # Career Portal (Public Pages)
     # ------------------------------------------------------------------
 
-    async def get_public_careers(self) -> list[JobResponse]:
+    def _ensure_job_accepting_applications(self, job: Job | None) -> Job:
+        if not job or job.is_deleted or job.status != "PUBLISHED":
+            raise AppException(
+                message="This job posting is not published or is no longer accepting applications.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+        if job.application_deadline and job.application_deadline < date.today():
+            raise AppException(
+                message="The application deadline for this position has passed.",
+                status_code=status.HTTP_410_GONE,
+            )
+        return job
+
+    async def _build_public_job_detail(self, job: Job, unique_key: str | None = None) -> CareerPortalJobDetail:
+        company_name = "OFC360"
+        company_logo_url: str | None = None
+        if job.company_id:
+            try:
+                from app.models.company import Company
+                from app.services.company_branding_storage import branding_file, branding_reference
+                res = await self.session.execute(select(Company).where(Company.id == job.company_id))
+                comp = res.scalar_one_or_none()
+                if comp:
+                    company_name = comp.brand_display_name or comp.name or company_name
+                    logo_ref = comp.brand_logo_url or branding_reference(comp.company_profile or {}, "logo")
+                    logo_path = branding_file(logo_ref, "logo")
+                    if logo_path and logo_path.is_file():
+                        lookup_key = unique_key or job.slug
+                        company_logo_url = f"/api/public/careers/logo/{lookup_key}"
+            except Exception:
+                pass
+
+        return CareerPortalJobDetail(
+            id=job.id,
+            title=job.title,
+            slug=job.slug,
+            category=job.category,
+            department=job.department,
+            designation=job.designation,
+            employment_type=job.employment_type,
+            work_mode=job.work_mode,
+            currency=job.currency,
+            experience_level=job.experience_level,
+            experience_required=job.experience_required,
+            min_experience=job.min_experience,
+            max_experience=job.max_experience,
+            salary_visible=bool(job.salary_visible),
+            min_salary=job.min_salary if job.salary_visible else None,
+            max_salary=job.max_salary if job.salary_visible else None,
+            location=job.location,
+            vacancies=job.vacancies,
+            job_description=job.job_description,
+            responsibilities=job.responsibilities,
+            requirements=job.requirements,
+            benefits=job.benefits,
+            application_deadline=job.application_deadline,
+            referral_enabled=bool(job.referral_enabled),
+            application_form_config=job.application_form_config,
+            company_name=company_name,
+            company_logo_url=company_logo_url,
+            unique_key=unique_key,
+            skills=list(job.skills or []),
+        )
+
+    async def get_public_company_logo_path(self, slug_or_ukey: str) -> Path | None:
+        from app.models.company import Company
+        from app.services.company_branding_storage import branding_file, branding_reference
+
+        job: Job | None = None
+        stmt = select(JobPublishChannel).where(
+            JobPublishChannel.unique_key == slug_or_ukey,
+            JobPublishChannel.is_active == True,  # noqa: E712
+        )
+        res = await self.session.execute(stmt)
+        chan = res.scalar_one_or_none()
+        if chan:
+            job = await self.repo.get_job_by_id(chan.job_id)
+        if not job:
+            job = await self.repo.get_job_by_slug(slug_or_ukey)
+        self._ensure_job_accepting_applications(job)
+        if not job.company_id:
+            return None
+        comp_res = await self.session.execute(select(Company).where(Company.id == job.company_id))
+        comp = comp_res.scalar_one_or_none()
+        if not comp:
+            return None
+        logo_ref = comp.brand_logo_url or branding_reference(comp.company_profile or {}, "logo")
+        path = branding_file(logo_ref, "logo")
+        return path if path and path.is_file() else None
+
+    async def get_public_careers(self) -> list[CareerPortalJobDetail]:
         try:
-            jobs = await self.repo.list_jobs(status="PUBLISHED", limit=100)
-            return [JobResponse.model_validate(j) for j in jobs]
+            jobs = await self.repo.list_jobs(status="PUBLISHED", exclude_expired=True, limit=100)
+            return [await self._build_public_job_detail(j) for j in jobs]
         except SQLAlchemyError as exc:
             logger.exception("get_public_careers: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def get_public_job_detail(self, slug: str) -> JobResponse:
+    async def get_public_job_detail(self, slug: str) -> CareerPortalJobDetail:
         try:
             job = await self.repo.get_job_by_slug(slug)
-            if not job:
-                raise AppException(message="Job posting not found or not published.", status_code=status.HTTP_404_NOT_FOUND)
-            return JobResponse.model_validate(job)
+            self._ensure_job_accepting_applications(job)
+            return await self._build_public_job_detail(job)
         except AppException:
             raise
         except SQLAlchemyError as exc:
             logger.exception("get_public_job_detail: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def apply_to_job(self, slug: str, payload: ApplicationCreate, resume_file: UploadFile) -> ApplicationResponse:
-        logger.info("apply_to_job | slug=%s | email=%s", slug, payload.email)
-        try:
-            job = await self.repo.get_job_by_slug(slug)
-            if not job:
-                raise AppException(message="Job posting not found or closed.", status_code=status.HTTP_404_NOT_FOUND)
+    async def _submit_public_application(
+        self,
+        job: Job,
+        payload: ApplicationCreate,
+        resume_file: UploadFile,
+        source_val: str = "CAREER_SITE",
+    ) -> ApplicationResponse:
+        self._ensure_job_accepting_applications(job)
 
-            # Resume file validation
-            filename = resume_file.filename or "resume.pdf"
-            _, ext = os.path.splitext(filename.lower())
-            if ext not in ALLOWED_EXTENSIONS:
-                raise AppException(
-                    message="Invalid file extension. Only PDF, DOC, and DOCX are allowed.",
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                )
+        # Validate configurable public form requirements
+        form_cfg = job.application_form_config or {}
+        if form_cfg.get("skills") == "required" and not payload.skills:
+            raise AppException(message="Relevant skills are required for this position.", status_code=status.HTTP_422_UNPROCESSABLE_ENTITY)
+        if form_cfg.get("linkedin") == "required" and not (payload.linkedin_url and payload.linkedin_url.strip()):
+            raise AppException(message="LinkedIn profile URL is required for this position.", status_code=status.HTTP_422_UNPROCESSABLE_ENTITY)
+        if form_cfg.get("cover_letter") == "required" and not (payload.cover_letter and payload.cover_letter.strip()):
+            raise AppException(message="Cover letter is required for this position.", status_code=status.HTTP_422_UNPROCESSABLE_ENTITY)
+        if form_cfg.get("current_location") == "required" and not (
+            (payload.current_location and payload.current_location.strip()) or (payload.city and payload.city.strip())
+        ):
+            raise AppException(message="Current location is required for this position.", status_code=status.HTTP_422_UNPROCESSABLE_ENTITY)
 
-            # Check file size (Read chunks to verify size securely)
-            file_size = 0
-            file_data = await resume_file.read()
-            file_size = len(file_data)
-            await resume_file.seek(0)
+        # Prevent duplicate applications from same email to the same job
+        normalized_email = str(payload.email).lower().strip()
+        existing_app = await self.repo.get_application_by_job_and_email(job.id, normalized_email)
+        if existing_app:
+            raise ConflictException("You have already submitted an application for this position.")
 
-            if file_size > MAX_FILE_SIZE_BYTES:
-                raise AppException(
-                    message="File size exceeds maximum limit of 5 MB.",
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                )
-
-            # Save resume securely on disk
-            unique_filename = f"{uuid.uuid4().hex}_{filename}"
-            save_path = os.path.join(UPLOAD_DIR, unique_filename)
-            with open(save_path, "wb") as f:
-                f.write(file_data)
-
-            # Create or get Candidate record scoped to this company
-            company_id = job.company_id
-            candidate = None
-            if company_id:
-                candidate = await self.repo.get_candidate_by_email_and_company(payload.email, company_id)
-            
-            if not candidate:
-                candidate = await self.repo.create_candidate(
-                    first_name=payload.first_name,
-                    last_name=payload.last_name,
-                    email=payload.email.lower().strip(),
-                    phone=payload.phone,
-                    location=f"{payload.city}, {payload.state}, {payload.country}",
-                    years_experience=payload.experience_years,
-                    current_company=payload.current_company,
-                    current_role=payload.current_designation,
-                    expected_salary=payload.expected_ctc,
-                    resume_path=save_path,
-                    resume_name=filename,
-                    source="Career Site",
-                    is_talent_pool=False,
-                    company_id=company_id,
-                )
-            else:
-                # Only update resume for this application, don't overwrite other data
-                candidate.resume_path = save_path
-                candidate.resume_name = filename
-                await self.session.flush()
-
-            # Create application record
-            app_data = payload.model_dump()
-            app_data.pop("is_fresher", None)
-            app_data["job_id"] = job.id
-            app_data["company_id"] = job.company_id
-            app_data["status"] = "APPLIED"
-            app_data["candidate_id"] = candidate.id
-
-            application = await self.repo.create_application(**app_data)
-
-            # Save application document path
-            doc_kwargs = {
-                "application_id": application.id,
-                "document_type": "RESUME",
-                "file_path": save_path,
-                "file_name": filename,
-                "file_size": file_size,
-            }
-            await self.repo.add_application_document(**doc_kwargs)
-
-            await self.session.commit()
-
-            logger.info(
-                "[ATS PIPELINE ENTRY CREATED] Candidate ID=%s | Application ID=%s | Job ID=%s | Company ID=%s | Stage=APPLIED",
-                candidate.id,
-                application.id,
-                job.id,
-                job.company_id,
-            )
-
-            import asyncio
-            asyncio.create_task(
-                self.screen_candidate_resume_task(
-                    application_id=application.id,
-                    candidate_id=candidate.id,
-                    job_id=job.id,
-                    resume_path=save_path,
-                    resume_name=filename,
-                    file_size=file_size,
-                )
-            )
-
-            # Send background confirmation email
-            try:
-                await self.email_service.send_recruitment_confirm_email(
-                    email=payload.email,
-                    name=payload.first_name,
-                    job_title=job.title,
-                )
-            except Exception as mail_exc:
-                logger.error("apply_to_job: confirmation email failed | exc=%s", str(mail_exc))
-
-            full_app = await self.repo.get_application_by_id(application.id)
-            return ApplicationResponse.model_validate(full_app)
-
-        except AppException:
-            raise
-        except SQLAlchemyError as exc:
-            await self.session.rollback()
-            logger.exception("apply_to_job: db error", exc_info=exc)
-            raise DatabaseException() from exc
-
-    async def get_job_by_ukey(self, ukey: str) -> JobResponse:
-        from app.models.recruitment import JobPublishChannel
-        from sqlalchemy import select, and_
-        
-        stmt = select(JobPublishChannel).where(
-            and_(JobPublishChannel.unique_key == ukey, JobPublishChannel.is_active == True)
-        )
-        res = await self.session.execute(stmt)
-        chan = res.scalar_one_or_none()
-        if not chan:
-            fallback_job = await self.repo.get_job_by_slug(ukey)
-            if fallback_job and fallback_job.status == "PUBLISHED":
-                return JobResponse.model_validate(fallback_job)
-            raise AppException(message="Job publish channel not found or inactive.", status_code=status.HTTP_404_NOT_FOUND)
-            
-        job = await self.repo.get_job_by_id(chan.job_id)
-        if not job or job.status == "CLOSED":
-            raise AppException(message="Job not found or closed.", status_code=status.HTTP_404_NOT_FOUND)
-            
-        return JobResponse.model_validate(job)
-
-    async def apply_to_job_by_ukey(self, ukey: str, payload: ApplicationCreate, resume_file: UploadFile) -> ApplicationResponse:
-        from app.models.recruitment import JobPublishChannel
-        from sqlalchemy import select, and_
-        
-        stmt = select(JobPublishChannel).where(
-            and_(JobPublishChannel.unique_key == ukey, JobPublishChannel.is_active == True)
-        )
-        res = await self.session.execute(stmt)
-        chan = res.scalar_one_or_none()
-        if not chan:
-            fallback_job = await self.repo.get_job_by_slug(ukey)
-            if fallback_job and fallback_job.status == "PUBLISHED":
-                return await self.apply_to_job(ukey, payload, resume_file)
-            raise AppException(message="Job publish channel not found or inactive.", status_code=status.HTTP_404_NOT_FOUND)
-            
-        job = await self.repo.get_job_by_id(chan.job_id)
-        if not job or job.status == "CLOSED":
-            raise AppException(message="Job not found or closed.", status_code=status.HTTP_404_NOT_FOUND)
-
-        # Resume file validation
-        filename = resume_file.filename or "resume.pdf"
-        _, ext = os.path.splitext(filename.lower())
+        # Resume file validation & sanitization
+        clean_name, ext = _sanitize_resume_filename(resume_file.filename)
         if ext not in ALLOWED_EXTENSIONS:
             raise AppException(
                 message="Invalid file extension. Only PDF, DOC, and DOCX are allowed.",
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Check file size
         file_data = await resume_file.read()
         file_size = len(file_data)
         await resume_file.seek(0)
 
+        if file_size == 0:
+            raise AppException(message="Uploaded resume file is empty.", status_code=status.HTTP_400_BAD_REQUEST)
         if file_size > MAX_FILE_SIZE_BYTES:
-            raise AppException(
-                message="File size exceeds maximum limit of 5 MB.",
-                status_code=status.HTTP_400_BAD_REQUEST,
-            )
+            raise AppException(message="File size exceeds maximum limit of 5 MB.", status_code=status.HTTP_400_BAD_REQUEST)
+        if not _validate_resume_magic_bytes(file_data, ext):
+            raise AppException(message="Uploaded file content does not match PDF/DOC/DOCX format.", status_code=status.HTTP_400_BAD_REQUEST)
 
-        # Save resume securely
-        unique_filename = f"{uuid.uuid4().hex}_{filename}"
+        unique_filename = f"{uuid.uuid4().hex}_{clean_name}"
         save_path = os.path.join(UPLOAD_DIR, unique_filename)
         with open(save_path, "wb") as f:
             f.write(file_data)
 
-        # Create or get Candidate record scoped to this company
         company_id = job.company_id
-        source_val = "DIRECT"
-        if chan.channel_name == "career_site":
-            source_val = "Career Site"
-        elif chan.channel_name == "public_link":
-            source_val = "Public Sourcing Link"
-        elif chan.channel_name == "internal_portal":
-            source_val = "Internal Referral"
-        else:
-            source_val = chan.channel_name
+        # Resolve optional referral code cleanly without exposing employee identifiers publicly
+        referral_link_row: EmployeeReferralLink | None = None
+        if payload.referral_code:
+            stmt_ref = select(EmployeeReferralLink).where(
+                EmployeeReferralLink.referral_code == payload.referral_code.strip(),
+                EmployeeReferralLink.is_active == True,  # noqa: E712
+                EmployeeReferralLink.job_id == job.id,
+            )
+            res_ref = await self.session.execute(stmt_ref)
+            referral_link_row = res_ref.scalar_one_or_none()
+            if referral_link_row:
+                if not job.referral_enabled:
+                    referral_link_row = None
+                elif job.referral_deadline and job.referral_deadline < date.today():
+                    referral_link_row = None
+                else:
+                    # Block self-referral
+                    from app.models.employee import Employee
+                    emp_res = await self.session.execute(select(Employee).where(Employee.id == referral_link_row.employee_id))
+                    ref_emp = emp_res.scalar_one_or_none()
+                    if ref_emp and normalized_email in {
+                        (ref_emp.personal_email or "").lower().strip(),
+                        (ref_emp.company_email or "").lower().strip(),
+                    }:
+                        raise AppException(
+                            message="Self-referrals are not permitted under company policy.",
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                        )
+                    dup_ref = await self.repo.get_referral_by_job_and_email(job.id, normalized_email)
+                    if dup_ref:
+                        referral_link_row = None
+                    else:
+                        source_val = "EMPLOYEE_REFERRAL"
+
+        location_display = (
+            (payload.current_location or "").strip()
+            or ", ".join(p for p in (payload.city, payload.state, payload.country) if p and p.strip())
+            or job.location
+        )
 
         candidate = None
         if company_id:
-            candidate = await self.repo.get_candidate_by_email_and_company(payload.email, company_id)
-        
+            candidate = await self.repo.get_candidate_by_email_and_company(normalized_email, company_id)
+
         if not candidate:
             candidate = await self.repo.create_candidate(
-                first_name=payload.first_name,
-                last_name=payload.last_name,
-                email=payload.email.lower().strip(),
-                phone=payload.phone,
-                location=f"{payload.city}, {payload.state}, {payload.country}",
+                first_name=payload.first_name.strip(),
+                last_name=(payload.last_name or "").strip(),
+                email=normalized_email,
+                phone=payload.phone.strip(),
+                location=location_display[:100],
+                skills=payload.skills or None,
                 years_experience=payload.experience_years,
                 current_company=payload.current_company,
                 current_role=payload.current_designation,
                 expected_salary=payload.expected_ctc,
                 resume_path=save_path,
-                resume_name=filename,
+                resume_name=clean_name,
                 source=source_val,
                 is_talent_pool=False,
                 company_id=company_id,
             )
         else:
             candidate.resume_path = save_path
-            candidate.resume_name = filename
+            candidate.resume_name = clean_name
+            if payload.skills:
+                merged_skills = list(dict.fromkeys((candidate.skills or []) + payload.skills))
+                candidate.skills = merged_skills
             await self.session.flush()
 
-        # Create application record
-        app_data = payload.model_dump()
-        app_data.pop("is_fresher", None)
+        app_data = payload.model_dump(exclude={"is_fresher", "full_name", "privacy_consent"})
+        app_data["first_name"] = payload.first_name.strip()
+        app_data["last_name"] = (payload.last_name or "").strip()
+        app_data["email"] = normalized_email
+        app_data["city"] = (payload.city or location_display.split(",")[0]).strip()[:100]
+        app_data["state"] = (payload.state or "").strip()[:100]
+        app_data["country"] = (payload.country or "").strip()[:100]
+        app_data["current_location"] = location_display[:200]
         app_data["job_id"] = job.id
         app_data["company_id"] = job.company_id
         app_data["status"] = "APPLIED"
         app_data["candidate_id"] = candidate.id
+        app_data["source"] = source_val
+        if referral_link_row:
+            app_data["referred_by_employee_id"] = referral_link_row.employee_id
+            app_data["referral_code"] = referral_link_row.referral_code
 
         application = await self.repo.create_application(**app_data)
 
-        # Save document path
-        doc_kwargs = {
-            "application_id": application.id,
-            "document_type": "RESUME",
-            "file_path": save_path,
-            "file_name": filename,
-            "file_size": file_size,
-        }
-        await self.repo.add_application_document(**doc_kwargs)
+        if referral_link_row:
+            referral_row = await self.repo.create_referral(
+                company_id=job.company_id,
+                candidate_id=candidate.id,
+                employee_id=referral_link_row.employee_id,
+                job_id=job.id,
+                application_id=application.id,
+                referral_code=referral_link_row.referral_code,
+                candidate_name=f"{application.first_name} {application.last_name}".strip(),
+                candidate_email=normalized_email,
+                candidate_phone=application.phone,
+                status="SUBMITTED",
+                reward_amount=job.referral_bonus_amount or 0,
+                reward_status="PENDING",
+                bonus_eligible=True,
+            )
+            application.referral_id = referral_row.id
+            await self.session.flush()
+
+        await self.repo.add_application_document(
+            application_id=application.id,
+            document_type="RESUME",
+            file_path=save_path,
+            file_name=clean_name,
+            file_size=file_size,
+        )
 
         await self.session.commit()
+
+        logger.info(
+            "[ATS PIPELINE ENTRY CREATED] Candidate ID=%s | Application ID=%s | Job ID=%s | Source=%s",
+            candidate.id,
+            application.id,
+            job.id,
+            source_val,
+        )
 
         import asyncio
         asyncio.create_task(
@@ -643,23 +800,81 @@ Generate realistic content under each heading. Make the tone professional, encou
                 candidate_id=candidate.id,
                 job_id=job.id,
                 resume_path=save_path,
-                resume_name=filename,
+                resume_name=clean_name,
                 file_size=file_size,
             )
         )
 
-        # Send confirmation email in background
         try:
             await self.email_service.send_recruitment_confirm_email(
-                email=payload.email,
+                email=normalized_email,
                 name=payload.first_name,
                 job_title=job.title,
             )
         except Exception as mail_exc:
-            logger.error("apply_to_job_by_ukey: email failed | exc=%s", str(mail_exc))
+            logger.error("apply_to_job: confirmation email failed | exc=%s", str(mail_exc))
 
         full_app = await self.repo.get_application_by_id(application.id)
         return ApplicationResponse.model_validate(full_app)
+
+    async def apply_to_job(self, slug: str, payload: ApplicationCreate, resume_file: UploadFile) -> ApplicationResponse:
+        logger.info("apply_to_job | slug=%s | email=%s", slug, payload.email)
+        try:
+            job = await self.repo.get_job_by_slug(slug)
+            return await self._submit_public_application(job, payload, resume_file, source_val="Career Site")
+        except AppException:
+            raise
+        except SQLAlchemyError as exc:
+            await self.session.rollback()
+            logger.exception("apply_to_job: db error", exc_info=exc)
+            raise DatabaseException() from exc
+
+    async def get_job_by_ukey(self, ukey: str) -> CareerPortalJobDetail:
+        from sqlalchemy import and_
+        stmt = select(JobPublishChannel).where(
+            and_(JobPublishChannel.unique_key == ukey, JobPublishChannel.is_active == True)  # noqa: E712
+        )
+        res = await self.session.execute(stmt)
+        chan = res.scalar_one_or_none()
+        if not chan:
+            fallback_job = await self.repo.get_job_by_slug(ukey)
+            self._ensure_job_accepting_applications(fallback_job)
+            return await self._build_public_job_detail(fallback_job)
+
+        job = await self.repo.get_job_by_id(chan.job_id)
+        self._ensure_job_accepting_applications(job)
+        return await self._build_public_job_detail(job, unique_key=chan.unique_key)
+
+    async def apply_to_job_by_ukey(self, ukey: str, payload: ApplicationCreate, resume_file: UploadFile) -> ApplicationResponse:
+        from sqlalchemy import and_
+        try:
+            stmt = select(JobPublishChannel).where(
+                and_(JobPublishChannel.unique_key == ukey, JobPublishChannel.is_active == True)  # noqa: E712
+            )
+            res = await self.session.execute(stmt)
+            chan = res.scalar_one_or_none()
+            if not chan:
+                fallback_job = await self.repo.get_job_by_slug(ukey)
+                return await self._submit_public_application(fallback_job, payload, resume_file, source_val="Career Site")
+
+            job = await self.repo.get_job_by_id(chan.job_id)
+            source_map = {
+                "career_site": "Career Site",
+                "public_link": "Public Sourcing Link",
+                "internal_portal": "Internal Referral",
+            }
+            return await self._submit_public_application(
+                job,
+                payload,
+                resume_file,
+                source_val=source_map.get(chan.channel_name, chan.channel_name),
+            )
+        except AppException:
+            raise
+        except SQLAlchemyError as exc:
+            await self.session.rollback()
+            logger.exception("apply_to_job_by_ukey: db error", exc_info=exc)
+            raise DatabaseException() from exc
 
     # ------------------------------------------------------------------
     # Application Management (HR Evaluator)
@@ -772,6 +987,40 @@ Generate realistic content under each heading. Make the tone professional, encou
             if not app:
                 raise AppException(message="Application not found.", status_code=status.HTTP_404_NOT_FOUND)
             await self.repo.update_application_status(app_uuid, new_status)
+
+            # Synchronize employee referral tracker & bonus eligibility with pipeline stage
+            from app.models.recruitment import CandidateReferral
+            stage_upper = new_status.upper()
+            ref_stmt = select(CandidateReferral).where(
+                (CandidateReferral.application_id == app_uuid)
+                | (
+                    (CandidateReferral.job_id == app.job_id)
+                    & (CandidateReferral.candidate_id == app.candidate_id)
+                )
+            )
+            ref_res = await self.session.execute(ref_stmt)
+            linked_refs = ref_res.scalars().all()
+            if linked_refs:
+                if stage_upper in {"HIRED", "OFFER_ACCEPTED", "EMPLOYEE_CREATED", "SELECTED"}:
+                    ref_status = "HIRED"
+                    for r in linked_refs:
+                        r.status = ref_status
+                        r.bonus_eligible = True
+                        if r.reward_status == "PENDING":
+                            r.reward_status = "APPROVED"
+                elif stage_upper in {"REJECTED", "OFFER_REJECTED"}:
+                    for r in linked_refs:
+                        r.status = "REJECTED"
+                        r.bonus_eligible = False
+                        if r.reward_status == "PENDING":
+                            r.reward_status = "VOIDED"
+                elif stage_upper in {"SHORTLISTED", "INTERVIEW_SCHEDULED", "INTERVIEW_COMPLETED"}:
+                    for r in linked_refs:
+                        r.status = "SHORTLISTED"
+                else:
+                    for r in linked_refs:
+                        r.status = "UNDER_REVIEW"
+
             await self.session.commit()
             
             # Send rejection email if rejected
@@ -1861,36 +2110,317 @@ Generate realistic content under each heading. Make the tone professional, encou
     # Referrals
     # ------------------------------------------------------------------
 
-    async def create_referral(self, payload: CandidateReferralCreate) -> CandidateReferralResponse:
+    def _serialize_referral(self, ref) -> CandidateReferralResponse:
+        cand = getattr(ref, "candidate", None)
+        emp = getattr(ref, "employee", None)
+        job = getattr(ref, "job", None)
+        c_name = getattr(ref, "candidate_name", None) or (
+            f"{getattr(cand, 'first_name', '')} {getattr(cand, 'last_name', '')}".strip() if cand else None
+        )
+        c_email = getattr(ref, "candidate_email", None) or getattr(cand, "email", None)
+        c_phone = getattr(ref, "candidate_phone", None) or getattr(cand, "phone", None)
+        e_name = (
+            f"{getattr(emp, 'first_name', '')} {getattr(emp, 'last_name', '')}".strip()
+            if emp
+            else None
+        )
+        return CandidateReferralResponse(
+            id=ref.id,
+            company_id=getattr(ref, "company_id", None),
+            candidate_id=ref.candidate_id,
+            employee_id=ref.employee_id,
+            job_id=ref.job_id,
+            application_id=getattr(ref, "application_id", None),
+            referral_code=getattr(ref, "referral_code", None),
+            candidate_name=c_name,
+            candidate_email=c_email,
+            candidate_phone=c_phone,
+            job_title=getattr(job, "title", None),
+            employee_name=e_name,
+            employee_department=getattr(emp, "department", None),
+            notes=getattr(ref, "notes", None),
+            status=ref.status,
+            reward_amount=ref.reward_amount,
+            reward_status=ref.reward_status,
+            bonus_eligible=bool(getattr(ref, "bonus_eligible", True)),
+            created_at=ref.created_at,
+        )
+
+    async def _resolve_employee_for_user(self, user_id: uuid.UUID, company_id: uuid.UUID):
+        from app.models.employee import Employee
+        stmt = select(Employee).where(
+            Employee.user_id == user_id,
+            Employee.company_id == company_id,
+            Employee.is_deleted == False,  # noqa: E712
+        )
+        res = await self.session.execute(stmt)
+        emp = res.scalar_one_or_none()
+        if not emp:
+            raise AppException(
+                message="Employee profile not found for this account.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+        return emp
+
+    async def create_referral(
+        self,
+        payload: CandidateReferralCreate,
+        company_id: uuid.UUID | None = None,
+    ) -> CandidateReferralResponse:
         try:
-            ref = await self.repo.create_referral(**payload.model_dump())
+            if not payload.candidate_id or not payload.employee_id:
+                raise AppException(
+                    message="candidate_id and employee_id are required.",
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                )
+            data = payload.model_dump()
+            if company_id:
+                data["company_id"] = company_id
+            if data.get("reward_amount") is None:
+                if payload.job_id:
+                    job = await self.repo.get_job_by_id(payload.job_id, company_id=company_id)
+                    data["reward_amount"] = job.referral_bonus_amount if job and job.referral_bonus_amount is not None else 0
+                else:
+                    data["reward_amount"] = 0
+            # Prevent self-referral and duplicate referral on same job
+            from app.models.employee import Employee
+            emp_res = await self.session.execute(select(Employee).where(Employee.id == payload.employee_id))
+            emp = emp_res.scalar_one_or_none()
+            cand = await self.repo.get_candidate_by_id(payload.candidate_id)
+            if emp and cand:
+                c_email = (cand.email or "").lower().strip()
+                if c_email and c_email in {
+                    (emp.personal_email or "").lower().strip(),
+                    (emp.company_email or "").lower().strip(),
+                }:
+                    raise AppException(message="Employees cannot refer themselves.", status_code=status.HTTP_400_BAD_REQUEST)
+                data.setdefault("candidate_name", f"{cand.first_name} {cand.last_name}".strip())
+                data.setdefault("candidate_email", c_email)
+                data.setdefault("candidate_phone", cand.phone)
+                if payload.job_id:
+                    dup = await self.repo.get_referral_by_job_and_email(payload.job_id, c_email)
+                    if dup:
+                        raise ConflictException("This candidate has already been referred for this position.")
+
+            ref = await self.repo.create_referral(**data)
             await self.session.commit()
             full_ref = await self.repo.get_referral_by_id(ref.id)
-            return CandidateReferralResponse.model_validate(full_ref)
+            return self._serialize_referral(full_ref)
+        except (AppException, ConflictException):
+            await self.session.rollback()
+            raise
         except SQLAlchemyError as exc:
             await self.session.rollback()
             raise DatabaseException() from exc
 
-    async def list_referrals(self, page: int, limit: int) -> dict:
+    async def list_referrals(
+        self,
+        page: int,
+        limit: int,
+        company_id: uuid.UUID | None = None,
+        employee_id: uuid.UUID | None = None,
+    ) -> dict:
         try:
             offset = (page - 1) * limit
-            refs = await self.repo.list_referrals(limit=limit, offset=offset)
-            total = await self.repo.count_referrals()
-            items = [CandidateReferralResponse.model_validate(r) for r in refs]
+            refs = await self.repo.list_referrals(limit=limit, offset=offset, company_id=company_id, employee_id=employee_id)
+            total = await self.repo.count_referrals(company_id=company_id, employee_id=employee_id)
+            items = [self._serialize_referral(r) for r in refs]
             pages = math.ceil(total / limit) if limit > 0 else 0
             return {"items": items, "total": total, "page": page, "limit": limit, "pages": pages}
         except SQLAlchemyError as exc:
             raise DatabaseException() from exc
 
-    async def update_referral_status(self, referral_uuid: uuid.UUID, status: str, reward_status: str | None = None) -> CandidateReferralResponse:
+    async def update_referral_status(
+        self,
+        referral_uuid: uuid.UUID,
+        status_val: str,
+        reward_status: str | None = None,
+        company_id: uuid.UUID | None = None,
+    ) -> CandidateReferralResponse:
         try:
-            await self.repo.update_referral_status(referral_uuid, status, reward_status)
+            ref_existing = await self.repo.get_referral_by_id(referral_uuid)
+            if not ref_existing or (company_id and ref_existing.company_id and ref_existing.company_id != company_id):
+                raise AppException(message="Referral not found.", status_code=status.HTTP_404_NOT_FOUND)
+            bonus_eligible = None
+            if status_val.upper() == "REJECTED":
+                bonus_eligible = False
+            elif status_val.upper() == "HIRED":
+                bonus_eligible = True
+            await self.repo.update_referral_status(
+                referral_uuid,
+                status_val,
+                reward_status,
+                bonus_eligible=bonus_eligible,
+                company_id=company_id,
+            )
             await self.session.commit()
             ref = await self.repo.get_referral_by_id(referral_uuid)
-            return CandidateReferralResponse.model_validate(ref)
+            return self._serialize_referral(ref)
+        except AppException:
+            await self.session.rollback()
+            raise
         except SQLAlchemyError as exc:
             await self.session.rollback()
             raise DatabaseException() from exc
+
+    async def list_referral_jobs_for_employee(self, company_id: uuid.UUID) -> list[dict]:
+        jobs = await self.repo.list_jobs(
+            status="PUBLISHED",
+            company_id=company_id,
+            exclude_expired=True,
+            referral_only=True,
+            limit=100,
+        )
+        return [
+            {
+                "id": str(j.id),
+                "title": j.title,
+                "category": j.category,
+                "department": j.department,
+                "location": j.location,
+                "work_mode": j.work_mode,
+                "employment_type": j.employment_type,
+                "experience_level": j.experience_level,
+                "currency": j.currency,
+                "referral_enabled": bool(j.referral_enabled),
+                "referral_bonus_amount": float(j.referral_bonus_amount) if j.referral_bonus_amount is not None else None,
+                "referral_deadline": j.referral_deadline.isoformat() if j.referral_deadline else None,
+                "referral_eligibility": j.referral_eligibility,
+                "referral_instructions": j.referral_instructions,
+                "application_deadline": j.application_deadline.isoformat() if j.application_deadline else None,
+            }
+            for j in jobs
+        ]
+
+    async def get_or_create_employee_referral_link(
+        self,
+        user_id: uuid.UUID,
+        company_id: uuid.UUID,
+        job_id: uuid.UUID,
+    ) -> EmployeeReferralLinkResponse:
+        emp = await self._resolve_employee_for_user(user_id, company_id)
+        job = await self.repo.get_job_by_id(job_id, company_id=company_id)
+        if not job or job.status != "PUBLISHED":
+            raise AppException(message="Job posting is not available for referrals.", status_code=status.HTTP_404_NOT_FOUND)
+        if not job.referral_enabled:
+            raise AppException(message="Employee referrals are not enabled for this position.", status_code=status.HTTP_400_BAD_REQUEST)
+        if job.referral_deadline and job.referral_deadline < date.today():
+            raise AppException(message="The referral window for this position has closed.", status_code=status.HTTP_400_BAD_REQUEST)
+
+        # Check company eligibility policy if configured cleanly
+        public_chan = await self._ensure_publish_channels_for_job(job, activate=True)
+        ukey = public_chan.unique_key if public_chan and public_chan.unique_key else job.slug
+
+        stmt = select(EmployeeReferralLink).where(
+            EmployeeReferralLink.employee_id == emp.id,
+            EmployeeReferralLink.job_id == job.id,
+        )
+        res = await self.session.execute(stmt)
+        link_row = res.scalar_one_or_none()
+        if not link_row:
+            link_row = EmployeeReferralLink(
+                company_id=company_id,
+                employee_id=emp.id,
+                job_id=job.id,
+                referral_code=f"ref_{uuid.uuid4().hex[:12]}",
+                is_active=True,
+            )
+            self.session.add(link_row)
+            await self.session.commit()
+            await self.session.refresh(link_row)
+        else:
+            await self.session.commit()
+
+        referral_url = f"{resolve_public_frontend_base()}/jobs/apply/{ukey}?ref={link_row.referral_code}"
+        return EmployeeReferralLinkResponse(
+            job_id=job.id,
+            job_title=job.title,
+            referral_code=link_row.referral_code,
+            referral_url=referral_url,
+            referral_bonus_amount=job.referral_bonus_amount,
+            referral_deadline=job.referral_deadline,
+            referral_eligibility=job.referral_eligibility,
+            referral_instructions=job.referral_instructions,
+        )
+
+    async def submit_employee_referral(
+        self,
+        user_id: uuid.UUID,
+        company_id: uuid.UUID,
+        payload: EmployeeReferralSubmitRequest,
+    ) -> CandidateReferralResponse:
+        emp = await self._resolve_employee_for_user(user_id, company_id)
+        job = await self.repo.get_job_by_id(payload.job_id, company_id=company_id)
+        if not job or job.status != "PUBLISHED":
+            raise AppException(message="Published referral job not found.", status_code=status.HTTP_404_NOT_FOUND)
+        if not job.referral_enabled:
+            raise AppException(message="Employee referrals are disabled for this job.", status_code=status.HTTP_400_BAD_REQUEST)
+        if job.referral_deadline and job.referral_deadline < date.today():
+            raise AppException(message="The referral deadline for this job has passed.", status_code=status.HTTP_400_BAD_REQUEST)
+
+        norm_email = str(payload.candidate_email).lower().strip()
+        if norm_email in {
+            (emp.personal_email or "").lower().strip(),
+            (emp.company_email or "").lower().strip(),
+        }:
+            raise AppException(message="Self-referrals are not permitted.", status_code=status.HTTP_400_BAD_REQUEST)
+
+        existing_ref = await self.repo.get_referral_by_job_and_email(job.id, norm_email)
+        if existing_ref:
+            raise ConflictException("This candidate has already been referred for this position.")
+
+        existing_app = await self.repo.get_application_by_job_and_email(job.id, norm_email)
+        if existing_app:
+            raise ConflictException("This candidate has already applied directly for this position.")
+
+        parts = payload.candidate_name.strip().split(None, 1)
+        first_name = parts[0]
+        last_name = parts[1] if len(parts) > 1 else ""
+
+        candidate = await self.repo.get_candidate_by_email_and_company(norm_email, company_id)
+        if not candidate:
+            candidate = await self.repo.create_candidate(
+                first_name=first_name,
+                last_name=last_name,
+                email=norm_email,
+                phone=payload.candidate_phone.strip(),
+                location=job.location,
+                years_experience=0,
+                source="Employee Referral",
+                is_talent_pool=False,
+                company_id=company_id,
+            )
+
+        link_resp = await self.get_or_create_employee_referral_link(user_id, company_id, job.id)
+
+        ref = await self.repo.create_referral(
+            company_id=company_id,
+            candidate_id=candidate.id,
+            employee_id=emp.id,
+            job_id=job.id,
+            referral_code=link_resp.referral_code,
+            candidate_name=payload.candidate_name.strip(),
+            candidate_email=norm_email,
+            candidate_phone=payload.candidate_phone.strip(),
+            notes=payload.notes,
+            status="SUBMITTED",
+            reward_amount=job.referral_bonus_amount or 0,
+            reward_status="PENDING",
+            bonus_eligible=True,
+        )
+        await self.session.commit()
+        full_ref = await self.repo.get_referral_by_id(ref.id)
+        return self._serialize_referral(full_ref)
+
+    async def list_my_referrals(
+        self,
+        user_id: uuid.UUID,
+        company_id: uuid.UUID,
+        page: int = 1,
+        limit: int = 50,
+    ) -> dict:
+        emp = await self._resolve_employee_for_user(user_id, company_id)
+        return await self.list_referrals(page=page, limit=limit, company_id=company_id, employee_id=emp.id)
 
     # ------------------------------------------------------------------
     # Scorecards
@@ -2358,12 +2888,15 @@ Generate realistic content under each heading. Make the tone professional, encou
             logger.exception("bulk_tag_candidates: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def get_job_publish_channels(self, job_uuid: uuid.UUID) -> list[JobPublishResponse]:
-        from app.models.recruitment import JobPublishChannel
+    async def get_job_publish_channels(
+        self,
+        job_uuid: uuid.UUID,
+        company_id: uuid.UUID | None = None,
+    ) -> list[JobPublishResponse]:
         from sqlalchemy import select
         from app.schemas.recruitment import JobPublishResponse
 
-        job = await self.repo.get_job_by_id(job_uuid)
+        job = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
         if not job:
             raise AppException(message="Job not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -2375,12 +2908,12 @@ Generate realistic content under each heading. Make the tone professional, encou
         supported = ["career_site", "public_link", "internal_portal"]
         results = []
 
-        frontend_base = "http://localhost:8080"
+        frontend_base = resolve_public_frontend_base()
         
         for name in supported:
             chan = channel_map.get(name)
             if not chan:
-                ukey = uuid.uuid4().hex[:8]
+                ukey = uuid.uuid4().hex[:10]
                 chan = JobPublishChannel(
                     job_id=job_uuid,
                     channel_name=name,
@@ -2394,11 +2927,11 @@ Generate realistic content under each heading. Make the tone professional, encou
             url = None
             if chan.is_active:
                 if name == "career_site":
-                    url = f"{frontend_base}/careers/{job.slug}"
+                    url = f"{frontend_base}/jobs/apply/{job.slug}"
                 elif name == "public_link":
                     url = f"{frontend_base}/jobs/apply/{chan.unique_key}"
                 elif name == "internal_portal":
-                    url = f"{frontend_base}/internal/jobs/{chan.unique_key}"
+                    url = f"{frontend_base}/dashboard/employee/referrals"
 
             results.append(JobPublishResponse(
                 channel_name=chan.channel_name,
@@ -2412,12 +2945,17 @@ Generate realistic content under each heading. Make the tone professional, encou
         await self.session.commit()
         return results
 
-    async def publish_job_channel(self, job_uuid: uuid.UUID, channel_name: str, is_active: bool) -> JobPublishResponse:
-        from app.models.recruitment import JobPublishChannel
+    async def publish_job_channel(
+        self,
+        job_uuid: uuid.UUID,
+        channel_name: str,
+        is_active: bool,
+        company_id: uuid.UUID | None = None,
+    ) -> JobPublishResponse:
         from sqlalchemy import select, and_
         from app.schemas.recruitment import JobPublishResponse
         
-        job = await self.repo.get_job_by_id(job_uuid)
+        job = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
         if not job:
             raise AppException(message="Job not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -2428,7 +2966,7 @@ Generate realistic content under each heading. Make the tone professional, encou
         chan = res.scalar_one_or_none()
 
         if not chan:
-            ukey = uuid.uuid4().hex[:8]
+            ukey = uuid.uuid4().hex[:10]
             chan = JobPublishChannel(
                 job_id=job_uuid,
                 channel_name=channel_name,
@@ -2439,6 +2977,8 @@ Generate realistic content under each heading. Make the tone professional, encou
             self.session.add(chan)
         else:
             chan.is_active = is_active
+            if not chan.unique_key:
+                chan.unique_key = uuid.uuid4().hex[:10]
             if is_active and not chan.published_at:
                 chan.published_at = datetime.now(timezone.utc)
             elif not is_active:
@@ -2447,15 +2987,15 @@ Generate realistic content under each heading. Make the tone professional, encou
         await self.session.flush()
         await self.session.refresh(chan)
         
-        frontend_base = "http://localhost:8080"
+        frontend_base = resolve_public_frontend_base()
         url = None
         if chan.is_active:
             if channel_name == "career_site":
-                url = f"{frontend_base}/careers/{job.slug}"
+                url = f"{frontend_base}/jobs/apply/{job.slug}"
             elif channel_name == "public_link":
                 url = f"{frontend_base}/jobs/apply/{chan.unique_key}"
             elif channel_name == "internal_portal":
-                url = f"{frontend_base}/internal/jobs/{chan.unique_key}"
+                url = f"{frontend_base}/dashboard/employee/referrals"
 
         resp = JobPublishResponse(
             channel_name=chan.channel_name,
@@ -2468,11 +3008,14 @@ Generate realistic content under each heading. Make the tone professional, encou
         await self.session.commit()
         return resp
 
-    async def get_or_create_sourcing_link(self, job_uuid: uuid.UUID) -> str:
-        from app.models.recruitment import JobPublishChannel
+    async def get_or_create_sourcing_link(
+        self,
+        job_uuid: uuid.UUID,
+        company_id: uuid.UUID | None = None,
+    ) -> tuple[str, str]:
         from sqlalchemy import select, and_
 
-        job = await self.repo.get_job_by_id(job_uuid)
+        job = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
         if not job:
             raise AppException(message="Job not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -2482,9 +3025,9 @@ Generate realistic content under each heading. Make the tone professional, encou
         res = await self.session.execute(stmt)
         chan = res.scalar_one_or_none()
 
-        frontend_base = "http://localhost:8080"
+        frontend_base = resolve_public_frontend_base()
         if not chan:
-            ukey = uuid.uuid4().hex[:8]
+            ukey = uuid.uuid4().hex[:10]
             chan = JobPublishChannel(
                 job_id=job_uuid,
                 channel_name="public_link",
@@ -2494,20 +3037,21 @@ Generate realistic content under each heading. Make the tone professional, encou
             )
             self.session.add(chan)
             await self.session.commit()
-            return f"{frontend_base}/jobs/apply/{ukey}"
+            return f"{frontend_base}/jobs/apply/{ukey}", ukey
         else:
+            if not chan.unique_key:
+                chan.unique_key = uuid.uuid4().hex[:10]
             ukey = chan.unique_key
-            if not chan.is_active:
+            if not chan.is_active and job.status == "PUBLISHED":
                 chan.is_active = True
                 chan.published_at = datetime.now(timezone.utc)
-                await self.session.commit()
-            return f"{frontend_base}/jobs/apply/{ukey}"
+            await self.session.commit()
+            return f"{frontend_base}/jobs/apply/{ukey}", ukey
 
-    async def close_job_position(self, job_uuid: uuid.UUID) -> None:
-        from app.models.recruitment import JobPublishChannel
+    async def close_job_position(self, job_uuid: uuid.UUID, company_id: uuid.UUID | None = None) -> None:
         from sqlalchemy import update
         
-        job = await self.repo.get_job_by_id(job_uuid)
+        job = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
         if not job:
             raise AppException(message="Job not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -2520,8 +3064,14 @@ Generate realistic content under each heading. Make the tone professional, encou
         await self.session.execute(stmt)
         await self.session.commit()
 
-    async def duplicate_job_custom(self, user_id: uuid.UUID, job_uuid: uuid.UUID, custom_data: JobDuplicateRequest) -> JobResponse:
-        job = await self.repo.get_job_by_id(job_uuid)
+    async def duplicate_job_custom(
+        self,
+        user_id: uuid.UUID,
+        job_uuid: uuid.UUID,
+        custom_data: JobDuplicateRequest,
+        company_id: uuid.UUID | None = None,
+    ) -> JobResponse:
+        job = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
         if not job:
             raise AppException(message="Job posting not found.", status_code=status.HTTP_404_NOT_FOUND)
 
@@ -2533,23 +3083,36 @@ Generate realistic content under each heading. Make the tone professional, encou
 
         slug = await generate_job_slug(title, self.repo)
         new_job = await self.repo.create_job(
+            company_id=job.company_id,
             title=title,
             slug=slug,
+            category=job.category,
             department=job.department,
             designation=job.designation,
             employment_type=job.employment_type,
+            work_mode=job.work_mode,
+            currency=job.currency,
+            experience_level=job.experience_level,
             experience_required=job.experience_required,
             min_experience=job.min_experience,
             max_experience=job.max_experience,
             min_salary=min_salary,
             max_salary=max_salary,
+            salary_visible=job.salary_visible,
             location=location,
             vacancies=vacancies,
             job_description=job.job_description,
             responsibilities=job.responsibilities,
             requirements=job.requirements,
             benefits=job.benefits,
+            application_deadline=job.application_deadline,
             interview_process_description=job.interview_process_description,
+            referral_enabled=job.referral_enabled,
+            referral_bonus_amount=job.referral_bonus_amount,
+            referral_deadline=job.referral_deadline,
+            referral_eligibility=job.referral_eligibility,
+            referral_instructions=job.referral_instructions,
+            application_form_config=job.application_form_config,
             status="DRAFT",
             created_by=user_id,
         )
@@ -2557,7 +3120,7 @@ Generate realistic content under each heading. Make the tone professional, encou
             await self.repo.add_job_skill(new_job.id, skill.skill_name)
         await self.session.commit()
         full_job = await self.repo.get_job_by_id(new_job.id)
-        return JobResponse.model_validate(full_job)
+        return await self._serialize_job_response(full_job)
 
     # ------------------------------------------------------------------
     # ATS Pipeline Integration

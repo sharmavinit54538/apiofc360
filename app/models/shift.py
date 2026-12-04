@@ -103,10 +103,10 @@ class ShiftVersion(Base):
     __tablename__ = "shift_versions"
     __table_args__ = (
         UniqueConstraint("shift_id", "version_number", name="uq_shift_versions_shift_ver"),
-        CheckConstraint("effective_to IS NULL OR effective_to >= effective_from", name="ck_shift_versions_dates"),
-        CheckConstraint("start_time <> end_time", name="ck_shift_versions_start_ne_end"),
-        CheckConstraint("grace_period_minutes >= 0 AND grace_period_minutes <= 120", name="ck_shift_versions_grace"),
-        CheckConstraint("break_duration_minutes >= 0 AND break_duration_minutes <= 180", name="ck_shift_versions_break"),
+        CheckConstraint("effective_to IS NULL OR effective_to >= effective_from", name="dates"),
+        CheckConstraint("start_time <> end_time", name="start_ne_end"),
+        CheckConstraint("grace_period_minutes >= 0 AND grace_period_minutes <= 120", name="grace"),
+        CheckConstraint("break_duration_minutes >= 0 AND break_duration_minutes <= 180", name="break"),
         Index("ix_shift_versions_company_shift_eff", "company_id", "shift_id", "effective_from"),
     )
 
@@ -145,7 +145,7 @@ class EmployeeShiftAssignment(Base):
 
     __tablename__ = "employee_shift_assignments"
     __table_args__ = (
-        CheckConstraint("effective_to IS NULL OR effective_to >= effective_from", name="ck_emp_shift_assign_dates"),
+        CheckConstraint("effective_to IS NULL OR effective_to >= effective_from", name="dates"),
         Index(
             "uq_emp_shift_assign_one_open",
             "company_id",
@@ -205,7 +205,7 @@ class ShiftChangeRequest(Base):
 
     __tablename__ = "shift_change_requests"
     __table_args__ = (
-        CheckConstraint("end_date IS NULL OR end_date >= effective_date", name="ck_shift_change_req_dates"),
+        CheckConstraint("end_date IS NULL OR end_date >= effective_date", name="dates"),
         Index("ix_shift_change_company_status", "company_id", "status"),
         Index("ix_shift_change_employee_created", "employee_id", "created_at"),
         Index("ix_shift_change_status", "status"),

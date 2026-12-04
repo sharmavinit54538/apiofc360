@@ -30,7 +30,7 @@ class HolidayCalendar(Base):
 
     __tablename__ = "holiday_calendar"
     __table_args__ = (
-        CheckConstraint("branch IS NULL OR length(trim(branch)) > 0", name="ck_holiday_branch_nonempty"),
+        CheckConstraint("branch IS NULL OR length(trim(branch)) > 0", name="branch_nonempty"),
         Index(
             "uq_holiday_company_wide_active",
             "company_id",

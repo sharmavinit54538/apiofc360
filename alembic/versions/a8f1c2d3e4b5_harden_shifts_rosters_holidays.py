@@ -61,10 +61,10 @@ def _ensure_no_duplicates(bind, check_sql: str, label: str) -> None:
         )
 
 
-def _safe_create_check(table_name: str, constraint_name: str, condition: str) -> None:
+def _safe_create_check(table_name: str, full_constraint_name: str, condition: str) -> None:
     bind = op.get_bind()
-    if table_exists(table_name, bind=bind) and not constraint_exists(table_name, constraint_name, bind=bind):
-        op.create_check_constraint(constraint_name, table_name, condition)
+    if table_exists(table_name, bind=bind) and not constraint_exists(table_name, full_constraint_name, bind=bind):
+        op.execute(sa.text(f"ALTER TABLE {table_name} ADD CONSTRAINT {full_constraint_name} CHECK ({condition})"))
 
 
 def upgrade() -> None:
@@ -130,7 +130,7 @@ def upgrade() -> None:
         )
         _safe_create_check(
             "holiday_calendar",
-            "ck_holiday_calendar_ck_holiday_branch_nonempty",
+            "ck_holiday_calendar_branch_nonempty",
             "branch IS NULL OR length(trim(branch)) > 0",
         )
 
@@ -327,16 +327,16 @@ def upgrade() -> None:
             sa.UniqueConstraint("shift_id", "version_number", name="uq_shift_versions_shift_ver"),
             sa.CheckConstraint(
                 "effective_to IS NULL OR effective_to >= effective_from",
-                name="ck_shift_versions_ck_shift_versions_dates",
+                name="ck_shift_versions_dates",
             ),
-            sa.CheckConstraint("start_time <> end_time", name="ck_shift_versions_ck_shift_versions_start_ne_end"),
+            sa.CheckConstraint("start_time <> end_time", name="ck_shift_versions_start_ne_end"),
             sa.CheckConstraint(
                 "grace_period_minutes >= 0 AND grace_period_minutes <= 120",
-                name="ck_shift_versions_ck_shift_versions_grace",
+                name="ck_shift_versions_grace",
             ),
             sa.CheckConstraint(
                 "break_duration_minutes >= 0 AND break_duration_minutes <= 180",
-                name="ck_shift_versions_ck_shift_versions_break",
+                name="ck_shift_versions_break",
             ),
             sa.ForeignKeyConstraint(["company_id"], ["companies.id"], name="fk_shift_versions_company_id_companies", ondelete="CASCADE"),
             sa.ForeignKeyConstraint(["shift_id"], ["shifts.id"], name="fk_shift_versions_shift_id_shifts", ondelete="CASCADE"),
@@ -382,7 +382,7 @@ def upgrade() -> None:
     if table_exists("employee_shift_assignments", bind=bind):
         _safe_create_check(
             "employee_shift_assignments",
-            "ck_employee_shift_assignments_ck_emp_shift_assign_dates",
+            "ck_employee_shift_assignments_dates",
             "effective_to IS NULL OR effective_to >= effective_from",
         )
         _ensure_no_duplicates(
@@ -430,7 +430,7 @@ def upgrade() -> None:
     if table_exists("shift_change_requests", bind=bind):
         _safe_create_check(
             "shift_change_requests",
-            "ck_shift_change_requests_ck_shift_change_req_dates",
+            "ck_shift_change_requests_dates",
             "end_date IS NULL OR end_date >= effective_date",
         )
 
@@ -514,7 +514,7 @@ def upgrade() -> None:
     if table_exists("shift_plan_entries", bind=bind):
         _safe_create_check(
             "shift_plan_entries",
-            "ck_shift_plan_entries_ck_shift_plan_entry_break",
+            "ck_shift_plan_entries_break",
             "break_duration_minutes IS NULL OR (break_duration_minutes >= 0 AND break_duration_minutes <= 180)",
         )
         # Backfill authoritative active published flag only once per (company, employee, date)
@@ -578,7 +578,7 @@ def downgrade() -> None:
     safe_drop_table("shift_plan_revisions")
 
     safe_drop_index("uq_shift_plan_entry_authoritative", "shift_plan_entries")
-    safe_drop_constraint("ck_shift_plan_entries_ck_shift_plan_entry_break", "shift_plan_entries", "check")
+    safe_drop_constraint("ck_shift_plan_entries_break", "shift_plan_entries", "check")
     safe_drop_constraint("fk_shift_plan_entries_updated_by_users", "shift_plan_entries", "foreignkey")
     safe_drop_constraint("fk_shift_plan_entries_created_by_users", "shift_plan_entries", "foreignkey")
     safe_drop_constraint("fk_shift_plan_entries_rejected_by_users", "shift_plan_entries", "foreignkey")
@@ -606,14 +606,14 @@ def downgrade() -> None:
     for col in ("updated_at", "updated_by", "archived_at", "archived_by", "allow_split_shifts", "version"):
         safe_drop_column("shift_plans", col)
 
-    safe_drop_constraint("ck_shift_change_requests_ck_shift_change_req_dates", "shift_change_requests", "check")
+    safe_drop_constraint("ck_shift_change_requests_dates", "shift_change_requests", "check")
     safe_drop_constraint("fk_shift_change_req_applied_assign", "shift_change_requests", "foreignkey")
     safe_drop_constraint("fk_shift_change_req_target_roster", "shift_change_requests", "foreignkey")
     for col in ("applied_assignment_id", "target_roster_entry_id", "end_date"):
         safe_drop_column("shift_change_requests", col)
 
     safe_drop_index("uq_emp_shift_assign_one_open", "employee_shift_assignments")
-    safe_drop_constraint("ck_employee_shift_assignments_ck_emp_shift_assign_dates", "employee_shift_assignments", "check")
+    safe_drop_constraint("ck_employee_shift_assignments_dates", "employee_shift_assignments", "check")
     safe_drop_column("employee_shift_assignments", "updated_at")
 
     safe_drop_index("ix_shift_versions_company_shift_eff", "shift_versions")
@@ -640,7 +640,7 @@ def downgrade() -> None:
         "ix_holiday_company_branch_id",
     ):
         safe_drop_index(idx, "holiday_calendar")
-    safe_drop_constraint("ck_holiday_calendar_ck_holiday_branch_nonempty", "holiday_calendar", "check")
+    safe_drop_constraint("ck_holiday_calendar_branch_nonempty", "holiday_calendar", "check")
     safe_create_unique_constraint("uq_holiday_company_date_branch", "holiday_calendar", ["company_id", "holiday_date", "branch"])
     safe_drop_constraint("fk_holiday_calendar_created_by_users", "holiday_calendar", "foreignkey")
     safe_drop_constraint("fk_holiday_calendar_archived_by_users", "holiday_calendar", "foreignkey")

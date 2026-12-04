@@ -558,3 +558,64 @@ def require_tenant_employee_or_above(
     """Require any authenticated tenant employee role; strictly excludes Super Admin."""
     reject_super_admin_operational_access(claims)
     return claims
+
+
+async def require_recruitment_writer(
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict:
+    """Require HR Admin, Recruiter, IT Admin, or Manager with explicit recruitment permission. Strictly excludes Super Admin."""
+    role = reject_super_admin_operational_access(claims)
+    if role in {RoleEnum.HR_ADMIN.value, RoleEnum.IT_ADMIN.value, "recruiter"}:
+        return claims
+    if role == RoleEnum.MANAGER.value:
+        perms = {str(p).lower() for p in (claims.get("permissions") or [])}
+        if perms & {"recruitment:manage", "recruitment:write", "jobs:write", "all"}:
+            return claims
+        try:
+            from sqlalchemy import and_, select
+            from app.models.manager import Manager
+
+            uid = _rbac_uuid.UUID(str(claims["sub"]))
+            cid = _rbac_uuid.UUID(str(claims["company_id"]))
+            res = await session.execute(
+                select(Manager.can_manage_recruitment).where(
+                    and_(
+                        Manager.user_id == uid,
+                        Manager.company_id == cid,
+                        Manager.is_deleted == False,  # noqa: E712
+                    )
+                )
+            )
+            allowed = res.scalar_one_or_none()
+            if allowed is True:
+                return claims
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Managers require explicit recruitment requisition permission to create or manage jobs.",
+        )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Access denied. Recruitment or HR Admin privileges required.",
+    )
+
+
+def require_recruitment_reader(
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+) -> dict:
+    """Require HR Admin, Recruiter, IT Admin, Manager, or Executive within tenant. Strictly excludes Super Admin."""
+    role = reject_super_admin_operational_access(claims)
+    if role not in {
+        RoleEnum.HR_ADMIN.value,
+        RoleEnum.IT_ADMIN.value,
+        RoleEnum.MANAGER.value,
+        RoleEnum.EXECUTIVE.value,
+        "recruiter",
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied. Recruitment access privileges required.",
+        )
+    return claims

@@ -81,6 +81,7 @@ from app.models.recruitment import (
     ScorecardTemplate,
     ScorecardSubmission,
     CandidateReferral,
+    EmployeeReferralLink,
     RecruitmentAutomationRule,
     CandidateCrmNote,
     RecruitmentNotification,

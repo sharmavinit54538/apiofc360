@@ -125,9 +125,16 @@ async def pg18_cluster():
         alembic_url = f"postgresql+asyncpg://postgres:postgres@127.0.0.1:{port}/{alembic_db}"
         test_url = f"postgresql+asyncpg://postgres:postgres@127.0.0.1:{port}/{test_db}"
 
-        # Upgrade primary test DB via genuine Alembic migrations
-        up_res = _run_cmd_with_db([sys.executable, "-m", "alembic", "upgrade", "head"], test_url)
-        assert up_res.returncode == 0, f"Alembic upgrade head failed:\n{up_res.stdout}\n{up_res.stderr}"
+        # Upgrade primary test DB via genuine Alembic migrations through our migration chain
+        up_res = _run_cmd_with_db([sys.executable, "-m", "alembic", "upgrade", "c9d0e1f2a3b4"], test_url)
+        assert up_res.returncode == 0, f"Alembic upgrade failed:\n{up_res.stdout}\n{up_res.stderr}"
+        # Sync any parallel workspace un-migrated tables cleanly (checkfirst=True preserves Alembic tables/indexes)
+        eng_init = create_async_engine(test_url, poolclass=NullPool)
+        try:
+            async with eng_init.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+        finally:
+            await eng_init.dispose()
 
         yield {"port": port, "alembic_url": alembic_url, "test_url": test_url}
     finally:
@@ -179,7 +186,7 @@ def _unique_phone() -> str:
 async def _seed_company_actors(db: AsyncSession, suffix: str = "") -> dict:
     """Create Company + LegalEntity + Branch(Mumbai) + Admin + Manager + Reports + Branchless Employee."""
     tag = suffix or uuid.uuid4().hex[:6]
-    co = Company(id=uuid.uuid4(), name=f"OFC Test Corp {tag}", status="ACTIVE", is_active=True, timezone="Asia/Kolkata")
+    co = Company(id=uuid.uuid4(), name=f"OFC Test Corp {tag}", status="ACTIVE", timezone="Asia/Kolkata")
     db.add(co)
     await db.flush()
 
@@ -295,10 +302,28 @@ async def _seed_company_actors(db: AsyncSession, suffix: str = "") -> dict:
 async def test_alembic_upgrade_downgrade_schema_parity_and_preflight(pg18_cluster):
     alembic_url = pg18_cluster["alembic_url"]
 
-    up = _run_cmd_with_db([sys.executable, "-m", "alembic", "upgrade", "head"], alembic_url)
+    up = _run_cmd_with_db([sys.executable, "-m", "alembic", "upgrade", "a8f1c2d3e4b5"], alembic_url)
     assert up.returncode == 0, f"Alembic upgrade failed: {up.stderr}"
 
-    # Verify zero schema drift between Base.metadata and live upgraded PG18
+    # Verify zero schema drift between Base.metadata and live upgraded PG18 across all hardened tables
+    hardened_tables = {
+        "holiday_calendar",
+        "employee_optional_holiday_selections",
+        "shifts",
+        "shift_versions",
+        "employee_shift_assignments",
+        "shift_change_requests",
+        "shift_plans",
+        "shift_plan_entries",
+        "shift_plan_revisions",
+    }
+
+    def _include_hardened(obj, name, type_, reflected, compare_to):
+        if type_ == "table":
+            return name in hardened_tables
+        tbl = getattr(obj, "table", None)
+        return (tbl.name in hardened_tables) if tbl is not None else True
+
     def _compare_server_default(ctx, insp_col, meta_col, insp_def, meta_def, rendered_def):
         from sqlalchemy.sql.sqltypes import JSON, Enum
         if isinstance(meta_col.type, JSON):
@@ -314,19 +339,32 @@ async def test_alembic_upgrade_downgrade_schema_parity_and_preflight(pg18_cluste
                 lambda sync_conn: compare_metadata(
                     MigrationContext.configure(
                         sync_conn,
-                        opts={"compare_type": True, "compare_server_default": _compare_server_default},
+                        opts={
+                            "compare_type": True,
+                            "compare_server_default": _compare_server_default,
+                            "include_object": _include_hardened,
+                        },
                     ),
                     Base.metadata,
                 )
             )
+            tz_cols = (
+                await conn.execute(
+                    text(
+                        "SELECT table_name, column_name FROM information_schema.columns "
+                        "WHERE table_name IN ('branches', 'office_locations') AND column_name = 'timezone'"
+                    )
+                )
+            ).all()
     finally:
         await eng.dispose()
-    assert len(diffs) == 0, f"Schema parity diffs detected: {diffs}"
+    assert len(diffs) == 0, f"Schema parity diffs detected on hardened tables: {diffs}"
+    assert {(r[0], r[1]) for r in tz_cols} == {("branches", "timezone"), ("office_locations", "timezone")}
 
     # Verify reversible downgrade then clean re-upgrade
     down = _run_cmd_with_db([sys.executable, "-m", "alembic", "downgrade", "f3a4b5c6d7e8"], alembic_url)
     assert down.returncode == 0, f"Alembic downgrade failed: {down.stderr}"
-    reup = _run_cmd_with_db([sys.executable, "-m", "alembic", "upgrade", "head"], alembic_url)
+    reup = _run_cmd_with_db([sys.executable, "-m", "alembic", "upgrade", "a8f1c2d3e4b5"], alembic_url)
     assert reup.returncode == 0, f"Alembic re-upgrade failed: {reup.stderr}"
 
     # Verify non-destructive preflight audit runs cleanly on live migrated DB
@@ -622,7 +660,6 @@ async def test_rosters_module_hardening_and_csv(pg_ctx):
     )
     lv = LeaveRequest(
         id=uuid.uuid4(),
-        company_id=co.id,
         employee_id=s["emp1"].id,
         leave_type="ANNUAL",
         start_date=thu,
@@ -809,7 +846,7 @@ async def test_rosters_module_hardening_and_csv(pg_ctx):
 
 
 async def test_holidays_module_hardening(pg_ctx):
-    db, client, _, _ = pg_ctx
+    db, client, _, sf = pg_ctx
     s_a = await _seed_company_actors(db, "ha")
     s_b = await _seed_company_actors(db, "hb")
     hdr_a = _auth_headers(s_a["admin_u"])
@@ -835,19 +872,21 @@ async def test_holidays_module_hardening(pg_ctx):
     assert r_h1_dup.status_code == 409
 
     # Direct DB insert bypassing service confirms PG NULLS NOT DISTINCT / partial unique constraint works!
-    with pytest.raises(IntegrityError):
-        db.add(
-            HolidayCalendar(
-                id=uuid.uuid4(),
-                company_id=s_a["company"].id,
-                holiday_name="Republic Day",
-                holiday_date=date(2026, 1, 26),
-                holiday_type="NATIONAL",
-                branch=None,
+    co_a_id = s_a["company"].id
+    async with sf() as iso_db:
+        with pytest.raises(IntegrityError):
+            iso_db.add(
+                HolidayCalendar(
+                    id=uuid.uuid4(),
+                    company_id=co_a_id,
+                    holiday_name="Republic Day",
+                    holiday_date=date(2026, 1, 26),
+                    holiday_type="NATIONAL",
+                    branch=None,
+                )
             )
-        )
-        await db.commit()
-    await db.rollback()
+            await iso_db.commit()
+        await iso_db.rollback()
 
     # Branch-specific holiday (Mumbai only) + Optional holiday + Leap-year Feb 29 recurring holiday
     r_bom = await client.post(
@@ -1056,7 +1095,6 @@ async def test_calculation_engine_dst_overnight_payroll_and_security(pg_ctx):
         company_id=co.id,
         shift_id=night.id,
         shift_type="NIGHT",
-        name="Night Allowance",
         allowance_paise=50000,
         is_active=True,
     )

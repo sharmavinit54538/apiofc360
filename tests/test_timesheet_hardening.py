@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 import uuid
+from datetime import date
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -13,6 +14,7 @@ from app.models.employee import Employee
 from app.repositories.timesheet_repository import TimesheetRepository
 from app.schemas.timesheet import TimesheetEntryCreate
 from app.services.timesheet_service import TimesheetService
+from app.api.v1.hr_ops_analytics import get_ai_timesheet_suggestions
 
 
 @pytest.mark.parametrize("role,review,allowed", [
@@ -70,3 +72,21 @@ async def test_review_query_locks_tenant_scoped_row():
     stmt = session.execute.await_args.args[0]
     assert stmt._for_update_arg is not None
     assert "company_id" in str(stmt)
+
+
+@pytest.mark.asyncio
+async def test_ai_suggestions_use_only_existing_entries():
+    company_id, user_id, employee_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    employee = Employee(id=employee_id, user_id=user_id, company_id=company_id)
+    session = AsyncMock()
+    employee_result = MagicMock()
+    employee_result.scalar_one_or_none.return_value = employee
+    entry_result = MagicMock()
+    entry_result.all.return_value = []
+    session.execute.side_effect = [employee_result, employee_result, entry_result]
+    result = await get_ai_timesheet_suggestions(
+        employee_id=None, date_from=date(2026, 12, 1), date_to=date(2026, 12, 4),
+        claims={"sub": str(user_id), "company_id": str(company_id), "role": "employee"},
+        db=session,
+    )
+    assert result.data["suggestions"] == []

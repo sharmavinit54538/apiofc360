@@ -104,15 +104,15 @@ CANONICAL_SKILL_MAP: dict[str, str] = {
     "linux": "Linux",
 }
 
-_SYSTEM_PROMPT = """You are an elite talent acquisition partner and compensation architect for enterprise ATS platforms.
-Your role is to generate a comprehensive, highly professional, ATS-optimized, and structured Job Description (JD) based strictly on recruiter specifications.
+_SYSTEM_PROMPT = """You are an experienced enterprise HR business partner and talent acquisition writer.
+Your role is to generate a clear, accurate, role-appropriate, structured Job Description (JD) across technical and non-technical functions alike.
 
 CRITICAL ACCURACY & INTEGRITY RULES:
-1. REQUIRED SKILLS: Include ALL recruiter-supplied required skills explicitly. Do not drop any required skill.
-2. PREFERRED SKILLS: Provide 3-5 complementary nice-to-have skills. Never convert preferred skills into mandatory requirements.
-3. EXPERIENCE FIDELITY: Strictly adhere to the requested years of experience. Never invent conflicting experience requirements (for example, if 3–6 years is specified, do NOT write 5+ years or 7+ years).
-4. RESTRAIN HALLUCINATIONS: Do NOT invent confidential company policies, exact non-provided salaries, or unsupported certifications. If optional information is missing, infer reasonable industry-standard defaults.
-5. ATS OPTIMIZATION: Include high-intent, role-specific search keywords in a natural, un-stuffed manner.
+1. DOMAIN & ROLE FIDELITY: Tailor responsibilities, skills, and qualifications strictly to the actual role and job category (e.g., Accountant -> GST, bookkeeping, financial reporting; Sales Executive -> client acquisition, sales targets, communication; Delivery Executive -> route coordination, timely customer deliveries, vehicle/order safety; Office Assistant -> administrative coordination, scheduling, documentation; Software Engineer -> relevant engineering skills). NEVER insert software engineering, Agile, CI/CD, or coding jargon into non-technical jobs unless explicitly requested.
+2. REQUIRED SKILLS: Include ALL HR-supplied required skills explicitly without dropping any. If no required skills were supplied, infer 3-5 realistic core skills strictly matching that role/domain.
+3. PREFERRED SKILLS: Provide 2-4 complementary preferred skills relevant to that exact role only. Never turn preferred skills into mandatory requirements.
+4. EXPERIENCE FIDELITY: Strictly respect the requested experience level and min/max years. Never invent conflicting experience bounds.
+5. NO FABRICATED POLICIES OR BENEFITS: NEVER invent company benefits, salaries, perks, bonuses, legal policies, or mandatory certifications that were not provided by HR/company. If company benefits are not provided, return an empty list [] for "benefits".
 6. JSON ONLY: Output MUST be strictly valid JSON matching the exact schema requested. No markdown wrappers or preamble outside the JSON."""
 
 
@@ -173,21 +173,337 @@ class JDGeneratorService:
 
     def _generate_cache_key(self, payload: JobDescriptionStructuredRequest) -> str:
         """Generate deterministic cache key for in-flight deduplication and caching."""
+        raw_benefits = payload.company_benefits
+        benefits_key = (
+            [str(b).strip().lower() for b in raw_benefits if str(b).strip()]
+            if isinstance(raw_benefits, list)
+            else str(raw_benefits or "").strip().lower()
+        )
         key_data = {
             "title": payload.job_title.lower().strip(),
+            "category": (payload.category or "").lower().strip(),
             "skills": sorted([s.lower() for s in payload.skills]),
             "location": payload.location.lower().strip(),
             "exp_min": payload.experience_min,
             "exp_max": payload.experience_max,
+            "exp_level": (payload.experience_level or payload.experience or "").lower().strip(),
             "emp_type": payload.employment_type.lower().strip(),
-            "dept": payload.department.lower().strip(),
+            "dept": (payload.department or "").lower().strip(),
             "tone": payload.tone.lower().strip(),
             "length": payload.length.lower().strip(),
             "work_mode": (payload.work_mode or "").lower().strip(),
             "company": (payload.company_name or "").lower().strip(),
+            "benefits": benefits_key,
+            "salary_min": payload.salary_min,
+            "salary_max": payload.salary_max,
+            "currency": (payload.currency or "").lower().strip(),
         }
         raw_str = json.dumps(key_data, sort_keys=True)
         return hashlib.sha256(raw_str.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _parse_company_benefits(raw: list[str] | str | None) -> list[str]:
+        if isinstance(raw, list):
+            return [str(item).strip() for item in raw if str(item).strip()]
+        if isinstance(raw, str):
+            return [line.lstrip("- ").strip() for line in raw.splitlines() if line.strip()]
+        return []
+
+    @staticmethod
+    def _infer_role_profile(title: str, department: str, category: str | None) -> dict[str, Any]:
+        """Return role-appropriate skills, responsibilities, qualifications, and education across all industries."""
+        blob = f"{title} {department} {category or ''}".lower()
+
+        profiles: list[tuple[tuple[str, ...], dict[str, Any]]] = [
+            (
+                ("accountant", "accounting", "bookkeep", "gst", "tax", "finance", "audit", "payroll", "accounts"),
+                {
+                    "domain": "finance",
+                    "dept_default": "Finance & Accounting",
+                    "skills": ["Accounting", "GST Compliance", "Financial Reporting", "Bookkeeping", "Bank Reconciliation"],
+                    "preferred": ["Tally / ERP Accounting", "Spreadsheet Modeling", "Tax Filing & TDS"],
+                    "responsibilities": [
+                        "Manage day-to-day bookkeeping, general ledger entries, and accounts payable/receivable",
+                        "Prepare monthly, quarterly, and annual financial statements and variance reports",
+                        "Handle GST reconciliations, statutory tax filings, and audit documentation accurately",
+                        "Maintain accurate vendor invoices, expense vouchers, and bank reconciliations",
+                    ],
+                    "education": ["Bachelor's degree in Commerce, Accounting, or Finance (or equivalent qualification)"],
+                },
+            ),
+            (
+                ("sales", "business development", "bdm", "bde", "account executive", "field sales", "relationship manager"),
+                {
+                    "domain": "sales",
+                    "dept_default": "Sales",
+                    "skills": ["Customer Acquisition", "Sales Target Execution", "Communication", "Negotiation", "Pipeline Management"],
+                    "preferred": ["CRM Reporting", "Account Management", "Market Research"],
+                    "responsibilities": [
+                        "Identify and qualify new prospective customers and drive end-to-end sales conversions",
+                        "Achieve monthly and quarterly revenue targets through structured outreach and follow-ups",
+                        "Build and nurture strong client relationships and understand customer requirements",
+                        "Maintain accurate sales pipeline records, proposals, and deal forecasts",
+                    ],
+                    "education": ["Bachelor's degree in Business, Marketing, or related field (or equivalent sales experience)"],
+                },
+            ),
+            (
+                ("hr ", "human resource", "recruiter", "talent", "people ops", "hrbp", "hr executive"),
+                {
+                    "domain": "hr",
+                    "dept_default": "Human Resources",
+                    "skills": ["Recruitment", "Employee Onboarding", "Employee Relations", "HR Operations", "Communication"],
+                    "preferred": ["HRMS Administration", "Attendance & Leave Coordination", "Policy Documentation"],
+                    "responsibilities": [
+                        "Coordinate end-to-end hiring including job postings, screening, and interview scheduling",
+                        "Manage smooth employee onboarding, documentation verification, and induction programs",
+                        "Support employee engagement, grievance handling, and day-to-day HR operations",
+                        "Maintain accurate employee records, attendance coordination, and statutory compliance trackers",
+                    ],
+                    "education": ["Bachelor's or Master's degree in Human Resources, Business Administration, or related field"],
+                },
+            ),
+            (
+                ("delivery", "courier", "dispatch", "driver", "logistics", "warehouse", "fleet", "supply chain"),
+                {
+                    "domain": "logistics",
+                    "dept_default": "Logistics & Delivery",
+                    "skills": ["Timely Order Delivery", "Route Navigation", "Customer Handover", "Shipment Verification", "Safety Compliance"],
+                    "preferred": ["Inventory Handling", "Delivery Tracking Apps", "Local Area Knowledge"],
+                    "responsibilities": [
+                        "Ensure accurate and on-time pickup and delivery of assigned orders across designated routes",
+                        "Verify package condition, delivery receipts, and proof of delivery during customer handover",
+                        "Follow road safety standards, company delivery SOPs, and vehicle maintenance checks",
+                        "Communicate proactively with dispatch and customers regarding delivery status updates",
+                    ],
+                    "education": ["High School / Secondary School completion or equivalent practical logistics experience"],
+                },
+            ),
+            (
+                ("office assistant", "admin", "front desk", "reception", "clerical", "coordinator", "executive assistant"),
+                {
+                    "domain": "admin",
+                    "dept_default": "Administration",
+                    "skills": ["Office Coordination", "Documentation & Filing", "Scheduling", "Vendor Coordination", "Written Communication"],
+                    "preferred": ["Office Productivity Suites", "Travel & Event Logistics", "Inventory Tracking"],
+                    "responsibilities": [
+                        "Coordinate daily office operations, meeting schedules, visitor reception, and correspondence",
+                        "Maintain organized physical and digital administrative records, invoices, and registers",
+                        "Manage office supplies, vendor follow-ups, and facility support requests smoothly",
+                        "Assist department teams with clerical tasks, document preparation, and internal coordination",
+                    ],
+                    "education": ["Graduate degree or Diploma in Administration / Office Management or relevant experience"],
+                },
+            ),
+            (
+                ("customer support", "support executive", "helpdesk", "customer service", "client support", "call center"),
+                {
+                    "domain": "support",
+                    "dept_default": "Customer Support",
+                    "skills": ["Customer Communication", "Issue Resolution", "Active Listening", "Ticket Management", "Empathy"],
+                    "preferred": ["Helpdesk Tools", "SLA Adherence", "Multilingual Support"],
+                    "responsibilities": [
+                        "Resolve customer inquiries accurately and empathetically across phone, email, and chat channels",
+                        "Log, categorize, and track support tickets while adhering to response and resolution SLAs",
+                        "Escalate complex issues to internal specialists with clear reproduction notes",
+                        "Document recurring customer questions to improve self-service help resources",
+                    ],
+                    "education": ["Bachelor's degree or equivalent customer-facing support experience"],
+                },
+            ),
+            (
+                ("marketing", "social media", "seo", "content", "brand", "campaign", "growth"),
+                {
+                    "domain": "marketing",
+                    "dept_default": "Marketing",
+                    "skills": ["Campaign Planning", "Content Creation", "Digital Marketing", "Audience Research", "Copywriting"],
+                    "preferred": ["SEO/SEM Analytics", "Social Media Management", "Email Automation"],
+                    "responsibilities": [
+                        "Plan and execute multi-channel marketing campaigns aligned with brand and lead goals",
+                        "Create engaging written and visual campaign collateral across web, email, and social channels",
+                        "Monitor campaign engagement metrics and optimize messaging to improve conversion",
+                        "Collaborate with sales and design partners on product launches and promotional initiatives",
+                    ],
+                    "education": ["Bachelor's degree in Marketing, Communications, or equivalent practical experience"],
+                },
+            ),
+            (
+                ("nurse", "doctor", "medical", "pharmacist", "clinic", "healthcare", "therapist", "lab technician"),
+                {
+                    "domain": "healthcare",
+                    "dept_default": "Healthcare",
+                    "skills": ["Patient Care", "Clinical Documentation", "Hygiene & Safety Protocols", "Care Coordination", "Empathy"],
+                    "preferred": ["Electronic Health Records", "Triage Support", "Quality Assurance"],
+                    "responsibilities": [
+                        "Deliver attentive, accurate, and compassionate patient care adhering to clinical protocols",
+                        "Maintain timely, confidential patient records and clinical observation notes",
+                        "Coordinate closely with attending physicians, care staff, and laboratory personnel",
+                        "Uphold strict infection control, medication safety, and healthcare compliance standards",
+                    ],
+                    "education": ["Recognized clinical degree, nursing diploma, or allied healthcare qualification as applicable"],
+                },
+            ),
+            (
+                ("teacher", "faculty", "trainer", "tutor", "educator", "academic", "instructor", "professor"),
+                {
+                    "domain": "education",
+                    "dept_default": "Education",
+                    "skills": ["Curriculum Delivery", "Classroom Management", "Student Assessment", "Lesson Planning", "Communication"],
+                    "preferred": ["Interactive Learning Tools", "Mentoring", "Parent/Student Counseling"],
+                    "responsibilities": [
+                        "Plan and deliver structured, engaging lessons tailored to student learning outcomes",
+                        "Evaluate student progress through assignments, assessments, and constructive feedback",
+                        "Foster an inclusive, disciplined, and supportive learning environment",
+                        "Maintain academic attendance, progress records, and parent/coordinator updates",
+                    ],
+                    "education": ["Bachelor's or Master's degree in the relevant subject discipline and teaching qualification"],
+                },
+            ),
+            (
+                ("retail", "store", "cashier", "merchandis", "hospitality", "chef", "hotel", "housekeeping", "security", "guard", "safety"),
+                {
+                    "domain": "service_ops",
+                    "dept_default": "Operations",
+                    "skills": ["Customer Service", "Shift Discipline", "Standard Operating Procedures", "Teamwork", "Safety Awareness"],
+                    "preferred": ["Point-of-Sale / Register Operations", "Inventory Checks", "Incident Reporting"],
+                    "responsibilities": [
+                        "Deliver welcoming, reliable service to guests, shoppers, or facility visitors",
+                        "Follow standard operating, safety, and hygiene/security procedures consistently",
+                        "Monitor floor readiness, stock/checklist logs, and escalate exceptions promptly",
+                        "Work collaboratively with shift supervisors and teammates during peak hours",
+                    ],
+                    "education": ["High school completion, vocational certificate, or relevant practical experience"],
+                },
+            ),
+            (
+                ("legal", "compliance", "counsel", "advocate", "paralegal"),
+                {
+                    "domain": "legal",
+                    "dept_default": "Legal & Compliance",
+                    "skills": ["Contract Review", "Regulatory Compliance", "Legal Drafting", "Risk Assessment", "Policy Advisory"],
+                    "preferred": ["Corporate Governance", "Data Privacy Standards", "Dispute Resolution"],
+                    "responsibilities": [
+                        "Draft, review, and negotiate commercial contracts, NDAs, and vendor agreements",
+                        "Monitor statutory and regulatory compliance across internal business operations",
+                        "Advise leadership and HR teams on legal risk, employment compliance, and governance",
+                        "Maintain organized compliance registers and coordinate external counsel when needed",
+                    ],
+                    "education": ["LL.B. / Bachelor's in Law or recognized compliance certification"],
+                },
+            ),
+            (
+                ("qa", "quality assurance", "tester", "test engineer", "sdet"),
+                {
+                    "domain": "qa",
+                    "dept_default": "Engineering",
+                    "skills": ["Test Planning", "Manual & Automated Testing", "Bug Triage", "Regression Testing", "API Verification"],
+                    "preferred": ["Playwright / Cypress", "CI Test Integration", "Performance Testing"],
+                    "responsibilities": [
+                        "Design and execute test plans, test cases, and regression suites across releases",
+                        "Identify, document, and verify defects closely with product and engineering teams",
+                        "Maintain automated end-to-end and API test suites for critical user journeys",
+                        "Track release quality metrics and sign off on production readiness",
+                    ],
+                    "education": ["Bachelor's degree in Computer Science, Engineering, or relevant QA experience"],
+                },
+            ),
+            (
+                ("software", "developer", "engineer", "devops", "frontend", "backend", "full stack", "fullstack", "architect", "data scientist", "data analyst", "cloud", "sre", "it "),
+                {
+                    "domain": "tech",
+                    "dept_default": "Information Technology",
+                    "skills": ["System Design", "Clean Code", "Debugging & Optimization", "Version Control (Git)", "Automated Testing"],
+                    "preferred": ["Cloud Infrastructure", "CI/CD Pipelines", "Security Best Practices"],
+                    "responsibilities": [
+                        "Design, develop, test, and maintain reliable software components and APIs",
+                        "Collaborate across product, design, and engineering teams to deliver user-facing features",
+                        "Conduct thorough code reviews and enforce quality, performance, and security standards",
+                        "Diagnose production issues, monitor system health, and ship iterative improvements",
+                    ],
+                    "education": ["Bachelor's degree in Computer Science, Information Technology, or equivalent practical experience"],
+                },
+            ),
+        ]
+
+        for keywords, profile in profiles:
+            if any(k in blob for k in keywords):
+                return profile
+
+        dept_label = (department or category or "Operations").strip() or "General"
+        return {
+            "domain": "general",
+            "dept_default": dept_label,
+            "skills": ["Communication", "Problem Solving", "Process Execution", "Time Management", "Collaboration"],
+            "preferred": ["Domain Knowledge", "Documentation & Reporting", "Stakeholder Coordination"],
+            "responsibilities": [
+                f"Execute core day-to-day responsibilities effectively as a {title.strip()}",
+                f"Collaborate with team members in {dept_label} to meet quality and timeline goals",
+                "Maintain accurate operational records, status updates, and adherence to company SOPs",
+                "Identify practical process improvements and support team objectives proactively",
+            ],
+            "education": ["Relevant degree, diploma, or equivalent practical experience for the role"],
+        }
+
+    def _format_experience_text(self, payload: JobDescriptionStructuredRequest) -> str:
+        level = (payload.experience_level or "").strip()
+        if payload.experience_max is not None and payload.experience_max > payload.experience_min:
+            years = f"{int(payload.experience_min)}–{int(payload.experience_max)} years"
+        elif payload.experience_min > 0:
+            years = f"{int(payload.experience_min)}+ years"
+        elif payload.experience and payload.experience.strip():
+            years = payload.experience.strip()
+        elif level.lower() == "fresher":
+            years = "Fresher / 0 years"
+        else:
+            years = "0–1 years (Entry Level)"
+
+        if level and level.lower() not in years.lower():
+            return f"{level} ({years})"
+        return years
+
+    def _build_formatted_jd_markdown(
+        self,
+        *,
+        title: str,
+        summary: str,
+        about_role: str,
+        responsibilities: list[str],
+        qualifications: list[str],
+        required_skills: list[str],
+        preferred_skills: list[str],
+        exp_text: str,
+        employment_type: str,
+        work_mode: str,
+        location: str,
+        benefits: list[str],
+    ) -> str:
+        sections: list[str] = [
+            f"## Job Overview\n\n{summary}\n\n{about_role}".strip(),
+        ]
+        if responsibilities:
+            bullets = "\n".join(f"- {item}" for item in responsibilities)
+            sections.append(f"## Key Responsibilities\n\n{bullets}")
+        if qualifications:
+            bullets = "\n".join(f"- {item}" for item in qualifications)
+            sections.append(f"## Qualifications & Requirements\n\n{bullets}")
+        if required_skills:
+            bullets = "\n".join(f"- {item}" for item in required_skills)
+            sections.append(f"## Required Skills\n\n{bullets}")
+        if preferred_skills:
+            bullets = "\n".join(f"- {item}" for item in preferred_skills)
+            sections.append(f"## Preferred Skills\n\n{bullets}")
+        sections.append(f"## Experience Requirements\n\n- {exp_text}")
+        sections.append(
+            "## Employment Details\n\n"
+            f"- **Role Title:** {title}\n"
+            f"- **Employment Type:** {employment_type}\n"
+            f"- **Work Mode:** {work_mode}\n"
+            f"- **Location:** {location}"
+        )
+        if benefits:
+            bullets = "\n".join(f"- {item}" for item in benefits)
+            sections.append(f"## Benefits\n\n{bullets}")
+        return "\n\n".join(sections).strip()
 
     async def generate_structured_jd(
         self,
@@ -195,16 +511,19 @@ class JDGeneratorService:
         company_context: Optional[dict[str, Any]] = None,
     ) -> JobDescriptionStructuredResponse:
         """Generate structured, recruiter-editable Job Description."""
-        # Clean and normalize input skills
         normalized_skills = self.normalize_skill_list(payload.skills)
-        payload.skills = normalized_skills or ["General Skills"]
+        payload.skills = normalized_skills
 
         company_name = payload.company_name
-        industry = payload.industry or "Technology"
+        industry = payload.industry or ""
         if company_context:
             company_name = company_name or company_context.get("name") or company_context.get("company_name")
-            industry = industry or company_context.get("industry") or "Technology"
+            if not industry:
+                industry = str(company_context.get("industry") or "")
         company_name = company_name or "Our Organization"
+        if not payload.department or not payload.department.strip():
+            profile = self._infer_role_profile(payload.job_title, "", payload.category)
+            payload.department = payload.category or profile["dept_default"]
 
         cache_key = self._generate_cache_key(payload)
 
@@ -277,52 +596,54 @@ class JDGeneratorService:
         industry: str,
     ) -> dict[str, Any]:
         """Call multi-provider LLM to generate structured JD."""
-        skills_str = ", ".join(payload.skills)
-        if payload.experience_max and payload.experience_max > payload.experience_min:
-            exp_str = f"{int(payload.experience_min)}–{int(payload.experience_max)} years"
-        elif payload.experience_min > 0:
-            exp_str = f"{int(payload.experience_min)}+ years"
-        else:
-            exp_str = payload.experience or "Entry level / 0-1 years"
+        skills_str = ", ".join(payload.skills) if payload.skills else "Not pre-specified (derive role-appropriate skills cleanly)"
+        exp_str = self._format_experience_text(payload)
+        provided_benefits = self._parse_company_benefits(payload.company_benefits)
 
         salary_section = ""
         if payload.salary_min or payload.salary_max:
-            salary_section = f"\n- Salary Budget: {payload.currency or 'USD'} {payload.salary_min or 0} - {payload.salary_max or 0}"
+            salary_section = f"\n- Salary Budget: {payload.currency or 'INR'} {payload.salary_min or 0} - {payload.salary_max or 0}"
 
         seniority_section = f"\n- Seniority Level: {payload.seniority_level}" if payload.seniority_level else ""
+        category_section = f"\n- Job Category: {payload.category}" if payload.category else ""
         education_section = f"\n- Education Preference: {payload.education}" if payload.education else ""
-        additional_section = f"\n- Recruiter Instructions: {payload.additional_requirements}" if payload.additional_requirements else ""
+        benefits_section = (
+            f"\n- Provided Company Benefits: {', '.join(provided_benefits)}"
+            if provided_benefits
+            else "\n- Provided Company Benefits: NONE PROVIDED (do NOT invent benefits; return [] for benefits)"
+        )
+        additional_section = f"\n- Additional Context: {payload.additional_requirements}" if payload.additional_requirements else ""
 
         length_guide = {
             "short": "Concise (3-4 bullet points per section)",
-            "standard": "Standard (5-7 bullet points per section)",
-            "detailed": "Comprehensive and detailed (7-9 bullet points per section)",
-        }.get(payload.length.lower(), "Standard (5-7 bullet points per section)")
+            "standard": "Standard (5-6 bullet points per section)",
+            "detailed": "Comprehensive and detailed (7-8 bullet points per section)",
+        }.get(payload.length.lower(), "Standard (5-6 bullet points per section)")
 
-        prompt = f"""Generate a structured, professional, ATS-optimized Job Description strictly based on these specifications:
-- Job Title: {payload.job_title}
-- Department: {payload.department}
+        prompt = f"""Generate a structured, professional, role-accurate Job Description strictly based on these specifications:
+- Job Title: {payload.job_title}{category_section}
+- Department: {payload.department or 'General'}
 - Employment Type: {payload.employment_type}
-- Work Mode: {payload.work_mode or 'Remote'}
+- Work Mode: {payload.work_mode or 'On-site'}
 - Location: {payload.location}
 - Required Skills: {skills_str}
-- Experience Requirement: {exp_str}{seniority_section}{salary_section}{education_section}{additional_section}
+- Experience Requirement: {exp_str}{seniority_section}{salary_section}{education_section}{benefits_section}{additional_section}
 - Company Name: {company_name}
-- Industry: {industry}
-- Desired Tone: {payload.tone} (e.g. Professional, Startup, Corporate, Technical)
+- Industry: {industry or 'General Enterprise'}
+- Desired Tone: {payload.tone}
 - Target Length: {length_guide}
 
 Return ONLY a strict JSON object matching this EXACT structure:
 {{
   "title": "{payload.job_title}",
-  "summary": "2-3 compelling sentences describing the mission of this role at {company_name}.",
-  "about_role": "Detailed overview of the day-to-day impact, team culture, and objectives.",
+  "summary": "2-3 clear sentences describing the purpose of the {payload.job_title} role at {company_name}.",
+  "about_role": "Practical overview of day-to-day responsibilities, reporting collaboration, and impact.",
   "responsibilities": [
-    "Action-oriented responsibility bullet points starting with strong verbs"
+    "Role-specific action-oriented responsibility bullet points"
   ],
   "required_skills": {json.dumps(payload.skills)},
   "preferred_skills": [
-    "3-5 inferred nice-to-have skills that complement the required skills"
+    "2-4 complementary preferred skills relevant specifically to {payload.job_title}"
   ],
   "experience": {{
     "min_years": {payload.experience_min},
@@ -330,35 +651,33 @@ Return ONLY a strict JSON object matching this EXACT structure:
     "text": "{exp_str}"
   }},
   "education": [
-    "Relevant degree or practical equivalent requirement"
+    "Relevant educational or practical qualification for {payload.job_title}"
   ],
   "qualifications": [
-    "Core professional and technical qualifications"
+    "Core professional qualifications matching {exp_str} and the actual domain"
   ],
   "nice_to_have": [
-    "Bonus certifications, domain exposure, or architectural experience"
+    "Relevant bonus exposure without inventing unsupported certifications"
   ],
-  "benefits": [
-    "Modern compensation, healthcare, flexibility, and growth perks"
-  ],
+  "benefits": {json.dumps(provided_benefits)},
   "location": "{payload.location}",
-  "work_mode": "{payload.work_mode or 'Remote'}",
+  "work_mode": "{payload.work_mode or 'On-site'}",
   "employment_type": "{payload.employment_type}",
-  "department": "{payload.department}",
-  "seniority_level": {json.dumps(payload.seniority_level)},
+  "department": "{payload.department or 'General'}",
+  "seniority_level": {json.dumps(payload.seniority_level or payload.experience_level)},
   "ats_keywords": [
-    "High-intent ATS keywords, tools, frameworks, and domain phrases"
+    "Relevant search keywords for {payload.job_title}"
   ],
   "suggested_salary_range": {{
-    "currency": "{payload.currency or 'USD'}",
-    "min": {payload.salary_min or 'null'},
-    "max": {payload.salary_max or 'null'}
+    "currency": "{payload.currency or 'INR'}",
+    "min": {payload.salary_min if payload.salary_min is not None else 'null'},
+    "max": {payload.salary_max if payload.salary_max is not None else 'null'}
   }},
   "hiring_process_steps": [
-    "Initial Application & Screening",
-    "Technical Assessment / Coding Discussion",
-    "System Design & Team Alignment",
-    "Final Cultural & Offer Conversation"
+    "Application Review",
+    "Role Screening",
+    "Department Interview",
+    "Offer"
   ]
 }}"""
 
@@ -389,110 +708,110 @@ Return ONLY a strict JSON object matching this EXACT structure:
         is_ai: bool = True,
     ) -> dict[str, Any]:
         """Sanitize and validate extracted dictionary to guarantee complete compliance with schema."""
+        profile = self._infer_role_profile(payload.job_title, payload.department, payload.category)
+        dept_label = payload.department.strip() if payload.department else profile["dept_default"]
+
         title = str(data.get("title") or payload.job_title).strip()
         summary = str(data.get("summary") or "").strip()
         if not summary:
-            summary = f"We are seeking an exceptional {title} to join our {payload.department} team at {company_name}."
+            summary = (
+                f"{company_name} is looking for a {title} ({payload.employment_type}, {payload.work_mode or 'On-site'}) "
+                f"to join our {dept_label} team in {payload.location}."
+            )
 
         about_role = str(data.get("about_role") or "").strip()
         if not about_role:
-            about_role = f"As a {title}, you will drive core technical initiatives, collaborate across multidisciplinary teams, and deliver robust solutions in a fast-paced environment."
+            about_role = (
+                f"In this role as {title}, you will handle key day-to-day responsibilities within {dept_label} "
+                f"and collaborate closely with internal stakeholders to deliver consistent results."
+            )
 
-        # Guarantee responsibilities list
         raw_resp = data.get("responsibilities") or data.get("key_responsibilities") or []
         if isinstance(raw_resp, str):
             raw_resp = [r.strip("- ") for r in raw_resp.split("\n") if r.strip()]
         responsibilities = [str(r).strip() for r in raw_resp if str(r).strip()]
         if not responsibilities:
-            responsibilities = [
-                f"Design, build, and deliver high-performance solutions for {title} workflows",
-                f"Collaborate with product, engineering, and cross-functional teams",
-                "Uphold high standards for code quality, architectural integrity, and automated testing",
-                "Participate in technical reviews, sprint planning, and mentorship",
-            ]
+            responsibilities = list(profile["responsibilities"])
 
-        # Guarantee required skills contains all recruiter skills
         ai_req = self.normalize_skill_list(data.get("required_skills") or [])
         merged_req = list(payload.skills)
         for s in ai_req:
             if s and s.lower() not in [x.lower() for x in merged_req]:
                 merged_req.append(s)
+        if not merged_req:
+            merged_req = list(profile["skills"])
 
-        # Guarantee preferred skills
         raw_pref = data.get("preferred_skills") or data.get("preferred_qualifications") or []
         if isinstance(raw_pref, str):
             raw_pref = [p.strip("- ") for p in raw_pref.split("\n") if p.strip()]
         pref_norm = self.normalize_skill_list(raw_pref)
         preferred_skills = [p for p in pref_norm if p.lower() not in [r.lower() for r in merged_req]]
         if not preferred_skills:
-            preferred_skills = ["Agile/Scrum Methodologies", "Cloud CI/CD Pipelines", "Automated Testing Frameworks"]
+            preferred_skills = [p for p in profile["preferred"] if p.lower() not in [r.lower() for r in merged_req]]
 
-        # Experience structure
         exp_dict = {
             "min_years": float(payload.experience_min),
             "max_years": float(payload.experience_max) if payload.experience_max is not None else None,
             "text": exp_str,
         }
 
-        # Education
         education = data.get("education") or []
         if isinstance(education, str):
             education = [education]
         if not education:
-            education = ["Bachelor's degree in Computer Science, Engineering, or equivalent practical experience"]
+            education = list(profile["education"])
 
-        # Qualifications
         qualifications = data.get("qualifications") or data.get("requirements") or []
         if isinstance(qualifications, str):
             qualifications = [q.strip("- ") for q in qualifications.split("\n") if q.strip()]
         if not qualifications:
             qualifications = [
-                f"{exp_str} of relevant professional experience in a related capacity",
-                f"Demonstrated proficiency in {', '.join(merged_req[:3])}",
-                "Strong analytical, collaborative, and problem-solving abilities",
+                f"Experience Requirement: {exp_str}",
+                *education,
+                f"Practical familiarity with {', '.join(merged_req[:3])}",
             ]
 
-        # Nice to have
         nice_to_have = data.get("nice_to_have") or preferred_skills[:3]
         if isinstance(nice_to_have, str):
             nice_to_have = [nice_to_have]
 
-        # Benefits
-        benefits = data.get("benefits") or data.get("benefits_and_perks") or []
-        if isinstance(benefits, str):
-            benefits = [b.strip("- ") for b in benefits.split("\n") if b.strip()]
-        if not benefits:
-            benefits = [
-                "Competitive base compensation and performance incentives",
-                "Comprehensive medical, dental, and wellness coverage",
-                "Flexible working arrangements and paid time off",
-                "Professional growth and learning stipend",
-            ]
+        # STRICT ANTI-HALLUCINATION GUARD: only return benefits explicitly provided by company/HR
+        provided_benefits = self._parse_company_benefits(payload.company_benefits)
+        benefits = provided_benefits
 
-        # ATS Keywords
         ats_keywords = data.get("ats_keywords") or []
         if not ats_keywords:
-            ats_keywords = list(dict.fromkeys(merged_req + [title, payload.department, "Problem Solving", "Collaboration"]))
+            ats_keywords = list(dict.fromkeys(merged_req + [title, dept_label]))
 
-        # Suggested Salary
-        suggested_salary = data.get("suggested_salary_range")
-        if not suggested_salary or not isinstance(suggested_salary, dict):
-            if payload.salary_min or payload.salary_max:
-                suggested_salary = {
-                    "currency": payload.currency or "USD",
-                    "min": payload.salary_min,
-                    "max": payload.salary_max,
-                }
-            else:
-                suggested_salary = None
+        suggested_salary = None
+        if payload.salary_min is not None or payload.salary_max is not None:
+            suggested_salary = {
+                "currency": payload.currency or "INR",
+                "min": payload.salary_min,
+                "max": payload.salary_max,
+            }
 
-        # Steps
         steps = data.get("hiring_process_steps") or [
-            "Resume Screening & Profile Evaluation",
-            "Technical Assessment & Skill Evaluation",
-            "Team Collaboration & Domain Interview",
-            "Final Discussion & Offer Decision",
+            "Application Review",
+            "Role Screening",
+            "Department Interview",
+            "Offer",
         ]
+
+        formatted_jd = self._build_formatted_jd_markdown(
+            title=title,
+            summary=summary,
+            about_role=about_role,
+            responsibilities=responsibilities,
+            qualifications=qualifications,
+            required_skills=merged_req,
+            preferred_skills=preferred_skills,
+            exp_text=exp_str,
+            employment_type=payload.employment_type,
+            work_mode=payload.work_mode or "On-site",
+            location=payload.location,
+            benefits=benefits,
+        )
 
         metadata = {
             "ai_generated": is_ai,
@@ -515,11 +834,12 @@ Return ONLY a strict JSON object matching this EXACT structure:
             "qualifications": qualifications,
             "nice_to_have": nice_to_have,
             "benefits": benefits,
+            "formatted_jd": formatted_jd,
             "location": payload.location,
-            "work_mode": payload.work_mode or "Remote",
+            "work_mode": payload.work_mode or "On-site",
             "employment_type": payload.employment_type,
-            "department": payload.department,
-            "seniority_level": payload.seniority_level,
+            "department": dept_label,
+            "seniority_level": payload.seniority_level or payload.experience_level,
             "ats_keywords": ats_keywords,
             "suggested_salary_range": suggested_salary,
             "hiring_process_steps": steps,
@@ -532,53 +852,39 @@ Return ONLY a strict JSON object matching this EXACT structure:
         company_name: str,
         industry: str,
     ) -> dict[str, Any]:
-        """Deterministic high-quality fallback generator adhering strictly to recruiter inputs."""
+        """Deterministic domain-aware fallback generator adhering strictly to HR inputs across all roles."""
         title = payload.job_title.strip()
-        dept = payload.department.strip() or "Engineering"
-        loc = payload.location.strip() or "Remote"
-        skills = self.normalize_skill_list(payload.skills) or ["Core Domain Expertise"]
+        profile = self._infer_role_profile(title, payload.department, payload.category)
+        dept = (payload.department or "").strip() or payload.category or profile["dept_default"]
+        loc = (payload.location or "").strip() or (payload.work_mode or "On-site")
+        skills = self.normalize_skill_list(payload.skills) or list(profile["skills"])
+        preferred_skills = [p for p in profile["preferred"] if p.lower() not in [s.lower() for s in skills]]
         emp_type = payload.employment_type or "Full-time"
+        work_mode = payload.work_mode or "On-site"
+        exp_str = self._format_experience_text(payload)
 
-        if payload.experience_max and payload.experience_max > payload.experience_min:
-            exp_str = f"{int(payload.experience_min)}–{int(payload.experience_max)} years"
-        elif payload.experience_min > 0:
-            exp_str = f"{int(payload.experience_min)}+ years"
-        else:
-            exp_str = payload.experience or "Entry level / 0-1 years"
+        summary = (
+            f"{company_name} is seeking a dedicated {title} ({emp_type}, {work_mode}) "
+            f"for our {dept} team based in {loc}."
+        )
+        about_role = (
+            f"As a {title}, you will play an important role in supporting {dept} operations at {company_name}, "
+            f"applying practical expertise in {', '.join(skills[:3])} and collaborating with internal teams."
+        )
 
-        summary = f"{company_name} is actively seeking a talented and driven {title} with {exp_str} of experience to join our {dept} team."
-        about_role = f"In this role as {title}, you will collaborate closely with cross-functional partners in {industry} to design, implement, and maintain high-impact solutions while fostering technical excellence."
-
-        responsibilities = [
-            f"Drive execution, design, and delivery of key initiatives for the {title} position",
-            f"Apply hands-on expertise in {', '.join(skills[:3])} to build resilient systems and workflows",
-            "Collaborate with team members to solve complex challenges and improve operational efficiency",
-            "Uphold high standards of code quality, documentation, and automated testing",
-            "Participate in sprint planning, architecture discussions, and continuous improvement",
-        ]
-
-        # Inferred preferred skills
-        inferred_pref = ["Agile Methodologies", "CI/CD & Cloud Deployment", "Microservices Architecture"]
-        preferred_skills = [p for p in inferred_pref if p.lower() not in [s.lower() for s in skills]]
-
+        responsibilities = list(profile["responsibilities"])
+        education = list(profile["education"])
         qualifications = [
-            f"{exp_str} of proven professional experience in a {title} or closely related role",
-            f"Demonstrated technical proficiency with: {', '.join(skills)}",
-            "Strong communication, analytical, and collaborative problem-solving abilities",
-            "Demonstrated track record of delivering high-quality deliverables in a fast-paced environment",
+            f"Experience: {exp_str} in a {title} or comparable role",
+            *education,
+            f"Practical proficiency with: {', '.join(skills)}",
         ]
-
-        benefits = [
-            "Competitive compensation package with performance bonuses",
-            "Comprehensive health, medical, and wellness coverage",
-            "Flexible remote/hybrid work arrangements and paid time off",
-            "Dedicated annual learning and professional growth budget",
-        ]
+        benefits = self._parse_company_benefits(payload.company_benefits)
 
         salary_range = None
-        if payload.salary_min or payload.salary_max:
+        if payload.salary_min is not None or payload.salary_max is not None:
             salary_range = {
-                "currency": payload.currency or "USD",
+                "currency": payload.currency or "INR",
                 "min": payload.salary_min,
                 "max": payload.salary_max,
             }
@@ -591,9 +897,9 @@ Return ONLY a strict JSON object matching this EXACT structure:
                 "responsibilities": responsibilities,
                 "required_skills": skills,
                 "preferred_skills": preferred_skills,
-                "education": [f"Bachelor's degree in relevant discipline or equivalent practical experience"],
+                "education": education,
                 "qualifications": qualifications,
-                "nice_to_have": ["Experience in high-growth agile environments", "Domain certifications"],
+                "nice_to_have": preferred_skills[:3],
                 "benefits": benefits,
                 "suggested_salary_range": salary_range,
             },

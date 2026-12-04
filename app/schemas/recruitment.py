@@ -13,8 +13,18 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, mo
 # Enums & Status Constants
 # ---------------------------------------------------------------------------
 
-EMPLOYMENT_TYPE_VALUES = {"FULL_TIME", "PART_TIME", "CONTRACT", "INTERN", "FIXED_TERM"}
-JOB_STATUS_VALUES = {"DRAFT", "PUBLISHED", "CLOSED"}
+EMPLOYMENT_TYPE_VALUES = {
+    "FULL_TIME",
+    "PART_TIME",
+    "CONTRACT",
+    "INTERN",
+    "INTERNSHIP",
+    "TEMPORARY",
+    "FREELANCE",
+    "FIXED_TERM",
+}
+WORK_MODE_VALUES = {"On-site", "Remote", "Hybrid", "Field-based"}
+JOB_STATUS_VALUES = {"DRAFT", "PUBLISHED", "CLOSED", "ARCHIVED"}
 INTERVIEW_MODE_VALUES = {"ONLINE", "OFFLINE"}
 ROUND_STATUS_VALUES = {"PENDING", "PASSED", "REJECTED", "HOLD"}
 APPLICATION_STATUS_VALUES = {
@@ -42,14 +52,19 @@ class JobSkillResponse(BaseModel):
 
 class JobCreate(BaseModel):
     title: str = Field(..., min_length=1, max_length=150)
+    category: str | None = Field(None, max_length=100)
     department: str = Field(..., min_length=1, max_length=100)
     designation: str = Field(..., min_length=1, max_length=100)
     employment_type: str = "FULL_TIME"
+    work_mode: str = "On-site"
+    currency: str = Field("INR", min_length=1, max_length=10)
+    experience_level: str | None = Field(None, max_length=60)
     experience_required: str | None = Field(None, max_length=100)
     min_experience: int = Field(0, ge=0)
     max_experience: int | None = Field(None, ge=0)
     min_salary: Decimal | None = Field(None, ge=0)
     max_salary: Decimal | None = Field(None, ge=0)
+    salary_visible: bool = False
     location: str = Field(..., min_length=1, max_length=100)
     vacancies: int = Field(1, ge=1)
     job_description: str = Field(..., min_length=1)
@@ -58,11 +73,17 @@ class JobCreate(BaseModel):
     benefits: str | None = None
     application_deadline: date | None = None
     interview_process_description: str | None = None
+    referral_enabled: bool = False
+    referral_bonus_amount: Decimal | None = Field(None, ge=0)
+    referral_deadline: date | None = None
+    referral_eligibility: str | None = None
+    referral_instructions: str | None = None
+    application_form_config: dict[str, Any] | None = None
     status: str = "DRAFT"
 
     # Configured Rounds List (names of rounds in order)
-    rounds: list[str] = Field(default_factory=lambda: ["Screening", "Technical Interview", "HR Round"], description="List of round names in order, e.g. ['Technical', 'Manager', 'HR']")
-    skills: list[str] = Field([], description="List of required skill names")
+    rounds: list[str] = Field(default_factory=lambda: ["Screening", "Role Evaluation", "HR Round"], description="List of round names in order")
+    skills: list[str] = Field([], description="List of optional required skill names")
 
     @model_validator(mode="before")
     @classmethod
@@ -75,6 +96,28 @@ class JobCreate(BaseModel):
             d["job_description"] = d["description"]
         if "jobType" in d and "employment_type" not in d:
             d["employment_type"] = d["jobType"]
+        if "employmentType" in d and "employment_type" not in d:
+            d["employment_type"] = d["employmentType"]
+        if "workMode" in d and "work_mode" not in d:
+            d["work_mode"] = d["workMode"]
+        if "experienceLevel" in d and "experience_level" not in d:
+            d["experience_level"] = d["experienceLevel"]
+        if "salaryVisible" in d and "salary_visible" not in d:
+            d["salary_visible"] = d["salaryVisible"]
+        if "applicationDeadline" in d and "application_deadline" not in d:
+            d["application_deadline"] = d["applicationDeadline"]
+        if "referralEnabled" in d and "referral_enabled" not in d:
+            d["referral_enabled"] = d["referralEnabled"]
+        if "referralBonusAmount" in d and "referral_bonus_amount" not in d:
+            d["referral_bonus_amount"] = d["referralBonusAmount"]
+        if "referralDeadline" in d and "referral_deadline" not in d:
+            d["referral_deadline"] = d["referralDeadline"]
+        if "referralEligibility" in d and "referral_eligibility" not in d:
+            d["referral_eligibility"] = d["referralEligibility"]
+        if "referralInstructions" in d and "referral_instructions" not in d:
+            d["referral_instructions"] = d["referralInstructions"]
+        if "applicationFormConfig" in d and "application_form_config" not in d:
+            d["application_form_config"] = d["applicationFormConfig"]
         if "departmentId" in d and "department" not in d:
             d["department"] = d["departmentId"]
         if "designation" not in d and "title" in d:
@@ -90,7 +133,11 @@ class JobCreate(BaseModel):
         if "maxSalary" in d and "max_salary" not in d:
             d["max_salary"] = d["maxSalary"]
         if "location" not in d or not d["location"]:
-            d["location"] = "Remote"
+            d["location"] = "On-site"
+
+        for date_field in ("application_deadline", "referral_deadline"):
+            if d.get(date_field) == "":
+                d[date_field] = None
 
         for field_name in ("responsibilities", "requirements", "benefits"):
             val = d.get(field_name)
@@ -101,18 +148,52 @@ class JobCreate(BaseModel):
     @field_validator("employment_type")
     @classmethod
     def validate_employment_type(cls, v: str) -> str:
-        v = v.upper()
-        if v not in EMPLOYMENT_TYPE_VALUES:
-            raise ValueError("employment_type must be: " + ", ".join(EMPLOYMENT_TYPE_VALUES))
-        return v
+        norm = v.strip().upper().replace("-", "_").replace(" ", "_")
+        alias_map = {
+            "FULLTIME": "FULL_TIME",
+            "PARTTIME": "PART_TIME",
+            "FIXEDTERM": "FIXED_TERM",
+        }
+        norm = alias_map.get(norm, norm)
+        if norm not in EMPLOYMENT_TYPE_VALUES:
+            raise ValueError("employment_type must be: " + ", ".join(sorted(EMPLOYMENT_TYPE_VALUES)))
+        return norm
+
+    @field_validator("work_mode")
+    @classmethod
+    def validate_work_mode(cls, v: str) -> str:
+        raw = (v or "On-site").strip().lower()
+        mapping = {
+            "on-site": "On-site",
+            "onsite": "On-site",
+            "on site": "On-site",
+            "remote": "Remote",
+            "hybrid": "Hybrid",
+            "field-based": "Field-based",
+            "field based": "Field-based",
+            "field": "Field-based",
+        }
+        if raw not in mapping:
+            raise ValueError("work_mode must be one of: On-site, Remote, Hybrid, Field-based")
+        return mapping[raw]
 
     @field_validator("status")
     @classmethod
     def validate_status(cls, v: str) -> str:
-        v = v.upper()
-        if v not in JOB_STATUS_VALUES:
-            raise ValueError("status must be: " + ", ".join(JOB_STATUS_VALUES))
-        return v
+        norm = v.strip().upper()
+        if norm == "ACTIVE":
+            norm = "PUBLISHED"
+        if norm not in JOB_STATUS_VALUES:
+            raise ValueError("status must be: " + ", ".join(sorted(JOB_STATUS_VALUES)))
+        return norm
+
+    @model_validator(mode="after")
+    def validate_ranges(self) -> JobCreate:
+        if self.max_experience is not None and self.max_experience < self.min_experience:
+            raise ValueError("Maximum experience cannot be less than minimum experience.")
+        if self.min_salary is not None and self.max_salary is not None and self.max_salary < self.min_salary:
+            raise ValueError("Maximum salary cannot be less than minimum salary.")
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -122,22 +203,25 @@ class JobCreate(BaseModel):
 class JobDescriptionStructuredRequest(BaseModel):
     """Request payload for AI Job Description generation."""
     job_title: str = Field(..., min_length=1, max_length=200, description="Job title / role name")
-    skills: list[str] = Field(default_factory=list, description="Required skills list")
-    location: str = Field("Remote", min_length=1, max_length=150, description="Job location")
+    category: str | None = Field(None, max_length=100, description="Universal job category")
+    skills: list[str] = Field(default_factory=list, description="Optional required skills list")
+    location: str = Field("On-site", min_length=1, max_length=150, description="Job location")
     experience_min: float = Field(0.0, ge=0.0, description="Minimum years of experience")
     experience_max: float | None = Field(None, ge=0.0, description="Maximum years of experience")
     experience: str | None = Field(None, description="Experience level string, e.g. '3-6 years'")
+    experience_level: str | None = Field(None, description="Fresher, Experienced, Junior, Mid-Level, Senior, etc.")
     employment_type: str = Field("Full-time", description="Employment type (Full-time, Part-time, Contract, etc.)")
-    department: str = Field("Engineering", description="Department name")
+    department: str = Field("", description="Department name")
     seniority_level: str | None = Field(None, description="Junior, Mid-Level, Senior, Lead, Executive, etc.")
-    work_mode: str | None = Field("Remote", description="Remote, Hybrid, or Onsite")
+    work_mode: str | None = Field("On-site", description="On-site, Remote, Hybrid, or Field-based")
     salary_min: float | None = Field(None, ge=0.0, description="Minimum salary")
     salary_max: float | None = Field(None, ge=0.0, description="Maximum salary")
-    currency: str | None = Field("USD", description="Salary currency")
-    industry: str | None = Field("Technology", description="Industry domain")
+    currency: str | None = Field("INR", description="Salary currency")
+    industry: str | None = Field(None, description="Industry domain")
     company_name: str | None = Field(None, description="Company name")
     education: list[str] | str | None = Field(None, description="Education requirements")
-    additional_requirements: str | None = Field(None, description="Additional custom instructions")
+    company_benefits: list[str] | str | None = Field(None, description="Benefits provided by company (never invented)")
+    additional_requirements: str | None = Field(None, description="Additional instructions")
     tone: str = Field("Professional", description="Professional, Startup, Corporate, or Technical")
     length: str = Field("Standard", description="Short, Standard, or Detailed")
 
@@ -154,9 +238,20 @@ class JobDescriptionStructuredRequest(BaseModel):
         if "job_title" in d and isinstance(d["job_title"], str):
             d["job_title"] = d["job_title"].strip()
 
-        # Aliases for skills
+        if "experienceLevel" in d and "experience_level" not in d:
+            d["experience_level"] = d["experienceLevel"]
+        if "workMode" in d and "work_mode" not in d:
+            d["work_mode"] = d["workMode"]
+        if "employmentType" in d and "employment_type" not in d:
+            d["employment_type"] = d["employmentType"]
+        if "benefits" in d and "company_benefits" not in d:
+            d["company_benefits"] = d["benefits"]
+
+        # Aliases for skills (strictly optional)
         if "required_skills" in d and "skills" not in d:
             d["skills"] = d["required_skills"]
+        if "skills" not in d or d["skills"] is None:
+            d["skills"] = []
         if "skills" in d:
             raw_skills = d["skills"]
             if isinstance(raw_skills, str):
@@ -174,6 +269,9 @@ class JobDescriptionStructuredRequest(BaseModel):
                         if s and s not in cleaned:
                             cleaned.append(s)
                 d["skills"] = cleaned
+
+        if "location" not in d or not str(d.get("location") or "").strip():
+            d["location"] = str(d.get("work_mode") or "On-site")
 
         # Aliases for experience
         if "min_experience" in d and "experience_min" not in d:
@@ -211,11 +309,8 @@ class JobDescriptionStructuredRequest(BaseModel):
 
     @field_validator("skills")
     @classmethod
-    def validate_skills_non_empty(cls, v: list[str]) -> list[str]:
-        cleaned = [s.strip() for s in v if s and s.strip()]
-        if not cleaned:
-            raise ValueError("At least one required skill must be provided.")
-        return cleaned
+    def normalize_skills_optional(cls, v: list[str]) -> list[str]:
+        return [s.strip() for s in v if s and s.strip()]
 
     @field_validator("experience_max")
     @classmethod
@@ -248,6 +343,7 @@ class JobDescriptionStructuredResponse(BaseModel):
     qualifications: list[str] = Field(default_factory=list)
     nice_to_have: list[str] = Field(default_factory=list)
     benefits: list[str] = Field(default_factory=list)
+    formatted_jd: str = ""
     location: str
     work_mode: str
     employment_type: str
@@ -268,14 +364,19 @@ class JobDescriptionModifyStructuredRequest(BaseModel):
 
 class JobUpdate(BaseModel):
     title: str | None = Field(None, min_length=1, max_length=150)
+    category: str | None = Field(None, max_length=100)
     department: str | None = Field(None, max_length=100)
     designation: str | None = Field(None, max_length=100)
     employment_type: str | None = None
+    work_mode: str | None = None
+    currency: str | None = Field(None, max_length=10)
+    experience_level: str | None = Field(None, max_length=60)
     experience_required: str | None = None
     min_experience: int | None = Field(None, ge=0)
     max_experience: int | None = Field(None, ge=0)
     min_salary: Decimal | None = Field(None, ge=0)
     max_salary: Decimal | None = Field(None, ge=0)
+    salary_visible: bool | None = None
     location: str | None = Field(None, min_length=1, max_length=100)
     vacancies: int | None = Field(None, ge=1)
     job_description: str | None = None
@@ -284,8 +385,93 @@ class JobUpdate(BaseModel):
     benefits: str | None = None
     application_deadline: date | None = None
     interview_process_description: str | None = None
+    referral_enabled: bool | None = None
+    referral_bonus_amount: Decimal | None = Field(None, ge=0)
+    referral_deadline: date | None = None
+    referral_eligibility: str | None = None
+    referral_instructions: str | None = None
+    application_form_config: dict[str, Any] | None = None
     status: str | None = None
     skills: list[str] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_update_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if "description" in d and "job_description" not in d:
+            d["job_description"] = d["description"]
+        if "employmentType" in d and "employment_type" not in d:
+            d["employment_type"] = d["employmentType"]
+        if "workMode" in d and "work_mode" not in d:
+            d["work_mode"] = d["workMode"]
+        if "experienceLevel" in d and "experience_level" not in d:
+            d["experience_level"] = d["experienceLevel"]
+        if "salaryVisible" in d and "salary_visible" not in d:
+            d["salary_visible"] = d["salaryVisible"]
+        if "applicationDeadline" in d and "application_deadline" not in d:
+            d["application_deadline"] = d["applicationDeadline"]
+        if "referralEnabled" in d and "referral_enabled" not in d:
+            d["referral_enabled"] = d["referralEnabled"]
+        if "referralBonusAmount" in d and "referral_bonus_amount" not in d:
+            d["referral_bonus_amount"] = d["referralBonusAmount"]
+        if "referralDeadline" in d and "referral_deadline" not in d:
+            d["referral_deadline"] = d["referralDeadline"]
+        if "referralEligibility" in d and "referral_eligibility" not in d:
+            d["referral_eligibility"] = d["referralEligibility"]
+        if "referralInstructions" in d and "referral_instructions" not in d:
+            d["referral_instructions"] = d["referralInstructions"]
+        if "applicationFormConfig" in d and "application_form_config" not in d:
+            d["application_form_config"] = d["applicationFormConfig"]
+        for field_name in ("responsibilities", "requirements", "benefits"):
+            val = d.get(field_name)
+            if isinstance(val, list):
+                d[field_name] = "\n".join(f"- {item}" if not str(item).startswith("-") else str(item) for item in val)
+        return d
+
+    @field_validator("employment_type")
+    @classmethod
+    def validate_employment_type_opt(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        norm = v.strip().upper().replace("-", "_").replace(" ", "_")
+        norm = {"FULLTIME": "FULL_TIME", "PARTTIME": "PART_TIME", "FIXEDTERM": "FIXED_TERM"}.get(norm, norm)
+        if norm not in EMPLOYMENT_TYPE_VALUES:
+            raise ValueError("employment_type must be: " + ", ".join(sorted(EMPLOYMENT_TYPE_VALUES)))
+        return norm
+
+    @field_validator("work_mode")
+    @classmethod
+    def validate_work_mode_opt(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        raw = v.strip().lower()
+        mapping = {
+            "on-site": "On-site",
+            "onsite": "On-site",
+            "on site": "On-site",
+            "remote": "Remote",
+            "hybrid": "Hybrid",
+            "field-based": "Field-based",
+            "field based": "Field-based",
+            "field": "Field-based",
+        }
+        if raw not in mapping:
+            raise ValueError("work_mode must be one of: On-site, Remote, Hybrid, Field-based")
+        return mapping[raw]
+
+    @field_validator("status")
+    @classmethod
+    def validate_status_opt(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        norm = v.strip().upper()
+        if norm == "ACTIVE":
+            norm = "PUBLISHED"
+        if norm not in JOB_STATUS_VALUES:
+            raise ValueError("status must be: " + ", ".join(sorted(JOB_STATUS_VALUES)))
+        return norm
 
 
 class JobResponse(BaseModel):
@@ -294,14 +480,19 @@ class JobResponse(BaseModel):
     id: uuid.UUID
     title: str
     slug: str
+    category: str | None = None
     department: str
     designation: str
     employment_type: str
+    work_mode: str = "On-site"
+    currency: str = "INR"
+    experience_level: str | None = None
     experience_required: str | None
     min_experience: int
     max_experience: int | None
     min_salary: Decimal | None
     max_salary: Decimal | None
+    salary_visible: bool = False
     location: str
     vacancies: int
     job_description: str
@@ -310,6 +501,14 @@ class JobResponse(BaseModel):
     benefits: str | None
     application_deadline: date | None
     interview_process_description: str | None
+    referral_enabled: bool = False
+    referral_bonus_amount: Decimal | None = None
+    referral_deadline: date | None = None
+    referral_eligibility: str | None = None
+    referral_instructions: str | None = None
+    application_form_config: dict[str, Any] | None = None
+    unique_key: str | None = None
+    public_url: str | None = None
     status: str
     created_by: uuid.UUID | None
     created_at: datetime
@@ -324,10 +523,19 @@ class JobListItem(BaseModel):
     id: uuid.UUID
     title: str
     slug: str
+    category: str | None = None
     department: str
     location: str
+    work_mode: str = "On-site"
     employment_type: str
+    currency: str = "INR"
+    min_salary: Decimal | None = None
+    max_salary: Decimal | None = None
+    salary_visible: bool = False
+    referral_enabled: bool = False
+    referral_bonus_amount: Decimal | None = None
     vacancies: int
+    application_deadline: date | None = None
     status: str
     created_at: datetime
 
@@ -345,67 +553,96 @@ class JobListResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class CareerPortalJobDetail(BaseModel):
+    """Sanitized public job schema — exposes zero internal tenant/user IDs."""
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
     title: str
     slug: str
+    category: str | None = None
     department: str
     designation: str
     employment_type: str
+    work_mode: str = "On-site"
+    currency: str = "INR"
+    experience_level: str | None = None
     experience_required: str | None
     min_experience: int
     max_experience: int | None
+    salary_visible: bool = False
+    min_salary: Decimal | None = None
+    max_salary: Decimal | None = None
     location: str
+    vacancies: int = 1
     job_description: str
     responsibilities: str | None
     requirements: str | None
     benefits: str | None
     application_deadline: date | None
+    referral_enabled: bool = False
+    application_form_config: dict[str, Any] | None = None
+    company_name: str = "OFC360"
+    company_logo_url: str | None = None
+    unique_key: str | None = None
     skills: list[JobSkillResponse] = []
 
 
 class ApplicationCreate(BaseModel):
     first_name: str = Field(..., min_length=1, max_length=100)
-    last_name: str = Field(..., min_length=1, max_length=100)
+    last_name: str = Field("", max_length=100)
+    full_name: str | None = Field(None, max_length=200)
     email: EmailStr
-    phone: str = Field(..., min_length=10, max_length=20)
-    country: str = Field(..., min_length=1, max_length=100)
-    state: str = Field(..., min_length=1, max_length=100)
-    city: str = Field(..., min_length=1, max_length=100)
+    phone: str = Field(..., min_length=7, max_length=25)
+    country: str = Field("", max_length=100)
+    state: str = Field("", max_length=100)
+    city: str = Field("", max_length=100)
+    current_location: str | None = Field(None, max_length=200)
+    skills: list[str] = Field(default_factory=list)
+    referral_code: str | None = Field(None, max_length=64)
     current_company: str | None = Field(None, max_length=150)
     current_designation: str | None = Field(None, max_length=150)
     current_ctc: Decimal | None = Field(None, ge=0)
     expected_ctc: Decimal | None = Field(None, ge=0)
     notice_period: str | None = Field(None, max_length=50)
     highest_qualification: str | None = Field(None, max_length=150)
-    experience_years: Decimal = Field(0.0, ge=0.0)
+    experience_years: Decimal = Field(Decimal("0.0"), ge=Decimal("0.0"))
     is_fresher: bool | None = Field(None)
     linkedin_url: str | None = Field(None, max_length=255)
     portfolio_url: str | None = Field(None, max_length=255)
     cover_letter: str | None = None
-    declaration_checked: bool = Field(..., description="Must check declaration checkbox")
+    declaration_checked: bool = Field(..., description="Must check declaration/privacy consent checkbox")
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_applicant_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        full_name = str(d.get("full_name") or "").strip()
+        if full_name and not str(d.get("first_name") or "").strip():
+            parts = full_name.split(None, 1)
+            d["first_name"] = parts[0]
+            d["last_name"] = parts[1] if len(parts) > 1 else ""
+        loc = str(d.get("current_location") or "").strip()
+        if loc and not str(d.get("city") or "").strip():
+            d["city"] = loc.split(",")[0].strip()
+        if not str(d.get("current_location") or "").strip() and d.get("city"):
+            d["current_location"] = ", ".join(
+                p for p in [str(d.get("city") or "").strip(), str(d.get("state") or "").strip(), str(d.get("country") or "").strip()] if p
+            )
+        raw_skills = d.get("skills")
+        if isinstance(raw_skills, str):
+            d["skills"] = [s.strip() for s in raw_skills.split(",") if s.strip()]
+        if "privacy_consent" in d and "declaration_checked" not in d:
+            d["declaration_checked"] = d["privacy_consent"]
+        return d
 
     @field_validator("declaration_checked")
     @classmethod
     def must_accept_declaration(cls, v: bool) -> bool:
         if not v:
-            raise ValueError("Declaration checkbox must be checked to apply.")
+            raise ValueError("Privacy consent and declaration checkbox must be checked to apply.")
         return v
-
-    @model_validator(mode="after")
-    def validate_experience_requirements(self) -> ApplicationCreate:
-        is_fresher_flag = (
-            self.is_fresher is True
-            or self.experience_years == Decimal("0.0")
-            or self.experience_years == 0
-        )
-        if not is_fresher_flag and self.experience_years > 0:
-            if not self.current_company or not self.current_company.strip():
-                raise ValueError("Current/Previous company name is required when work experience is greater than 0.")
-            if not self.current_designation or not self.current_designation.strip():
-                raise ValueError("Current/Previous designation is required when work experience is greater than 0.")
-        return self
 
 
 class ApplicationDocumentResponse(BaseModel):
@@ -427,9 +664,13 @@ class ApplicationResponse(BaseModel):
     last_name: str
     email: str
     phone: str
-    country: str
-    state: str
-    city: str
+    country: str | None = ""
+    state: str | None = ""
+    city: str | None = ""
+    current_location: str | None = None
+    skills: list[str] | None = None
+    referral_code: str | None = None
+    source: str | None = None
     current_company: str | None
     current_designation: str | None
     current_ctc: Decimal | None
@@ -949,23 +1190,57 @@ class CandidateCrmNoteResponse(BaseModel):
 
 
 class CandidateReferralCreate(BaseModel):
-    candidate_id: uuid.UUID
-    employee_id: uuid.UUID
+    candidate_id: uuid.UUID | None = None
+    employee_id: uuid.UUID | None = None
     job_id: uuid.UUID | None = None
-    reward_amount: Decimal = Field(Decimal("0.00"), ge=0.0)
+    reward_amount: Decimal | None = Field(None, ge=0.0)
+    candidate_name: str | None = Field(None, max_length=200)
+    candidate_email: EmailStr | None = None
+    candidate_phone: str | None = Field(None, max_length=30)
+    notes: str | None = None
 
 
 class CandidateReferralResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    company_id: uuid.UUID | None = None
     candidate_id: uuid.UUID
     employee_id: uuid.UUID
     job_id: uuid.UUID | None
+    application_id: uuid.UUID | None = None
+    referral_code: str | None = None
+    candidate_name: str | None = None
+    candidate_email: str | None = None
+    candidate_phone: str | None = None
+    job_title: str | None = None
+    employee_name: str | None = None
+    employee_department: str | None = None
+    notes: str | None = None
     status: str
     reward_amount: Decimal
     reward_status: str
+    bonus_eligible: bool = True
     created_at: datetime
+
+
+class EmployeeReferralSubmitRequest(BaseModel):
+    job_id: uuid.UUID
+    candidate_name: str = Field(..., min_length=2, max_length=200)
+    candidate_email: EmailStr
+    candidate_phone: str = Field(..., min_length=7, max_length=30)
+    notes: str | None = Field(None, max_length=2000)
+
+
+class EmployeeReferralLinkResponse(BaseModel):
+    job_id: uuid.UUID
+    job_title: str
+    referral_code: str
+    referral_url: str
+    referral_bonus_amount: Decimal | None = None
+    referral_deadline: date | None = None
+    referral_eligibility: str | None = None
+    referral_instructions: str | None = None
 
 
 class RecruitmentAutomationRuleCreate(BaseModel):

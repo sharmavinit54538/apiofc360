@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Form, Query, Request, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rate_limiter import rate_limiter
+from app.core.rbac import require_recruitment_writer
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.schemas.ai_resume import (
@@ -245,10 +246,10 @@ async def match_candidates_for_job(
 )
 async def generate_recruitment_job_description(
     payload: JobDescriptionStructuredRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[JobDescriptionStructuredResponse]:
-    """Generate a structured, ATS-optimized job description using AI."""
+    """Generate a structured, role-specific job description using AI."""
     from app.services.jd_generator_service import get_jd_generator_service
     from app.models.company import Company
     from sqlalchemy import select
@@ -264,7 +265,7 @@ async def generate_recruitment_job_description(
                 prof = comp.company_profile or {}
                 company_ctx = {
                     "name": comp.name,
-                    "industry": prof.get("industry") or "Technology",
+                    "industry": prof.get("industry") or "",
                     "domain": prof.get("domain"),
                 }
         except Exception:
@@ -288,7 +289,7 @@ async def generate_recruitment_job_description(
 )
 async def modify_recruitment_job_description(
     payload: JobDescriptionModifyStructuredRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
 ) -> APIResponse[Any]:
     """Modify or refine job description using multi-provider AI."""
     from app.services.jd_generator_service import get_jd_generator_service
