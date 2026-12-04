@@ -93,6 +93,7 @@ CANONICAL_SKILL_MAP: dict[str, str] = {
     "nextjs": "Next.js",
     "next.js": "Next.js",
     "next js": "Next.js",
+    "next": "Next.js",
     "vue": "Vue.js",
     "vuejs": "Vue.js",
     "vue.js": "Vue.js",
@@ -115,11 +116,12 @@ CANONICAL_SKILL_MAP: dict[str, str] = {
     "tailwind": "Tailwind CSS",
     "tailwindcss": "Tailwind CSS",
     "tailwind css": "Tailwind CSS",
+    "tilwind css": "Tailwind CSS",
     "redux": "Redux",
     "html": "HTML5",
     "html5": "HTML5",
     "html 5": "HTML5",
-    "css": "CSS3",
+    "css": "CSS",
     "css3": "CSS3",
     "css 3": "CSS3",
     "sass": "SASS/SCSS",
@@ -387,32 +389,49 @@ def normalize_skill_list(raw_skills: list[str]) -> tuple[list[str], list[dict[st
     changes: list[dict[str, Any]] = []
     warnings: list[str] = []
 
+    def split_known_sequence(value: str) -> list[str]:
+        """Split only when the entire string is recognizable; preserve unknown multi-word skills."""
+        words = value.lower().split()
+        if len(words) < 2 or value.lower() in CANONICAL_SKILL_MAP:
+            return [value]
+        aliases = sorted(CANONICAL_SKILL_MAP, key=lambda item: len(item.split()), reverse=True)
+        parts: list[str] = []
+        index = 0
+        while index < len(words):
+            match = next((alias for alias in aliases if words[index:index + len(alias.split())] == alias.split()), None)
+            if match is None:
+                return [value]
+            parts.append(match)
+            index += len(match.split())
+        return parts if len(parts) > 1 else [value]
+
     for entry in raw_skills:
         if not entry:
             continue
-        for token in str(entry).split(","):
+        for token in re.split(r"[,;\r\n]+", str(entry)):
             raw = re.sub(r"\s+", " ", token.strip())
             if not raw:
                 continue
-            norm = normalize_skill(raw)
-            if not norm:
-                continue
-            if norm.lower() in _AMBIGUOUS_NOISE_SKILLS:
-                warnings.append(
-                    f"Skill '{raw}' is unclear or generic; consider replacing it with a specific competency."
-                )
-            if norm != raw and not any(
-                c["field"] == "skills" and c["original"] == raw for c in changes
-            ):
-                changes.append({
-                    "field": "skills",
-                    "original": raw,
-                    "normalized": norm,
-                    "reason": "Corrected skill spelling, spacing, or canonical casing.",
-                })
-            if norm.lower() not in seen:
-                seen.add(norm.lower())
-                result.append(norm)
+            for part in split_known_sequence(raw):
+                norm = normalize_skill(part)
+                if not norm:
+                    continue
+                if norm.lower() in _AMBIGUOUS_NOISE_SKILLS:
+                    warnings.append(
+                        f"Skill '{part}' is unclear or generic; consider replacing it with a specific competency."
+                    )
+                if norm != part and not any(
+                    c["field"] == "skills" and c["original"] == part for c in changes
+                ):
+                    changes.append({
+                        "field": "skills",
+                        "original": part,
+                        "normalized": norm,
+                        "reason": "Corrected skill spelling, spacing, or canonical casing.",
+                    })
+                if norm.lower() not in seen:
+                    seen.add(norm.lower())
+                    result.append(norm)
 
     return result, changes, warnings
 
@@ -616,7 +635,9 @@ def normalize_jd_inputs(payload: JobDescriptionStructuredRequest) -> Normalizati
     auto_apply = getattr(payload, "auto_apply_normalizations", True)
     final_title = norm_title if auto_apply else payload.job_title.strip()
     final_loc = norm_loc if auto_apply else payload.location.strip()
-    final_skills = norm_skills if auto_apply else [s.strip() for s in payload.skills if s and s.strip()]
+    # Required skills must remain atomic and deduplicated even when title/location
+    # spelling auto-correction is disabled.
+    final_skills = norm_skills
 
     changes.extend(title_changes)
     changes.extend(loc_changes)

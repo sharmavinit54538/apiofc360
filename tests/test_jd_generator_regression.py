@@ -379,7 +379,7 @@ async def test_duplicate_concurrent_requests_deduplicate_to_single_llm_call():
 
     mock_chat = AsyncMock(side_effect=slow_llm)
     svc = _fresh_jd_service(mock_chat)
-    req = JobDescriptionStructuredRequest(job_title="Data Scientist", skills=["Python", "scikit-learn"])
+    req = JobDescriptionStructuredRequest(job_title="Data Scientist", skills=["Python", "scikit-learn"], experience_min=1, experience_max=3)
     r1, r2 = await asyncio.gather(svc.generate_structured_jd(req), svc.generate_structured_jd(req))
     assert mock_chat.await_count == 1
     assert r1.job_title == r2.job_title == "Data Scientist"
@@ -460,3 +460,103 @@ async def test_jd_generation_timeout_is_bounded(monkeypatch):
 
 def test_recruiter_benefit_typo_normalization():
     assert JDGeneratorService._parse_company_benefits("Tea Coffe") == ["Tea and coffee"]
+
+
+def test_compound_required_skills_are_atomic_and_deduplicated():
+    request = JobDescriptionStructuredRequest(
+        job_title="Frontend Developer",
+        skills=["Java script typescript react next css tilwind css", "React", "REST API", "Machine Learning"],
+    )
+    assert normalize_jd_inputs(request).skills == [
+        "JavaScript", "TypeScript", "React.js", "Next.js", "CSS", "Tailwind CSS",
+        "REST APIs", "Machine Learning",
+    ]
+
+
+@pytest.mark.parametrize("title", ["Frontend Developer", "Accountant"])
+def test_experience_contradictions_are_rejected_across_roles(title):
+    service = JDGeneratorService()
+    request = JobDescriptionStructuredRequest(job_title=title, experience_min=0, experience_max=4)
+    norm = normalize_jd_inputs(request)
+    output = {
+        "job_overview": f"We are hiring a {title} to join our team and support our work.",
+        "key_responsibilities": ["Deliver assigned work", "Collaborate with colleagues", "Maintain quality"],
+        "qualifications": ["3+ years of experience required."],
+    }
+    assert any("experience" in issue.lower() for issue in service._validate_ai_output(output, norm, [], request))
+    output["qualifications"] = ["0–4 years of experience; freshers are eligible."]
+    assert not service._validate_ai_output(output, norm, [], request)
+
+
+@pytest.mark.parametrize("wrong", [
+    "Tailwind CSS is a CSS preprocessor.",
+    "React.js is a JavaScript framework.",
+    "Next.js is a UI library.",
+    "TypeScript is a JavaScript framework.",
+    "Sass is a CSS framework.",
+])
+def test_wrong_technical_classification_is_rejected(wrong):
+    service = JDGeneratorService()
+    request = JobDescriptionStructuredRequest(job_title="Frontend Developer", skills=["Tailwind CSS"])
+    norm = normalize_jd_inputs(request)
+    output = {
+        "job_overview": "Build responsive applications with a modern frontend engineering team.",
+        "key_responsibilities": ["Build interfaces", "Review code", "Collaborate with designers"],
+        "qualifications": [wrong],
+    }
+    assert "Technical classification is inaccurate." in service._validate_ai_output(output, norm, [], request)
+    output["qualifications"] = ["Use Tailwind CSS, a utility-first CSS framework, to style interfaces."]
+    assert not service._validate_ai_output(output, norm, [], request)
+
+
+def test_correct_technical_classifications_are_accepted():
+    service = JDGeneratorService()
+    request = JobDescriptionStructuredRequest(job_title="Frontend Developer")
+    output = {
+        "job_overview": "Build accessible interfaces for a frontend engineering team.",
+        "key_responsibilities": ["Build interfaces", "Review code", "Collaborate with designers"],
+        "qualifications": [
+            "Tailwind CSS is a utility-first CSS framework.",
+            "React.js is a JavaScript UI library; Next.js is a React framework.",
+            "TypeScript is a typed programming language based on JavaScript; Sass is a CSS preprocessor.",
+        ],
+    }
+    assert not service._validate_ai_output(output, normalize_jd_inputs(request), [], request)
+
+
+def test_structured_identity_fields_must_match_recruiter_input():
+    service = JDGeneratorService()
+    request = JobDescriptionStructuredRequest(
+        job_title="Accountant", location="Mumbai", work_mode="On-site", employment_type="Full-time",
+    )
+    output = {
+        "job_title": "Sales Manager", "location": "Delhi", "work_mode": "Remote",
+        "employment_type": "Part-time",
+        "job_overview": "Support accounting operations with the finance team.",
+        "key_responsibilities": ["Reconcile accounts", "Prepare reports", "Review invoices"],
+        "qualifications": ["Knowledge of bookkeeping and financial reporting."],
+    }
+    issues = service._validate_ai_output(output, normalize_jd_inputs(request), [], request)
+    assert any("Job title" in issue for issue in issues)
+    assert any("Location" in issue for issue in issues)
+    assert any("Work mode" in issue for issue in issues)
+    assert any("Employment type" in issue for issue in issues)
+
+
+@pytest.mark.asyncio
+async def test_experience_and_technical_errors_get_one_repair_attempt():
+    base = {
+        "job_title": "Frontend Developer",
+        "job_overview": "Build accessible user interfaces with the frontend engineering team.",
+        "key_responsibilities": ["Build interfaces", "Review code", "Collaborate with designers"],
+    }
+    bad = _llm_ok({**base, "qualifications": ["3+ years of experience using Tailwind CSS as a CSS preprocessor."]})
+    good = _llm_ok({**base, "qualifications": ["Freshers are welcome; use Tailwind CSS as a utility-first CSS framework."]})
+    mock_chat = AsyncMock(side_effect=[bad, good])
+    service = _fresh_jd_service(mock_chat)
+    request = JobDescriptionStructuredRequest(job_title="Frontend Developer", experience_min=0, experience_max=4)
+    result = await service.generate_structured_jd(request)
+    assert mock_chat.await_count == 2
+    assert result.metadata["repair_attempts"] == 1
+    assert "3+ years" not in result.formatted_jd
+    assert "CSS preprocessor" not in result.formatted_jd
