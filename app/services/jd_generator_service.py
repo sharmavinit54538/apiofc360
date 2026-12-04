@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
@@ -30,6 +31,15 @@ from app.services.jd_normalizer import (
 )
 
 logger = logging.getLogger(__name__)
+_background_jd = contextvars.ContextVar("background_jd", default=False)
+
+
+def set_background_jd(value: bool) -> contextvars.Token:
+    return _background_jd.set(value)
+
+
+def reset_background_jd(token: contextvars.Token) -> None:
+    _background_jd.reset(token)
 
 _SYSTEM_PROMPT = """You are a senior technical recruiter and HR JD specialist writing accurate, role-specific job descriptions strictly from recruiter inputs and verified organization context.
 
@@ -136,9 +146,14 @@ class JDGeneratorService:
 
     @staticmethod
     def _llm_timeout_seconds() -> float:
+        if _background_jd.get():
+            return min(float(settings.AI_JD_JOB_TIMEOUT_SECONDS), 300.0)
         # JD inference has its own deadline; the shared chat timeout is too short
         # for a cold Ollama model and must not constrain this endpoint.
         return max(10.0, min(float(settings.AI_JD_TIMEOUT_SECONDS), 105.0))
+
+    def _generation_timeout_seconds(self) -> float:
+        return float(settings.AI_JD_JOB_TIMEOUT_SECONDS) if _background_jd.get() else self._llm_timeout_seconds()
 
     @staticmethod
     def _build_verified_company_overview(ctx: dict[str, Any] | None, company_name: str, industry: str) -> str | None:
@@ -865,7 +880,7 @@ class JDGeneratorService:
         logger.info("ai_jd_stage stage=start required_skill_count=%d", len(norm.skills))
 
         try:
-            async with asyncio.timeout(self._llm_timeout_seconds()):
+            async with asyncio.timeout(self._generation_timeout_seconds()):
                 raw_ai = await self._generate_from_llm(
                     payload,
                     company_name,

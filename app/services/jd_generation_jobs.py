@@ -43,7 +43,12 @@ async def _save(job: dict[str, Any]) -> None:
 async def _release_active(job: dict[str, Any]) -> None:
     redis = get_redis_client()
     key = job["active_key"]
-    if await redis.get(key) == job["job_id"]:
+    if redis._connected and redis._redis:
+        await redis._redis.eval(
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0",
+            1, key, job["job_id"],
+        )
+    elif await redis.get(key) == job["job_id"]:
         await redis.delete(key)
 
 
@@ -70,6 +75,7 @@ async def submit_jd_job(
             existing = await _load(existing_id)
             if existing and existing["state"] in {"QUEUED", "GENERATING", "VALIDATING"}:
                 return {"job_id": existing_id, "status": existing["state"]}
+            await _release_active(existing or {"active_key": active_key, "job_id": existing_id})
 
         job_id = str(uuid.uuid4())
         if connected and redis._redis:
@@ -128,9 +134,13 @@ async def run_jd_job(job_id: str) -> None:
     await _save(job)
     started = time.perf_counter()
     try:
-        from app.services.jd_generator_service import get_jd_generator_service
+        from app.services.jd_generator_service import get_jd_generator_service, set_background_jd, reset_background_jd
         request = JobDescriptionStructuredRequest.model_validate(job["payload"])
-        result = await get_jd_generator_service().generate_structured_jd(request, job["company_context"])
+        budget_token = set_background_jd(True)
+        try:
+            result = await get_jd_generator_service().generate_structured_jd(request, job["company_context"])
+        finally:
+            reset_background_jd(budget_token)
         latest = await _load(job_id)
         if not latest or latest["state"] == "CANCELLED":
             return
