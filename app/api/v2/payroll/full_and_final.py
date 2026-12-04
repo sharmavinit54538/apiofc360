@@ -315,7 +315,9 @@ async def download_full_and_final_statement(
 ):
     _require_payroll_permission(claims, PAYROLL_FNF_MANAGE, PAYROLL_FNF_APPROVE, PAYROLL_READ)
     c_uuid = _require_tenant_id(claims)
-    await FullAndFinalService.get_settlement(db, fnfId, company_id=c_uuid)
+    settlement = await FullAndFinalService.get_settlement(db, fnfId, company_id=c_uuid)
+    if str(settlement.company_id) != str(c_uuid):
+        raise HTTPException(status_code=404, detail="Full & Final settlement not found.")
     content_bytes, filename = await FullAndFinalService.generate_statement(db, fnf_id=fnfId, company_id=c_uuid)
     return Response(
         content=content_bytes,

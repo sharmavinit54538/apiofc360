@@ -270,24 +270,5 @@ class LeaveAttachmentService:
         return list(result.scalars().all())
 
 
-# Add LeaveAttachment model if not exists
-# This should be in models/leave.py but adding here for completeness
-class LeaveAttachment(Base):
-    """Attachment for leave request supporting documents."""
-
-    __tablename__ = "leave_attachments"
-
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    leave_request_id = Column(UUID(as_uuid=True), ForeignKey("leave_requests.id", ondelete="CASCADE"), nullable=False)
-    filename = Column(String(255), nullable=False)  # Stored filename
-    original_filename = Column(String(255), nullable=False)  # User-provided filename
-    mime_type = Column(String(100), nullable=False)
-    file_size = Column(Integer, nullable=False)
-    file_path = Column(String(500), nullable=False)
-    uploaded_by_id = Column(UUID(as_uuid=True), ForeignKey("employees.id", ondelete="SET NULL"), nullable=True)
-    description = Column(Text, nullable=True)
-    is_medical = Column(Boolean, nullable=False, default=False)
-    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
-
-    leave_request = relationship("LeaveRequest", back_populates="attachments")
-    uploaded_by = relationship("Employee", lazy="select")
+# LeaveAttachment model is defined in app/models/leave.py
+# This service uses that model

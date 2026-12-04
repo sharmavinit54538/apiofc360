@@ -93,6 +93,8 @@ class MockEmployee:
         self.employment_type = "FULL_TIME"
         self.is_active = True
         self.status = "ACTIVE"
+        self.personal_email = None
+        self.personal_phone = None
         self.manager_id = None
         self.hra = Decimal("20000")
         self.ctc = Decimal("1200000")
@@ -202,15 +204,11 @@ class TestFnFDownloadAuthentication:
     async def test_anonymous_fnf_download_denied(self, mock_session):
         """Anonymous requests to FnF download must be rejected with 401."""
         from app.api.v2.payroll.full_and_final import download_full_and_final_statement
-        from fastapi import HTTPException
+        from app.core.exceptions import UnauthorizedException
         
         fnf_id = uuid.uuid4()
         
-        # The endpoint requires claims from get_current_user_claims dependency
-        # When called directly with claims=None, it should fail before our code
-        # But since we're calling the function directly, we test that our code
-        # validates claims is not None and has required fields
-        with pytest.raises((HTTPException, TypeError, AttributeError)):
+        with pytest.raises(UnauthorizedException, match="Authentication required"):
             await download_full_and_final_statement(
                 fnfId=fnf_id,
                 claims=None,
@@ -644,17 +642,6 @@ class TestPreventFakePaidState:
         repo.upsert_fnf = AsyncMock(return_value=mock_fnf)
         mock_session.commit = AsyncMock()
         
-        mock_sal_struct = MagicMock()
-        mock_sal_struct.basic_monthly = Decimal("50000")
-        mock_sal_struct.hra_monthly = Decimal("20000")
-        mock_sal_struct.conveyance_monthly = Decimal("1600")
-        mock_sal_struct.special_allowance_monthly = Decimal("10000")
-        
-        mock_session.execute = AsyncMock()
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.first.return_value = mock_sal_struct
-        mock_session.execute.return_value = mock_result
-        
         payload = FnfCreate(
             last_salary=Decimal("81600"),
             pending_salary=Decimal("81600"),
@@ -669,12 +656,32 @@ class TestPreventFakePaidState:
             other_deductions=Decimal("0"),
         )
         
-        await service.submit_fnf(sample_exit_id, payload)
+        preview = {
+            "last_salary": 80,
+            "pending_salary": 100,
+            "leave_encashment": 5,
+            "gratuity": 0,
+            "bonus": 0,
+            "incentives": 0,
+            "notice_recovery": 0,
+            "loan_recovery": 0,
+            "required_notice_days": 30,
+            "actual_notice_days": 30,
+            "notice_shortfall_days": 0,
+            "notice_buyout": False,
+            "notice_waived": False,
+        }
+        with patch("app.services.fnf_calculation_service.FnfCalculationService.calculate_fnf_preview", new_callable=AsyncMock, return_value=preview):
+            await service.submit_fnf(sample_exit_id, payload)
+
         
         call_args = repo.upsert_fnf.call_args
         assert call_args is not None
         data = call_args[0][1]
         assert data.get("payment_status") == "PENDING"
+        assert data.get("pending_salary") == Decimal("100")
+        assert data.get("last_salary") == Decimal("80")
+
 
 
 # ============================================================================
@@ -772,26 +779,20 @@ class TestNoticeDaysCalculation:
         mock_sal_result = MagicMock()
         mock_sal_result.scalars.return_value.first.return_value = mock_sal_struct
         
+        mock_employee_result = MagicMock()
+        mock_employee_result.scalar_one_or_none.return_value = sample_employee
         mock_statutory_result = MagicMock()
         mock_statutory_result.scalars.return_value.first.return_value = None
-        
-        mock_empty_result = MagicMock()
-        mock_empty_result.scalars.return_value.all.return_value = []
-        mock_empty_result.scalar_one_or_none.return_value = None
-        
-        mock_attendance_result = MagicMock()
-        mock_attendance_result.scalar.return_value = 22
-        
+        mock_payslip_result = MagicMock()
+        mock_payslip_result.all.return_value = []
         mock_session.execute.side_effect = [
-            mock_exit_result,          # Exit query
-            mock_sal_result,           # SalaryStructure query
-            mock_statutory_result,     # StatutoryComplianceConfig query
-            mock_empty_result,         # LeaveBalance query
-            mock_empty_result,         # EmployeeLeavePolicy query (fallback)
-            mock_empty_result,         # AdvanceLoan query
-            mock_empty_result,         # PayrollAttendanceInput query
-            mock_attendance_result,    # Attendance count
+            mock_exit_result,
+            mock_employee_result,
+            mock_sal_result,
+            mock_statutory_result,
+            mock_payslip_result,
         ]
+        mock_session.scalar = AsyncMock(return_value=22)
         
         # Patch the EmployeeAttendance model in the attendance module to have correct attributes
         import app.attendance.models.attendance as emp_attendance_module
@@ -814,10 +815,9 @@ class TestNoticeDaysCalculation:
         emp_attendance_module.Attendance = MockEmployeeAttendance
         
         try:
-            with patch.object(calc_service, 'compute_gratuity', return_value=Decimal("0")):
-                with patch.object(calc_service, 'compute_leave_encashment', return_value=Decimal("0")):
-                    with patch.object(calc_service, 'compute_notice_recovery', return_value=(Decimal("0"), Decimal("0"))):
-                        preview = await calc_service.calculate_fnf_preview(sample_exit_id)
+            with patch("app.services.fnf_calculation_service._table_available", new_callable=AsyncMock, side_effect=lambda _session, table: table == "attendances"):
+                with patch.object(calc_service, 'compute_gratuity', return_value=Decimal("0")),                      patch.object(calc_service, 'compute_leave_encashment', return_value=Decimal("0")),                      patch.object(calc_service, 'compute_notice_recovery', return_value=(Decimal("0"), Decimal("0"))):
+                    preview = await calc_service.calculate_fnf_preview(sample_exit_id)
         finally:
             if original_Attendance is not None:
                 emp_attendance_module.Attendance = original_Attendance
@@ -875,38 +875,24 @@ class TestPendingSalaryCalculation:
         mock_sal_result = MagicMock()
         mock_sal_result.scalars.return_value.first.return_value = mock_sal_struct
         
-        # Create separate mock objects for each query to avoid interference
-        mock_leave_result = MagicMock()
-        mock_leave_result.scalars.return_value.all.return_value = []
-        
-        mock_loans_result = MagicMock()
-        mock_loans_result.scalars.return_value.all.return_value = []
-        
-        mock_payroll_input_result = MagicMock()
-        mock_payroll_input_result.scalars.return_value.all.return_value = []
-        
-        mock_unpaid_result = MagicMock()
-        mock_unpaid_result.scalars.return_value.all.return_value = [mock_run1, mock_run2]
-        
-        mock_exit_result = MagicMock()
-        mock_exit_result.scalar_one_or_none.return_value = mock_exit
-        
-        mock_sal_result = MagicMock()
-        mock_sal_result.scalars.return_value.first.return_value = mock_sal_struct
-        
+        mock_employee_result = MagicMock()
+        mock_employee_result.scalar_one_or_none.return_value = sample_employee
+        mock_statutory_result = MagicMock()
+        mock_statutory_result.scalars.return_value.first.return_value = None
+        mock_payslip_result = MagicMock()
+        mock_payslip_result.all.return_value = []
         mock_session.execute.side_effect = [
-            mock_exit_result,      # Exit query
-            mock_sal_result,       # SalaryStructure query
-            mock_leave_result,     # LeaveBalance query
-            mock_loans_result,     # AdvanceLoan query
-            mock_payroll_input_result,  # PayrollAttendanceInput query
-            mock_unpaid_result,    # Unpaid payroll runs
+            mock_exit_result,
+            mock_employee_result,
+            mock_sal_result,
+            mock_statutory_result,
+            mock_payslip_result,
+            mock_unpaid_result,
         ]
         
-        with patch.object(calc_service, 'compute_gratuity', return_value=Decimal("0")):
-            with patch.object(calc_service, 'compute_leave_encashment', return_value=Decimal("0")):
-                with patch.object(calc_service, 'compute_notice_recovery', return_value=(Decimal("0"), Decimal("0"))):
-                    preview = await calc_service.calculate_fnf_preview(sample_exit_id)
+        with patch("app.services.fnf_calculation_service._table_available", new_callable=AsyncMock, side_effect=lambda _session, table: table == "payroll_run_employees"):
+            with patch.object(calc_service, 'compute_gratuity', return_value=Decimal("0")),                  patch.object(calc_service, 'compute_leave_encashment', return_value=Decimal("0")),                  patch.object(calc_service, 'compute_notice_recovery', return_value=(Decimal("0"), Decimal("0"))):
+                preview = await calc_service.calculate_fnf_preview(sample_exit_id)
         
         assert preview["pending_salary"] == 100000.0
 
