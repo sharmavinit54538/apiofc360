@@ -308,4 +308,4 @@ def test_prompt_injection_safety(client):
     from app.services.jd_normalizer import normalize_jd_inputs
     norm = normalize_jd_inputs(malicious_input)
     assert isinstance(norm.validation_warnings, list)
-    assert len(fallback["responsibilities"]) > 0
+    assert len(tpl["responsibilities"]) > 0

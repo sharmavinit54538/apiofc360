@@ -254,10 +254,15 @@ async def generate_recruitment_job_description(
     """Generate a structured, role-specific job description using AI."""
     from app.services.jd_generator_service import get_jd_generator_service
     from app.services.jd_normalizer import extract_authorized_company_context
+    import logging
+    import time
 
+    started = time.perf_counter()
     company_ctx = await extract_authorized_company_context(db, claims)
+    logging.getLogger(__name__).info("ai_jd_stage stage=organization_lookup duration_ms=%.1f", (time.perf_counter() - started) * 1000)
     generator = get_jd_generator_service()
     structured_jd = await generator.generate_structured_jd(payload, company_ctx)
+    logging.getLogger(__name__).info("ai_jd_stage stage=response_build duration_ms=%.1f", (time.perf_counter() - started) * 1000)
     return APIResponse[JobDescriptionStructuredResponse](
         success=True,
         message="Job description generated successfully",

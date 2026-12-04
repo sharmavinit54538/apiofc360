@@ -438,3 +438,25 @@ def test_rbac_super_admin_rejected_and_permitted_manager_allowed():
     finally:
         jgs_mod.get_jd_generator_service = orig_getter
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_jd_generation_timeout_is_bounded(monkeypatch):
+    import asyncio
+    from app.core.exceptions import AppException
+
+    service = JDGeneratorService()
+    monkeypatch.setattr(service, "_llm_timeout_seconds", lambda: 0.01)
+
+    async def slow_inference(*args, **kwargs):
+        await asyncio.sleep(0.1)
+
+    monkeypatch.setattr(service, "_generate_from_llm", slow_inference)
+    request = JobDescriptionStructuredRequest(job_title="Timeout Test Role", skills=["Python"])
+    with pytest.raises(AppException) as exc:
+        await service.generate_structured_jd(request)
+    assert exc.value.status_code == 504
+
+
+def test_recruiter_benefit_typo_normalization():
+    assert JDGeneratorService._parse_company_benefits("Tea Coffe") == ["Tea and coffee"]
