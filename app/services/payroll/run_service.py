@@ -21,6 +21,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import selectinload
 
 from app.models.employee import Employee
+from app.models.exit import EmployeeExit
 from app.models.company import Branch, Company, EmployeeEntityTransfer, EntityPayrollCalendar, LegalEntity
 from app.models.payroll import (
     AdvanceLoan,
@@ -37,19 +38,30 @@ from app.models.payroll_models import (
     ArrearLedger,
     Compensation,
     EmployeeYTDSalary,
+    FullAndFinalSettlement,
     PayComponent,
+    PaymentBatch,
+    PaymentBatchItem,
+    PayrollPaymentTransaction,
     PayrollPeriod,
     PayrollRunEmployee,
+    PayrollValidationException,
     VariableInput,
+)
+from app.services.payroll.attendance_integration_service import (
+    AttendanceIntegrationService,
+    _table_available,
 )
 from app.services.payroll.audit_service import PayrollAuditService
 from app.services.payroll.arrear_service import ArrearService
+from app.services.payroll.compensation_service import CompensationService
 from app.services.payroll.formula_evaluator import SafeFormulaEvaluator
 from app.services.payroll.money import (
     allocate_annual_paise, as_decimal, assert_payroll_reconciles,
-    paise_to_rupees, round_paise,
+    paise_to_rupees, round_paise, rupees_to_paise,
 )
-from app.services.payroll.statutory_service import StatutoryService
+from app.services.payroll.state_machine import PayrollRunStateMachine
+from app.services.payroll.statutory_service import StateStatutoryRule, StatutoryService
 from app.services.payroll.global_payroll import (
     CountryStatutoryInput,
     build_fx_snapshot,
@@ -138,12 +150,13 @@ class PayrollRunService:
             PayrollRun.company_id == target_company_id,
             PayrollRun.period_month == period.period_month,
             PayrollRun.period_year == period.period_year,
+            PayrollRun.status.notin_(("CANCELLED", "VOID", "REJECTED")),
         )
         if target_entity_id is not None:
             existing_stmt = existing_stmt.where(PayrollRun.legal_entity_id == target_entity_id)
         else:
             existing_stmt = existing_stmt.where(PayrollRun.legal_entity_id.is_(None))
-        existing_run = (await session.execute(existing_stmt)).scalar_one_or_none()
+        existing_run = (await session.execute(existing_stmt)).scalars().first()
         if existing_run is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -371,47 +384,430 @@ class PayrollRunService:
         )
 
     @classmethod
-    async def submit_for_approval(
-        cls, session: AsyncSession, run_id: uuid.UUID,
-        user_id: Optional[uuid.UUID] = None, user_role: Optional[str] = None,
+    async def _get_locked_run(
+        cls, session: AsyncSession, run_id: uuid.UUID, company_id: Optional[uuid.UUID] = None
+    ) -> PayrollRun:
+        stmt = (
+            select(PayrollRun)
+            .options(selectinload(PayrollRun.period))
+            .where(PayrollRun.id == run_id)
+            .with_for_update()
+        )
+        if company_id is not None:
+            stmt = stmt.where(PayrollRun.company_id == company_id)
+        run = (await session.execute(stmt.execution_options(populate_existing=True))).scalar_one_or_none()
+        if not run:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Payroll run '{run_id}' not found.",
+            )
+        return run
+
+    @classmethod
+    async def submit_for_review(
+        cls,
+        session: AsyncSession,
+        run_id: uuid.UUID,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> PayrollRun:
-        """Transition a calculated run from PROCESSED to PENDING_APPROVAL."""
-        run = await cls.get_run(session, run_id, company_id=company_id)
-        if run.status != "PROCESSED":
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Run must be PROCESSED before submission (current: {run.status}).")
+        """Transition a calculated run from PROCESSED to UNDER_REVIEW."""
+        run = await cls._get_locked_run(session, run_id, company_id=company_id)
+        PayrollRunStateMachine.assert_transition(run.status, "UNDER_REVIEW", context="submit for review")
         old_status = run.status
-        run.status = "PENDING_APPROVAL"
+        run.status = "UNDER_REVIEW"
         await PayrollAuditService.log_event(
-            session=session, entity_type="PayrollRun", entity_id=run.id, action="SUBMIT_FOR_APPROVAL",
-            company_id=run.company_id, actor_id=user_id, actor_role=user_role,
-            before_status=old_status, after_status=run.status, reason="Payroll run submitted for approval",
+            session=session,
+            entity_type="PayrollRun",
+            entity_id=run.id,
+            action="SUBMIT_FOR_REVIEW",
+            company_id=run.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=old_status,
+            after_status="UNDER_REVIEW",
+            reason="Payroll run submitted for review",
         )
         await session.commit()
         await session.refresh(run)
         return run
 
     @classmethod
-    async def mark_paid(
-        cls, session: AsyncSession, run_id: uuid.UUID,
-        user_id: Optional[uuid.UUID] = None, user_role: Optional[str] = None,
+    async def submit_for_approval(
+        cls,
+        session: AsyncSession,
+        run_id: uuid.UUID,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
+        target_status: str = "PENDING_APPROVAL",
     ) -> PayrollRun:
-        """Close the canonical lifecycle only after a locked run is paid."""
-        run = await cls.get_run(session, run_id, company_id=company_id)
-        if run.status != "LOCKED":
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Run must be LOCKED before payment (current: {run.status}).")
+        """Transition a calculated run from PROCESSED/UNDER_REVIEW to PENDING_APPROVAL/UNDER_REVIEW."""
+        run = await cls._get_locked_run(session, run_id, company_id=company_id)
+        clean_target = "UNDER_REVIEW" if str(target_status or "").upper() == "UNDER_REVIEW" else "PENDING_APPROVAL"
+        PayrollRunStateMachine.assert_transition(run.status, clean_target, context="submit for approval")
+        if run.validation_status == "BLOCKED":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Resolve all blocking payroll validation errors before submitting for approval.",
+            )
         old_status = run.status
-        run.status = "PAID"
-        run.paid_at = datetime.now()
-        payslips = (await session.execute(select(Payslip).where(Payslip.payroll_run_id == run.id))).scalars().all()
-        for payslip in payslips:
-            payslip.payment_status = "PAID"
-            payslip.payment_date = run.paid_at.date()
+        run.status = clean_target
         await PayrollAuditService.log_event(
-            session=session, entity_type="PayrollRun", entity_id=run.id, action="MARK_PAID",
-            company_id=run.company_id, actor_id=user_id, actor_role=user_role,
-            before_status=old_status, after_status=run.status, reason="Payroll run marked as paid",
+            session=session,
+            entity_type="PayrollRun",
+            entity_id=run.id,
+            action="SUBMIT_FOR_APPROVAL",
+            company_id=run.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=old_status,
+            after_status=run.status,
+            reason="Payroll run submitted for approval",
+        )
+        await session.commit()
+        await session.refresh(run)
+        return run
+
+    @classmethod
+    async def sync_run_payment_status(
+        cls,
+        session: AsyncSession,
+        run: PayrollRun,
+        *,
+        paid_at: Optional[datetime] = None,
+    ) -> str:
+        """Synchronize PayrollRun status (PAYMENT_PENDING / PARTIALLY_PAID / PAID) strictly from verified payslips."""
+        payslips = list(
+            (await session.execute(select(Payslip).where(Payslip.payroll_run_id == run.id))).scalars().all()
+        )
+        payable_slips = [p for p in payslips if round_paise(as_decimal(p.net_pay or 0) * 100) > 0]
+        if not payable_slips:
+            all_settled = bool(payslips) and all(str(p.payment_status or "").upper() == "PAID" for p in payslips)
+            if all_settled:
+                run.status = "PAID"
+                run.paid_at = paid_at or run.paid_at or datetime.now(UTC)
+                return "PAID"
+            return run.status
+
+        paid_count = sum(1 for p in payable_slips if str(p.payment_status or "").upper() == "PAID")
+        if paid_count == len(payable_slips):
+            run.status = "PAID"
+            run.paid_at = paid_at or run.paid_at or datetime.now(UTC)
+            for p in payslips:
+                if round_paise(as_decimal(p.net_pay or 0) * 100) == 0:
+                    p.payment_status = "PAID"
+                    p.payment_date = run.paid_at.date()
+        elif paid_count > 0:
+            run.status = "PARTIALLY_PAID"
+        else:
+            if run.status in {"FINALIZED", "LOCKED"}:
+                run.status = "PAYMENT_PENDING"
+        return run.status
+
+    @classmethod
+    async def mark_paid(
+        cls,
+        session: AsyncSession,
+        run_id: uuid.UUID,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+        company_id: Optional[uuid.UUID] = None,
+        *,
+        payment_reference: Optional[str] = None,
+        paid_amount_paise: Optional[int] = None,
+        payment_date: Optional[date] = None,
+        payment_mode: str = "NEFT",
+        evidence_notes: Optional[str] = None,
+        evidence_url: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        employee_payments: Optional[list[dict[str, Any]]] = None,
+    ) -> PayrollRun:
+        """Close or advance payroll disbursement ONLY after verified bank/batch payment reconciliation (P-01).
+
+        Never marks a payroll run or payslips PAID on an unverified HTTP call.
+        """
+        from app.api.payroll.permissions import enforce_maker_checker
+
+        run = await cls._get_locked_run(session, run_id, company_id=company_id)
+        if run.status not in PayrollRunStateMachine.PAYMENT_ELIGIBLE_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Run must be FINALIZED/LOCKED (or PAYMENT_PENDING/PARTIALLY_PAID) before payment confirmation "
+                    f"(current: {run.status})."
+                ),
+            )
+
+        payslips = list(
+            (await session.execute(select(Payslip).where(Payslip.payroll_run_id == run.id))).scalars().all()
+        )
+        if not payslips:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Payroll run has no payslips to disburse.")
+
+        clean_idem = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+        has_ppt_table = await _table_available(session, "payroll_payment_transactions")
+        if clean_idem and has_ppt_table and run.company_id is not None:
+            existing_tx = (
+                await session.execute(
+                    select(PayrollPaymentTransaction).where(
+                        PayrollPaymentTransaction.company_id == run.company_id,
+                        PayrollPaymentTransaction.idempotency_key == clean_idem,
+                    )
+                )
+            ).scalars().first()
+            if existing_tx is not None:
+                if existing_tx.run_id != run.id:
+                    raise HTTPException(status_code=409, detail="Idempotency-Key already used by another payroll run.")
+                return run
+
+        has_batch_table = await _table_available(session, "payment_batches")
+        batch_paid_by_emp: dict[uuid.UUID, PaymentBatchItem] = {}
+        if has_batch_table:
+            paid_items = (
+                await session.execute(
+                    select(PaymentBatchItem)
+                    .join(PaymentBatch, PaymentBatchItem.batch_id == PaymentBatch.id)
+                    .where(
+                        PaymentBatch.run_id == run.id,
+                        PaymentBatch.status.in_(("PAID", "PARTIAL", "RECONCILED")),
+                        PaymentBatchItem.status.in_(("PAID", "SUCCESS")),
+                    )
+                )
+            ).scalars().all()
+            for it in paid_items:
+                if it.utr_number or it.transaction_ref or it.payment_reference:
+                    batch_paid_by_emp[it.employee_id] = it
+
+        clean_ref = payment_reference.strip() if isinstance(payment_reference, str) and payment_reference.strip() else None
+        clean_evidence = (
+            evidence_notes.strip()
+            if isinstance(evidence_notes, str) and evidence_notes.strip()
+            else (evidence_url.strip() if isinstance(evidence_url, str) and evidence_url.strip() else None)
+        )
+
+        # Case 1: Reconcile strictly from verified PaymentBatch items when no manual payload is supplied
+        if not clean_ref and not employee_payments:
+            if not batch_paid_by_emp:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "Cannot mark payroll run as PAID without verified bank payment confirmation, "
+                        "transaction reference/UTR, and employee-wise payment reconciliation."
+                    ),
+                )
+            makers = list(dict.fromkeys(cls.maker_ids_for_run(run)))
+            await enforce_maker_checker(
+                session,
+                entity_type="PayrollRun",
+                entity_id=run.id,
+                company_id=run.company_id,
+                maker_ids=makers,
+                approver_id=user_id,
+                actor_role=user_role,
+                action="PAYMENT_RECONCILE",
+                before_status=run.status,
+                reason="Reconcile payroll run from verified payment batch items",
+            )
+            now = datetime.now(UTC)
+            eff_pdate = payment_date or now.date()
+            for slip in payslips:
+                paid_it = batch_paid_by_emp.get(slip.employee_id)
+                if paid_it is None:
+                    continue
+                expected_slip_paise = round_paise(as_decimal(slip.net_pay or 0) * 100)
+                if int(paid_it.amount_paise or 0) != expected_slip_paise:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=f"Paid batch amount mismatch for employee {slip.employee_id}: expected {expected_slip_paise} paise, got {paid_it.amount_paise}.",
+                    )
+                slip.payment_status = "PAID"
+                slip.payment_date = (paid_it.payment_date.date() if getattr(paid_it, "payment_date", None) else eff_pdate)
+                slip.payment_reference = paid_it.utr_number or paid_it.transaction_ref or paid_it.payment_reference
+            old_status = run.status
+            new_status = await cls.sync_run_payment_status(session, run, paid_at=now)
+            await PayrollAuditService.log_event(
+                session=session,
+                entity_type="PayrollRun",
+                entity_id=run.id,
+                action="PAYMENT_RECONCILED",
+                company_id=run.company_id,
+                actor_id=user_id,
+                actor_role=user_role,
+                before_status=old_status,
+                after_status=new_status,
+                reason=f"Verified payment reconciliation for {len(batch_paid_by_emp)} employee(s)",
+            )
+            await session.commit()
+            await session.refresh(run)
+            return run
+
+        # Case 2: Authorized manual bank transfer reconciliation (P-01)
+        if not clean_evidence:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Authorized manual bank reconciliation requires supporting evidence or verification notes.",
+            )
+
+        makers = list(dict.fromkeys(cls.maker_ids_for_run(run)))
+        await enforce_maker_checker(
+            session,
+            entity_type="PayrollRun",
+            entity_id=run.id,
+            company_id=run.company_id,
+            maker_ids=makers,
+            approver_id=user_id,
+            actor_role=user_role,
+            action="MANUAL_PAYMENT_RECONCILE",
+            before_status=run.status,
+            reason=clean_evidence,
+        )
+
+        now = datetime.now(UTC)
+        eff_pdate = payment_date or now.date()
+        slips_by_emp = {p.employee_id: p for p in payslips}
+        unpaid_payable_slips = [
+            p for p in payslips
+            if round_paise(as_decimal(p.net_pay or 0) * 100) > 0 and str(p.payment_status or "").upper() != "PAID"
+        ]
+
+        emp_tx_rows: list[dict[str, Any]] = []
+        if employee_payments:
+            for idx, entry in enumerate(employee_payments):
+                try:
+                    eid = uuid.UUID(str(entry.get("employee_id") or entry.get("employeeId")))
+                except (ValueError, TypeError) as exc:
+                    raise HTTPException(status_code=422, detail=f"Invalid employee_id at row {idx}.") from exc
+                slip = slips_by_emp.get(eid)
+                if slip is None:
+                    raise HTTPException(status_code=404, detail=f"Payslip for employee '{eid}' not found in this run.")
+                tx_ref = str(entry.get("transaction_reference") or entry.get("utr_number") or clean_ref or "").strip()
+                if not tx_ref:
+                    raise HTTPException(status_code=422, detail=f"Transaction reference/UTR is required for employee '{eid}'.")
+                row_status = str(entry.get("status") or "PAID").strip().upper()
+                expected_p = round_paise(as_decimal(slip.net_pay or 0) * 100)
+                amt_p = entry.get("paid_amount_paise")
+                if amt_p is None and entry.get("amount") is not None:
+                    amt_p = rupees_to_paise(entry["amount"])
+                amt_p = int(amt_p) if amt_p is not None else expected_p
+                if row_status == "PAID":
+                    if str(slip.payment_status or "").upper() == "PAID":
+                        raise HTTPException(status_code=409, detail=f"Duplicate payout blocked: payslip for '{eid}' is already PAID.")
+                    if amt_p != expected_p:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"Payment amount mismatch for employee '{eid}': expected {expected_p} paise, got {amt_p}.",
+                        )
+                emp_tx_rows.append({
+                    "slip": slip,
+                    "expected_paise": expected_p,
+                    "paid_paise": amt_p if row_status == "PAID" else 0,
+                    "status": "PAID" if row_status == "PAID" else "FAILED",
+                    "tx_ref": tx_ref,
+                    "failure_reason": entry.get("failure_reason") or entry.get("error_message"),
+                })
+        else:
+            if not clean_ref:
+                raise HTTPException(status_code=422, detail="Payment transaction reference / UTR is required.")
+            expected_total = sum(round_paise(as_decimal(p.net_pay or 0) * 100) for p in unpaid_payable_slips)
+            if not unpaid_payable_slips:
+                raise HTTPException(status_code=409, detail="All payable payslips in this run have already been marked PAID.")
+            if paid_amount_paise is None or int(paid_amount_paise) != expected_total:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Verified payment amount mismatch: expected {expected_total} paise across {len(unpaid_payable_slips)} unpaid payslip(s), received {paid_amount_paise}.",
+                )
+            for p in unpaid_payable_slips:
+                expected_p = round_paise(as_decimal(p.net_pay or 0) * 100)
+                emp_tx_rows.append({
+                    "slip": p,
+                    "expected_paise": expected_p,
+                    "paid_paise": expected_p,
+                    "status": "PAID",
+                    "tx_ref": clean_ref,
+                    "failure_reason": None,
+                })
+
+        used_refs = {r["tx_ref"] for r in emp_tx_rows if r["status"] == "PAID" and r["tx_ref"]}
+        if has_ppt_table and used_refs and run.company_id is not None:
+            other_ref = (
+                await session.execute(
+                    select(PayrollPaymentTransaction).where(
+                        PayrollPaymentTransaction.company_id == run.company_id,
+                        PayrollPaymentTransaction.transaction_reference.in_(used_refs),
+                        PayrollPaymentTransaction.run_id != run.id,
+                        PayrollPaymentTransaction.status.in_(("VERIFIED", "PAID")),
+                    )
+                )
+            ).scalars().first()
+            if other_ref is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Transaction reference '{other_ref.transaction_reference}' has already been reconciled to another disbursement.",
+                )
+
+        for row in emp_tx_rows:
+            slip = row["slip"]
+            if row["status"] == "PAID":
+                slip.payment_status = "PAID"
+                slip.payment_reference = row["tx_ref"]
+                slip.payment_date = eff_pdate
+            else:
+                slip.payment_status = "FAILED"
+                slip.payment_reference = row["tx_ref"]
+                slip.payment_date = None
+
+            if has_ppt_table and run.company_id is not None:
+                per_row_idem = f"{clean_idem}:{slip.employee_id}" if clean_idem else None
+                session.add(
+                    PayrollPaymentTransaction(
+                        id=uuid.uuid4(),
+                        company_id=run.company_id,
+                        entity_type="PAYROLL_RUN",
+                        run_id=run.id,
+                        payslip_id=slip.id,
+                        employee_id=slip.employee_id,
+                        payment_mode=(payment_mode or "NEFT").upper(),
+                        idempotency_key=per_row_idem,
+                        expected_amount_paise=row["expected_paise"],
+                        paid_amount_paise=row["paid_paise"],
+                        transaction_reference=row["tx_ref"],
+                        utr_number=row["tx_ref"],
+                        evidence_url=evidence_url,
+                        evidence_notes=clean_evidence,
+                        status="PAID" if row["status"] == "PAID" else "FAILED",
+                        failure_reason=row["failure_reason"],
+                        is_immutable=(row["status"] == "PAID"),
+                        initiated_by=user_id,
+                        initiated_at=now,
+                        reconciled_by=user_id,
+                        reconciled_at=now,
+                        payment_date=eff_pdate,
+                    )
+                )
+
+        old_status = run.status
+        new_status = await cls.sync_run_payment_status(session, run, paid_at=now)
+
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="PayrollRun",
+            entity_id=run.id,
+            action="MANUAL_PAYMENT_RECONCILED",
+            company_id=run.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=old_status,
+            after_status=new_status,
+            reason=f"Authorized bank reconciliation ({clean_ref or 'batch'}): {clean_evidence}",
+            extra_data={
+                "payment_reference": clean_ref,
+                "payment_mode": payment_mode,
+                "paid_rows": sum(1 for r in emp_tx_rows if r["status"] == "PAID"),
+                "failed_rows": sum(1 for r in emp_tx_rows if r["status"] == "FAILED"),
+                "idempotency_key": clean_idem,
+            },
         )
         await session.commit()
         await session.refresh(run)
@@ -433,14 +829,13 @@ class PayrollRunService:
         allow_legacy: bool = False,
         company_id: Optional[uuid.UUID] = None,
     ) -> PayrollRun:
-        run = await cls.get_run(session, run_id, company_id=company_id)
-        allowed = {"PENDING_APPROVAL"}
-        if allow_legacy:
-            allowed.update({"DRAFT", "VALIDATED", "PROCESSED"})
-        if run.status not in allowed:
+        _ = allow_legacy  # Legacy bypass permanently removed (P-02)
+        run = await cls._get_locked_run(session, run_id, company_id=company_id)
+        PayrollRunStateMachine.assert_transition(run.status, "APPROVED", context="approve payroll run")
+        if run.validation_status == "BLOCKED":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Run must be PENDING_APPROVAL before approval (current: {run.status}).",
+                detail="Cannot approve a payroll run with unresolved blocking validation errors.",
             )
 
         # Enforce strict maker-checker (raises 403 MAKER_CHECKER_VIOLATION).
@@ -449,7 +844,7 @@ class PayrollRunService:
         old_status = run.status
         run.status = "APPROVED"
         run.approved_by = user_id
-        run.approved_at = datetime.now()
+        run.approved_at = datetime.now(UTC)
         run.comments = comments
 
         audit_reason = comments or "Approved payroll run"
@@ -482,23 +877,39 @@ class PayrollRunService:
         legacy: bool = False,
         company_id: Optional[uuid.UUID] = None,
     ) -> PayrollRun:
-        run = await cls.get_run(session, run_id, company_id=company_id)
-        allowed = {"APPROVED", "PROCESSED", "DRAFT", "VALIDATED", "PENDING_APPROVAL"} if legacy else {"APPROVED"}
-        if run.status not in allowed:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Run must be APPROVED before locking (current: {run.status}).",
-            )
+        run = await cls._get_locked_run(session, run_id, company_id=company_id)
+        target_status = "FINALIZED" if legacy else "LOCKED"
+        PayrollRunStateMachine.assert_transition(run.status, target_status, context="finalize payroll run")
 
         # Enforce strict maker-checker for finalization too.
         await cls._check_maker_checker(session, run, user_id, user_role, action="FINALIZE" if legacy else "LOCK")
 
         old_status = run.status
-        run.status = "FINALIZED" if legacy else ("LOCKED" if lock else "APPROVED")
-        run.is_locked = lock
+        run.status = target_status
+        run.is_locked = True  # Finalized runs are strictly immutable (P-02)
         run.finalized_by = user_id
-        run.finalized_at = datetime.now()
+        run.finalized_at = datetime.now(UTC)
         run.notes = notes
+
+        # Lock all approved VariableInputs consumed in this period/company (P-06)
+        if run.period_id is not None and await _table_available(session, "variable_inputs"):
+            lock_stmt = (
+                update(VariableInput)
+                .where(
+                    VariableInput.period_id == run.period_id,
+                    VariableInput.status == "APPROVED",
+                )
+            )
+            if run.company_id is not None:
+                lock_stmt = lock_stmt.where(VariableInput.company_id == run.company_id)
+            await session.execute(lock_stmt.values(is_locked=True))
+
+        # Freeze PayrollRunEmployee rows in this finalized run
+        await session.execute(
+            update(PayrollRunEmployee)
+            .where(PayrollRunEmployee.run_id == run.id)
+            .values(status="FINALIZED")
+        )
 
         audit_reason = notes or "Finalized payroll run"
 
@@ -529,17 +940,18 @@ class PayrollRunService:
         user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> PayrollRun:
-        run = await cls.get_run(session, run_id, company_id=company_id)
-        if run.status in ("FINALIZED", "LOCKED", "PAID"):
+        run = await cls._get_locked_run(session, run_id, company_id=company_id)
+        if run.is_locked or run.status in PayrollRunStateMachine.FINALIZED_STATUSES | {"PAYMENT_PENDING", "PARTIALLY_PAID", "PAID"}:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=status.HTTP_409_CONFLICT,
                 detail="Finalized, locked, or disbursed runs cannot be rejected.",
             )
+        PayrollRunStateMachine.assert_transition(run.status, "REJECTED", context="reject payroll run")
 
         old_status = run.status
         run.status = "REJECTED"
         run.rejected_by = user_id
-        run.rejected_at = datetime.now()
+        run.rejected_at = datetime.now(UTC)
         run.rejection_reason = reason
         run.comments = comments
 
@@ -569,14 +981,11 @@ class PayrollRunService:
         company_id: Optional[uuid.UUID] = None,
         reason: Optional[str] = None,
     ) -> PayrollRun:
-        run = await cls.get_run(session, run_id, company_id=company_id)
-        if run.status in ("FINALIZED", "LOCKED", "PAID") or run.is_locked:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Finalized, locked, or disbursed payroll runs cannot be cancelled.",
-            )
+        run = await cls._get_locked_run(session, run_id, company_id=company_id)
         if run.status == "CANCELLED":
             return run
+        PayrollRunStateMachine.assert_mutable(run.status, is_locked=bool(run.is_locked))
+        PayrollRunStateMachine.assert_transition(run.status, "CANCELLED", context="cancel payroll run")
 
         old_status = run.status
         run.status = "CANCELLED"
@@ -610,17 +1019,18 @@ class PayrollRunService:
         user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> PayrollRun:
-        run = await cls.get_run(session, run_id, company_id=company_id)
-        if run.status in ("FINALIZED", "LOCKED", "PAID"):
+        run = await cls._get_locked_run(session, run_id, company_id=company_id)
+        if run.is_locked or run.status in PayrollRunStateMachine.FINALIZED_STATUSES | {"PAYMENT_PENDING", "PARTIALLY_PAID", "PAID"}:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Finalized or locked runs cannot be sent back.",
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Finalized, locked, or disbursed runs cannot be sent back.",
             )
+        PayrollRunStateMachine.assert_transition(run.status, "DRAFT", context="send back payroll run")
 
         old_status = run.status
         run.status = "DRAFT"
         run.sent_back_by = user_id
-        run.sent_back_at = datetime.now()
+        run.sent_back_at = datetime.now(UTC)
         run.sent_back_reason = reason
         run.comments = comments
 
@@ -736,15 +1146,79 @@ class PayrollRunService:
         run_id: uuid.UUID,
         company_id: Optional[uuid.UUID] = None,
     ) -> dict[str, str]:
-        run = await cls.get_run(session, run_id, company_id=company_id)
-        if run.status in ("FINALIZED", "LOCKED", "PAID"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Finalized, locked, or disbursed payroll runs cannot be deleted.",
-            )
+        run = await cls._get_locked_run(session, run_id, company_id=company_id)
+        PayrollRunStateMachine.assert_mutable(run.status, is_locked=bool(run.is_locked))
         await session.delete(run)
         await session.commit()
         return {"message": f"Payroll run {run_id} deleted successfully."}
+
+    @classmethod
+    async def _evaluate_employee_eligibility(
+        cls,
+        *,
+        emp: Employee,
+        period_start: date,
+        period_end: date,
+        exit_row: Optional[EmployeeExit],
+        fnf_settled: bool,
+        has_paid_other_run: bool,
+        has_pending_arrears: bool,
+        has_approved_var_earnings: bool,
+    ) -> tuple[bool, Optional[str], Optional[date], bool, bool]:
+        """Determine payroll eligibility for an employee in [period_start, period_end] (P-07).
+
+        Returns:
+            (eligible, exclusion_code_or_reason, effective_exit_date, is_earnings_only_exited, is_suspended)
+        """
+        if bool(getattr(emp, "is_deleted", False)):
+            return False, "EXCLUDED_DELETED", None, False, False
+
+        status_u = str(getattr(emp, "status", "") or "").strip().upper()
+        emp_status_u = str(getattr(emp, "employment_status", "") or "").strip().upper()
+        is_active_flag = getattr(emp, "is_active", True)
+
+        if status_u == "DRAFT" and is_active_flag is False:
+            return False, "EXCLUDED_DRAFT_INACTIVE", None, False, False
+        if status_u in {"ARCHIVED", "DELETED"}:
+            return False, f"EXCLUDED_STATUS_{status_u}", None, False, False
+
+        meta = getattr(emp, "onboarding_data", None) or getattr(emp, "role_metadata", None) or {}
+        if isinstance(meta, dict) and meta.get("payroll_eligible") is False:
+            return False, "EXCLUDED_BY_PAYROLL_POLICY", None, False, False
+
+        if has_paid_other_run:
+            return False, "EXCLUDED_DUPLICATE_PERIOD_PAYSLIP", None, False, False
+
+        joining = getattr(emp, "joining_date", None)
+        if joining is not None and joining > period_end:
+            return False, "EXCLUDED_FUTURE_JOINER", None, False, False
+
+        # Resolve exit/termination date from EmployeeExit record or deactivated_at
+        eff_exit_date: Optional[date] = None
+        if exit_row is not None and str(getattr(exit_row, "status", "") or "").upper() not in {"CANCELLED", "WITHDRAWN", "REJECTED"}:
+            eff_exit_date = getattr(exit_row, "effective_date", None) or getattr(exit_row, "last_working_date", None)
+        if eff_exit_date is None and getattr(emp, "deactivated_at", None) is not None and emp.is_deactivated:
+            eff_exit_date = emp.deactivated_at.date()
+
+        is_suspended = (status_u == "SUSPENDED" or emp_status_u == "SUSPENDED")
+
+        # Employee ended prior to period_start or is exited/terminated with no worked period days
+        ended_before_period = (eff_exit_date is not None and eff_exit_date < period_start)
+        deactivated_no_exit_date = (eff_exit_date is None and emp.is_deactivated)
+
+        if ended_before_period or deactivated_no_exit_date:
+            if not fnf_settled and (has_pending_arrears or has_approved_var_earnings):
+                # Exited/inactive employee with legitimate unpaid approved earnings -> earnings-only payout
+                return True, None, eff_exit_date, True, is_suspended
+            return False, "EXCLUDED_EXITED_BEFORE_PERIOD", eff_exit_date, False, is_suspended
+
+        # Notice period / mid-month exit: still include for worked days if not already F&F settled for full salary
+        if fnf_settled and eff_exit_date is not None and eff_exit_date <= period_end:
+            if has_pending_arrears or has_approved_var_earnings:
+                return True, None, eff_exit_date, True, is_suspended
+            return False, "EXCLUDED_ROUTED_TO_FNF", eff_exit_date, False, is_suspended
+
+        return True, None, eff_exit_date, False, is_suspended
 
     @classmethod
     async def validate_run(
@@ -753,69 +1227,515 @@ class PayrollRunService:
         run_id: uuid.UUID,
         company_id: Optional[uuid.UUID] = None,
     ) -> dict[str, Any]:
-        """Perform pre-check validations on all eligible employees for this run."""
-        run = await cls.get_run(session, run_id, company_id=company_id)
+        """Perform categorized pre-payroll checks across all eligible employees (P-09 / P-11 / P-12)."""
+        from sqlalchemy import delete as sa_delete
 
-        # Fetch active employees.
-        # `bank_accounts` is eagerly loaded (selectinload) because it is accessed
-        # below for the "Missing primary bank account" pre-check.  Without the
-        # eager load SQLAlchemy would emit an implicit lazy-load inside the async
-        # session and raise `MissingGreenlet` (surfaced as a 500).
+        run = await cls.get_run(session, run_id, company_id=company_id)
+        period_record = await session.get(PayrollPeriod, run.period_id) if run.period_id else None
+        last_day = calendar.monthrange(run.period_year, run.period_month)[1]
+        period_start = (
+            period_record.start_date
+            if period_record and period_record.start_date
+            else date(run.period_year, run.period_month, 1)
+        )
+        period_end = (
+            period_record.end_date
+            if period_record and period_record.end_date
+            else date(run.period_year, run.period_month, last_day)
+        )
+
+        # Load company & statutory config
+        company_obj = await session.get(Company, run.company_id) if run.company_id else None
+        tenant_cfg_stmt = select(StatutoryComplianceConfig).where(
+            StatutoryComplianceConfig.is_active == True,  # noqa: E712
+            StatutoryComplianceConfig.effective_from <= period_start,
+        )
+        if run.company_id:
+            tenant_cfg_stmt = tenant_cfg_stmt.where(
+                or_(
+                    StatutoryComplianceConfig.company_id == run.company_id,
+                    StatutoryComplianceConfig.company_id.is_(None),
+                )
+            ).order_by(
+                case((StatutoryComplianceConfig.company_id == run.company_id, 1), else_=0).desc(),
+                StatutoryComplianceConfig.effective_from.desc(),
+                StatutoryComplianceConfig.created_at.desc(),
+            )
+        config_row = (await session.execute(tenant_cfg_stmt.limit(1))).scalar_one_or_none()
+        config = config_row or StatutoryComplianceConfig()
+
+        structured_issues: list[dict[str, Any]] = []
+
+        # 1. Duplicate active payroll run check
+        dup_stmt = select(PayrollRun).where(
+            PayrollRun.company_id == run.company_id,
+            PayrollRun.period_month == run.period_month,
+            PayrollRun.period_year == run.period_year,
+            PayrollRun.id != run.id,
+            PayrollRun.status.notin_(("CANCELLED", "VOID", "REJECTED")),
+        )
+        if run.legal_entity_id is not None:
+            dup_stmt = dup_stmt.where(PayrollRun.legal_entity_id == run.legal_entity_id)
+        else:
+            dup_stmt = dup_stmt.where(PayrollRun.legal_entity_id.is_(None))
+        dup_run = (await session.execute(dup_stmt)).scalars().first()
+        if dup_run is not None:
+            structured_issues.append({
+                "employee_id": None,
+                "name": "Organization Payroll",
+                "code": "DUPLICATE_PAYROLL_RUN",
+                "severity": "BLOCKING_ERROR",
+                "category": "GENERAL",
+                "message": f"Another payroll run ({dup_run.run_number}, {dup_run.status}) already exists for {run.period_month:02d}/{run.period_year}.",
+                "issues": ["Duplicate payroll run detected"],
+            })
+
+        # 2. Missing statutory configuration check
+        if config_row is None and run.company_id is not None:
+            structured_issues.append({
+                "employee_id": None,
+                "name": "Statutory Compliance",
+                "code": "MISSING_STATUTORY_CONFIG",
+                "severity": "BLOCKING_ERROR",
+                "category": "STATUTORY",
+                "message": "No active statutory compliance configuration found for this organization.",
+                "issues": ["Missing statutory configuration"],
+            })
+
+        # 3. Bulk preload employees + dependencies (zero N+1 queries)
         emp_stmt = (
             select(Employee)
             .options(selectinload(Employee.bank_accounts))
-            .where(Employee.is_deleted == False)
+            .where(Employee.is_deleted == False)  # noqa: E712
         )
         if run.company_id:
             emp_stmt = emp_stmt.where(Employee.company_id == run.company_id)
         if run.legal_entity_id:
             emp_stmt = emp_stmt.where(Employee.legal_entity_id == run.legal_entity_id)
-        employees = (await session.execute(emp_stmt)).scalars().all()
+        employees = list((await session.execute(emp_stmt)).scalars().all())
+        emp_ids = [e.id for e in employees]
 
-        issues: list[dict[str, Any]] = []
-        for emp in employees:
-            emp_issues = []
-            if not emp.pan_number:
-                emp_issues.append("Missing PAN number")
-            if not emp.bank_accounts and not getattr(emp, "bank_account_number", None):
-                emp_issues.append("Missing primary bank account")
+        comps_by_emp: dict[uuid.UUID, list[Compensation]] = {}
+        sals_by_emp: dict[uuid.UUID, list[SalaryStructure]] = {}
+        exits_by_emp: dict[uuid.UUID, EmployeeExit] = {}
+        fnf_settled_emps: set[uuid.UUID] = set()
+        paid_other_emps: set[uuid.UUID] = set()
+        var_by_emp: dict[uuid.UUID, list[VariableInput]] = {}
+        arrear_emps: set[uuid.UUID] = set()
 
-            # Check if compensation or salary structure exists
-            comp_stmt = select(Compensation).where(
-                Compensation.employee_id == emp.id, Compensation.status == "ACTIVE"
-            )
-            has_comp = (await session.execute(comp_stmt)).scalar_one_or_none()
-            if not has_comp:
-                # Fallback check salary structure
-                sal_stmt = select(SalaryStructure).where(
-                    SalaryStructure.employee_id == emp.id, SalaryStructure.is_active == True
+        if emp_ids:
+            for c in (await session.execute(
+                select(Compensation).where(
+                    Compensation.employee_id.in_(emp_ids),
+                    Compensation.status.in_(("ACTIVE", "SCHEDULED", "SUPERSEDED")),
                 )
-                has_sal = (await session.execute(sal_stmt)).scalar_one_or_none()
-                if not has_sal:
-                    emp_issues.append("No active Compensation or Salary Structure defined")
+            )).scalars().all():
+                comps_by_emp.setdefault(c.employee_id, []).append(c)
 
-            if emp_issues:
-                issues.append({
-                    "employee_id": str(emp.id),
-                    "name": f"{emp.first_name} {emp.last_name}".strip(),
-                    "issues": emp_issues,
-                })
+            for s in (await session.execute(
+                select(SalaryStructure).where(
+                    SalaryStructure.employee_id.in_(emp_ids),
+                    SalaryStructure.is_active == True,  # noqa: E712
+                ).order_by(desc(SalaryStructure.effective_from), desc(SalaryStructure.created_at))
+            )).scalars().all():
+                sals_by_emp.setdefault(s.employee_id, []).append(s)
 
-        run.validation_status = "WARNING" if issues else "VALID"
-        run.validation_errors = issues
-        # Validation is an explicit lifecycle transition.  Warnings are
-        # reviewable and do not prevent a validated run from being processed.
-        if run.status == "DRAFT":
+            if await _table_available(session, "employee_exits"):
+                for ex in (await session.execute(
+                    select(EmployeeExit).where(
+                        EmployeeExit.employee_id.in_(emp_ids),
+                        EmployeeExit.is_deleted == False,  # noqa: E712
+                    ).order_by(desc(EmployeeExit.created_at))
+                )).scalars().all():
+                    if ex.employee_id not in exits_by_emp:
+                        exits_by_emp[ex.employee_id] = ex
+
+            if await _table_available(session, "full_and_final_settlements"):
+                for fid in (await session.execute(
+                    select(FullAndFinalSettlement.employee_id).where(
+                        FullAndFinalSettlement.employee_id.in_(emp_ids),
+                        FullAndFinalSettlement.status.in_(("FINALIZED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID", "SETTLED")),
+                    )
+                )).scalars().all():
+                    fnf_settled_emps.add(fid)
+
+            for p_emp_id in (await session.execute(
+                select(Payslip.employee_id)
+                .join(PayrollRun, Payslip.payroll_run_id == PayrollRun.id)
+                .where(
+                    Payslip.employee_id.in_(emp_ids),
+                    Payslip.payroll_run_id != run.id,
+                    Payslip.period_month == run.period_month,
+                    Payslip.period_year == run.period_year,
+                    PayrollRun.status.notin_(("CANCELLED", "VOID", "REJECTED")),
+                    or_(Payslip.payment_status == "PAID", PayrollRun.is_locked.is_(True)),
+                )
+            )).scalars().all():
+                paid_other_emps.add(p_emp_id)
+
+            if run.period_id is not None and await _table_available(session, "variable_inputs"):
+                v_stmt = select(VariableInput).where(
+                    VariableInput.employee_id.in_(emp_ids),
+                    VariableInput.period_id == run.period_id,
+                )
+                if run.company_id is not None:
+                    v_stmt = v_stmt.where(VariableInput.company_id == run.company_id)
+                for vi in (await session.execute(v_stmt)).scalars().all():
+                    var_by_emp.setdefault(vi.employee_id, []).append(vi)
+
+            for a in await ArrearService.pending_for_run(session, run):
+                arrear_emps.add(a.employee_id)
+
+        # Build eligibility context & bulk attendance snapshot
+        eligibility_map: dict[uuid.UUID, tuple[bool, Optional[str], Optional[date], bool, bool]] = {}
+        eligible_ids: list[uuid.UUID] = []
+        joining_dates: dict[uuid.UUID, Optional[date]] = {}
+        exit_dates: dict[uuid.UUID, Optional[date]] = {}
+        suspensions: dict[uuid.UUID, bool] = {}
+
+        for emp in employees:
+            emp_vars = var_by_emp.get(emp.id, [])
+            has_app_var = any(str(v.status).upper() == "APPROVED" and int(v.amount_paise or 0) > 0 for v in emp_vars)
+            elig = await cls._evaluate_employee_eligibility(
+                emp=emp,
+                period_start=period_start,
+                period_end=period_end,
+                exit_row=exits_by_emp.get(emp.id),
+                fnf_settled=(emp.id in fnf_settled_emps),
+                has_paid_other_run=(emp.id in paid_other_emps),
+                has_pending_arrears=(emp.id in arrear_emps),
+                has_approved_var_earnings=has_app_var,
+            )
+            eligibility_map[emp.id] = elig
+            if elig[0]:
+                eligible_ids.append(emp.id)
+                joining_dates[emp.id] = getattr(emp, "joining_date", None)
+                exit_dates[emp.id] = elig[2]
+                suspensions[emp.id] = elig[4]
+
+        att_bulk = await AttendanceIntegrationService.resolve_period_attendance_bulk(
+            session,
+            company_id=run.company_id,
+            employee_ids=eligible_ids,
+            period_month=run.period_month,
+            period_year=run.period_year,
+            period_start=period_start,
+            period_end=period_end,
+            joining_dates=joining_dates,
+            exit_dates=exit_dates,
+            suspension_flags=suspensions,
+            config=config,
+            company_hr_settings=(getattr(company_obj, "hr_settings", None) if company_obj else None),
+        )
+
+        # Preserve manually RESOLVED exceptions in DB so resolved attendance/warning overrides stick
+        resolved_keys: set[tuple[Optional[uuid.UUID], str]] = set()
+        has_pve_table = await _table_available(session, "payroll_validation_exceptions")
+        if has_pve_table:
+            existing_resolved = (
+                await session.execute(
+                    select(PayrollValidationException).where(
+                        PayrollValidationException.run_id == run.id,
+                        PayrollValidationException.status.in_(("RESOLVED", "IGNORED")),
+                    )
+                )
+            ).scalars().all()
+            for r_ex in existing_resolved:
+                resolved_keys.add((r_ex.employee_id, r_ex.code))
+            await session.execute(
+                sa_delete(PayrollValidationException).where(
+                    PayrollValidationException.run_id == run.id,
+                    PayrollValidationException.status == "OPEN",
+                )
+            )
+
+        require_attendance = bool(getattr(config, "require_attendance_for_payroll", False))
+        new_pve_rows: list[PayrollValidationException] = []
+
+        def _add_issue(
+            *,
+            emp: Optional[Employee],
+            code: str,
+            severity: str,
+            category: str,
+            message: str,
+            details: Optional[dict[str, Any]] = None,
+        ) -> None:
+            eid = emp.id if emp else None
+            # Allow manually RESOLVED warnings / attendance override (never bypasses BLOCKING_ERROR for missing salary structure or duplicate run!)
+            if (eid, code) in resolved_keys and code not in {"MISSING_SALARY_STRUCTURE", "DUPLICATE_PAYROLL_RUN", "INVALID_SALARY_COMPONENT", "NEGATIVE_NET_PAY"}:
+                return
+            structured_issues.append({
+                "employee_id": str(eid) if eid else None,
+                "name": f"{emp.first_name} {emp.last_name}".strip() if emp else category,
+                "code": code,
+                "severity": severity,
+                "category": category,
+                "message": message,
+                "issues": [message],
+                **(details or {}),
+            })
+            if has_pve_table and run.company_id is not None:
+                new_pve_rows.append(
+                    PayrollValidationException(
+                        id=uuid.uuid4(),
+                        company_id=run.company_id,
+                        run_id=run.id,
+                        period_id=run.period_id,
+                        employee_id=eid,
+                        code=code,
+                        severity=severity,
+                        category=category,
+                        message=message,
+                        details_json=details or {},
+                        status="OPEN",
+                    )
+                )
+
+        # If organization-level issues already exist, persist them too
+        for top_issue in list(structured_issues):
+            if has_pve_table and run.company_id is not None:
+                new_pve_rows.append(
+                    PayrollValidationException(
+                        id=uuid.uuid4(),
+                        company_id=run.company_id,
+                        run_id=run.id,
+                        period_id=run.period_id,
+                        employee_id=None,
+                        code=top_issue["code"],
+                        severity=top_issue["severity"],
+                        category=top_issue["category"],
+                        message=top_issue["message"],
+                        details_json={},
+                        status="OPEN",
+                    )
+                )
+
+        for emp in employees:
+            elig = eligibility_map[emp.id]
+            if not elig[0]:
+                _add_issue(
+                    emp=emp,
+                    code=str(elig[1] or "EMPLOYEE_EXCLUDED"),
+                    severity="INFORMATION",
+                    category="ELIGIBILITY",
+                    message=f"{emp.first_name} {emp.last_name} excluded from period payroll ({elig[1]}).".strip(),
+                )
+                continue
+
+            is_earnings_only = elig[3]
+            emp_comps = comps_by_emp.get(emp.id, [])
+            emp_sals = [s for s in sals_by_emp.get(emp.id, []) if s.effective_from <= period_end]
+            comp_segments = CompensationService.resolve_period_compensation_segments(emp_comps, period_start, period_end)
+
+            if not is_earnings_only and not comp_segments and not emp_sals:
+                _add_issue(
+                    emp=emp,
+                    code="MISSING_SALARY_STRUCTURE",
+                    severity="BLOCKING_ERROR",
+                    category="COMPENSATION",
+                    message=f"{emp.first_name} {emp.last_name} has no active Compensation or Salary Structure for this period.",
+                )
+            elif comp_segments:
+                for seg_comp, _, _, _ in comp_segments:
+                    b_p = int(seg_comp.basic_monthly_paise or 0)
+                    h_p = int(seg_comp.hra_monthly_paise or 0)
+                    s_p = int(seg_comp.special_allowance_monthly_paise or 0)
+                    c_p = int(seg_comp.ctc_annual_paise or 0)
+                    if min(b_p, h_p, s_p, c_p) < 0 or (c_p > 0 and (b_p + h_p + s_p) > (c_p // 12) + 12):
+                        _add_issue(
+                            emp=emp,
+                            code="INVALID_SALARY_COMPONENT",
+                            severity="BLOCKING_ERROR",
+                            category="COMPENSATION",
+                            message=f"{emp.first_name} {emp.last_name} has invalid compensation component breakup exceeding CTC.",
+                        )
+                        break
+
+            # Future scheduled compensation informational notice
+            if any(c.effective_date > period_end for c in emp_comps):
+                _add_issue(
+                    emp=emp,
+                    code="SCHEDULED_COMPENSATION_FUTURE",
+                    severity="INFORMATION",
+                    category="COMPENSATION",
+                    message=f"{emp.first_name} {emp.last_name} has a future-effective salary revision scheduled after {period_end}.",
+                )
+
+            att_snap = att_bulk.get(emp.id, {})
+            if not is_earnings_only and not att_snap.get("has_attendance_data", False):
+                _add_issue(
+                    emp=emp,
+                    code="MISSING_REQUIRED_ATTENDANCE" if require_attendance else "MISSING_ATTENDANCE_POLICY_WARNING",
+                    severity="BLOCKING_ERROR" if require_attendance else "WARNING",
+                    category="ATTENDANCE",
+                    message=(
+                        f"{emp.first_name} {emp.last_name} has no recorded attendance or approved leave for "
+                        f"{run.period_month:02d}/{run.period_year}."
+                    ),
+                )
+
+            if not getattr(emp, "pan_number", None):
+                _add_issue(
+                    emp=emp,
+                    code="MISSING_PAN",
+                    severity="WARNING",
+                    category="STATUTORY",
+                    message=f"{emp.first_name} {emp.last_name} is missing a PAN number.",
+                )
+
+            if not emp.bank_accounts and not getattr(emp, "bank_account_number", None):
+                _add_issue(
+                    emp=emp,
+                    code="MISSING_BANK_ACCOUNT",
+                    severity="WARNING",
+                    category="BANKING",
+                    message=f"{emp.first_name} {emp.last_name} has no primary bank account configured.",
+                )
+
+            # Variable input warnings & deduction checks (P-06 / P-11)
+            for vi in var_by_emp.get(emp.id, []):
+                vi_status = str(vi.status or "").upper()
+                vi_type = str(vi.type or "").lower()
+                if vi_status in {"PENDING", "REJECTED", "CANCELLED"}:
+                    _add_issue(
+                        emp=emp,
+                        code="UNAPPROVED_VARIABLE_INPUT_EXCLUDED",
+                        severity="WARNING",
+                        category="DEDUCTION" if "deduct" in vi_type or "recover" in vi_type else "COMPENSATION",
+                        message=f"Variable input '{vi.description or vi.type}' ({vi_status}) will be excluded until APPROVED.",
+                    )
+                elif vi_status == "APPROVED" and int(vi.amount_paise or 0) < 0:
+                    _add_issue(
+                        emp=emp,
+                        code="UNAUTHORIZED_DEDUCTION",
+                        severity="BLOCKING_ERROR",
+                        category="DEDUCTION",
+                        message=f"Negative amount ({vi.amount_paise} paise) on approved variable input is invalid.",
+                    )
+
+        if new_pve_rows:
+            session.add_all(new_pve_rows)
+
+        blocking_count = sum(1 for iss in structured_issues if iss["severity"] == "BLOCKING_ERROR")
+        warning_count = sum(1 for iss in structured_issues if iss["severity"] == "WARNING")
+        info_count = sum(1 for iss in structured_issues if iss["severity"] == "INFORMATION")
+
+        run.validation_status = "BLOCKED" if blocking_count > 0 else ("WARNING" if warning_count > 0 else "VALID")
+        run.validation_errors = structured_issues
+        if run.status == "DRAFT" and blocking_count == 0:
             run.status = "VALIDATED"
+        elif run.status == "VALIDATED" and blocking_count > 0:
+            run.status = "DRAFT"
+
         await session.commit()
 
         return {
             "run_id": str(run_id),
+            "run_status": run.status,
             "validation_status": run.validation_status,
+            "has_blocking_errors": blocking_count > 0,
+            "blocking_errors_count": blocking_count,
+            "warnings_count": warning_count,
+            "info_count": info_count,
             "total_employees": len(employees),
-            "issues_count": len(issues),
-            "issues": issues,
+            "eligible_employees": len(eligible_ids),
+            "issues_count": len(structured_issues),
+            "issues": structured_issues,
         }
+
+    @classmethod
+    async def list_run_exceptions(
+        cls,
+        session: AsyncSession,
+        run_id: uuid.UUID,
+        *,
+        company_id: Optional[uuid.UUID] = None,
+        severity: Optional[str] = None,
+        status_filter: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        run = await cls.get_run(session, run_id, company_id=company_id)
+        if not await _table_available(session, "payroll_validation_exceptions"):
+            items = run.validation_errors if isinstance(run.validation_errors, list) else []
+            return items
+        stmt = select(PayrollValidationException).where(PayrollValidationException.run_id == run.id)
+        if severity:
+            stmt = stmt.where(PayrollValidationException.severity == severity.upper())
+        if status_filter:
+            stmt = stmt.where(PayrollValidationException.status == status_filter.upper())
+        rows = (await session.execute(stmt.order_by(PayrollValidationException.created_at))).scalars().all()
+        if not rows and isinstance(run.validation_errors, list):
+            return run.validation_errors
+        return [
+            {
+                "id": str(r.id),
+                "run_id": str(r.run_id),
+                "employee_id": str(r.employee_id) if r.employee_id else None,
+                "code": r.code,
+                "severity": r.severity,
+                "category": r.category,
+                "message": r.message,
+                "status": r.status,
+                "details": r.details_json or {},
+                "resolution_note": r.resolution_note,
+                "resolved_at": r.resolved_at.isoformat() if r.resolved_at else None,
+            }
+            for r in rows
+        ]
+
+    @classmethod
+    async def resolve_run_exception(
+        cls,
+        session: AsyncSession,
+        run_id: uuid.UUID,
+        exception_id: uuid.UUID,
+        *,
+        company_id: Optional[uuid.UUID] = None,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+        action: str = "RESOLVED",
+        resolution_note: str = "Resolved by payroll operator",
+    ) -> dict[str, Any]:
+        run = await cls.get_run(session, run_id, company_id=company_id)
+        PayrollRunStateMachine.assert_mutable(run.status, is_locked=bool(run.is_locked))
+        if not await _table_available(session, "payroll_validation_exceptions"):
+            raise HTTPException(status_code=404, detail="Validation exception store not initialized.")
+        ex = (
+            await session.execute(
+                select(PayrollValidationException).where(
+                    PayrollValidationException.id == exception_id,
+                    PayrollValidationException.run_id == run.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if ex is None:
+            raise HTTPException(status_code=404, detail="Payroll validation exception not found.")
+        if ex.code in {"MISSING_SALARY_STRUCTURE", "DUPLICATE_PAYROLL_RUN", "INVALID_SALARY_COMPONENT", "NEGATIVE_NET_PAY"}:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Critical blocking error '{ex.code}' must be fixed at the source data before revalidating.",
+            )
+        clean_action = str(action or "RESOLVED").strip().upper()
+        if clean_action not in {"RESOLVED", "IGNORED", "ACKNOWLEDGED"}:
+            raise HTTPException(status_code=422, detail="action must be RESOLVED, ACKNOWLEDGED, or IGNORED.")
+        ex.status = clean_action
+        ex.resolved_by = user_id
+        ex.resolved_at = datetime.now(UTC)
+        ex.resolution_note = resolution_note
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="PayrollValidationException",
+            entity_id=ex.id,
+            action=f"EXCEPTION_{clean_action}",
+            company_id=run.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status="OPEN",
+            after_status=clean_action,
+            reason=resolution_note,
+        )
+        await session.commit()
+        return await cls.validate_run(session, run.id, company_id=company_id)
 
     @classmethod
     async def revalidate_run(
@@ -848,7 +1768,8 @@ class PayrollRunService:
         if run is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payroll run not found.")
 
-        if run.is_locked or run.status in ("APPROVED", "FINALIZED", "LOCKED", "PAID", "CANCELLED", "VOID"):
+        PayrollRunStateMachine.assert_mutable(run.status, is_locked=bool(run.is_locked))
+        if run.status in ("APPROVED", "FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID", "CANCELLED", "VOID"):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Cannot recalculate payroll run in '{run.status}' state.",
@@ -1199,7 +2120,11 @@ class PayrollRunService:
         claimed = await session.execute(claim)
         if claimed.rowcount != 1:
             run = await cls.get_run(session, run_id, company_id=company_id)
-            if allow_completed and run.status in {"PROCESSED", "PENDING_APPROVAL", "APPROVED", "FINALIZED", "LOCKED", "PAID"}:
+            if allow_completed and run.status in {
+                "PROCESSED", "UNDER_REVIEW", "PENDING_APPROVAL",
+                "APPROVED", "FINALIZED", "LOCKED", "PAYMENT_PENDING",
+                "PARTIALLY_PAID", "PAID",
+            }:
                 return await cls.verify_committed_run(session, run)
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1214,6 +2139,18 @@ class PayrollRunService:
         ))
         await session.commit()
         run = await cls._lock_processing_claim(session, run_id, token, company_id)
+        if str(getattr(run, "validation_status", "") or "").upper() == "BLOCKED":
+            await cls.mark_processing_failed(
+                session,
+                run_id,
+                error_code="VALIDATION_BLOCKED",
+                detail="Payroll run has unresolved blocking validation errors; run validate before processing.",
+                claim_token=token,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Payroll run has unresolved blocking validation errors.",
+            )
 
         period_record = await session.get(PayrollPeriod, run.period_id) if run.period_id else None
         config_date = (
@@ -1245,19 +2182,47 @@ class PayrollRunService:
                 StatutoryComplianceConfig.id.desc(),
             )
         config = (await session.execute(cfg_stmt.limit(1))).scalar_one_or_none() or StatutoryComplianceConfig()
+        company_obj = await session.get(Company, run.company_id) if run.company_id else None
 
-        # Fetch all active employees (bank_accounts eagerly loaded so downstream
-        # disbursement / validation code never triggers an async lazy-load).
+        last_day = calendar.monthrange(run.period_year, run.period_month)[1]
+        period_start = (
+            period_record.start_date
+            if period_record and period_record.start_date
+            else date(run.period_year, run.period_month, 1)
+        )
+        period_end = (
+            period_record.end_date
+            if period_record and period_record.end_date
+            else date(run.period_year, run.period_month, last_day)
+        )
+        calendar_days = Decimal(str((period_end - period_start).days + 1))
+        lop_basis = str(getattr(config, "lop_basis", "CALENDAR_DAYS") or "CALENDAR_DAYS").upper()
+        if lop_basis not in {"CALENDAR_DAYS", "FIXED_30", "SCHEDULED_WORKING_DAYS"}:
+            await cls.mark_processing_failed(
+                session,
+                run_id,
+                error_code="INVALID_LOP_BASIS",
+                detail=f"Unsupported configured LOP basis '{lop_basis}'.",
+                claim_token=token,
+            )
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported configured LOP basis '{lop_basis}'.",
+            )
+
+        # Fetch all non-deleted candidate employees (bank_accounts eagerly loaded so
+        # downstream validation/disbursement never triggers async lazy-loads).
         emp_stmt = (
             select(Employee)
             .options(selectinload(Employee.bank_accounts))
-            .where(Employee.is_deleted == False)
+            .where(Employee.is_deleted == False)  # noqa: E712
         )
         if run.company_id:
             emp_stmt = emp_stmt.where(Employee.company_id == run.company_id)
         if run.legal_entity_id:
             emp_stmt = emp_stmt.where(Employee.legal_entity_id == run.legal_entity_id)
-        employees = (await session.execute(emp_stmt)).scalars().all()
+        employees = list((await session.execute(emp_stmt)).scalars().all())
+        all_emp_ids = [e.id for e in employees]
 
         component_stmt = select(PayComponent).where(PayComponent.is_active == True)  # noqa: E712
         if run.company_id:
@@ -1271,6 +2236,357 @@ class PayrollRunService:
         for arrear in pending_arrears:
             arrears_by_employee.setdefault(arrear.employee_id, []).append(arrear)
 
+        # Bulk-preload eligibility, exits, F&F settled exclusions, duplicate paid slips,
+        # variable inputs (strictly APPROVED & unlocked), compensation versions & salary structures.
+        comps_by_emp: dict[uuid.UUID, list[Compensation]] = {}
+        sals_by_emp: dict[uuid.UUID, list[SalaryStructure]] = {}
+        exits_by_emp: dict[uuid.UUID, EmployeeExit] = {}
+        fnf_settled_emps: set[uuid.UUID] = set()
+        paid_other_emps: set[uuid.UUID] = set()
+        approved_vars_by_emp: dict[uuid.UUID, list[VariableInput]] = {}
+
+        if all_emp_ids:
+            comp_q = select(Compensation).where(
+                Compensation.employee_id.in_(all_emp_ids),
+                Compensation.status.in_(("ACTIVE", "SCHEDULED", "SUPERSEDED")),
+            )
+            if run.company_id is not None:
+                comp_q = comp_q.where(
+                    or_(Compensation.company_id == run.company_id, Compensation.company_id.is_(None))
+                )
+            for c in (await session.execute(comp_q)).scalars().all():
+                comps_by_emp.setdefault(c.employee_id, []).append(c)
+
+            sal_q = (
+                select(SalaryStructure)
+                .where(
+                    SalaryStructure.employee_id.in_(all_emp_ids),
+                    SalaryStructure.is_active == True,  # noqa: E712
+                )
+                .order_by(desc(SalaryStructure.effective_from), desc(SalaryStructure.created_at))
+            )
+            for s in (await session.execute(sal_q)).scalars().all():
+                sals_by_emp.setdefault(s.employee_id, []).append(s)
+
+            if await _table_available(session, "employee_exits"):
+                for ex in (await session.execute(
+                    select(EmployeeExit).where(
+                        EmployeeExit.employee_id.in_(all_emp_ids),
+                        EmployeeExit.is_deleted == False,  # noqa: E712
+                    ).order_by(desc(EmployeeExit.created_at))
+                )).scalars().all():
+                    if ex.employee_id not in exits_by_emp:
+                        exits_by_emp[ex.employee_id] = ex
+
+            if await _table_available(session, "full_and_final_settlements"):
+                for fid in (await session.execute(
+                    select(FullAndFinalSettlement.employee_id).where(
+                        FullAndFinalSettlement.employee_id.in_(all_emp_ids),
+                        FullAndFinalSettlement.status.in_(
+                            ("FINALIZED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID", "SETTLED")
+                        ),
+                    )
+                )).scalars().all():
+                    fnf_settled_emps.add(fid)
+
+            for p_emp_id in (await session.execute(
+                select(Payslip.employee_id)
+                .join(PayrollRun, Payslip.payroll_run_id == PayrollRun.id)
+                .where(
+                    Payslip.employee_id.in_(all_emp_ids),
+                    Payslip.payroll_run_id != run.id,
+                    Payslip.period_month == run.period_month,
+                    Payslip.period_year == run.period_year,
+                    PayrollRun.status.notin_(("CANCELLED", "VOID", "REJECTED")),
+                    or_(Payslip.payment_status == "PAID", PayrollRun.is_locked.is_(True)),
+                )
+            )).scalars().all():
+                paid_other_emps.add(p_emp_id)
+
+            if run.period_id is not None and await _table_available(session, "variable_inputs"):
+                # P-06: strictly APPROVED & unlocked inputs matching period and tenant.
+                v_stmt = select(VariableInput).where(
+                    VariableInput.employee_id.in_(all_emp_ids),
+                    VariableInput.period_id == run.period_id,
+                    VariableInput.status == "APPROVED",
+                    VariableInput.is_locked == False,  # noqa: E712
+                )
+                if run.company_id is not None:
+                    v_stmt = v_stmt.where(
+                        or_(VariableInput.company_id == run.company_id, VariableInput.company_id.is_(None))
+                    )
+                for vi in (await session.execute(v_stmt)).scalars().all():
+                    approved_vars_by_emp.setdefault(vi.employee_id, []).append(vi)
+
+        # Evaluate P-07 payroll eligibility for every employee
+        eligible_employees: list[Employee] = []
+        eligibility_map: dict[uuid.UUID, tuple[bool, Optional[str], Optional[date], bool, bool]] = {}
+        joining_dates: dict[uuid.UUID, Optional[date]] = {}
+        exit_dates: dict[uuid.UUID, Optional[date]] = {}
+        suspensions: dict[uuid.UUID, bool] = {}
+
+        for emp in employees:
+            emp_app_vars = approved_vars_by_emp.get(emp.id, [])
+            has_app_var = any(int(v.amount_paise or 0) > 0 for v in emp_app_vars)
+            elig = await cls._evaluate_employee_eligibility(
+                emp=emp,
+                period_start=period_start,
+                period_end=period_end,
+                exit_row=exits_by_emp.get(emp.id),
+                fnf_settled=(emp.id in fnf_settled_emps),
+                has_paid_other_run=(emp.id in paid_other_emps),
+                has_pending_arrears=bool(arrears_by_employee.get(emp.id)),
+                has_approved_var_earnings=has_app_var,
+            )
+            eligibility_map[emp.id] = elig
+            if elig[0]:
+                eligible_employees.append(emp)
+                joining_dates[emp.id] = getattr(emp, "joining_date", None)
+                exit_dates[emp.id] = elig[2]
+                suspensions[emp.id] = elig[4]
+
+        eligible_ids = [e.id for e in eligible_employees]
+
+        # Bulk P-09 attendance, leave, holiday, regularization & OT integration
+        att_bulk = await AttendanceIntegrationService.resolve_period_attendance_bulk(
+            session,
+            company_id=run.company_id,
+            employee_ids=eligible_ids,
+            period_month=run.period_month,
+            period_year=run.period_year,
+            period_start=period_start,
+            period_end=period_end,
+            joining_dates=joining_dates,
+            exit_dates=exit_dates,
+            suspension_flags=suspensions,
+            config=config,
+            company_hr_settings=(getattr(company_obj, "hr_settings", None) if company_obj else None),
+        )
+
+        # Bulk preload statutory state dependencies, branches/entities, loans, declarations, YTD & existing postings
+        branches_by_id: dict[uuid.UUID, Branch] = {}
+        entities_by_id: dict[uuid.UUID, LegalEntity] = {}
+        state_rules_by_code: dict[str, StateStatutoryRule] = {}
+        loans_by_emp: dict[uuid.UUID, list[AdvanceLoan]] = {}
+        installments_by_loan: dict[uuid.UUID, AdvanceLoanInstallment] = {}
+        decl_by_emp: dict[uuid.UUID, EmployeeInvestmentDeclaration] = {}
+        prior_payslip_totals_by_emp: dict[uuid.UUID, tuple[int, int, int]] = {}
+        imported_ytd_totals_by_emp: dict[uuid.UUID, tuple[int, int, int]] = {}
+        esi_first_payslip_by_emp: dict[uuid.UUID, Payslip] = {}
+        esi_overtime_by_key: dict[tuple[uuid.UUID, uuid.UUID], int] = {}
+        existing_run_emps_by_emp: dict[uuid.UUID, PayrollRunEmployee] = {}
+        existing_payslips_by_emp: dict[uuid.UUID, Payslip] = {}
+        salary_payment_date: Optional[date] = None
+        fy_label = ""
+        rem_months = 12
+        fy_start_year = run.period_year
+        elapsed_pairs: list[tuple[int, int]] = []
+
+        if eligible_ids:
+            try:
+                salary_payment_date = StatutoryService.resolve_salary_payment_date(period_record)
+            except ValueError as exc:
+                await cls.mark_processing_failed(
+                    session, run_id,
+                    error_code="INVALID_SALARY_PAYMENT_DATE",
+                    detail=str(exc),
+                    claim_token=token,
+                )
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+            fy_label = StatutoryService.financial_year_for_salary_payment(salary_payment_date)
+            rem_months = 16 - salary_payment_date.month if salary_payment_date.month >= 4 else 4 - salary_payment_date.month
+            fy_start_year = salary_payment_date.year if salary_payment_date.month >= 4 else salary_payment_date.year - 1
+            fy_pairs = [(m, fy_start_year if m >= 4 else fy_start_year + 1) for m in range(4, 13)] + [
+                (m, fy_start_year + 1) for m in range(1, 4)
+            ]
+            current_fy_index = (
+                salary_payment_date.month - 4 if salary_payment_date.month >= 4 else salary_payment_date.month + 8
+            )
+            elapsed_pairs = fy_pairs[:current_fy_index]
+
+            branch_ids = list({e.branch_id for e in eligible_employees if getattr(e, "branch_id", None)})
+            if branch_ids and await _table_available(session, "branches"):
+                for br in (await session.execute(select(Branch).where(Branch.id.in_(branch_ids)))).scalars().all():
+                    branches_by_id[br.id] = br
+
+            entity_ids = list({e.legal_entity_id for e in eligible_employees if getattr(e, "legal_entity_id", None)})
+            if entity_ids and await _table_available(session, "legal_entities"):
+                for le in (await session.execute(select(LegalEntity).where(LegalEntity.id.in_(entity_ids)))).scalars().all():
+                    entities_by_id[le.id] = le
+
+            if await _table_available(session, "state_statutory_rules"):
+                rule_q = select(StateStatutoryRule).where(
+                    StateStatutoryRule.is_active == True,  # noqa: E712
+                    StateStatutoryRule.effective_from <= period_start,
+                    or_(StateStatutoryRule.effective_to.is_(None), StateStatutoryRule.effective_to >= period_start),
+                )
+                if run.company_id is not None:
+                    rule_q = rule_q.where(
+                        or_(StateStatutoryRule.company_id == run.company_id, StateStatutoryRule.company_id.is_(None))
+                    )
+                else:
+                    rule_q = rule_q.where(StateStatutoryRule.company_id.is_(None))
+                all_rules = list((await session.execute(rule_q)).scalars().all())
+                all_rules.sort(
+                    key=lambda r: (
+                        bool(run.company_id and r.company_id == run.company_id),
+                        r.effective_from,
+                    ),
+                    reverse=True,
+                )
+                for sr in all_rules:
+                    if sr.state_code not in state_rules_by_code:
+                        state_rules_by_code[sr.state_code] = sr
+
+            if await _table_available(session, "advance_loans"):
+                loan_q = (
+                    select(AdvanceLoan)
+                    .where(
+                        AdvanceLoan.employee_id.in_(eligible_ids),
+                        AdvanceLoan.status == "ACTIVE",
+                    )
+                    .with_for_update()
+                )
+                if run.company_id is not None:
+                    loan_q = loan_q.where(
+                        or_(AdvanceLoan.company_id == run.company_id, AdvanceLoan.company_id.is_(None))
+                    )
+                active_loans = list((await session.execute(loan_q)).scalars().all())
+                loan_ids = [ln.id for ln in active_loans]
+                for ln in active_loans:
+                    loans_by_emp.setdefault(ln.employee_id, []).append(ln)
+                if loan_ids and await _table_available(session, "advance_loan_installments"):
+                    inst_q = select(AdvanceLoanInstallment).where(
+                        AdvanceLoanInstallment.loan_id.in_(loan_ids),
+                        AdvanceLoanInstallment.period_month == run.period_month,
+                        AdvanceLoanInstallment.period_year == run.period_year,
+                    )
+                    for inst in (await session.execute(inst_q)).scalars().all():
+                        installments_by_loan[inst.loan_id] = inst
+
+            if await _table_available(session, "employee_investment_declarations"):
+                decl_q = select(EmployeeInvestmentDeclaration).where(
+                    EmployeeInvestmentDeclaration.employee_id.in_(eligible_ids),
+                    EmployeeInvestmentDeclaration.financial_year == fy_label,
+                )
+                for d_row in (await session.execute(decl_q)).scalars().all():
+                    decl_by_emp[d_row.employee_id] = d_row
+
+            if elapsed_pairs:
+                prior_stmt = (
+                    select(
+                        Payslip.employee_id,
+                        func.coalesce(func.sum(Payslip.tds), 0),
+                        func.coalesce(func.sum(Payslip.gross_earnings), 0),
+                        func.count(Payslip.id),
+                    )
+                    .where(
+                        Payslip.employee_id.in_(eligible_ids),
+                        Payslip.company_id == run.company_id,
+                        Payslip.payment_date >= date(fy_start_year, 4, 1),
+                        Payslip.payment_date < salary_payment_date,
+                    )
+                    .group_by(Payslip.employee_id)
+                )
+                for p_eid, p_tds, p_gross, p_cnt in (await session.execute(prior_stmt)).all():
+                    prior_payslip_totals_by_emp[p_eid] = (
+                        int(as_decimal(p_tds) * 100),
+                        int(as_decimal(p_gross) * 100),
+                        int(p_cnt or 0),
+                    )
+
+                if await _table_available(session, "employee_ytd_salaries"):
+                    payslip_for_import = select(Payslip.id).where(
+                        Payslip.employee_id == EmployeeYTDSalary.employee_id,
+                        Payslip.period_month == EmployeeYTDSalary.period_month,
+                        Payslip.period_year == EmployeeYTDSalary.period_year,
+                    ).exists()
+                    ytd_stmt = (
+                        select(
+                            EmployeeYTDSalary.employee_id,
+                            func.coalesce(func.sum(EmployeeYTDSalary.tds_paise), 0),
+                            func.coalesce(func.sum(EmployeeYTDSalary.gross_earnings_paise), 0),
+                            func.count(EmployeeYTDSalary.id),
+                        )
+                        .where(
+                            EmployeeYTDSalary.employee_id.in_(eligible_ids),
+                            EmployeeYTDSalary.financial_year == fy_label,
+                            ~payslip_for_import,
+                        )
+                        .group_by(EmployeeYTDSalary.employee_id)
+                    )
+                    if run.company_id is not None:
+                        ytd_stmt = ytd_stmt.where(EmployeeYTDSalary.company_id == run.company_id)
+                    for y_eid, y_tds, y_gross, y_cnt in (await session.execute(ytd_stmt)).all():
+                        imported_ytd_totals_by_emp[y_eid] = (
+                            int(y_tds or 0),
+                            int(y_gross or 0),
+                            int(y_cnt or 0),
+                        )
+
+            if period_record is not None:
+                esi_on_date = period_record.start_date or date(period_record.period_year, period_record.period_month, 1)
+                esi_start, esi_end = StatutoryService.esi_contribution_period(esi_on_date)
+                esi_pairs = []
+                cursor = date(esi_start.year, esi_start.month, 1)
+                while cursor <= esi_end:
+                    esi_pairs.append((cursor.month, cursor.year))
+                    cursor = date(
+                        cursor.year + (1 if cursor.month == 12 else 0),
+                        1 if cursor.month == 12 else cursor.month + 1,
+                        1,
+                    )
+                if esi_pairs:
+                    esi_slip_q = (
+                        select(Payslip)
+                        .where(
+                            Payslip.employee_id.in_(eligible_ids),
+                            or_(*[and_(Payslip.period_month == m, Payslip.period_year == y) for m, y in esi_pairs]),
+                        )
+                        .order_by(Payslip.period_year, Payslip.period_month)
+                    )
+                    if run.company_id is not None:
+                        esi_slip_q = esi_slip_q.where(Payslip.company_id == run.company_id)
+                    first_run_pairs: list[tuple[uuid.UUID, uuid.UUID]] = []
+                    for slip_row in (await session.execute(esi_slip_q)).scalars().all():
+                        if slip_row.employee_id not in esi_first_payslip_by_emp:
+                            esi_first_payslip_by_emp[slip_row.employee_id] = slip_row
+                            first_run_pairs.append((slip_row.payroll_run_id, slip_row.employee_id))
+                    if first_run_pairs and await _table_available(session, "payroll_run_employees"):
+                        pre_ot_q = select(PayrollRunEmployee).where(
+                            or_(*[
+                                and_(
+                                    PayrollRunEmployee.run_id == rid,
+                                    PayrollRunEmployee.employee_id == eid,
+                                )
+                                for rid, eid in first_run_pairs
+                            ])
+                        )
+                        if run.company_id is not None:
+                            pre_ot_q = pre_ot_q.where(PayrollRunEmployee.company_id == run.company_id)
+                        for pre_row in (await session.execute(pre_ot_q)).scalars().all():
+                            br = getattr(pre_row, "earnings_breakup", None) or {}
+                            ot_val = (br.get("variable_components_paise") or {}).get("OVERTIME")
+                            if ot_val is not None:
+                                esi_overtime_by_key[(pre_row.run_id, pre_row.employee_id)] = int(ot_val)
+
+            for r_emp_row in (await session.execute(
+                select(PayrollRunEmployee).where(
+                    PayrollRunEmployee.run_id == run.id,
+                    PayrollRunEmployee.employee_id.in_(eligible_ids),
+                )
+            )).scalars().all():
+                existing_run_emps_by_emp[r_emp_row.employee_id] = r_emp_row
+
+            for ps_row in (await session.execute(
+                select(Payslip).where(
+                    Payslip.payroll_run_id == run.id,
+                    Payslip.employee_id.in_(eligible_ids),
+                )
+            )).scalars().all():
+                existing_payslips_by_emp[ps_row.employee_id] = ps_row
+
         total_gross_paise = 0
         total_deductions_paise = 0
         total_net_paise = 0
@@ -1282,18 +2598,28 @@ class PayrollRunService:
         country_review_required = False
         country_rule_warnings: list[str] = []
 
-        for emp in employees:
-            # 1. Fetch compensation and the versioned salary structure.  The
-            # latter supplies the additional Indian salary heads (LTA, bonus,
-            # conveyance, reimbursements and custom fixed allowances).
-            comp_stmt = select(Compensation).where(
-                Compensation.employee_id == emp.id, Compensation.status == "ACTIVE"
+        deduction_types = {"deduction", "advance_recovery", "advance", "loan_emi", "loan_recovery", "recovery", "lop"}
+        earning_types = {
+            "overtime", "bonus", "one_time_bonus", "incentive", "commission", "reimbursement",
+            "shift_allowance", "shift", "comp_off_encashment", "comp_off", "lta", "statutory_bonus", "other",
+        }
+        core_codes = {
+            "BASIC", "HRA", "SPECIAL_ALLOWANCE", "CONVEYANCE", "LTA",
+            "STATUTORY_BONUS", "REIMBURSEMENT", "PF", "ESI", "PT", "LWF", "TDS",
+            "PF_EMPLOYEE", "PF_EMPLOYER", "ESI_EMPLOYEE", "ESI_EMPLOYER",
+        }
+
+        for emp in eligible_employees:
+            elig = eligibility_map[emp.id]
+            is_earnings_only = elig[3]
+
+            # 1. Resolve effective-dated compensation segments & versioned salary structure (P-08)
+            emp_comps = comps_by_emp.get(emp.id, [])
+            emp_sals = [s for s in sals_by_emp.get(emp.id, []) if s.effective_from <= period_end]
+            sal = emp_sals[0] if emp_sals else (sals_by_emp.get(emp.id) or [None])[0]
+            comp_segments = CompensationService.resolve_period_compensation_segments(
+                emp_comps, period_start, period_end
             )
-            comp = (await session.execute(comp_stmt)).scalar_one_or_none()
-            sal_stmt = select(SalaryStructure).where(
-                SalaryStructure.employee_id == emp.id, SalaryStructure.is_active == True
-            )
-            sal = (await session.execute(sal_stmt)).scalar_one_or_none()
 
             basic_monthly_paise = 0
             hra_monthly_paise = 0
@@ -1317,146 +2643,296 @@ class PayrollRunService:
                         return _allowance_paise(value)
                 return 0
 
-            if comp:
-                # Zero is a valid configured component amount. Truthiness
-                # fallbacks here silently invented Basic/HRA/Special pay when
-                # an approved compensation record explicitly stored zero.
-                basic_monthly_paise = int(comp.basic_monthly_paise or 0)
-                hra_monthly_paise = int(comp.hra_monthly_paise or 0)
-                special_monthly_paise = int(comp.special_allowance_monthly_paise or 0)
+            comp: Optional[Compensation] = comp_segments[-1][0] if comp_segments else None
+            annual_ctc_paise = 0
+            source_currency = run_currency
+            source_fx_to_inr = Decimal("1")
+            comp_snap_payload: dict[str, Any] = {}
+
+            if is_earnings_only:
+                comp_snap_payload = {
+                    "mode": "EXITED_EARNINGS_ONLY",
+                    "currency": run_currency,
+                    "segments": [],
+                }
+            elif comp_segments:
+                # Helper to convert and apply annual CTC remainder consistently per segment
+                def _segment_converted_rates(seg_comp: Compensation) -> tuple[int, int, int, int, str, Decimal]:
+                    b_p = int(seg_comp.basic_monthly_paise or 0)
+                    h_p = int(seg_comp.hra_monthly_paise or 0)
+                    s_p = int(seg_comp.special_allowance_monthly_paise or 0)
+                    c_p = int(seg_comp.ctc_annual_paise or 0)
+                    seg_curr = normalize_currency(getattr(seg_comp, "currency", "INR"))
+                    seg_fx = positive_fx_rate(getattr(seg_comp, "fx_rate_to_inr", 1))
+                    if seg_curr != run_currency:
+                        b_p = convert_via_inr_minor_units(b_p, seg_fx, run_fx_rate)
+                        h_p = convert_via_inr_minor_units(h_p, seg_fx, run_fx_rate)
+                        s_p = convert_via_inr_minor_units(s_p, seg_fx, run_fx_rate)
+                        if c_p:
+                            c_p = convert_via_inr_minor_units(c_p, seg_fx, run_fx_rate)
+                    if c_p > 0:
+                        ctc_months = allocate_annual_paise(c_p)
+                        base_month = c_p // 12
+                        fixed_total = b_p + h_p + s_p
+                        if fixed_total == base_month:
+                            s_p += ctc_months[run.period_month - 1] - base_month
+                    return b_p, h_p, s_p, c_p, seg_curr, seg_fx
+
+                if len(comp_segments) == 1:
+                    seg_comp, seg_start, seg_end, seg_days = comp_segments[0]
+                    b_p, h_p, s_p, c_p, seg_curr, seg_fx = _segment_converted_rates(seg_comp)
+                    # Re-apply CTC remainder check if conveyance exists on linked SalaryStructure
+                    conv_raw = _allowance_named("conveyance", "conveyance_allowance")
+                    if conv_raw and seg_curr != run_currency:
+                        conv_raw = convert_via_inr_minor_units(conv_raw, seg_fx, run_fx_rate)
+                    if c_p > 0 and conv_raw > 0:
+                        base_b = int(seg_comp.basic_monthly_paise or 0)
+                        base_h = int(seg_comp.hra_monthly_paise or 0)
+                        base_s = int(seg_comp.special_allowance_monthly_paise or 0)
+                        c_conv = c_p
+                        if base_b + base_h + base_s + conv_raw == c_conv // 12:
+                            s_p += allocate_annual_paise(c_conv)[run.period_month - 1] - (c_conv // 12)
+                    basic_monthly_paise = b_p
+                    hra_monthly_paise = h_p
+                    special_monthly_paise = s_p
+                    annual_ctc_paise = c_p
+                    source_currency = seg_curr
+                    source_fx_to_inr = seg_fx
+                    seg_snaps = [{
+                        "compensation_id": str(seg_comp.id),
+                        "version_number": int(getattr(seg_comp, "version_number", 1) or 1),
+                        "effective_date": seg_comp.effective_date.isoformat(),
+                        "seg_start": seg_start.isoformat(),
+                        "seg_end": seg_end.isoformat(),
+                        "days": seg_days,
+                        "basic_monthly_paise": b_p,
+                        "hra_monthly_paise": h_p,
+                        "special_allowance_monthly_paise": s_p,
+                        "ctc_annual_paise": c_p,
+                    }]
+                else:
+                    total_seg_days = sum(sd for _, _, _, sd in comp_segments) or 1
+                    weighted_b = Decimal("0")
+                    weighted_h = Decimal("0")
+                    weighted_s = Decimal("0")
+                    weighted_c = Decimal("0")
+                    seg_snaps = []
+                    for seg_comp, seg_start, seg_end, seg_days in comp_segments:
+                        b_p, h_p, s_p, c_p, seg_curr, seg_fx = _segment_converted_rates(seg_comp)
+                        source_currency = seg_curr
+                        source_fx_to_inr = seg_fx
+                        d_dec = Decimal(seg_days)
+                        weighted_b += Decimal(b_p) * d_dec
+                        weighted_h += Decimal(h_p) * d_dec
+                        weighted_s += Decimal(s_p) * d_dec
+                        weighted_c += Decimal(c_p) * d_dec
+                        seg_snaps.append({
+                            "compensation_id": str(seg_comp.id),
+                            "version_number": int(getattr(seg_comp, "version_number", 1) or 1),
+                            "effective_date": seg_comp.effective_date.isoformat(),
+                            "seg_start": seg_start.isoformat(),
+                            "seg_end": seg_end.isoformat(),
+                            "days": seg_days,
+                            "basic_monthly_paise": b_p,
+                            "hra_monthly_paise": h_p,
+                            "special_allowance_monthly_paise": s_p,
+                            "ctc_annual_paise": c_p,
+                        })
+                    denom = Decimal(total_seg_days)
+                    basic_monthly_paise = round_paise(weighted_b / denom)
+                    hra_monthly_paise = round_paise(weighted_h / denom)
+                    special_monthly_paise = round_paise(weighted_s / denom)
+                    annual_ctc_paise = round_paise(weighted_c / denom)
+
+                comp_snap_payload = {
+                    "mode": "MID_MONTH_PRORATED" if len(comp_segments) > 1 else "EFFECTIVE_DATED",
+                    "currency": run_currency,
+                    "segments": seg_snaps,
+                }
             elif sal:
+                sal_curr = normalize_currency(getattr(sal, "currency", "INR"))
+                sal_fx = positive_fx_rate(getattr(sal, "fx_rate_to_inr", 1))
+                source_currency = sal_curr
+                source_fx_to_inr = sal_fx
                 basic_monthly_paise = round_paise(as_decimal(sal.basic_monthly) * 100)
                 hra_monthly_paise = round_paise(as_decimal(sal.hra_monthly) * 100)
                 special_monthly_paise = round_paise(as_decimal(sal.special_allowance_monthly) * 100)
                 conveyance_monthly_paise = round_paise(as_decimal(getattr(sal, "conveyance_monthly", 0)) * 100)
-            else:
-                # Deterministic minimum-wage fallback retained for legacy runs.
-                basic_monthly_paise = 25000 * 100
-                hra_monthly_paise = 10000 * 100
-                special_monthly_paise = 5000 * 100
-
-            conveyance_monthly_paise = conveyance_monthly_paise or _allowance_named("conveyance", "conveyance_allowance")
-            lta_monthly_paise = _allowance_named("lta", "leave_travel_allowance", "leave_travel_concession")
-            statutory_bonus_monthly_paise = _allowance_named("statutory_bonus", "bonus")
-            if not statutory_bonus_monthly_paise and sal and sal.annual_bonus:
-                statutory_bonus_monthly_paise = round_paise(as_decimal(sal.annual_bonus) * 100 / 12)
-            reimbursement_monthly_paise = _allowance_named("reimbursement", "reimbursements")
-            known_allowance_names = {
-                "conveyance", "conveyance_allowance", "lta", "leave_travel_allowance",
-                "leave_travel_concession", "statutory_bonus", "bonus", "reimbursement", "reimbursements",
-            }
-            for key, value in other_allowances.items():
-                normalized = str(key).strip().lower().replace(" ", "_").replace("-", "_")
-                if normalized not in known_allowance_names:
-                    other_fixed_allowances_paise[str(key)] = _allowance_paise(value)
-
-            # Convert the fixed compensation source into the run currency before
-            # proration.  Variable inputs and arrears are already run-currency
-            # minor units and must not be converted a second time.
-            source_currency = normalize_currency(
-                getattr(comp, "currency", "INR") if comp else getattr(sal, "currency", "INR") if sal else "INR"
-            )
-            source_fx_to_inr = positive_fx_rate(
-                getattr(comp, "fx_rate_to_inr", 1) if comp else getattr(sal, "fx_rate_to_inr", 1) if sal else 1
-            )
-            if source_currency != run_currency:
-                basic_monthly_paise = convert_via_inr_minor_units(basic_monthly_paise, source_fx_to_inr, run_fx_rate)
-                hra_monthly_paise = convert_via_inr_minor_units(hra_monthly_paise, source_fx_to_inr, run_fx_rate)
-                special_monthly_paise = convert_via_inr_minor_units(special_monthly_paise, source_fx_to_inr, run_fx_rate)
-                conveyance_monthly_paise = convert_via_inr_minor_units(conveyance_monthly_paise, source_fx_to_inr, run_fx_rate)
-                lta_monthly_paise = convert_via_inr_minor_units(lta_monthly_paise, source_fx_to_inr, run_fx_rate)
-                statutory_bonus_monthly_paise = convert_via_inr_minor_units(statutory_bonus_monthly_paise, source_fx_to_inr, run_fx_rate)
-                reimbursement_monthly_paise = convert_via_inr_minor_units(reimbursement_monthly_paise, source_fx_to_inr, run_fx_rate)
-                other_fixed_allowances_paise = {
-                    key: convert_via_inr_minor_units(value, source_fx_to_inr, run_fx_rate)
-                    for key, value in other_fixed_allowances_paise.items()
+                annual_ctc_paise = round_paise(as_decimal(sal.annual_ctc) * 100)
+                if sal_curr != run_currency:
+                    basic_monthly_paise = convert_via_inr_minor_units(basic_monthly_paise, sal_fx, run_fx_rate)
+                    hra_monthly_paise = convert_via_inr_minor_units(hra_monthly_paise, sal_fx, run_fx_rate)
+                    special_monthly_paise = convert_via_inr_minor_units(special_monthly_paise, sal_fx, run_fx_rate)
+                    conveyance_monthly_paise = convert_via_inr_minor_units(conveyance_monthly_paise, sal_fx, run_fx_rate)
+                    if annual_ctc_paise:
+                        annual_ctc_paise = convert_via_inr_minor_units(annual_ctc_paise, sal_fx, run_fx_rate)
+                if annual_ctc_paise > 0:
+                    ctc_months = allocate_annual_paise(annual_ctc_paise)
+                    base_month = annual_ctc_paise // 12
+                    if basic_monthly_paise + hra_monthly_paise + special_monthly_paise + conveyance_monthly_paise == base_month:
+                        special_monthly_paise += ctc_months[run.period_month - 1] - base_month
+                comp_snap_payload = {
+                    "mode": "SALARY_STRUCTURE",
+                    "salary_structure_id": str(sal.id),
+                    "effective_from": sal.effective_from.isoformat() if getattr(sal, "effective_from", None) else None,
+                    "currency": run_currency,
                 }
-
-            # Where stored monthly fixed earnings exactly represent annual CTC
-            # divided by 12, put the annual paise remainder into Special
-            # Allowance in a stable month order. Other CTC definitions (for
-            # example employer-cost inclusive packages) remain governed by
-            # their configured component policy and are not rewritten here.
-            annual_ctc_schedule_paise = (
-                int(comp.ctc_annual_paise or 0) if comp
-                else round_paise(as_decimal(sal.annual_ctc) * 100) if sal else 0
-            )
-            if source_currency != run_currency and annual_ctc_schedule_paise:
-                annual_ctc_schedule_paise = convert_via_inr_minor_units(
-                    annual_ctc_schedule_paise, source_fx_to_inr, run_fx_rate
-                )
-            if annual_ctc_schedule_paise > 0:
-                ctc_months = allocate_annual_paise(annual_ctc_schedule_paise)
-                base_month = annual_ctc_schedule_paise // 12
-                fixed_month_total = (
-                    basic_monthly_paise + hra_monthly_paise + special_monthly_paise
-                    + conveyance_monthly_paise
-                )
-                if fixed_month_total == base_month:
-                    special_monthly_paise += ctc_months[run.period_month - 1] - base_month
-
-            # 2. Check LOP & Attendance
-            att_stmt = select(PayrollAttendanceInput).where(
-                PayrollAttendanceInput.employee_id == emp.id,
-                PayrollAttendanceInput.period_month == run.period_month,
-                PayrollAttendanceInput.period_year == run.period_year,
-            )
-            att = (await session.execute(att_stmt)).scalar_one_or_none()
-            calendar_days = Decimal(str(
-                (period_record.end_date - period_record.start_date).days + 1
-                if period_record and period_record.start_date and period_record.end_date
-                else calendar.monthrange(run.period_year, run.period_month)[1]
-            ))
-            lop_basis = str(getattr(config, "lop_basis", "CALENDAR_DAYS") or "CALENDAR_DAYS").upper()
-            if lop_basis == "CALENDAR_DAYS":
-                period_days = calendar_days
-            elif lop_basis == "FIXED_30":
-                period_days = Decimal("30")
             else:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Unsupported configured LOP basis '{lop_basis}'.",
+                # Fail closed: NEVER invent synthetic fallback compensation (₹25k/₹10k/₹5k removed).
+                emp_label = f"{emp.first_name or ''} {emp.last_name or ''}".strip() or str(emp.id)
+                emp_uuid_str = str(emp.id)
+                period_label = f"{run.period_month:02d}/{run.period_year}"
+                await cls.mark_processing_failed(
+                    session,
+                    run_id,
+                    error_code="MISSING_SALARY_STRUCTURE",
+                    detail=(
+                        f"Employee {emp_label} ({emp_uuid_str}) has no active "
+                        f"Compensation or Salary Structure for {period_label}."
+                    ),
+                    claim_token=token,
                 )
-            paid_days = period_days if not att else att.paid_days
-            lop_days = Decimal("0.0") if not att else att.lop_days
-            attendance_arrear_paise = round_paise(as_decimal(att.arrears if att else 0) * 100)
-            one_time_bonus_paise = round_paise(as_decimal(att.one_time_bonus if att else 0) * 100)
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"Employee {emp_label} has no active Compensation "
+                        "or Salary Structure for this payroll period."
+                    ),
+                )
 
-            # 3. Variable inputs and pending arrears.  Types are normalized so
-            # legacy lower-case inputs and the new upper-case attendance inputs
-            # share exactly the same integer-paise path.
-            var_stmt = select(VariableInput).where(
-                VariableInput.employee_id == emp.id,
-                VariableInput.period_id == run.period_id,
-                VariableInput.status.in_(("APPROVED", "PENDING")),
-            )
-            var_inputs = (await session.execute(var_stmt)).scalars().all()
-            deduction_types = {"deduction", "advance_recovery", "advance", "loan_emi", "loan_recovery", "recovery", "lop"}
-            earning_types = {
-                "overtime", "bonus", "one_time_bonus", "incentive", "commission", "reimbursement",
-                "shift_allowance", "shift", "comp_off_encashment", "comp_off", "lta", "statutory_bonus", "other",
+            if not is_earnings_only:
+                conveyance_monthly_paise = conveyance_monthly_paise or _allowance_named("conveyance", "conveyance_allowance")
+                lta_monthly_paise = _allowance_named("lta", "leave_travel_allowance", "leave_travel_concession")
+                statutory_bonus_monthly_paise = _allowance_named("statutory_bonus", "bonus")
+                if not statutory_bonus_monthly_paise and sal and sal.annual_bonus:
+                    statutory_bonus_monthly_paise = round_paise(as_decimal(sal.annual_bonus) * 100 / 12)
+                reimbursement_monthly_paise = _allowance_named("reimbursement", "reimbursements")
+                known_allowance_names = {
+                    "conveyance", "conveyance_allowance", "lta", "leave_travel_allowance",
+                    "leave_travel_concession", "statutory_bonus", "bonus", "reimbursement", "reimbursements",
+                }
+                for key, value in other_allowances.items():
+                    normalized = str(key).strip().lower().replace(" ", "_").replace("-", "_")
+                    if normalized not in known_allowance_names:
+                        other_fixed_allowances_paise[str(key)] = _allowance_paise(value)
+
+                if sal is not None and source_currency != run_currency:
+                    extra_src_curr = normalize_currency(getattr(sal, "currency", source_currency))
+                    extra_src_fx = positive_fx_rate(getattr(sal, "fx_rate_to_inr", source_fx_to_inr))
+                    if extra_src_curr != run_currency:
+                        if comp_segments:
+                            conveyance_monthly_paise = convert_via_inr_minor_units(
+                                conveyance_monthly_paise, extra_src_fx, run_fx_rate
+                            )
+                        lta_monthly_paise = convert_via_inr_minor_units(lta_monthly_paise, extra_src_fx, run_fx_rate)
+                        statutory_bonus_monthly_paise = convert_via_inr_minor_units(
+                            statutory_bonus_monthly_paise, extra_src_fx, run_fx_rate
+                        )
+                        reimbursement_monthly_paise = convert_via_inr_minor_units(
+                            reimbursement_monthly_paise, extra_src_fx, run_fx_rate
+                        )
+                        other_fixed_allowances_paise = {
+                            k: convert_via_inr_minor_units(v, extra_src_fx, run_fx_rate)
+                            for k, v in other_fixed_allowances_paise.items()
+                        }
+
+            # 2. Check integrated Attendance, Leaves, Holidays & LOP snapshot (P-09)
+            att_snap = att_bulk.get(emp.id) or {
+                "source": "NO_ATTENDANCE_DATA",
+                "has_attendance_data": False,
+                "lop_basis": lop_basis,
+                "period_days": int(calendar_days),
+                "basis_days": 30 if lop_basis == "FIXED_30" else int(calendar_days),
+                "paid_days": Decimal("0") if is_earnings_only else (Decimal("30") if lop_basis == "FIXED_30" else calendar_days),
+                "lop_days": Decimal("0"),
+                "input_arrears_paise": 0,
+                "input_bonus_paise": 0,
             }
+            period_days = Decimal(str(att_snap.get("basis_days") or (30 if lop_basis == "FIXED_30" else int(calendar_days))))
+            if is_earnings_only:
+                paid_days = Decimal("0.0")
+                lop_days = Decimal("0.0")
+            else:
+                paid_days = as_decimal(att_snap["paid_days"])
+                lop_days = as_decimal(att_snap["lop_days"])
+            attendance_arrear_paise = int(att_snap.get("input_arrears_paise", 0) or 0)
+            one_time_bonus_paise = int(att_snap.get("input_bonus_paise", 0) or 0)
+
+            # 3. Variable inputs (STRICTLY P-06: APPROVED only!) and pending arrears
+            var_inputs = approved_vars_by_emp.get(emp.id, [])
+            for v in var_inputs:
+                if int(v.amount_paise or 0) < 0:
+                    await cls.mark_processing_failed(
+                        session,
+                        run_id,
+                        error_code="UNAUTHORIZED_DEDUCTION",
+                        detail=f"Negative amount ({v.amount_paise}) on approved variable input {v.id} is prohibited.",
+                        claim_token=token,
+                    )
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Invalid negative variable input amount detected.",
+                    )
+
             variable_earnings_paise = sum(
-                int(v.amount_paise or 0) for v in var_inputs
-                if str(v.type).lower() in earning_types
+                int(v.amount_paise or 0) for v in var_inputs if str(v.type).lower() in earning_types
             )
             variable_deductions_paise = sum(
-                int(v.amount_paise or 0) for v in var_inputs
-                if str(v.type).lower() in deduction_types
+                int(v.amount_paise or 0) for v in var_inputs if str(v.type).lower() in deduction_types
             )
-            advance_deduction_paise = await cls._advance_deduction_for_employee(session, run, emp.id)
+
+            # Consume due advance/loan EMIs from bulk-preloaded & row-locked loans
+            advance_deduction_paise = 0
+            current_ym = (run.period_year, run.period_month)
+            for loan in loans_by_emp.get(emp.id, []):
+                if current_ym < (loan.start_from_year, loan.start_from_month):
+                    continue
+                if int(loan.installments_paid or 0) >= int(loan.total_installments or 0):
+                    continue
+                inst = installments_by_loan.get(loan.id)
+                if inst is not None and str(inst.status).upper() == "DEDUCTED":
+                    continue
+                outstanding = as_decimal(loan.outstanding_balance)
+                amount = (
+                    as_decimal(inst.emi_amount)
+                    if inst is not None
+                    else min(as_decimal(loan.emi_amount), outstanding)
+                )
+                amount = min(amount, outstanding) if outstanding > 0 else Decimal("0")
+                if amount <= 0:
+                    continue
+                balance_after = max(Decimal("0"), outstanding - amount)
+                if inst is None:
+                    inst = AdvanceLoanInstallment(
+                        id=uuid.uuid4(),
+                        loan_id=loan.id,
+                        period_month=run.period_month,
+                        period_year=run.period_year,
+                        emi_amount=amount,
+                        balance_after=balance_after,
+                        status="PENDING",
+                    )
+                    session.add(inst)
+                    installments_by_loan[loan.id] = inst
+                inst.emi_amount = amount
+                inst.balance_after = balance_after
+                inst.status = "DEDUCTED"
+                loan.outstanding_balance = balance_after
+                loan.installments_paid = int(loan.installments_paid or 0) + 1
+                if balance_after <= 0 or loan.installments_paid >= int(loan.total_installments or 0):
+                    loan.status = "CLOSED"
+                advance_deduction_paise += round_paise(amount * 100)
+
             employee_arrears = arrears_by_employee.get(emp.id, [])
             arrear_paise = sum(int(a.amount_paise or 0) for a in employee_arrears)
             total_arrear_paise = arrear_paise + attendance_arrear_paise
 
-            # Calendar-day proration follows the actual configured payroll
-            # period boundaries; the attendance-input model's explicit missing
-            # row policy remains full pay for backward compatibility.
-            paid_days = as_decimal(paid_days)
-            lop_days = as_decimal(lop_days)
-            if lop_days > 0:
-                paid_days = min(paid_days, max(Decimal("0"), period_days - lop_days))
-            day_ratio = max(Decimal("0"), min(Decimal("1"), paid_days / period_days)) if period_days else Decimal("0")
+            if is_earnings_only:
+                day_ratio = Decimal("0")
+            else:
+                if lop_days > 0:
+                    paid_days = min(paid_days, max(Decimal("0"), period_days - lop_days))
+                day_ratio = max(Decimal("0"), min(Decimal("1"), paid_days / period_days)) if period_days else Decimal("0")
 
             def _prorated(value: int) -> int:
                 return round_paise(Decimal(int(value)) * day_ratio)
@@ -1467,10 +2943,9 @@ class PayrollRunService:
             emp_conveyance_paise = _prorated(conveyance_monthly_paise)
             emp_lta_paise = _prorated(lta_monthly_paise)
             emp_statutory_bonus_paise = _prorated(statutory_bonus_monthly_paise)
-            emp_reimbursement_paise = int(reimbursement_monthly_paise)
+            emp_reimbursement_paise = 0 if is_earnings_only else int(reimbursement_monthly_paise)
             emp_other_fixed_paise = {key: _prorated(value) for key, value in other_fixed_allowances_paise.items()}
 
-            # Per-component variable earnings feed the Labour Codes wage rule.
             var_component_paise: dict[str, int] = {}
             for v in var_inputs:
                 normalized_type = str(v.type).lower()
@@ -1479,13 +2954,11 @@ class PayrollRunService:
                 code = _VARIABLE_TYPE_TO_COMPONENT.get(normalized_type, normalized_type.upper())
                 var_component_paise[code] = var_component_paise.get(code, 0) + int(v.amount_paise or 0)
 
-            annual_ctc_paise = (
-                int(comp.ctc_annual_paise or 0) if comp else round_paise(as_decimal(sal.annual_ctc) * 100) if sal else 0
-            )
-            if source_currency != run_currency and annual_ctc_paise:
-                annual_ctc_paise = convert_via_inr_minor_units(annual_ctc_paise, source_fx_to_inr, run_fx_rate)
-            monthly_ctc_paise = allocate_annual_paise(annual_ctc_paise)[run.period_month - 1] if annual_ctc_paise else (
-                basic_monthly_paise + hra_monthly_paise + special_monthly_paise + conveyance_monthly_paise
+            monthly_ctc_paise = (
+                0 if is_earnings_only
+                else allocate_annual_paise(annual_ctc_paise)[run.period_month - 1]
+                if annual_ctc_paise
+                else (basic_monthly_paise + hra_monthly_paise + special_monthly_paise + conveyance_monthly_paise)
             )
             base_gross_paise = (
                 emp_basic_paise + emp_hra_paise + emp_special_paise + emp_conveyance_paise
@@ -1494,19 +2967,11 @@ class PayrollRunService:
                 + total_arrear_paise + one_time_bonus_paise
             )
 
-            # Custom company pay components are evaluated in paise.  Core and
-            # statutory codes are owned by their dedicated engines and skipped
-            # here to prevent double counting when the default catalog exists.
             custom_earning_breakup: dict[str, int] = {}
             custom_deduction_breakup: dict[str, int] = {}
             custom_employer_paise = 0
             custom_earnings_paise = 0
             custom_deductions_paise = 0
-            core_codes = {
-                "BASIC", "HRA", "SPECIAL_ALLOWANCE", "CONVEYANCE", "LTA",
-                "STATUTORY_BONUS", "REIMBURSEMENT", "PF", "ESI", "PT", "LWF", "TDS",
-                "PF_EMPLOYEE", "PF_EMPLOYER", "ESI_EMPLOYEE", "ESI_EMPLOYER",
-            }
             formula_context = {
                 "basic": emp_basic_paise, "hra": emp_hra_paise, "special": emp_special_paise,
                 "special_allowance": emp_special_paise,
@@ -1516,41 +2981,41 @@ class PayrollRunService:
                 "lop_days": lop_days, "total_days": period_days,
                 "arrears": total_arrear_paise, "one_time_bonus": one_time_bonus_paise,
             }
-            for component in pay_components:
-                code = str(component.code).upper()
-                if code in core_codes:
-                    continue
-                method = str(component.calculation_method or "flat").lower()
-                try:
-                    if method == "formula" and component.formula_expr:
-                        value_paise = SafeFormulaEvaluator.evaluate_paise(component.formula_expr, formula_context)
-                    elif method == "percentage_of_basic" and component.default_percentage is not None:
-                        value_paise = round_paise(Decimal(emp_basic_paise) * as_decimal(component.default_percentage))
-                    elif method == "percentage_of_ctc" and component.default_percentage is not None:
-                        value_paise = round_paise(Decimal(monthly_ctc_paise) * day_ratio * as_decimal(component.default_percentage))
-                    else:
-                        # Flat catalogue entries have no amount field; actual
-                        # flat values belong in salary structure/variable input.
+            if not is_earnings_only:
+                for component in pay_components:
+                    code = str(component.code).upper()
+                    if code in core_codes:
                         continue
-                except ValueError as exc:
-                    raise HTTPException(status_code=422, detail=f"Invalid formula for pay component {code}: {exc}") from exc
-                if str(component.type).lower() == "earning":
-                    custom_earning_breakup[code] = custom_earning_breakup.get(code, 0) + value_paise
-                    custom_earnings_paise += value_paise
-                    formula_context[code.lower()] = value_paise
-                    formula_context["gross"] = base_gross_paise + custom_earnings_paise
-                elif str(component.type).lower() == "deduction":
-                    custom_deduction_breakup[code] = custom_deduction_breakup.get(code, 0) + value_paise
-                    custom_deductions_paise += value_paise
-                elif str(component.type).lower() == "employer_contribution":
-                    custom_employer_paise += value_paise
+                    method = str(component.calculation_method or "flat").lower()
+                    try:
+                        if method == "formula" and component.formula_expr:
+                            value_paise = SafeFormulaEvaluator.evaluate_paise(component.formula_expr, formula_context)
+                        elif method == "percentage_of_basic" and component.default_percentage is not None:
+                            value_paise = round_paise(Decimal(emp_basic_paise) * as_decimal(component.default_percentage))
+                        elif method == "percentage_of_ctc" and component.default_percentage is not None:
+                            value_paise = round_paise(
+                                Decimal(monthly_ctc_paise) * day_ratio * as_decimal(component.default_percentage)
+                            )
+                        else:
+                            continue
+                    except ValueError as exc:
+                        raise HTTPException(
+                            status_code=422, detail=f"Invalid formula for pay component {code}: {exc}"
+                        ) from exc
+                    if str(component.type).lower() == "earning":
+                        custom_earning_breakup[code] = custom_earning_breakup.get(code, 0) + value_paise
+                        custom_earnings_paise += value_paise
+                        formula_context[code.lower()] = value_paise
+                        formula_context["gross"] = base_gross_paise + custom_earnings_paise
+                    elif str(component.type).lower() == "deduction":
+                        custom_deduction_breakup[code] = custom_deduction_breakup.get(code, 0) + value_paise
+                        custom_deductions_paise += value_paise
+                    elif str(component.type).lower() == "employer_contribution":
+                        custom_employer_paise += value_paise
 
             gross_paise = base_gross_paise + custom_earnings_paise
 
-            # 3b. Labour Codes (Code on Wages, 2019) — 50% Wage Definition Rule.
-            # If the excluded allowances exceed (1 - min_basic_wage_ratio) of gross
-            # remuneration, the excess is folded back into the statutory wage base
-            # used for PF, ESI and Gratuity.
+            # 3b. Labour Codes (Code on Wages, 2019) — 50% Wage Definition Rule
             wage_rule = StatutoryService.apply_labour_code_wage_rule(
                 gross_remuneration_paise=gross_paise,
                 basic_paise=emp_basic_paise,
@@ -1568,7 +3033,11 @@ class PayrollRunService:
             employee_age = None
             if getattr(emp, "date_of_birth", None):
                 on_date = getattr(run, "end_date", None) or date(run.period_year, run.period_month, 1)
-                employee_age = on_date.year - emp.date_of_birth.year - ((on_date.month, on_date.day) < (emp.date_of_birth.month, emp.date_of_birth.day))
+                employee_age = (
+                    on_date.year
+                    - emp.date_of_birth.year
+                    - ((on_date.month, on_date.day) < (emp.date_of_birth.month, emp.date_of_birth.day))
+                )
             pf_res = StatutoryService.calculate_pf(
                 basic_paise=statutory_wages_paise,
                 config=config,
@@ -1587,49 +3056,70 @@ class PayrollRunService:
             )
             employee_pf_paise = pf_res["employee_pf_paise"]
 
-            coverage = None
-            if period_record is not None:
-                coverage = await StatutoryService.get_esi_coverage_at_period_start(
-                    session, emp, period_record, config, run.company_id,
+            # Preloaded ESI coverage lookup matching get_esi_coverage_at_period_start
+            is_pwd = bool(getattr(emp, "is_pwd", False))
+            current_esi_ceiling = int(
+                as_decimal(
+                    getattr(config, "esi_pwd_wage_ceiling", 25000)
+                    if is_pwd
+                    else getattr(config, "esi_wage_ceiling", 21000)
                 )
-            current_esi_ceiling = int(coverage["ceiling_paise"]) if coverage else int(as_decimal(getattr(config, "esi_pwd_wage_ceiling", 25000) if getattr(emp, "is_pwd", False) else getattr(config, "esi_wage_ceiling", 21000)) * 100)
+                * 100
+            )
+            explicit_esi = bool(getattr(emp, "esi_covered_at_period_start", False))
+            first_slip = esi_first_payslip_by_emp.get(emp.id)
+            if period_record is not None:
+                esi_on_date = period_record.start_date or date(period_record.period_year, period_record.period_month, 1)
+                esi_c_start, _ = StatutoryService.esi_contribution_period(esi_on_date)
+                first_gross = int(as_decimal(first_slip.gross_earnings or 0) * 100) if first_slip else None
+                first_cov_wage = first_gross
+                if first_slip is not None:
+                    first_ot = esi_overtime_by_key.get((first_slip.payroll_run_id, emp.id))
+                    if first_ot is not None and first_cov_wage is not None:
+                        first_cov_wage = max(0, first_cov_wage - int(first_ot))
+                covered_at_start = explicit_esi or (first_cov_wage is not None and first_cov_wage <= current_esi_ceiling)
+            else:
+                esi_c_start = None
+                covered_at_start = explicit_esi
+            coverage_wage_now = max(0, gross_paise - var_component_paise.get("OVERTIME", 0))
             esi_res = StatutoryService.calculate_esi(
                 gross_monthly_paise=gross_paise,
                 config=config,
-                # ESIC wages include overtime; the ceiling basis below excludes
-                # overtime separately. Do not substitute the PF/gratuity wage
-                # definition for the ESI contribution base.
                 contribution_wage_paise=gross_paise,
-                coverage_wage_paise=max(0, gross_paise - var_component_paise.get("OVERTIME", 0)),
-                is_pwd=bool(getattr(emp, "is_pwd", False)),
-                covered_at_period_start=(coverage["covered"] if coverage else bool(getattr(emp, "esi_covered_at_period_start", False))) or max(0, gross_paise - var_component_paise.get("OVERTIME", 0)) <= current_esi_ceiling,
-                contribution_period_start=coverage["contribution_period_start"] if coverage else None,
+                coverage_wage_paise=coverage_wage_now,
+                is_pwd=is_pwd,
+                covered_at_period_start=covered_at_start or (coverage_wage_now <= current_esi_ceiling),
+                contribution_period_start=esi_c_start,
                 as_of_date=getattr(run, "start_date", None) or date(run.period_year, run.period_month, 1),
             )
             employee_esi_paise = esi_res["employee_esi_paise"]
 
-            state_resolution = await cls.resolve_employee_statutory_state(
-                session, emp, fallback_state=config.pt_state,
-            )
-            emp_state = state_resolution["state_code"]
-            try:
-                state_rule = await StatutoryService.get_state_statutory_rule(
-                    session, emp_state, run.company_id,
-                    (period_record.start_date if period_record is not None and period_record.start_date else date(run.period_year, run.period_month, 1)),
+            # Preloaded state resolution & StateStatutoryRule
+            br = branches_by_id.get(emp.branch_id) if getattr(emp, "branch_id", None) else None
+            le = entities_by_id.get(emp.legal_entity_id) if getattr(emp, "legal_entity_id", None) else None
+            if br is not None and br.company_id == emp.company_id and br.state_code:
+                emp_state = StatutoryService._state_code(br.state_code)
+            elif le is not None and le.company_id == emp.company_id and le.state_code:
+                emp_state = StatutoryService._state_code(le.state_code)
+            else:
+                legacy_state = (
+                    getattr(emp, "state_code", None)
+                    or getattr(emp, "state", None)
+                    or getattr(emp, "branch", None)
+                    or getattr(emp, "work_location", None)
+                    or config.pt_state
+                    or "MAHARASHTRA"
                 )
-            except OperationalError as exc:
-                # Older SQLite test/embedded schemas may predate this additive
-                # table. PostgreSQL migration/schema errors remain fatal.
-                if session.bind is None or session.bind.dialect.name != "sqlite" or "no such table" not in str(exc).lower():
-                    raise
-                state_rule = None
+                emp_state = StatutoryService._state_code(legacy_state)
+            state_rule = state_rules_by_code.get(emp_state)
+
             pt_res = StatutoryService.calculate_pt(
                 gross_monthly_paise=gross_paise,
                 state=emp_state,
                 month=run.period_month,
                 gender=getattr(emp, "gender", "MALE") or "MALE",
                 rule=state_rule,
-                effective_date=(period_record.start_date if period_record is not None and period_record.start_date else date(run.period_year, run.period_month, 1)),
+                effective_date=period_start,
             )
             pt_paise = pt_res["pt_paise"]
 
@@ -1641,22 +3131,8 @@ class PayrollRunService:
             )
             employee_lwf_paise = lwf_res["employee_lwf_paise"]
 
-            # Salary TDS is triggered on payment. Keep the scheduled payment
-            # date as the pre-disbursement policy date; payment_date takes
-            # precedence when an actual date has already been recorded.
-            try:
-                salary_payment_date = StatutoryService.resolve_salary_payment_date(period_record)
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=422,
-                    detail=str(exc),
-                ) from exc
-            fy_label = StatutoryService.financial_year_for_salary_payment(salary_payment_date)
-            decl_stmt = select(EmployeeInvestmentDeclaration).where(
-                EmployeeInvestmentDeclaration.employee_id == emp.id,
-                EmployeeInvestmentDeclaration.financial_year == fy_label,
-            )
-            decl = (await session.execute(decl_stmt)).scalar_one_or_none()
+            # Preloaded declaration & YTD salary TDS projection
+            decl = decl_by_emp.get(emp.id)
             decl_dict = {
                 "section_80c": as_decimal(decl.section_80c) if decl else Decimal(0),
                 "section_80d": as_decimal(decl.section_80d) if decl else Decimal(0),
@@ -1671,62 +3147,26 @@ class PayrollRunService:
                 "professional_tax": as_decimal(getattr(emp, "professional_tax", 0) or 0) * 12
             }
             emp_regime = (decl.tax_regime if decl else None) or config.default_tax_regime or "NEW"
-            # April-March tax year follows the salary payment date, including
-            # payroll periods paid across a month/year boundary.
-            rem_months = 16 - salary_payment_date.month if salary_payment_date.month >= 4 else 4 - salary_payment_date.month
             verified_declarations = (decl.verified_details_json if decl else None) or None
-            cutoff_passed = bool(decl and decl.proof_cutoff_date and decl.proof_cutoff_date <= (getattr(run, "end_date", None) or date.today()))
+            cutoff_passed = bool(
+                decl and decl.proof_cutoff_date and decl.proof_cutoff_date <= (getattr(run, "end_date", None) or date.today())
+            )
             current_one_time_variable_paise = sum(
-                int(v.amount_paise or 0) for v in var_inputs
+                int(v.amount_paise or 0)
+                for v in var_inputs
                 if str(v.type).lower() in {"bonus", "one_time_bonus", "incentive", "commission"}
             )
             current_one_time_paise = one_time_bonus_paise + current_one_time_variable_paise
             current_recurring_monthly_paise = max(0, gross_paise - current_one_time_paise)
-            fy_start_year = salary_payment_date.year if salary_payment_date.month >= 4 else salary_payment_date.year - 1
-            fy_pairs = [(m, fy_start_year if m >= 4 else fy_start_year + 1) for m in range(4, 13)] + [(m, fy_start_year + 1) for m in range(1, 4)]
-            current_fy_index = salary_payment_date.month - 4 if salary_payment_date.month >= 4 else salary_payment_date.month + 8
-            elapsed_pairs = fy_pairs[:current_fy_index]
-            prior_tds_paise = 0
-            prior_actual_gross_paise = 0
-            has_prior_history = False
-            if elapsed_pairs:
-                period_filter = and_(
-                    Payslip.payment_date >= date(fy_start_year, 4, 1),
-                    Payslip.payment_date < salary_payment_date,
-                )
-                prior_row = (await session.execute(select(
-                    func.coalesce(func.sum(Payslip.tds), 0),
-                    func.coalesce(func.sum(Payslip.gross_earnings), 0),
-                    func.count(Payslip.id),
-                ).where(
-                    Payslip.employee_id == emp.id, Payslip.company_id == run.company_id, period_filter,
-                ))).one()
-                prior_tds_paise = int(as_decimal(prior_row[0]) * 100)
-                prior_actual_gross_paise = int(as_decimal(prior_row[1]) * 100)
-                has_prior_history = has_prior_history or int(prior_row[2] or 0) > 0
-                imported_filter = EmployeeYTDSalary.financial_year == fy_label
-                imported_stmt = select(
-                    func.coalesce(func.sum(EmployeeYTDSalary.tds_paise), 0),
-                    func.coalesce(func.sum(EmployeeYTDSalary.gross_earnings_paise), 0),
-                    func.count(EmployeeYTDSalary.id),
-                ).where(EmployeeYTDSalary.employee_id == emp.id, imported_filter)
-                if run.company_id is not None:
-                    imported_stmt = imported_stmt.where(EmployeeYTDSalary.company_id == run.company_id)
-                payslip_for_import = select(Payslip.id).where(
-                    Payslip.employee_id == EmployeeYTDSalary.employee_id,
-                    Payslip.period_month == EmployeeYTDSalary.period_month,
-                    Payslip.period_year == EmployeeYTDSalary.period_year,
-                ).exists()
-                imported_stmt = imported_stmt.where(~payslip_for_import)
-                imported_row = (await session.execute(imported_stmt)).one()
-                # Canonical payslips win if both ledgers contain a period, so
-                # migration history and payroll output are never double counted.
-                prior_tds_paise += int(imported_row[0] or 0)
-                prior_actual_gross_paise += int(imported_row[1] or 0)
-                has_prior_history = has_prior_history or int(imported_row[2] or 0) > 0
+            p_tds, p_gross, p_cnt = prior_payslip_totals_by_emp.get(emp.id, (0, 0, 0))
+            y_tds, y_gross, y_cnt = imported_ytd_totals_by_emp.get(emp.id, (0, 0, 0))
+            prior_tds_paise = p_tds + y_tds
+            prior_actual_gross_paise = p_gross + y_gross
+            has_prior_history = (p_cnt + y_cnt) > 0
             recurring_annual_gross_paise = (
                 current_recurring_monthly_paise * rem_months + prior_actual_gross_paise
-                if has_prior_history else current_recurring_monthly_paise * 12
+                if has_prior_history
+                else current_recurring_monthly_paise * 12
             )
             declared_ytd_paise = int(getattr(decl, "ytd_tds_paise", 0) or 0) if decl else 0
             ytd_for_projection = max(declared_ytd_paise, prior_tds_paise)
@@ -1771,8 +3211,6 @@ class PayrollRunService:
                     ))
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=f"Invalid {run_country} statutory rules: {exc}") from exc
-                # Indian deductions are never applied to a non-India run.  The
-                # configured country adapter supplies itemized replacements.
                 employee_pf_paise = employee_esi_paise = pt_paise = employee_lwf_paise = tds_paise = 0
                 pf_res = {"total_employer_pf_paise": 0, "employer_edli_paise": 0, "employer_admin_paise": 0}
                 esi_res = {"employer_esi_paise": 0}
@@ -1817,6 +3255,7 @@ class PayrollRunService:
                     session, run_id,
                     error_code="PAYROLL_COMPONENT_RECONCILIATION",
                     detail="Posted earning or deduction components do not match payroll totals.",
+                    claim_token=token,
                 )
                 raise HTTPException(
                     status_code=422,
@@ -1824,8 +3263,6 @@ class PayrollRunService:
                 )
             net_paise = gross_paise - emp_deductions_paise
             if net_paise < 0:
-                # Discard all uncommitted employee postings, then leave an
-                # explicit failed run that requires HR/Finance resolution.
                 await cls.mark_processing_failed(
                     session, run_id,
                     error_code="NEGATIVE_NET_PAY",
@@ -1833,11 +3270,14 @@ class PayrollRunService:
                         f"Deductions exceed gross earnings by {abs(net_paise)} paise; "
                         "defer or correct recoveries before retrying payroll."
                     ),
+                    claim_token=token,
                 )
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=("Payroll deductions exceed gross earnings; unresolved "
-                            "recoveries must be deferred or corrected before processing."),
+                    detail=(
+                        "Payroll deductions exceed gross earnings; unresolved "
+                        "recoveries must be deferred or corrected before processing."
+                    ),
                 )
             try:
                 assert_payroll_reconciles(gross_paise, emp_deductions_paise, net_paise)
@@ -1846,6 +3286,7 @@ class PayrollRunService:
                     session, run_id,
                     error_code="PAYROLL_RECONCILIATION_FAILED",
                     detail=str(exc),
+                    claim_token=token,
                 )
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1861,12 +3302,8 @@ class PayrollRunService:
                 + custom_employer_paise
             )
 
-            # 5. Create or Update PayrollRunEmployee
-            run_emp_stmt = select(PayrollRunEmployee).where(
-                PayrollRunEmployee.run_id == run.id,
-                PayrollRunEmployee.employee_id == emp.id,
-            )
-            run_emp = (await session.execute(run_emp_stmt)).scalar_one_or_none()
+            # 5. Create or Update PayrollRunEmployee + Immutable Calculation Snapshots
+            run_emp = existing_run_emps_by_emp.get(emp.id)
             if not run_emp:
                 run_emp = PayrollRunEmployee(
                     id=uuid.uuid4(),
@@ -1875,6 +3312,7 @@ class PayrollRunService:
                     company_id=run.company_id,
                 )
                 session.add(run_emp)
+                existing_run_emps_by_emp[emp.id] = run_emp
 
             run_emp.gross_earnings_paise = gross_paise
             run_emp.total_deductions_paise = emp_deductions_paise
@@ -1886,6 +3324,34 @@ class PayrollRunService:
             run_emp.lop_days = lop_days
             run_emp.status = "PROCESSED"
             run_emp.validation_status = "VALID"
+            run_emp.attendance_snapshot = {
+                k: (str(v) if isinstance(v, Decimal) else v)
+                for k, v in att_snap.items()
+            }
+            run_emp.applied_inputs_snapshot = {
+                "variable_inputs": [
+                    {
+                        "id": str(v.id),
+                        "type": str(v.type),
+                        "amount_paise": int(v.amount_paise or 0),
+                        "description": v.description,
+                        "status": str(v.status),
+                        "approved_by": str(v.approved_by) if v.approved_by else None,
+                        "approved_at": v.approved_at.isoformat() if v.approved_at else None,
+                    }
+                    for v in var_inputs
+                ],
+                "arrears": [
+                    {
+                        "id": str(a.id),
+                        "arrear_type": getattr(a, "arrear_type", None),
+                        "amount_paise": int(a.amount_paise or 0),
+                    }
+                    for a in employee_arrears
+                ],
+                "advance_recovery_paise": advance_deduction_paise,
+            }
+            run_emp.compensation_snapshot = comp_snap_payload
             run_emp.earnings_breakup = {
                 "basic": float(paise_to_rupees(emp_basic_paise)),
                 "hra": float(paise_to_rupees(emp_hra_paise)),
@@ -1900,8 +3366,6 @@ class PayrollRunService:
                 "arrears": float(paise_to_rupees(total_arrear_paise)),
                 "one_time_bonus": float(paise_to_rupees(one_time_bonus_paise)),
                 "gross": float(paise_to_rupees(gross_paise)),
-                # Exact integer mirrors are consumed by parallel comparison and
-                # prevent a JSON float round-trip from becoming the source of truth.
                 "basic_paise": emp_basic_paise,
                 "hra_paise": emp_hra_paise,
                 "special_paise": emp_special_paise,
@@ -1961,14 +3425,8 @@ class PayrollRunService:
             }
 
             # 6. Create/update Payslip
-            ps_stmt = select(Payslip).where(
-                Payslip.payroll_run_id == run.id, Payslip.employee_id == emp.id
-            )
-            payslip = (await session.execute(ps_stmt)).scalar_one_or_none()
+            payslip = existing_payslips_by_emp.get(emp.id)
             if not payslip:
-                # Six random hex characters collide at realistic payroll
-                # volumes. A stable run/employee digest fits the existing
-                # VARCHAR(30) format and remains the same on safe retries.
                 payslip_token = hashlib.sha256(
                     f"{run.id}:{emp.id}".encode("utf-8")
                 ).hexdigest()[:19].upper()
@@ -1986,16 +3444,30 @@ class PayrollRunService:
                     lop_days=lop_days,
                 )
                 session.add(payslip)
+                existing_payslips_by_emp[emp.id] = payslip
 
+            payslip.paid_days = paid_days
+            payslip.lop_days = lop_days
+            payslip.total_days_in_month = int(period_days)
             payslip.basic = paise_to_rupees(emp_basic_paise)
             payslip.hra = paise_to_rupees(emp_hra_paise)
             payslip.special_allowance = paise_to_rupees(emp_special_paise)
             payslip.conveyance = paise_to_rupees(emp_conveyance_paise)
-            payslip.other_allowances_total = paise_to_rupees(emp_lta_paise + sum(emp_other_fixed_paise.values()) + emp_reimbursement_paise + custom_earnings_paise)
+            payslip.other_allowances_total = paise_to_rupees(
+                emp_lta_paise + sum(emp_other_fixed_paise.values()) + emp_reimbursement_paise + custom_earnings_paise
+            )
             payslip.arrears = paise_to_rupees(total_arrear_paise)
             payslip.bonus = paise_to_rupees(emp_statutory_bonus_paise + one_time_bonus_paise)
-            payslip.lop_deduction = paise_to_rupees(max(0, (basic_monthly_paise + hra_monthly_paise + special_monthly_paise + conveyance_monthly_paise) - (emp_basic_paise + emp_hra_paise + emp_special_paise + emp_conveyance_paise)))
-            payslip.other_deductions = paise_to_rupees(variable_deductions_paise + advance_deduction_paise + custom_deductions_paise + country_employee_deductions_paise)
+            payslip.lop_deduction = paise_to_rupees(
+                max(
+                    0,
+                    (basic_monthly_paise + hra_monthly_paise + special_monthly_paise + conveyance_monthly_paise)
+                    - (emp_basic_paise + emp_hra_paise + emp_special_paise + emp_conveyance_paise),
+                )
+            )
+            payslip.other_deductions = paise_to_rupees(
+                variable_deductions_paise + advance_deduction_paise + custom_deductions_paise + country_employee_deductions_paise
+            )
             if sal:
                 payslip.salary_structure_id = sal.id
             payslip.gross_earnings = paise_to_rupees(gross_paise)

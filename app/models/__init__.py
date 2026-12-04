@@ -377,6 +377,8 @@ from app.models.payroll_models import (
     PayrollReportExport,
     ArrearLedger,
     ParallelPayrollComparisonReport,
+    PayrollPaymentTransaction,
+    PayrollValidationException,
 )
 from app.models.data_migration import DataMigrationBatch, DataMigrationRecord
 from app.models.leave_balance import LeaveBalance
@@ -768,6 +770,7 @@ __all__ += [
 __all__ += [
     "OrgTwinSimulation", "WorkforcePlan", "MarketplaceIntegration",
     "TenantIntegration", "IntegrationConnection", "IntegrationSyncLog",
+    "PayrollPaymentTransaction", "PayrollValidationException",
 ]
 
 from app.models.automation_jobs import NotificationAutomationRule, AutomationExecution

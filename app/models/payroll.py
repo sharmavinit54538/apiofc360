@@ -38,7 +38,7 @@ class StatutoryComplianceConfig(Base):
     company_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=True)
 
     # General Settings
-    company_name: Mapped[str] = mapped_column(String(100), nullable=False, default="Aurix AI Enterprise", server_default=text("'Aurix AI Enterprise'"))
+    company_name: Mapped[str] = mapped_column(String(100), nullable=False, default="", server_default=text("''"))
     legal_business_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
     gst_number: Mapped[str | None] = mapped_column(String(20), nullable=True)
     pan_number: Mapped[str | None] = mapped_column(String(20), nullable=True)
@@ -98,11 +98,12 @@ class StatutoryComplianceConfig(Base):
     overtime_multiplier_night: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False, default=Decimal("1.25"), server_default=text("1.25"))
 
     # Banking & Automation
-    bank_name: Mapped[str] = mapped_column(String(100), nullable=False, default="HDFC Bank", server_default=text("'HDFC Bank'"))
-    bank_ifsc: Mapped[str] = mapped_column(String(20), nullable=False, default="HDFC0001234", server_default=text("'HDFC0001234'"))
+    bank_name: Mapped[str] = mapped_column(String(100), nullable=False, default="", server_default=text("''"))
+    bank_ifsc: Mapped[str] = mapped_column(String(20), nullable=False, default="", server_default=text("''"))
     salary_transfer_format: Mapped[str] = mapped_column(String(50), nullable=False, default="NEFT", server_default=text("'NEFT'"))
     auto_email_payslips: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     auto_backup_payroll: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    require_attendance_for_payroll: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
 
     # Governance & Compliance
     payroll_maker_checker_enforced: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))

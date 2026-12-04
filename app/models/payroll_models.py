@@ -186,6 +186,9 @@ class PayrollRunEmployee(Base):
 
     earnings_breakup: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     deductions_breakup: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    attendance_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    applied_inputs_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    compensation_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -292,9 +295,12 @@ class Compensation(Base):
     fx_rate_to_inr: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False, default=Decimal("1"), server_default=text("1"))
 
     effective_date: Mapped[date] = mapped_column(Date, nullable=False, default=date.today)
+    effective_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default=text("1"))
+    revision_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
     status: Mapped[str] = mapped_column(
         String(30), nullable=False, default="ACTIVE", server_default=text("'ACTIVE'")
-    )  # ACTIVE | SUPERSEDED | INACTIVE
+    )  # ACTIVE | SCHEDULED | SUPERSEDED | INACTIVE
     remarks: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
@@ -345,6 +351,11 @@ class CompensationRevision(Base):
         String(30), nullable=False, default="PENDING", server_default=text("'PENDING'")
     )  # PENDING | APPROVED | REJECTED
 
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     approved_by: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
@@ -779,11 +790,27 @@ class FullAndFinalSettlement(Base):
 
     status: Mapped[str] = mapped_column(
         String(30), nullable=False, default="DRAFT", server_default=text("'DRAFT'")
-    )  # DRAFT | PENDING_APPROVAL | APPROVED | FINALIZED | REJECTED
+    )  # DRAFT | CALCULATED | UNDER_REVIEW | APPROVED | FINALIZED | PAYMENT_PENDING | PARTIALLY_PAID | PAID | SETTLED | REJECTED
 
+    gross_earnings_paise: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    total_deductions_paise: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
     net_payable_paise: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default=text("0")
     )
+    paid_amount_paise: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    payment_status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="UNPAID", server_default=text("'UNPAID'")
+    )  # UNPAID | PAYMENT_PENDING | PARTIALLY_PAID | PAID | FAILED
+    payment_reference: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    payment_utr: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    payment_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payment_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     settlement_breakup: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     remarks: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -802,6 +829,24 @@ class FullAndFinalSettlement(Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    payment_initiated_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    payment_initiated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    payment_confirmed_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    payment_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     approved_by: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
@@ -1107,3 +1152,132 @@ class ParallelPayrollComparisonReport(Base):
     # API/reporting aliases.
     report_json = synonym("summary")
     comparison_json = synonym("employee_variances")
+
+
+class PayrollPaymentTransaction(Base):
+    """Immutable payment initiation & bank reconciliation transaction ledger (P-01 / P-04).
+
+    Supports both batch bank transfers and authorized manual bank disbursements
+    without requiring an external payment gateway. Never marks a payroll run or
+    payslip PAID until corresponding verified payment transactions reconcile.
+    """
+
+    __tablename__ = "payroll_payment_transactions"
+    __table_args__ = (
+        Index("ix_ppt_company_run", "company_id", "run_id"),
+        Index("ix_ppt_company_fnf", "company_id", "fnf_id"),
+        Index("ix_ppt_company_employee", "company_id", "employee_id"),
+        Index("ix_ppt_company_status", "company_id", "status"),
+        Index(
+            "uq_ppt_company_idempotency_key",
+            "company_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+        Index(
+            "uq_ppt_company_tx_ref",
+            "company_id",
+            "transaction_reference",
+            unique=True,
+            postgresql_where=text("transaction_reference IS NOT NULL AND status IN ('VERIFIED', 'PAID')"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False
+    )
+    entity_type: Mapped[str] = mapped_column(String(40), nullable=False, default="PAYROLL_RUN")  # PAYROLL_RUN | FNF_SETTLEMENT | BANK_TRANSFER
+    run_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payroll_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    payslip_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payslips.id", ondelete="SET NULL"), nullable=True
+    )
+    fnf_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("full_and_final_settlements.id", ondelete="SET NULL"), nullable=True
+    )
+    employee_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="SET NULL"), nullable=True
+    )
+    payment_batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payment_batches.id", ondelete="SET NULL"), nullable=True
+    )
+    bank_account_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+
+    payment_mode: Mapped[str] = mapped_column(String(30), nullable=False, default="NEFT")
+    idempotency_key: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    expected_amount_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    paid_amount_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+
+    transaction_reference: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    utr_number: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    evidence_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    evidence_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="PAYMENT_PENDING", server_default=text("'PAYMENT_PENDING'")
+    )  # PAYMENT_PENDING | VERIFIED | PAID | PARTIALLY_PAID | FAILED | REVERSED
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default=text("1"))
+    is_immutable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+
+    initiated_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    initiated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reconciled_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    payment_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    metadata_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class PayrollValidationException(Base):
+    """Structured employee-wise & run-level validation exception tracking (P-11 / P-09)."""
+
+    __tablename__ = "payroll_validation_exceptions"
+    __table_args__ = (
+        Index("ix_pve_company_run", "company_id", "run_id"),
+        Index("ix_pve_company_severity_status", "company_id", "severity", "status"),
+        Index("ix_pve_employee", "employee_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False
+    )
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payroll_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    period_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payroll_periods.id", ondelete="SET NULL"), nullable=True
+    )
+    employee_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="CASCADE"), nullable=True
+    )
+
+    code: Mapped[str] = mapped_column(String(60), nullable=False)
+    severity: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="WARNING"
+    )  # BLOCKING_ERROR | WARNING | INFORMATION
+    category: Mapped[str] = mapped_column(String(50), nullable=False, default="GENERAL")
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    details_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="OPEN", server_default=text("'OPEN'")
+    )  # OPEN | RESOLVED | ACKNOWLEDGED | IGNORED
+    resolved_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())

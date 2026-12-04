@@ -16,8 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis_client import redis_client
 from app.models.employee import Employee
+from app.models.payroll import PayrollRun
 from app.models.payroll_models import PayrollPeriod, VariableInput
 from app.schemas.payroll_v2.variable_inputs import VariableInputCreateRequest
+from app.services.payroll.attendance_integration_service import _table_available
 from app.services.payroll.audit_service import PayrollAuditService
 from app.services.payroll.money import as_decimal
 
@@ -28,6 +30,41 @@ class VariableInputService:
     """Business logic for variable compensation inputs."""
 
     PREVIEW_PREFIX = "payroll:var_preview:"
+
+    @classmethod
+    async def _assert_period_editable(
+        cls,
+        session: AsyncSession,
+        period_id: Optional[uuid.UUID],
+        company_id: Optional[uuid.UUID],
+    ) -> None:
+        if period_id is None:
+            return
+        if await _table_available(session, "payroll_periods"):
+            p_row = (
+                await session.execute(select(PayrollPeriod).where(PayrollPeriod.id == period_id))
+            ).scalar_one_or_none()
+            if p_row is not None:
+                if company_id is not None and p_row.company_id != company_id:
+                    raise HTTPException(status_code=404, detail="Payroll period not found.")
+                if bool(getattr(p_row, "is_locked", False)) or str(getattr(p_row, "status", "")).upper() in {"CLOSED", "VOID"}:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Payroll period is locked or closed; variable inputs cannot be modified.",
+                    )
+        if await _table_available(session, "payroll_runs"):
+            run_q = select(PayrollRun.id).where(
+                PayrollRun.period_id == period_id,
+                PayrollRun.status.in_(("FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID")),
+            )
+            if company_id is not None:
+                run_q = run_q.where(PayrollRun.company_id == company_id)
+            locked_run_id = (await session.execute(run_q.limit(1))).scalar_one_or_none()
+            if locked_run_id is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Variable inputs cannot be modified after payroll run finalization.",
+                )
 
     @classmethod
     async def get_input(cls, session: AsyncSession, input_id: uuid.UUID, company_id: uuid.UUID) -> VariableInput:
@@ -121,6 +158,7 @@ class VariableInputService:
         target_company_id = company_id or emp_exists.company_id
 
         if p_id is not None:
+            await cls._assert_period_editable(session, p_id, target_company_id)
             period_owner = (
                 await session.execute(select(PayrollPeriod.company_id).where(PayrollPeriod.id == p_id))
             ).scalar_one_or_none()
@@ -132,6 +170,9 @@ class VariableInputService:
                     payload.type,
                     p_id,
                 )
+
+        if int(payload.amount_paise or 0) <= 0:
+            raise HTTPException(status_code=422, detail="Variable input amount_paise must be positive.")
 
         var_input = VariableInput(
             id=uuid.uuid4(),
@@ -175,8 +216,11 @@ class VariableInputService:
     ) -> VariableInput:
         item = await cls.get_input(session, input_id, company_id)
         if getattr(item, "is_locked", False):
-            raise HTTPException(status_code=409, detail="Attendance-generated variable inputs are locked; unlock attendance and synchronise again.")
-        old_status = item.status
+            raise HTTPException(status_code=409, detail="Locked variable inputs cannot be modified.")
+        await cls._assert_period_editable(session, item.period_id, company_id)
+        old_status = str(item.status or "").upper()
+        if old_status == "CANCELLED":
+            raise HTTPException(status_code=409, detail="Cancelled variable inputs cannot be approved.")
         item.status = "APPROVED"
         item.approved_by = user_id
         item.approved_at = datetime.now()
@@ -210,8 +254,11 @@ class VariableInputService:
     ) -> VariableInput:
         item = await cls.get_input(session, input_id, company_id)
         if getattr(item, "is_locked", False):
-            raise HTTPException(status_code=409, detail="Attendance-generated variable inputs are locked; unlock attendance and synchronise again.")
-        old_status = item.status
+            raise HTTPException(status_code=409, detail="Locked variable inputs cannot be modified.")
+        await cls._assert_period_editable(session, item.period_id, company_id)
+        old_status = str(item.status or "").upper()
+        if old_status == "CANCELLED":
+            raise HTTPException(status_code=409, detail="Cancelled variable inputs cannot be rejected.")
         item.status = "REJECTED"
         item.rejected_by = user_id
         item.rejected_at = datetime.now()
@@ -227,6 +274,40 @@ class VariableInputService:
             actor_role=user_role,
             before_status=old_status,
             after_status="REJECTED",
+            reason=reason,
+        )
+        await session.commit()
+        await session.refresh(item)
+        return item
+
+    @classmethod
+    async def cancel_input(
+        cls,
+        session: AsyncSession,
+        input_id: uuid.UUID,
+        company_id: uuid.UUID,
+        reason: str = "Cancelled before payroll finalization",
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+    ) -> VariableInput:
+        item = await cls.get_input(session, input_id, company_id)
+        if getattr(item, "is_locked", False):
+            raise HTTPException(status_code=409, detail="Locked variable inputs cannot be cancelled.")
+        await cls._assert_period_editable(session, item.period_id, company_id)
+        old_status = str(item.status or "").upper()
+        item.status = "CANCELLED"
+        item.rejection_reason = reason
+
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="VariableInput",
+            entity_id=item.id,
+            action="CANCEL",
+            company_id=item.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=old_status,
+            after_status="CANCELLED",
             reason=reason,
         )
         await session.commit()
@@ -339,6 +420,9 @@ class VariableInputService:
             if any(owner != company_id for _, owner in known_periods):
                 raise HTTPException(status_code=404, detail="Payroll period not found.")
 
+        for pid in period_ids:
+            await cls._assert_period_editable(session, pid, company_id)
+
         applied = 0
         for item in valid_rows:
             var_item = VariableInput(
@@ -349,7 +433,7 @@ class VariableInputService:
                 type=item["type"],
                 amount_paise=item["amount_paise"],
                 description=item["description"],
-                status="APPROVED",
+                status="PENDING",
             )
             session.add(var_item)
             applied += 1

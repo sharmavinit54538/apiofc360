@@ -29,14 +29,17 @@ from app.models.payroll_models import (
     PaymentBatch,
     PaymentBatchBankFile,
     PaymentBatchItem,
+    PayrollPaymentTransaction,
     PayrollPeriod,
     PayrollRunEmployee,
 )
 from app.models.user import User
 from app.schemas.payroll_v2.payment_batches import UpdatedBankDetails
 from app.schemas.payroll_v2.runs import HeldEmployeeItem
+from app.services.payroll.attendance_integration_service import _table_available
 from app.services.payroll.audit_service import PayrollAuditService
-from app.services.payroll.money import paise_to_rupees
+from app.services.payroll.money import as_decimal, paise_to_rupees, round_paise
+from app.services.payroll.state_machine import PayrollRunStateMachine
 
 logger = logging.getLogger(__name__)
 
@@ -1318,8 +1321,8 @@ class PaymentBatchService:
             await session.commit()
             return existing
 
-        if run.status not in {"LOCKED", "FINALIZED", "PAID"} or not run.is_locked:
-            raise HTTPException(status_code=409, detail="Payroll must be locked before creating payment instructions.")
+        if run.status not in {"FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID"} or not run.is_locked:
+            raise HTTPException(status_code=409, detail="Payroll must be finalized and locked before creating payment instructions.")
 
         if run.status == "PAID":
             payslip_rows = (
@@ -1362,13 +1365,49 @@ class PaymentBatchService:
             PayrollRunEmployee.run_id == run_id,
             PayrollRunEmployee.company_id == run.company_id,
         )
-        run_employees = (await session.execute(emp_stmt)).scalars().all()
+        run_employees = list((await session.execute(emp_stmt)).scalars().all())
         if not run_employees or set(held_map) - {str(row.employee_id) for row in run_employees}:
             raise HTTPException(
                 status_code=422, detail="Payment batch requires run employees and valid held employee IDs."
             )
         if any(row.net_pay_paise < 0 for row in run_employees):
             raise HTTPException(status_code=422, detail="Negative payment instructions are not allowed.")
+
+        # Exclude employees already PAID or present in another non-cancelled active batch item for this run
+        paid_payslip_emp_ids = set(
+            (
+                await session.execute(
+                    select(Payslip.employee_id).where(
+                        Payslip.payroll_run_id == run.id,
+                        Payslip.payment_status == "PAID",
+                    )
+                )
+            ).scalars().all()
+        )
+        already_batched_emp_ids = set(
+            (
+                await session.execute(
+                    select(PaymentBatchItem.employee_id)
+                    .join(PaymentBatch, PaymentBatchItem.batch_id == PaymentBatch.id)
+                    .where(
+                        PaymentBatch.run_id == run.id,
+                        PaymentBatch.status.notin_(("REJECTED", "CANCELLED")),
+                        PaymentBatchItem.repayout_batch_id.is_(None),
+                        PaymentBatchItem.status.in_(("PENDING", "RELEASED", "PROCESSING", "PAID", "SUCCESS", "RETRIED")),
+                    )
+                )
+            ).scalars().all()
+        )
+        run_employees = [
+            row
+            for row in run_employees
+            if row.employee_id not in paid_payslip_emp_ids and row.employee_id not in already_batched_emp_ids
+        ]
+        if not run_employees:
+            raise HTTPException(
+                status_code=409,
+                detail="All employees in this payroll run are already paid or queued in an active payment batch.",
+            )
 
         company = (await session.execute(select(Company).where(Company.id == run.company_id))).scalar_one_or_none()
         currency = getattr(company, "currency", None) or "INR"
@@ -2114,6 +2153,27 @@ class PaymentBatchService:
 
         await cls.recompute_batch_totals(session, batch)
 
+        # Transition parent payroll run into PAYMENT_PENDING when approved/locked run is submitted to bank
+        parent_run = (
+            await session.execute(select(PayrollRun).where(PayrollRun.id == batch.run_id))
+        ).scalar_one_or_none()
+        if parent_run is not None and parent_run.status in {"FINALIZED", "LOCKED"}:
+            old_run_st = parent_run.status
+            PayrollRunStateMachine.assert_transition(old_run_st, "PAYMENT_PENDING")
+            parent_run.status = "PAYMENT_PENDING"
+            await PayrollAuditService.log_event(
+                session=session,
+                entity_type="PayrollRun",
+                entity_id=parent_run.id,
+                action="PAYMENT_INITIATED",
+                company_id=parent_run.company_id,
+                actor_id=user_id,
+                actor_role=user_role,
+                before_status=old_run_st,
+                after_status="PAYMENT_PENDING",
+                reason=f"Payment batch {batch.batch_number} submitted with bank ref {batch.bank_reference_number}",
+            )
+
         await PayrollAuditService.log_event(
             session=session,
             entity_type="PaymentBatch",
@@ -2614,6 +2674,7 @@ class PaymentBatchService:
                 by_ref[str(it.payment_reference)] = it
 
         now = datetime.now(timezone.utc)
+        has_ppt = await _table_available(session, "payroll_payment_transactions")
         updated = 0
         paid_updated = 0
         failed_updated = 0
@@ -2647,6 +2708,25 @@ class PaymentBatchService:
             if (item.status or "").upper() == "HELD":
                 continue
 
+            # Optional explicit amount validation (P-01): exact paise match required
+            raw_amt_paise = row.get("amount_paise") if row.get("amount_paise") is not None else row.get("amountPaise")
+            if raw_amt_paise is None and row.get("amount") is not None:
+                raw_amt_paise = round_paise(as_decimal(row.get("amount")) * 100)
+            if raw_amt_paise is not None and int(raw_amt_paise) != int(item.amount_paise):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Payment amount mismatch for item '{item.id}': "
+                        f"expected {item.amount_paise} paise, got {int(raw_amt_paise)} paise."
+                    ),
+                )
+
+            payslip = (
+                await session.execute(
+                    select(Payslip).where(Payslip.payroll_run_id == batch.run_id, Payslip.employee_id == item.employee_id)
+                )
+            ).scalar_one_or_none()
+
             raw_st = str(row.get("status") or "").strip().upper()
             cur_st = (item.status or "").upper()
             if raw_st in {"SUCCESS", "PAID", "COMPLETED"}:
@@ -2665,6 +2745,26 @@ class PaymentBatchService:
                     raise HTTPException(
                         status_code=409,
                         detail=f"Paid item '{item.id}' is already settled with UTR '{item.utr_number}'.",
+                    )
+                if payslip and str(payslip.payment_status or "").upper() == "PAID" and cur_st not in {"PAID", "SUCCESS"}:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Duplicate payment blocked: payslip for employee '{item.employee_id}' is already PAID.",
+                    )
+                dup_utr_item = (
+                    await session.execute(
+                        select(PaymentBatchItem.id).where(
+                            PaymentBatchItem.company_id == batch.company_id,
+                            func.upper(PaymentBatchItem.utr_number) == utr.upper(),
+                            PaymentBatchItem.id != item.id,
+                            PaymentBatchItem.status.in_(("PAID", "SUCCESS")),
+                        ).limit(1)
+                    )
+                ).scalar_one_or_none()
+                if dup_utr_item is not None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Duplicate UTR reference '{utr}' has already been used for another payout.",
                     )
                 raw_pdate = row.get("payment_date") or row.get("paymentDate")
                 resolved_pdate = now
@@ -2703,15 +2803,47 @@ class PaymentBatchService:
             if row.get("remarks"):
                 item.remarks = str(row["remarks"])[:500]
 
-            payslip = (
-                await session.execute(
-                    select(Payslip).where(Payslip.payroll_run_id == batch.run_id, Payslip.employee_id == item.employee_id)
-                )
-            ).scalar_one_or_none()
             if payslip and item.repayout_batch_id is None:
                 payslip.payment_status = "PAID" if item.status == "PAID" else "FAILED"
                 payslip.payment_reference = item.utr_number or item.transaction_ref
                 payslip.payment_date = date.today() if item.status == "PAID" else None
+
+            if has_ppt and batch.company_id is not None:
+                ppt_idem = f"batch:{batch.id}:item:{item.id}:{item.status}:{item.utr_number or 'NONE'}"
+                existing_ppt = (
+                    await session.execute(
+                        select(PayrollPaymentTransaction.id).where(
+                            PayrollPaymentTransaction.company_id == batch.company_id,
+                            PayrollPaymentTransaction.idempotency_key == ppt_idem,
+                        ).limit(1)
+                    )
+                ).scalar_one_or_none()
+                if existing_ppt is None:
+                    session.add(
+                        PayrollPaymentTransaction(
+                            id=uuid.uuid4(),
+                            company_id=batch.company_id,
+                            run_id=batch.run_id,
+                            payslip_id=payslip.id if payslip else None,
+                            employee_id=item.employee_id,
+                            payment_batch_id=batch.id,
+                            payment_batch_item_id=item.id,
+                            idempotency_key=ppt_idem,
+                            payment_mode=batch.payment_mode,
+                            amount_paise=int(item.amount_paise or 0),
+                            currency=batch.currency or "INR",
+                            status="VERIFIED_PAID" if item.status == "PAID" else "FAILED",
+                            transaction_reference=item.utr_number or item.transaction_ref,
+                            bank_utr=item.utr_number,
+                            evidence_notes=row.get("evidence_notes") or item.remarks or f"Batch {batch.batch_number} {item.status}",
+                            failure_reason=item.error_message if item.status == "FAILED" else None,
+                            initiated_by=batch.submitted_by or batch.created_by,
+                            initiated_at=batch.submitted_at or now,
+                            verified_by=user_id,
+                            verified_at=now if item.status == "PAID" else None,
+                            is_reconciled=bool(item.status == "PAID"),
+                        )
+                    )
 
             updated += 1
 
@@ -2730,6 +2862,15 @@ class PaymentBatchService:
             batch.status = "FAILED"
         elif paid_cnt > 0 or failed_cnt > 0:
             batch.status = "PARTIAL"
+
+        from app.services.payroll.run_service import PayrollRunService
+        await PayrollRunService.sync_run_payment_status(
+            session,
+            batch.run_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            reason=f"Batch {batch.batch_number} payment results recorded ({paid_updated} paid, {failed_updated} failed)",
+        )
 
         await PayrollAuditService.log_event(
             session=session,
@@ -2866,10 +3007,29 @@ class PaymentBatchService:
                 detail=f"{totals['pending_count']} employee payment(s) remain unconfirmed ({_format_inr_paise(totals['pending_amount_paise'], batch.currency or 'INR')}). Record all payment results before reconciling.",
             )
 
+        from app.api.payroll.permissions import enforce_maker_checker
+        await enforce_maker_checker(
+            session,
+            entity_type="PaymentBatch",
+            entity_id=batch.id,
+            company_id=batch.company_id,
+            maker_ids=cls.maker_ids_for_batch(batch),
+            approver_id=user_id,
+            actor_role=user_role,
+            action="RECONCILE",
+            before_status=old_status,
+            reason=notes or "Reconcile payment batch",
+        )
+
         now = datetime.now(timezone.utc)
         for item in batch.items:
             st = (item.status or "").upper()
             if st in {"SUCCESS", "PAID"}:
+                if not item.utr_number and not item.transaction_ref and not item.payment_reference:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Cannot reconcile paid item '{item.id}' without bank UTR / transaction reference.",
+                    )
                 if not item.reconciled_at:
                     item.reconciled_at = now
                 if not item.payment_date:
@@ -2886,11 +3046,14 @@ class PaymentBatchService:
         if notes:
             batch.remarks = notes
 
-        # If all payable employees succeeded and none failed, mark the payroll run PAID
-        if totals["failed_count"] == 0 and totals["paid_count"] > 0:
-            run = (await session.execute(select(PayrollRun).where(PayrollRun.id == batch.run_id))).scalar_one_or_none()
-            if run and run.status != "PAID":
-                run.status = "PAID"
+        from app.services.payroll.run_service import PayrollRunService
+        await PayrollRunService.sync_run_payment_status(
+            session,
+            batch.run_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            reason=notes or f"Payment batch {batch.batch_number} reconciled",
+        )
 
         await PayrollAuditService.log_event(
             session=session,
@@ -2936,6 +3099,27 @@ class PaymentBatchService:
         item.reconciliation_status = "HELD"
         await cls.recompute_batch_totals(session, batch)
 
+        # Transition parent payroll run into PAYMENT_PENDING when approved/locked run is submitted to bank
+        parent_run = (
+            await session.execute(select(PayrollRun).where(PayrollRun.id == batch.run_id))
+        ).scalar_one_or_none()
+        if parent_run is not None and parent_run.status in {"FINALIZED", "LOCKED"}:
+            old_run_st = parent_run.status
+            PayrollRunStateMachine.assert_transition(old_run_st, "PAYMENT_PENDING")
+            parent_run.status = "PAYMENT_PENDING"
+            await PayrollAuditService.log_event(
+                session=session,
+                entity_type="PayrollRun",
+                entity_id=parent_run.id,
+                action="PAYMENT_INITIATED",
+                company_id=parent_run.company_id,
+                actor_id=user_id,
+                actor_role=user_role,
+                before_status=old_run_st,
+                after_status="PAYMENT_PENDING",
+                reason=f"Payment batch {batch.batch_number} submitted with bank ref {batch.bank_reference_number}",
+            )
+
         await PayrollAuditService.log_event(
             session=session,
             entity_type="PaymentBatch",
@@ -2977,6 +3161,27 @@ class PaymentBatchService:
         item.remarks = remarks
         item.reconciliation_status = "PENDING"
         await cls.recompute_batch_totals(session, batch)
+
+        # Transition parent payroll run into PAYMENT_PENDING when approved/locked run is submitted to bank
+        parent_run = (
+            await session.execute(select(PayrollRun).where(PayrollRun.id == batch.run_id))
+        ).scalar_one_or_none()
+        if parent_run is not None and parent_run.status in {"FINALIZED", "LOCKED"}:
+            old_run_st = parent_run.status
+            PayrollRunStateMachine.assert_transition(old_run_st, "PAYMENT_PENDING")
+            parent_run.status = "PAYMENT_PENDING"
+            await PayrollAuditService.log_event(
+                session=session,
+                entity_type="PayrollRun",
+                entity_id=parent_run.id,
+                action="PAYMENT_INITIATED",
+                company_id=parent_run.company_id,
+                actor_id=user_id,
+                actor_role=user_role,
+                before_status=old_run_st,
+                after_status="PAYMENT_PENDING",
+                reason=f"Payment batch {batch.batch_number} submitted with bank ref {batch.bank_reference_number}",
+            )
 
         await PayrollAuditService.log_event(
             session=session,
@@ -3600,6 +3805,26 @@ class PaymentBatchService:
             if item.repayout_batch_id and canonical_status == "PAID":
                 errors.append(f"Row {index}: a replacement instruction already exists; manual settlement review is required.")
                 continue
+            raw_amt_paise = row.get("amount_paise") if row.get("amount_paise") is not None else row.get("amountPaise")
+            if raw_amt_paise is None and row.get("amount") is not None:
+                raw_amt_paise = round_paise(as_decimal(row.get("amount")) * 100)
+            if raw_amt_paise is not None and int(raw_amt_paise) != int(item.amount_paise):
+                errors.append(f"Row {index}: amount mismatch (expected {item.amount_paise} paise, got {int(raw_amt_paise)}).")
+                continue
+            if canonical_status == "PAID" and utr:
+                dup_utr_item = (
+                    await session.execute(
+                        select(PaymentBatchItem.id).where(
+                            PaymentBatchItem.company_id == batch.company_id,
+                            func.upper(PaymentBatchItem.utr_number) == utr.upper(),
+                            PaymentBatchItem.id != item.id,
+                            PaymentBatchItem.status.in_(("PAID", "SUCCESS")),
+                        ).limit(1)
+                    )
+                ).scalar_one_or_none()
+                if dup_utr_item is not None:
+                    errors.append(f"Row {index}: duplicate UTR '{utr}' already used for another payout.")
+                    continue
             error_message = row.get("error_message") or row.get("reason") or row.get("Error")
             resolved.append((item, canonical_status, utr, reference, error_message))
         if errors:
@@ -3687,6 +3912,14 @@ class PaymentBatchService:
         batch.status = "RECONCILED"
         batch.reconciled_by = user_id
         batch.reconciled_at = now
+        from app.services.payroll.run_service import PayrollRunService
+        await PayrollRunService.sync_run_payment_status(
+            session,
+            batch.run_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            reason=f"Bank UTR reverse feed applied to batch {batch.batch_number}",
+        )
         await PayrollAuditService.log_event(
             session=session,
             entity_type="PaymentBatch",
