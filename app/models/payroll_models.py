@@ -749,6 +749,12 @@ class FullAndFinalSettlement(Base):
         Index("ix_fnf_settlements_employee_id", "employee_id"),
         Index("ix_fnf_settlements_company_id", "company_id"),
         Index("ix_fnf_company_status", "company_id", "status"),
+        Index(
+            "uq_full_and_final_settlements_exit_id",
+            "exit_id",
+            unique=True,
+            postgresql_where=text("exit_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

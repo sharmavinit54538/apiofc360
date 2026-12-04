@@ -14,6 +14,7 @@ from app.api.payroll.dependencies import Claims
 from app.api.payroll.permissions import (
     PAYROLL_APPROVE,
     PAYROLL_CALCULATE,
+    PAYROLL_FINALIZE,
     PAYROLL_PAYMENT_INITIATE,
     PAYROLL_PAYMENT_RECONCILE,
     PAYROLL_PROCESS,

@@ -9,6 +9,8 @@ import pytest
 
 sys.path.insert(0, os.getcwd())
 
+from app.core.exceptions import BadRequestException, ForbiddenException
+from app.core.security import hash_password
 from app.db.database import AsyncSessionLocal
 from app.models.company import Company
 from app.models.employee import Employee
@@ -20,7 +22,7 @@ from app.models.payroll import (
     SalaryStructure,
     StatutoryComplianceConfig,
 )
-from app.models.user import User
+from app.models.user import User, UserAccountStatus, UserRole
 from app.services.payroll_service import PayrollService
 from app.api.payroll.services.payroll_processing_service import PayrollProcessingService
 
@@ -238,13 +240,39 @@ async def test_end_to_end_payroll_run():
             is_active=True,
         )
         db.add_all([sal1, sal2])
+        maker_user = User(
+            id=uuid.uuid4(),
+            company_id=test_company.id,
+            name="Payroll Maker",
+            email=f"maker_{uuid.uuid4().hex[:6]}@test.com",
+            phone=f"91{uuid.uuid4().int % 10**8:08d}",
+            password_hash=hash_password("Pass@123"),
+            role=UserRole.PAYROLL_ADMIN,
+            account_status=UserAccountStatus.ACTIVE.value,
+            is_active=True,
+        )
+        checker_user = User(
+            id=uuid.uuid4(),
+            company_id=test_company.id,
+            name="Finance Checker",
+            email=f"checker_{uuid.uuid4().hex[:6]}@test.com",
+            phone=f"92{uuid.uuid4().int % 10**8:08d}",
+            password_hash=hash_password("Pass@123"),
+            role=UserRole.FINANCE_ADMIN,
+            account_status=UserAccountStatus.ACTIVE.value,
+            is_active=True,
+        )
+        db.add_all([maker_user, checker_user])
         await db.commit()
+
+        maker_claims = {"company_id": str(test_company.id), "role": "payroll_admin", "sub": str(maker_user.id)}
+        checker_claims = {"company_id": str(test_company.id), "role": "finance_admin", "sub": str(checker_user.id)}
 
         # Trigger run via PayrollProcessingService
         service = PayrollProcessingService(db)
         run_res = await service.trigger_run(
             body={"company_id": str(test_company.id), "period_month": 4, "period_year": 2026},
-            claims={"company_id": str(test_company.id), "role": "admin", "sub": str(uuid.uuid4())}
+            claims=maker_claims,
         )
 
         assert run_res["total_employees"] == 2
@@ -266,35 +294,41 @@ async def test_end_to_end_payroll_run():
         emp1_payslip = next(p for p in payslips if p.employee_id == emp1.id)
         assert emp1_payslip.other_allowances_total == Decimal("3500.00")
 
-        # Submit for review then approve
+        # Test rollback before approval (PROCESSED -> DRAFT, clears payslips)
+        rollback_res = await service.rollback_run(
+            body={"run_id": run_res["run_id"]},
+            claims=maker_claims,
+        )
+        assert rollback_res["status"] == "ROLLED_BACK"
+        payslips_after = await service.repo.get_payslips_for_cycle(uuid.UUID(run_res["run_id"]))
+        assert len(payslips_after) == 0
+
+        # Re-run -> submit-for-review -> verify maker-checker -> approve -> bank transfer -> confirm rollback blocked
+        run_res = await service.trigger_run(
+            body={"company_id": str(test_company.id), "period_month": 4, "period_year": 2026},
+            claims=maker_claims,
+        )
         sub_res = await service.submit_for_review(
             body={"run_id": run_res["run_id"]},
-            claims={"company_id": str(test_company.id), "role": "payroll_admin", "sub": str(uuid.uuid4())},
+            claims=maker_claims,
         )
         assert sub_res["status"] == "UNDER_REVIEW"
 
-        # Test approve
+        with pytest.raises(ForbiddenException):
+            await service.approve_run(body={"run_id": run_res["run_id"]}, claims=maker_claims)
+
         approve_res = await service.approve_run(
             body={"run_id": run_res["run_id"]},
-            claims={"company_id": str(test_company.id), "role": "admin", "sub": str(uuid.uuid4())}
+            claims=checker_claims,
         )
         assert approve_res["status"] == "APPROVED"
 
-        # Test bank transfer generation
         bank_res = await service.initiate_bank_transfer(
             body={"run_id": run_res["run_id"]},
-            claims={"company_id": str(test_company.id), "role": "admin", "sub": str(uuid.uuid4())}
+            claims=checker_claims,
         )
         assert bank_res["status"] == "GENERATED"
         assert bank_res["total_records"] == 2
 
-        # Test rollback
-        rollback_res = await service.rollback_run(
-            body={"run_id": run_res["run_id"]},
-            claims={"company_id": str(test_company.id), "role": "admin", "sub": str(uuid.uuid4())}
-        )
-        assert rollback_res["status"] == "ROLLED_BACK"
-
-        # Verify payslips deleted
-        payslips_after = await service.repo.get_payslips_for_cycle(uuid.UUID(run_res["run_id"]))
-        assert len(payslips_after) == 0
+        with pytest.raises(BadRequestException):
+            await service.rollback_run(body={"run_id": run_res["run_id"]}, claims=checker_claims)

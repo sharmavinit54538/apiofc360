@@ -31,7 +31,6 @@ from app.db.database import get_db_session
 from app.main import app as fastapi_app
 import app.models  # noqa: F401
 from app.models.company import Company
-from app.models.core_modules import Holiday
 from app.models.employee import Employee
 from app.models.employee_bank_account import EmployeeBankAccount
 from app.models.employee_leave_policy import EmployeeLeavePolicy
@@ -49,8 +48,6 @@ from app.models.payroll_models import (
     Compensation,
     PayrollPaymentTransaction,
     PayrollPeriod,
-    PayrollRunEmployee,
-    PayrollValidationException,
     VariableInput,
 )
 from app.models.user import User, UserAccountStatus, UserRole

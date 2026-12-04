@@ -445,7 +445,7 @@ async def test_auth_complete_invitation_activation_login_flow(test_app):
             first_name="Sunaina",
             last_name="Verma",
             email=email,
-            phone="9876501234",
+            phone=f"98{uuid.uuid4().int % 100000000:08d}",
             role="employee",
             department="Design",
             designation="UI/UX Designer",

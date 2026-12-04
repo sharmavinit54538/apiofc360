@@ -201,9 +201,22 @@ class FnfSettlement(Base):
     """Full & Final Settlement details."""
 
     __tablename__ = "fnf_settlements"
+    __table_args__ = (
+        Index(
+            "uq_fnf_settlements_payroll_settlement_id",
+            "payroll_settlement_id",
+            unique=True,
+            postgresql_where=text("payroll_settlement_id IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     exit_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employee_exits.id", ondelete="CASCADE"), nullable=False)
+    payroll_settlement_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("full_and_final_settlements.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
     # Earnings
     last_salary: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=0.0)

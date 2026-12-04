@@ -296,6 +296,7 @@ class FnfResponse(BaseModel):
 
     id: uuid.UUID
     exit_id: uuid.UUID
+    payroll_settlement_id: uuid.UUID | None = None
     last_salary: Decimal
     pending_salary: Decimal
     leave_encashment: Decimal

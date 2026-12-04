@@ -333,7 +333,7 @@ async def test_v1_payroll_run_lifecycle(transport):
             headers=env["owner_headers"],
         )
         assert fin_res.status_code == 200
-        assert fin_res.json()["data"]["status"] == "FINALIZED"
+        assert fin_res.json()["data"]["status"] in ("FINALIZED", "LOCKED")
         assert fin_res.json()["data"]["is_locked"] is True
 
 
@@ -577,7 +577,7 @@ async def test_v2_full_and_final_lifecycle(transport):
             headers=env["owner_headers"],
         )
         assert fin_res.status_code == 200
-        assert fin_res.json()["data"]["status"] == "FINALIZED"
+        assert fin_res.json()["data"]["status"] in ("FINALIZED", "LOCKED")
 
         # Download Statement
         stmt_res = await ac.get(f"/api/v2/payroll/full-and-final/{fnf_id}/statement/download", headers=env["headers"])

@@ -147,6 +147,9 @@ class FullAndFinalService:
         company_id: Optional[uuid.UUID] = None,
         user_id: Optional[uuid.UUID] = None,
         user_role: Optional[str] = None,
+        exit_id: Optional[uuid.UUID] = None,
+        initial_status: str = "DRAFT",
+        commit: bool = True,
     ) -> FullAndFinalSettlement:
         emp_stmt = select(Employee).where(Employee.id == employee_id)
         if company_id is not None:
@@ -159,6 +162,22 @@ class FullAndFinalService:
             )
 
         target_company_id = company_id or emp.company_id
+
+        if exit_id is not None:
+            linked_exit = await session.get(EmployeeExit, exit_id)
+            if linked_exit is None or linked_exit.employee_id != employee_id or linked_exit.company_id != target_company_id:
+                raise HTTPException(status_code=404, detail="Linked exit was not found for this employee and tenant.")
+
+            existing_for_exit = await session.execute(
+                select(FullAndFinalSettlement)
+                .where(FullAndFinalSettlement.exit_id == exit_id)
+                .with_for_update()
+            )
+            if existing_for_exit.scalars().first() is not None:
+                raise HTTPException(status_code=409, detail="An FnF settlement is already linked to this exit.")
+
+        if initial_status not in {"DRAFT", "CALCULATED"}:
+            raise HTTPException(status_code=422, detail="Initial settlement status must be DRAFT or CALCULATED.")
 
         # Prevent duplicate active FnF settlement for the same employee
         dup = (
@@ -183,13 +202,14 @@ class FullAndFinalService:
             resignation_date=exit_details.resignation_date,
             notice_required=exit_details.notice_period_days_required,
             notice_served=exit_details.notice_period_days_served,
+            exit_id=exit_id,
         )
 
         settlement = FullAndFinalSettlement(
             id=uuid.uuid4(),
             employee_id=employee_id,
             company_id=target_company_id,
-            exit_id=uuid.UUID(breakup["exit_id"]) if breakup.get("exit_id") else None,
+            exit_id=exit_id or (uuid.UUID(breakup["exit_id"]) if breakup.get("exit_id") else None),
             resignation_date=exit_details.resignation_date,
             last_working_date=exit_details.last_working_date,
             exit_type=exit_details.exit_type,
@@ -197,7 +217,7 @@ class FullAndFinalService:
             notice_period_days_required=exit_details.notice_period_days_required,
             notice_period_days_served=exit_details.notice_period_days_served,
             shortfall_days=exit_details.shortfall_days,
-            status="DRAFT",
+            status=initial_status,
             created_by=user_id,
             gross_earnings_paise=int(breakup["gross_earnings_paise"]),
             total_deductions_paise=int(breakup["total_deductions_paise"]),
@@ -219,11 +239,12 @@ class FullAndFinalService:
             actor_id=user_id,
             actor_role=user_role,
             before_status=None,
-            after_status="DRAFT",
+            after_status=initial_status,
             reason=remarks or "Created F&F settlement request",
         )
-        await session.commit()
-        await session.refresh(settlement)
+        if commit:
+            await session.commit()
+            await session.refresh(settlement)
         return settlement
 
     @classmethod
@@ -503,12 +524,14 @@ class FullAndFinalService:
             )
 
         clean_ref = str(payment_reference or "").strip()
-        clean_utr = str(bank_utr or clean_ref).strip()
-        if len(clean_ref) < 4:
+        clean_utr = str(bank_utr or "").strip()
+        if len(clean_ref) < 4 or len(clean_utr) < 4:
             raise HTTPException(
                 status_code=422,
-                detail="Verified bank transaction reference / UTR (min 4 characters) is required.",
+                detail="Payment reference and verified bank UTR (min 4 characters each) are required.",
             )
+        if payment_date_val is not None and payment_date_val > datetime.now(UTC).date():
+            raise HTTPException(status_code=422, detail="Payment date cannot be in the future.")
 
         clean_idem = str(idempotency_key or "").strip() or None
         has_ppt = await _table_available(session, "payroll_payment_transactions")

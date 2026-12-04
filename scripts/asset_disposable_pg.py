@@ -10,7 +10,13 @@ import payroll_disposable_pg as runner
 
 runner.STATE = runner.ROOT / "scratch" / "asset-verification-20261116"
 runner.PORT = 55442
-runner.DATABASES = ("asset_verify_suite", "asset_verify_migration", "asset_verify_regression")
+runner.DATABASES = (
+    "asset_verify_suite",
+    "asset_verify_migration",
+    "asset_verify_regression",
+    "asset_verify_exit_release_clean",
+    "asset_verify_exit_release_upgrade",
+)
 original_environment = runner.environment
 
 
