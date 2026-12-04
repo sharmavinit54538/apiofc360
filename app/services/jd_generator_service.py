@@ -739,12 +739,12 @@ class JDGeneratorService:
         }
 
         tier_instructions = {
-            "0-1": "Entry-level/fresher focus: fundamentals, clean coding/task practices, academic/personal projects, internships, learning aptitude.",
-            "0-4": "Mixed entry-to-mid role: explicitly include fresher eligibility alongside 1-4 yr applied deliverables.",
-            "1-3": "Early career focus: hands-on execution, API/workflow integration, debugging, and team collaboration.",
-            "3-5": "Mid-to-senior individual contributor: complex features, design patterns, code/process reviews, delivery ownership.",
-            "5-8": "Senior leadership focus: system design, scalability/process optimization, mentoring, cross-team technical leadership.",
-            "8+": "Principal/architectural leadership: enterprise strategy, org-wide architecture, high-scale optimization, capability building.",
+            "0-1": "Freshers eligible; emphasize relevant fundamentals and learning aptitude.",
+            "0-4": "Freshers eligible; allow both entry-level and experienced candidates.",
+            "1-3": "Early-career hands-on work and collaboration.",
+            "3-5": "Independent delivery and role-specific problem solving.",
+            "5-8": "Senior ownership, mentoring, and process improvement where relevant.",
+            "8+": "Strategic leadership and broad role-specific impact.",
         }
 
         prompt = (
