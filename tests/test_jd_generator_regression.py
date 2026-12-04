@@ -504,6 +504,28 @@ def test_invalid_salary_range_is_rejected():
         JobDescriptionStructuredRequest(job_title="Developer", salary_min=80000, salary_max=30000)
 
 
+def test_validation_logs_safe_rule_and_stage(caplog):
+    import logging
+    with caplog.at_level(logging.WARNING, logger="app.services.jd_generator_service"):
+        JDGeneratorService._log_validation_issues("final", ["Minimum experience contradicts recruiter-provided requirement."])
+    assert "code=EXPERIENCE_MISMATCH" in caplog.text
+    assert "field=experience" in caplog.text
+    assert "stage=final" in caplog.text
+
+
+def test_verified_tea_does_not_allow_unverified_insurance_claim():
+    service = JDGeneratorService()
+    request = JobDescriptionStructuredRequest(job_title="Accountant", company_benefits=["Tea cofee"])
+    norm = normalize_jd_inputs(request)
+    output = {
+        "job_overview": "Support accounting operations and receive health insurance from the company.",
+        "key_responsibilities": ["Reconcile accounts", "Prepare reports", "Review invoices"],
+        "qualifications": ["Knowledge of bookkeeping and financial reporting."],
+    }
+    issues = service._validate_ai_output(output, norm, ["Tea and coffee"], request)
+    assert "Unverified benefit claim in generated content." in issues
+
+
 def test_compound_required_skills_are_atomic_and_deduplicated():
     request = JobDescriptionStructuredRequest(
         job_title="Frontend Developer",

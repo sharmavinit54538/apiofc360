@@ -17,6 +17,7 @@ from app.llm.client import get_llm_client
 from app.llm.providers.base import ProviderRequestError
 from app.llm.response_parser import ResponseParser
 from app.llm.response_parser.security import SecurityMixin
+from app.middleware.request_id import get_current_request_id
 from app.schemas.recruitment import (
     JobDescriptionStructuredRequest,
     JobDescriptionStructuredResponse,
@@ -293,10 +294,14 @@ class JDGeneratorService:
             ("Employment type", "EMPLOYMENT_TYPE_MISMATCH", "employment_type"),
             ("skills", "INVALID_SKILLS_FORMAT", "required_skills"),
             ("benefit", "BENEFITS_MISMATCH", "benefits"),
+            ("Technical classification", "TECHNICAL_CLASSIFICATION_MISMATCH", "content"),
         )
         for issue in issues:
             code, field = next(((code, field) for marker, code, field in mappings if marker.lower() in issue.lower()), ("INVALID_RESPONSE_SCHEMA", "content"))
-            logger.warning("ai_jd_validation stage=%s code=%s field=%s", stage, code, field)
+            logger.warning(
+                "ai_jd_validation request_id=%s stage=%s code=%s field=%s",
+                get_current_request_id() or "-", stage, code, field,
+            )
 
     def _validate_ai_output(
         self,
@@ -357,6 +362,11 @@ class JDGeneratorService:
         for pat in _UNSAFE_LEAK_PATTERNS:
             if pat.search(text_blob):
                 issues.append("Generated output contained unsafe instruction tokens.")
+                break
+
+        for pattern in _UNVERIFIED_BENEFIT_PATTERNS:
+            if pattern.search(text_blob) and not any(pattern.search(benefit) for benefit in verified_benefits):
+                issues.append("Unverified benefit claim in generated content.")
                 break
 
         # Enforce work_mode consistency
@@ -429,8 +439,8 @@ class JDGeneratorService:
             t = re.sub(r"\s+", " ", (text or "").strip())
             for p in _UNSAFE_LEAK_PATTERNS:
                 t = p.sub("", t).strip()
-            if not verified_benefits:
-                for bp in _UNVERIFIED_BENEFIT_PATTERNS:
+            for bp in _UNVERIFIED_BENEFIT_PATTERNS:
+                if not any(bp.search(benefit) for benefit in verified_benefits):
                     t = bp.sub("", t)
             return re.sub(r"\s{2,}", " ", t).strip(" ,;-")
 
@@ -453,7 +463,7 @@ class JDGeneratorService:
                     r"\b(remote\s+work|work\s+from\s+home|wfh|hybrid\s+schedule)\b", c, re.I
                 ):
                     continue
-                if not verified_benefits and any(bp.search(c) for bp in _UNVERIFIED_BENEFIT_PATTERNS):
+                if any(bp.search(c) and not any(bp.search(benefit) for benefit in verified_benefits) for bp in _UNVERIFIED_BENEFIT_PATTERNS):
                     continue
                 if c not in cleaned:
                     cleaned.append(c)
@@ -806,6 +816,14 @@ class JDGeneratorService:
         recruiter_benefits = self._parse_company_benefits(payload.company_benefits)
         org_benefits = [str(b).strip() for b in (company_context or {}).get("approved_benefits", []) if str(b).strip()]
         verified_benefits = recruiter_benefits if recruiter_benefits else org_benefits
+        raw_benefits = payload.company_benefits if isinstance(payload.company_benefits, list) else (payload.company_benefits or "").splitlines()
+        logger.info(
+            "ai_jd_normalization title_corrected=%s location_corrected=%s benefit_corrected=%s required_skill_count=%d experience_min=%s experience_max=%s",
+            norm.job_title != payload.job_title.strip(),
+            norm.location != payload.location.strip(),
+            [str(item).strip() for item in raw_benefits if str(item).strip()] != recruiter_benefits,
+            len(norm.skills), norm.experience_min, norm.experience_max,
+        )
         work_policies = [str(p).strip() for p in (company_context or {}).get("work_policies", []) if str(p).strip()]
         company_overview = self._build_verified_company_overview(company_context, company_name, industry)
 
@@ -893,6 +911,7 @@ class JDGeneratorService:
                     code="AI_INVALID_OUTPUT",
                     status_code=502,
                 )
+            logger.info("ai_jd_validation stage=final status=passed duration_ms=%.1f", (time.perf_counter() - start_time) * 1000)
 
             logger.info("ai_jd_stage stage=complete duration_ms=%.1f model=%s repair=%d", elapsed_ms, finalized["metadata"].get("ai_model"), finalized["metadata"].get("repair_attempts", 0))
             self._cache[cache_key] = CacheEntry(finalized, ttl_seconds=600.0)
