@@ -32,6 +32,16 @@ class EmployeeResponse(BaseModel):
     last_name: str
     profile_photo_url: str | None
     gender: str | None
+
+    @field_validator("profile_photo_url", mode="before")
+    @classmethod
+    def _redact_biometric_profile_photo(cls, v: Any) -> str | None:
+        if isinstance(v, str) and (
+            v.startswith(("biometric/", "face_attendance/"))
+            or "/biometric/" in v
+        ):
+            return None
+        return v
     date_of_birth: date | None
     personal_email: str
     company_email: str | None

@@ -302,7 +302,7 @@ async def create_shift_change_request(
     summary="Get today's real attendance, shift, break, and biometric status for current employee",
 )
 async def get_today_punch_state(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict:
     """Retrieve verified attendance, shift timings, break sessions, and face enrollment state."""

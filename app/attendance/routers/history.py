@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db_session
+from app.core.rbac import require_tenant_employee_or_above
 from app.middleware.auth import get_current_user_claims
 from app.attendance.schemas.response import AttendanceResponse
 from app.attendance.schemas.history import AttendanceHistoryResponse

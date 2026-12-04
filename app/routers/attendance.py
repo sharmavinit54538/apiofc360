@@ -57,10 +57,11 @@ async def get_attendance_status(
     claims: dict = Depends(get_current_user_claims),
     session: AsyncSession = Depends(get_db_session),
 ):
+    cid = _get_cid(claims)
     uid = _uid(claims)
     srv = AttendanceCoreService(session)
     emp = await srv.get_employee_by_user_id(uid)
-    if not emp:
+    if not emp or emp.company_id != cid:
         return _ok({"status": "UNASSOCIATED", "checked_in": False})
     record = await srv.get_today_record(emp.id)
     checked_in = record is not None and record.check_in_time is not None
@@ -97,11 +98,13 @@ async def get_attendance_history(
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
 ):
+    cid = _get_cid(claims)
     uid = _uid(claims)
     srv = AttendanceCoreService(session)
     emp = await srv.get_employee_by_user_id(uid)
-    emp_id = emp.id if emp else None
-    res = await srv.list_records(employee_id=emp_id, from_date=from_date, to_date=to_date, page=page, limit=limit)
+    if not emp or emp.company_id != cid:
+        return _ok({"total": 0, "page": page, "limit": limit, "items": []})
+    res = await srv.list_records(company_id=cid, employee_id=emp.id, from_date=from_date, to_date=to_date, page=page, limit=limit)
     return _ok(res)
 
 
@@ -129,7 +132,7 @@ async def get_my_today_attendance(
     uid = _uid(claims)
     srv = AttendanceCoreService(session)
     emp = await srv.get_employee_by_user_id(uid)
-    if not emp:
+    if not emp or emp.company_id != cid:
         return _ok(None, "No employee record associated with current user")
     record = await srv.get_today_record(emp.id)
     return _ok(record)
@@ -145,11 +148,13 @@ async def get_my_attendance_history(
     limit: int = Query(20, ge=1, le=100),
 ):
     """Get attendance history for the current employee (alias for /history)."""
+    cid = _get_cid(claims)
     uid = _uid(claims)
     srv = AttendanceCoreService(session)
     emp = await srv.get_employee_by_user_id(uid)
-    emp_id = emp.id if emp else None
-    res = await srv.list_records(employee_id=emp_id, from_date=from_date, to_date=to_date, page=page, limit=limit)
+    if not emp or emp.company_id != cid:
+        return _ok({"total": 0, "page": page, "limit": limit, "items": []})
+    res = await srv.list_records(company_id=cid, employee_id=emp.id, from_date=from_date, to_date=to_date, page=page, limit=limit)
     return _ok(res)
 
 
@@ -163,13 +168,13 @@ async def get_my_attendance_timeline(
     limit: int = Query(50, ge=1, le=200),
 ):
     """Get attendance timeline/events for the current employee."""
+    cid = _get_cid(claims)
     uid = _uid(claims)
     srv = AttendanceCoreService(session)
     emp = await srv.get_employee_by_user_id(uid)
-    if not emp:
+    if not emp or emp.company_id != cid:
         return _ok({"items": [], "total": 0, "page": page, "limit": limit})
-    emp_id = emp.id
-    res = await srv.list_records(employee_id=emp_id, from_date=from_date, to_date=to_date, page=page, limit=limit)
+    res = await srv.list_records(company_id=cid, employee_id=emp.id, from_date=from_date, to_date=to_date, page=page, limit=limit)
     # Transform to timeline format
     timeline_items = []
     for item in res.get("items", []):

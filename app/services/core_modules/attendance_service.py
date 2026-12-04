@@ -159,6 +159,8 @@ class AttendanceCoreService:
             shift_source=resolved.source,
             scheduled_start=resolved.start_dt,
             scheduled_end=resolved.end_dt,
+            scheduled_break_minutes=resolved.break_duration_mins,
+            scheduled_net_hours=resolved.scheduled_net_hours,
             is_off_day_work=eval_result.is_off_day_work,
             is_holiday_work=eval_result.is_holiday_work,
         )
@@ -322,9 +324,17 @@ class AttendanceCoreService:
                     end_dt=record.scheduled_end,
                     is_overnight=record.scheduled_end.date() > record.scheduled_start.date(),
                     grace_period_mins=15,
-                    break_duration_mins=int((record.break_duration or 0) * 60),
+                    break_duration_mins=(
+                        int(record.scheduled_break_minutes)
+                        if record.scheduled_break_minutes is not None
+                        else 0
+                    ),
                     scheduled_gross_hours=round(elapsed_seconds(record.scheduled_start, record.scheduled_end) / 3600.0, 2),
-                    scheduled_net_hours=round(max(0, (elapsed_seconds(record.scheduled_start, record.scheduled_end) / 3600.0) - (record.break_duration or 0)), 2),
+                    scheduled_net_hours=(
+                        float(record.scheduled_net_hours)
+                        if record.scheduled_net_hours is not None
+                        else round(max(0.0, elapsed_seconds(record.scheduled_start, record.scheduled_end) / 3600.0), 2)
+                    ),
                     is_off=record.is_off_day_work,
                     off_reason=None,
                     is_holiday=record.is_holiday_work,
@@ -462,6 +472,8 @@ class AttendanceCoreService:
         limit: int = 20,
     ) -> dict[str, Any]:
         stmt = select(Attendance)
+        if not company_id and not employee_id:
+            return {"total": 0, "page": page, "limit": limit, "items": []}
         if company_id:
             stmt = stmt.where(Attendance.company_id == company_id)
         if employee_id:

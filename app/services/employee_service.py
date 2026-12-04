@@ -851,7 +851,15 @@ class EmployeeService:
                                 employee_id=mgr.manager_id,
                                 first_name=mgr.first_name,
                                 last_name=mgr.last_name,
-                                profile_photo_url=mgr.profile_photo_url,
+                                profile_photo_url=(
+                                    None
+                                    if isinstance(mgr.profile_photo_url, str)
+                                    and (
+                                        mgr.profile_photo_url.startswith(("biometric/", "face_attendance/"))
+                                        or "/biometric/" in mgr.profile_photo_url
+                                    )
+                                    else mgr.profile_photo_url
+                                ),
                                 gender=mgr.gender,
                                 date_of_birth=mgr.date_of_birth,
                                 personal_email=norm_email,

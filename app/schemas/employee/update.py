@@ -416,6 +416,12 @@ def _normalize_employee_dict(
     out["full_name"] = out.get("full_name") or (f"{fn} {ln}".strip() or out.get("company_email") or out.get("personal_email"))
     out["email"] = out.get("email") or out.get("company_email") or out.get("personal_email")
     out["job_title"] = out.get("job_title") or out.get("designation")
+    raw_photo = out.get("profile_photo_url")
+    if isinstance(raw_photo, str) and (
+        raw_photo.startswith(("biometric/", "face_attendance/"))
+        or "/biometric/" in raw_photo
+    ):
+        out["profile_photo_url"] = None
     if "email_sent" not in out:
         out["email_sent"] = True
 
