@@ -206,7 +206,7 @@ def test_job_create_accepts_universal_categories_and_modes():
         application_form_config={"skills": "optional", "linkedin": "optional", "cover_letter": "optional"},
     )
     assert job.work_mode == "Field-based"
-    assert job.employment_type == "Contract"
+    assert job.employment_type == "CONTRACT"
     assert job.category == "Logistics & Delivery"
     assert job.salary_visible is True
     assert job.referral_enabled is True
@@ -270,8 +270,6 @@ def test_qr_endpoint_returns_real_public_url_png_and_svg():
 async def test_public_job_detail_hides_salary_when_not_disclosed():
     job_hidden = _make_job_obj(salary_visible=False, min_salary=Decimal("500000"), max_salary=Decimal("800000"))
     mock_session = _mock_db_session()
-    chan_res = MagicMock()
-    chan_res.scalar_one_or_none.return_value = SimpleNamespace(unique_key="ukey-hidden")
     comp_res = MagicMock()
     comp_res.scalar_one_or_none.return_value = SimpleNamespace(
         name="Acme Corp",
@@ -279,7 +277,7 @@ async def test_public_job_detail_hides_salary_when_not_disclosed():
         brand_logo_url=None,
         company_profile={},
     )
-    mock_session.execute = AsyncMock(side_effect=[chan_res, comp_res])
+    mock_session.execute = AsyncMock(return_value=comp_res)
 
     svc = RecruitmentService(
         session=mock_session,

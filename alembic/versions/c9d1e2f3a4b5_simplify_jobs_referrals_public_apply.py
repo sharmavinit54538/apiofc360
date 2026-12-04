@@ -68,14 +68,16 @@ def upgrade() -> None:
     # 2. Employee referral links table (opaque referral codes per employee & job)
     safe_create_table(
         "employee_referral_links",
-        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True, nullable=False),
-        sa.Column("company_id", postgresql.UUID(as_uuid=True), nullable=False),
-        sa.Column("employee_id", postgresql.UUID(as_uuid=True), nullable=False),
-        sa.Column("job_id", postgresql.UUID(as_uuid=True), nullable=False),
-        sa.Column("referral_code", sa.String(length=64), nullable=False),
-        sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("true")),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.UniqueConstraint("employee_id", "job_id", name="uq_employee_referral_link_emp_job"),
+        [
+            sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True, nullable=False),
+            sa.Column("company_id", postgresql.UUID(as_uuid=True), nullable=False),
+            sa.Column("employee_id", postgresql.UUID(as_uuid=True), nullable=False),
+            sa.Column("job_id", postgresql.UUID(as_uuid=True), nullable=False),
+            sa.Column("referral_code", sa.String(length=64), nullable=False),
+            sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+            sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+            sa.UniqueConstraint("employee_id", "job_id", name="uq_employee_referral_link_emp_job"),
+        ],
     )
     safe_create_foreign_key(
         "fk_employee_referral_links_company_id",
@@ -178,16 +180,16 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    safe_drop_constraint("applications", "fk_applications_referred_by_employee_id")
-    safe_drop_constraint("applications", "fk_applications_referral_id")
+    safe_drop_constraint("fk_applications_referred_by_employee_id", "applications", "foreignkey")
+    safe_drop_constraint("fk_applications_referral_id", "applications", "foreignkey")
     for col in ("source", "referred_by_employee_id", "referral_code", "referral_id", "skills", "current_location"):
         safe_drop_column("applications", col)
 
     safe_drop_index("ix_candidate_referrals_referral_code", table_name="candidate_referrals")
     safe_drop_index("ix_candidate_referrals_job_emp", table_name="candidate_referrals")
     safe_drop_index("ix_candidate_referrals_company_id", table_name="candidate_referrals")
-    safe_drop_constraint("candidate_referrals", "fk_candidate_referrals_application_id")
-    safe_drop_constraint("candidate_referrals", "fk_candidate_referrals_company_id")
+    safe_drop_constraint("fk_candidate_referrals_application_id", "candidate_referrals", "foreignkey")
+    safe_drop_constraint("fk_candidate_referrals_company_id", "candidate_referrals", "foreignkey")
     for col in (
         "bonus_eligible",
         "notes",
