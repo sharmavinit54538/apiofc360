@@ -5,7 +5,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, status
 
-from app.core.rbac import require_tenant_admin
+from app.core.rbac import require_tenant_admin, require_tenant_hr_admin, reject_super_admin_operational_access
 from app.core.exceptions import AppException
 from app.middleware.auth import get_current_user_claims
 from app.schemas.auth import APIResponse
@@ -35,10 +35,21 @@ router = APIRouter(prefix="/exits", tags=["Exit Management"])
 
 # Helper dependency to enforce Manager, HR or Admin role
 async def require_manager_or_hr_or_admin(claims: Annotated[dict, Depends(get_current_user_claims)]) -> dict:
-    role = claims.get("role")
+    role = reject_super_admin_operational_access(claims)
     if role not in {"hr_admin", "manager"}:
         raise AppException(message="Access denied.", status_code=status.HTTP_403_FORBIDDEN)
-    return claims
+    normalized_claims = dict(claims)
+    normalized_claims["role"] = role
+    return normalized_claims
+
+
+async def require_exit_manager(claims: Annotated[dict, Depends(get_current_user_claims)]) -> dict:
+    role = reject_super_admin_operational_access(claims)
+    if role != "manager":
+        raise AppException(message="Manager access required.", status_code=status.HTTP_403_FORBIDDEN)
+    normalized_claims = dict(claims)
+    normalized_claims["role"] = role
+    return normalized_claims
 
 
 # ---------------------------------------------------------------------------
@@ -79,7 +90,7 @@ async def submit_resignation(
 )
 async def hr_initiate_exit(
     payload: ExitInitiationRequest,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_tenant_hr_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitResponse]:
     """HR/Admin initiates exit on behalf of employee.
@@ -153,12 +164,12 @@ async def cancel_my_request(
     summary="Get exit dashboard statistics",
 )
 async def get_exit_stats(
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_tenant_hr_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitDashboardStats]:
     """Retrieve offboarding metrics counts. Admin and HR only with tenant scoping."""
     # The service layer handles tenant filtering via the repository
-    stats = await service.get_dashboard_stats()
+    stats = await service.get_dashboard_stats(uuid.UUID(claims["company_id"]))
     return APIResponse[ExitDashboardStats](
         success=True,
         message="Exit dashboard statistics retrieved successfully.",
@@ -173,7 +184,7 @@ async def get_exit_stats(
     summary="List all exit requests",
 )
 async def list_exits(
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_tenant_hr_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
     status_filter: str | None = Query(None, alias="status", description="Filter by exit status"),
     search: str | None = Query(None, description="Search by employee name or reason"),
@@ -187,6 +198,7 @@ async def list_exits(
         search=search,
         page=page,
         limit=limit,
+        company_id=uuid.UUID(claims["company_id"]),
     )
     return APIResponse[ExitListResponse](
         success=True,
@@ -248,7 +260,7 @@ async def get_exit(
 )
 async def hr_approve(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_tenant_hr_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
     remarks: str | None = Query(None),
 ) -> APIResponse[ExitResponse]:
@@ -280,7 +292,7 @@ async def hr_approve(
 )
 async def hr_reject(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_tenant_hr_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
     remarks: str | None = Query(None),
 ) -> APIResponse[ExitResponse]:
@@ -312,7 +324,7 @@ async def hr_reject(
 )
 async def start_notice_period(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_tenant_hr_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitResponse]:
     """HR triggers notice period status transition. Admin and HR only with tenant validation."""
@@ -343,7 +355,7 @@ async def start_notice_period(
 )
 async def complete_exit(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_tenant_hr_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitResponse]:
     """Trigger final exit completion. Validates KT, asset returns, clearances, and FNF payment. Deactivates employee login account. Admin and HR only with tenant validation."""
@@ -379,18 +391,13 @@ async def complete_exit(
 )
 async def manager_approve(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(require_manager_or_hr_or_admin)],
+    claims: Annotated[dict, Depends(require_exit_manager)],
     service: Annotated[ExitService, Depends(get_exit_service)],
     remarks: str | None = Query(None),
 ) -> APIResponse[ExitResponse]:
     """Manager approves employee resignation. Manager/HR/Admin only."""
     actor_user_id = uuid.UUID(claims["sub"])
-    # HR/Admin can bypass manager check
-    role = claims.get("role")
-    if role in {"hr_admin"}:
-        res = await service.manager_approve(id, remarks, actor_user_id)
-    else:
-        res = await service.manager_approve(id, remarks, actor_user_id)
+    res = await service.manager_approve(id, remarks, actor_user_id)
     return APIResponse[ExitResponse](
         success=True,
         message="Exit request approved by manager.",
@@ -406,17 +413,13 @@ async def manager_approve(
 )
 async def manager_reject(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(require_manager_or_hr_or_admin)],
+    claims: Annotated[dict, Depends(require_exit_manager)],
     service: Annotated[ExitService, Depends(get_exit_service)],
     remarks: str | None = Query(None),
 ) -> APIResponse[ExitResponse]:
     """Manager rejects employee resignation. Manager/HR/Admin only."""
     actor_user_id = uuid.UUID(claims["sub"])
-    role = claims.get("role")
-    if role in {"hr_admin"}:
-        res = await service.manager_reject(id, remarks, actor_user_id)
-    else:
-        res = await service.manager_reject(id, remarks, actor_user_id)
+    res = await service.manager_reject(id, remarks, actor_user_id)
     return APIResponse[ExitResponse](
         success=True,
         message="Exit request rejected by manager.",
@@ -447,6 +450,12 @@ async def knowledge_transfer_complete(
     # Validate tenant isolation
     if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
         raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
+    
+    if role == "manager":
+        manager = await service.employee_repo.get_by_user_id(uuid.UUID(claims["sub"]))
+        target = await service.employee_repo.get_by_id(exit_obj.employee_id)
+        if not manager or not target or target.manager_id != manager.id:
+            raise AppException(message="Access denied: not your direct report.", status_code=status.HTTP_403_FORBIDDEN)
     
     kt = await service.complete_kt(id, payload)
     return APIResponse[KTResponse](
@@ -555,21 +564,17 @@ async def return_asset(
 async def update_clearance(
     id: uuid.UUID,
     payload: ClearanceUpdate,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ClearanceResponse]:
     """Verify and check IT, HR, Finance, Admin clearance statuses. Admin and HR only with tenant validation.
     Creates auditable DepartmentalClearance records with approver identity and timestamp."""
-    role = claims.get("role")
-    company_id = claims.get("company_id")
+    role = reject_super_admin_operational_access(claims)
+    company_id = uuid.UUID(claims["company_id"])
     actor_user_id = uuid.UUID(claims["sub"])
     
-    exit_obj = await service.repo.get_exit_by_id(id)
+    exit_obj = await service.repo.get_exit_by_id(id, company_id=company_id)
     if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
         raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
     
     res = await service.update_clearance(id, payload, actor_user_id, role)
@@ -594,7 +599,7 @@ async def update_clearance(
 async def submit_exit_interview(
     id: uuid.UUID,
     payload: ExitInterviewCreate,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_tenant_hr_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitInterviewResponse]:
     """Submit details of conducting exit interview. Admin and HR only with tenant validation."""
@@ -630,7 +635,7 @@ async def submit_exit_interview(
 )
 async def get_fnf_preview(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[FnfPreviewResponse]:
     """Auto-calculate Gratuity, Leave Encashment, Pending Salary, Notice Recovery, and Loan Recovery for FNF."""
@@ -667,7 +672,7 @@ async def get_fnf_preview(
 async def submit_fnf(
     id: uuid.UUID,
     payload: FnfCreate,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[FnfResponse]:
     """HR creates/calculates FNF settlement numbers with tenant isolation and approval workflow."""
@@ -699,10 +704,10 @@ from datetime import date
 
 
 class FnfPaymentConfirmRequest(BaseModel):
-    payment_reference: str = Field(..., min_length=1, max_length=100, description="Unique payment reference/transaction ID")
+    payment_reference: str = Field(..., min_length=4, max_length=100, description="Payment reference used for authorized manual reconciliation")
     payment_amount: Decimal = Field(..., ge=0, description="Payment amount in INR")
     payment_date: date = Field(..., description="Date of payment")
-    bank_utr: str | None = Field(None, max_length=100, description="Bank UTR/reference number")
+    bank_utr: str = Field(..., min_length=4, max_length=100, description="Bank UTR required for authorized manual reconciliation")
     remarks: str | None = Field(None, max_length=1000)
 
 
@@ -715,7 +720,7 @@ class FnfPaymentConfirmRequest(BaseModel):
 async def confirm_fnf_payment(
     id: uuid.UUID,
     payload: FnfPaymentConfirmRequest,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[FnfResponse]:
     """Confirm FNF payment with full audit trail, maker-checker, exact amount, and UTR."""
@@ -790,11 +795,11 @@ async def get_exit_documents(
     elif role == "manager":
         # Manager must manage this employee
         employee = await service.employee_repo.get_by_user_id(user_id)
-        if not employee or exit_obj.employee_id not in [e.id for e in employee.direct_reports]:
-            # Allow if manager is the reporting manager
-            exit_employee = await service.employee_repo.get_by_id(exit_obj.employee_id)
-            if not exit_employee or exit_employee.manager_id != employee.id:
-                raise AppException(message="Access denied: not your direct report.", status_code=status.HTTP_403_FORBIDDEN)
+        if not employee:
+            raise AppException(message="Access denied.", status_code=status.HTTP_403_FORBIDDEN)
+        exit_employee = await service.employee_repo.get_by_id(exit_obj.employee_id)
+        if not exit_employee or exit_employee.manager_id != employee.id:
+            raise AppException(message="Access denied: not your direct report.", status_code=status.HTTP_403_FORBIDDEN)
     
     res = await service.get_documents(id)
     return APIResponse[list[ExitDocumentResponse]](
@@ -812,7 +817,7 @@ async def get_exit_documents(
 )
 async def generate_exit_documents(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_tenant_hr_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[list[ExitDocumentResponse]]:
     """Trigger generation of Relieving and Experience letters. Admin and HR only with tenant validation."""

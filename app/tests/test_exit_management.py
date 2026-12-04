@@ -664,8 +664,16 @@ class TestPreventFakePaidState:
             "gratuity": 0,
             "bonus": 0,
             "incentives": 0,
-            "notice_recovery": 0,
-            "loan_recovery": 0,
+            "recoveries": 30,
+            "notice_recovery": 2,
+            "loan_recovery": 3,
+            "asset_recovery": 4,
+            "salary_advance_recovery": 5,
+            "statutory_pf": 6,
+            "statutory_esi": 1,
+            "professional_tax": 1,
+            "tds": 2,
+            "other_deductions": 8,
             "required_notice_days": 30,
             "actual_notice_days": 30,
             "notice_shortfall_days": 0,
@@ -682,6 +690,11 @@ class TestPreventFakePaidState:
         assert data.get("payment_status") == "PENDING"
         assert data.get("pending_salary") == Decimal("100")
         assert data.get("last_salary") == Decimal("80")
+        assert data.get("recoveries") == Decimal("0.00")
+        assert data.get("other_deductions") == Decimal("23")
+        assert data.get("notice_recovery") == Decimal("2")
+        assert data.get("asset_recovery") == Decimal("4")
+        assert data.get("loan_recovery") == Decimal("3")
 
 
 
@@ -888,12 +901,10 @@ class TestPendingSalaryCalculation:
         mock_paid_payslip = MagicMock(spec=Payslip)
         mock_paid_payslip.payment_status = "PAID"
         mock_paid_payslip.payroll_run_id = None
-        from app.models.payroll import Payslip
-        mock_paid_payslip = MagicMock(spec=Payslip)
-        mock_paid_payslip.payment_status = "PAID"
-        mock_paid_payslip.payroll_run_id = None
         mock_payslip_result = MagicMock()
         mock_payslip_result.all.return_value = [(mock_paid_payslip, None)]
+        mock_unpaid_result = MagicMock()
+        mock_unpaid_result.scalars.return_value.all.return_value = [mock_run1, mock_run2]
         mock_session.execute.side_effect = [
             mock_exit_result,
             mock_employee_result,
@@ -1133,11 +1144,18 @@ class TestDepartmentalNoDues:
         repo.upsert_departmental_clearance = AsyncMock()
         mock_session.commit = AsyncMock()
         
-        payload = ClearanceUpdate(it_clearance=True, hr_clearance=True)
+        payload = ClearanceUpdate(hr_clearance=True)
         actor_user_id = uuid.uuid4()
         actor_role = "hr_admin"
         
         await service.update_clearance(sample_exit_id, payload, actor_user_id, actor_role)
+
+        await service.update_clearance(
+            sample_exit_id,
+            ClearanceUpdate(it_clearance=True),
+            uuid.uuid4(),
+            "it_admin",
+        )
         
         assert repo.upsert_departmental_clearance.call_count == 2
         
@@ -1146,10 +1164,27 @@ class TestDepartmentalNoDues:
             args, kwargs = call
             dept = args[1]
             data = args[2]
-            assert data["approver_id"] == actor_user_id
-            assert data["approver_role"] == actor_role
+            assert data["approver_id"] is not None
+            assert data["approver_role"] in {"hr_admin", "it_admin"}
             assert data["status"] == "APPROVED"
             assert data["actioned_at"] is not None
+
+    @pytest.mark.asyncio
+    async def test_hr_cannot_approve_it_clearance(self, mock_session, sample_employee, sample_exit_id):
+        from app.core.exceptions import AppException
+        repo = ExitRepository(mock_session)
+        service = ExitService(session=mock_session, repo=repo, auth_repo=MagicMock(), employee_repo=MagicMock())
+        repo.get_exit_by_id = AsyncMock(return_value=create_mock_exit(sample_exit_id, sample_employee.id, "NO_DUES_PENDING"))
+        repo.upsert_departmental_clearance = AsyncMock()
+        with pytest.raises(AppException) as exc:
+            await service.update_clearance(
+                sample_exit_id,
+                ClearanceUpdate(it_clearance=True),
+                uuid.uuid4(),
+                "hr_admin",
+            )
+        assert exc.value.status_code == 403
+        repo.upsert_departmental_clearance.assert_not_called()
 
 
 # ============================================================================
@@ -1245,3 +1280,123 @@ class TestMigrations:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+class TestExitSecurityAndPaymentGuards:
+    @pytest.mark.asyncio
+    async def test_exit_detail_rejects_super_admin_even_with_matching_tenant(self, sample_employee, sample_exit_id):
+        from app.api.exits import get_exit
+        from app.core.exceptions import AppException
+        repo = MagicMock()
+        exit_obj = create_mock_exit(sample_exit_id, sample_employee.id, "SUBMITTED", company_id=sample_employee.company_id)
+        repo.get_exit_by_id = AsyncMock(return_value=exit_obj)
+        service = MagicMock()
+        service.repo = repo
+        claims = {"sub": str(uuid.uuid4()), "role": "super_admin", "company_id": str(sample_employee.company_id)}
+        with pytest.raises(AppException) as exc:
+            await get_exit(sample_exit_id, claims, service)
+        assert exc.value.status_code == 404
+
+    def test_tenant_admin_rejects_missing_tenant_and_super_admin(self):
+        from fastapi import HTTPException
+        from app.core.rbac import require_tenant_admin
+        for claims in (
+            {"sub": str(uuid.uuid4()), "role": "hr_admin"},
+            {"sub": str(uuid.uuid4()), "role": "super_admin", "company_id": str(uuid.uuid4())},
+        ):
+            with pytest.raises(HTTPException) as exc:
+                require_tenant_admin(claims)
+            assert exc.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_payment_reconciliation_requires_utr(self, mock_session, sample_employee, sample_exit_id):
+        from app.core.exceptions import AppException
+        repo = ExitRepository(mock_session)
+        service = ExitService(session=mock_session, repo=repo, auth_repo=MagicMock(), employee_repo=MagicMock())
+        exit_obj = create_mock_exit(sample_exit_id, sample_employee.id, "FNF_FINALIZED", company_id=sample_employee.company_id)
+        fnf = create_mock_fnf(uuid.uuid4(), sample_exit_id, status="FINALIZED", net_payable_amount=Decimal("100"))
+        repo.get_exit_by_id = AsyncMock(return_value=exit_obj)
+        repo.get_fnf_by_exit_id = AsyncMock(return_value=fnf)
+        with pytest.raises(AppException) as exc:
+            await service.confirm_fnf_payment(sample_exit_id, "REF-1234", Decimal("100"), date.today(), uuid.uuid4(), "finance_admin")
+        assert exc.value.status_code == 400
+        assert "UTR" in exc.value.message
+        mock_session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_payment_reconciliation_rejects_future_date(self, mock_session, sample_employee, sample_exit_id):
+        from app.core.exceptions import AppException
+        repo = ExitRepository(mock_session)
+        service = ExitService(session=mock_session, repo=repo, auth_repo=MagicMock(), employee_repo=MagicMock())
+        exit_obj = create_mock_exit(sample_exit_id, sample_employee.id, "FNF_FINALIZED", company_id=sample_employee.company_id)
+        fnf = create_mock_fnf(uuid.uuid4(), sample_exit_id, status="FINALIZED", net_payable_amount=Decimal("100"))
+        repo.get_exit_by_id = AsyncMock(return_value=exit_obj)
+        repo.get_fnf_by_exit_id = AsyncMock(return_value=fnf)
+        with pytest.raises(AppException) as exc:
+            await service.confirm_fnf_payment(sample_exit_id, "REF-1234", Decimal("100"), date.today() + timedelta(days=1), uuid.uuid4(), "finance_admin", bank_utr="UTR-1234")
+        assert exc.value.status_code == 400
+        assert "future" in exc.value.message
+
+    @pytest.mark.asyncio
+    async def test_payment_reconciliation_rejects_already_paid(self, mock_session, sample_employee, sample_exit_id):
+        from app.core.exceptions import AppException
+        repo = ExitRepository(mock_session)
+        service = ExitService(session=mock_session, repo=repo, auth_repo=MagicMock(), employee_repo=MagicMock())
+        exit_obj = create_mock_exit(sample_exit_id, sample_employee.id, "SETTLED", company_id=sample_employee.company_id)
+        fnf = create_mock_fnf(uuid.uuid4(), sample_exit_id, status="SETTLED", payment_status="PAID")
+        repo.get_exit_by_id = AsyncMock(return_value=exit_obj)
+        repo.get_fnf_by_exit_id = AsyncMock(return_value=fnf)
+        with pytest.raises(AppException) as exc:
+            await service.confirm_fnf_payment(sample_exit_id, "REF-1234", Decimal("100"), date.today(), uuid.uuid4(), "finance_admin", bank_utr="UTR-1234")
+        assert exc.value.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_settlement_lookup_requests_row_lock(self, mock_session, sample_exit_id):
+        repo = ExitRepository(mock_session)
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = create_mock_fnf(uuid.uuid4(), sample_exit_id)
+        mock_session.execute.return_value = result
+        await repo.get_fnf_by_exit_id(sample_exit_id)
+        statement = mock_session.execute.call_args.args[0]
+        assert statement._for_update_arg is not None
+
+    @pytest.mark.asyncio
+    async def test_payment_identifier_locks_are_transaction_scoped_and_stable(self, mock_session):
+        service = ExitService(session=mock_session, repo=MagicMock(), auth_repo=MagicMock(), employee_repo=MagicMock())
+        bind = MagicMock()
+        bind.dialect.name = "postgresql"
+        mock_session.get_bind.return_value = bind
+        await service._lock_fnf_payment_identifiers({"UTR-1", "REF-1"})
+        assert mock_session.execute.await_count == 2
+        statements = [call.args[0].text for call in mock_session.execute.await_args_list]
+        assert all("pg_advisory_xact_lock" in statement for statement in statements)
+
+
+class TestExitTenantScopingAndRouteRoles:
+    @pytest.mark.asyncio
+    async def test_exit_list_passes_authenticated_company_to_service(self):
+        from app.api.exits import list_exits
+        from app.schemas.exit import ExitListResponse
+        company_id = uuid.uuid4()
+        service = MagicMock()
+        service.list_exits = AsyncMock(return_value=ExitListResponse(items=[], total=0, page=1, limit=20, pages=0))
+        await list_exits({"role": "hr_admin", "sub": str(uuid.uuid4()), "company_id": str(company_id)}, service)
+        assert service.list_exits.await_args.kwargs["company_id"] == company_id
+
+    @pytest.mark.asyncio
+    async def test_exit_stats_passes_authenticated_company_to_service(self):
+        from app.api.exits import get_exit_stats
+        from app.schemas.exit import ExitDashboardStats
+        company_id = uuid.uuid4()
+        stats = ExitDashboardStats(**{key: 0 for key in ExitDashboardStats.model_fields})
+        service = MagicMock()
+        service.get_dashboard_stats = AsyncMock(return_value=stats)
+        await get_exit_stats({"role": "hr_admin", "sub": str(uuid.uuid4()), "company_id": str(company_id)}, service)
+        service.get_dashboard_stats.assert_awaited_once_with(company_id)
+
+    def test_it_admin_cannot_use_hr_only_exit_route_dependency(self):
+        from fastapi import HTTPException
+        from app.core.rbac import require_tenant_hr_admin
+        claims = {"role": "it_admin", "sub": str(uuid.uuid4()), "company_id": str(uuid.uuid4())}
+        with pytest.raises(HTTPException) as exc:
+            require_tenant_hr_admin(claims)
+        assert exc.value.status_code == 403

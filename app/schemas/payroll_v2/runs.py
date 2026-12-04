@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, List, Optional
@@ -146,23 +147,23 @@ class PayrollValidationResolveRequest(PayrollBaseModel):
 
 
 class PayrollRunEmployeePaymentInput(PayrollBaseModel):
-    employee_id: uuid.UUID
-    amount_paise: Optional[int] = Field(None, ge=0)
-    payment_reference: str = Field(..., min_length=4, max_length=150)
-    bank_utr: Optional[str] = Field(None, max_length=150)
-    payment_mode: str = Field("BANK_TRANSFER", max_length=30)
-    payment_date: Optional[date] = None
+    employee_id: uuid.UUID = Field(..., alias="employeeId")
+    amount_paise: Optional[int] = Field(None, ge=0, alias="amountPaise")
+    payment_reference: str = Field(..., min_length=4, max_length=150, alias="paymentReference")
+    bank_utr: Optional[str] = Field(None, max_length=150, alias="bankUtr")
+    payment_mode: str = Field("BANK_TRANSFER", max_length=30, alias="paymentMode")
+    payment_date: Optional[date] = Field(None, alias="paymentDate")
     status: str = Field("PAID", max_length=20)
-    evidence_notes: Optional[str] = Field(None, max_length=1000)
-    failure_reason: Optional[str] = Field(None, max_length=500)
+    evidence_notes: Optional[str] = Field(None, max_length=1000, alias="evidenceNotes")
+    failure_reason: Optional[str] = Field(None, max_length=500, alias="failureReason")
 
 
 class PayrollRunMarkPaidRequest(PayrollBaseModel):
-    payment_reference: Optional[str] = Field(None, min_length=4, max_length=150)
-    bank_utr: Optional[str] = Field(None, max_length=150)
-    payment_mode: str = Field("MANUAL_BANK", max_length=30)
-    payment_date: Optional[date] = None
-    amount_paise: Optional[int] = Field(None, ge=0)
-    evidence_notes: Optional[str] = Field(None, max_length=1000)
-    evidence_url: Optional[str] = Field(None, max_length=500)
-    employee_payments: Optional[List[PayrollRunEmployeePaymentInput]] = None
+    payment_reference: Optional[str] = Field(None, min_length=4, max_length=150, alias="paymentReference")
+    bank_utr: Optional[str] = Field(None, max_length=150, alias="bankUtr")
+    payment_mode: str = Field("MANUAL_BANK", max_length=30, alias="paymentMode")
+    payment_date: Optional[date] = Field(None, alias="paymentDate")
+    amount_paise: Optional[int] = Field(None, ge=0, alias="amountPaise")
+    evidence_notes: Optional[str] = Field(None, max_length=1000, alias="evidenceNotes")
+    evidence_url: Optional[str] = Field(None, max_length=500, alias="evidenceUrl")
+    employee_payments: Optional[List[PayrollRunEmployeePaymentInput]] = Field(None, alias="employeePayments")

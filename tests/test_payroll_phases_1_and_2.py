@@ -266,6 +266,13 @@ async def test_end_to_end_payroll_run():
         emp1_payslip = next(p for p in payslips if p.employee_id == emp1.id)
         assert emp1_payslip.other_allowances_total == Decimal("3500.00")
 
+        # Submit for review then approve
+        sub_res = await service.submit_for_review(
+            body={"run_id": run_res["run_id"]},
+            claims={"company_id": str(test_company.id), "role": "payroll_admin", "sub": str(uuid.uuid4())},
+        )
+        assert sub_res["status"] == "UNDER_REVIEW"
+
         # Test approve
         approve_res = await service.approve_run(
             body={"run_id": run_res["run_id"]},

@@ -204,7 +204,7 @@ async def create_employee_compensation_revision(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_APPROVE)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE)
     c_uuid = _require_tenant_id(claims)
     await _authorize_employee_scope(db, employeeId, claims, action_label="compensation revisions")
     user_id = _uid(claims)

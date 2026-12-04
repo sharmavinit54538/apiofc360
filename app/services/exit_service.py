@@ -73,9 +73,9 @@ class ExitService:
     # Dashboard Metrics
     # ------------------------------------------------------------------
 
-    async def get_dashboard_stats(self) -> ExitDashboardStats:
+    async def get_dashboard_stats(self, company_id: uuid.UUID) -> ExitDashboardStats:
         try:
-            metrics = await self.repo.get_dashboard_metrics()
+            metrics = await self.repo.get_dashboard_metrics(company_id=company_id)
             return ExitDashboardStats(**metrics)
         except SQLAlchemyError as exc:
             logger.exception("get_dashboard_stats: db error", exc_info=exc)
@@ -513,6 +513,7 @@ class ExitService:
         search: str | None,
         page: int,
         limit: int,
+        company_id: uuid.UUID,
     ) -> ExitListResponse:
         try:
             offset = (page - 1) * limit
@@ -521,10 +522,12 @@ class ExitService:
                 search=search,
                 limit=limit,
                 offset=offset,
+                company_id=company_id,
             )
             total = await self.repo.count_exits(
                 status=status_filter,
                 search=search,
+                company_id=company_id,
             )
 
             items = []
@@ -763,23 +766,36 @@ class ExitService:
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
 
-            # Validate actor is HR/Admin (only they can approve clearances)
-            if actor_role not in {"super_admin", "hr_admin"}:
-                raise AppException(message="Only HR/Admin can update departmental clearances.", status_code=status.HTTP_403_FORBIDDEN)
-
             data = {k: v for k, v in payload.model_dump().items() if v is not None}
+            role_by_field = {
+                "it_clearance": {"it_admin"},
+                "hr_clearance": {"hr_admin"},
+                "finance_clearance": {"finance_admin", "payroll_admin"},
+                "admin_clearance": {"org_owner", "hr_admin"},
+                "manager_clearance": {"manager"},
+                "security_clearance": {"it_admin"},
+            }
+            dept_mapping = {
+                "it_clearance": "IT", "hr_clearance": "HR", "finance_clearance": "FINANCE",
+                "admin_clearance": "ADMIN", "manager_clearance": "MANAGER", "security_clearance": "SECURITY",
+            }
+            for field in data:
+                if actor_role not in role_by_field[field]:
+                    raise AppException(
+                        message=f"Role '{actor_role}' cannot approve {dept_mapping[field]} clearance.",
+                        status_code=status.HTTP_403_FORBIDDEN,
+                    )
+                if field == "manager_clearance":
+                    manager = await self.employee_repo.get_by_user_id(actor_user_id)
+                    target = await self.employee_repo.get_by_id(exit_obj.employee_id)
+                    if not manager or not target or target.manager_id != manager.id or manager.company_id != exit_obj.company_id:
+                        raise AppException(
+                            message="Manager clearance is limited to direct reports.",
+                            status_code=status.HTTP_403_FORBIDDEN,
+                        )
             
             # Update legacy summary fields
             legacy_data = {}
-            dept_mapping = {
-                "it_clearance": "IT",
-                "hr_clearance": "HR",
-                "finance_clearance": "FINANCE",
-                "admin_clearance": "ADMIN",
-                "manager_clearance": "MANAGER",
-                "security_clearance": "SECURITY",
-            }
-            
             for field, value in data.items():
                 if field in dept_mapping and value is not None:
                     dept = dept_mapping[field]
@@ -842,6 +858,22 @@ class ExitService:
             logger.exception("get_fnf_preview error", exc_info=exc)
             raise AppException(message=f"Failed to calculate FNF preview: {str(exc)}", status_code=status.HTTP_400_BAD_REQUEST)
 
+    async def _lock_fnf_payment_identifiers(self, identifiers: set[str]) -> None:
+        """Serialize payment-reference/UTR checks across settlements on PostgreSQL."""
+        import hashlib
+        from sqlalchemy import text
+
+        bind = self.session.get_bind()
+        dialect = getattr(getattr(bind, "dialect", None), "name", None)
+        if dialect != "postgresql":
+            return
+        lock_ids = {
+            int.from_bytes(hashlib.sha256(("exit-fnf-payment:" + value).encode("utf-8")).digest()[:8], "big", signed=True)
+            for value in identifiers
+        }
+        # Deterministic lock order prevents deadlocks when ref and UTR cross-match.
+        for lock_id in sorted(lock_ids):
+            await self.session.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
     async def confirm_fnf_payment(
         self,
         exit_uuid: uuid.UUID,
@@ -901,13 +933,16 @@ class ExitService:
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 )
 
+            # Serialize both values before checking for duplicates across settlements.
+            await self._lock_fnf_payment_identifiers({clean_ref, clean_utr})
+
             # Check for duplicate payment reference across settlements
             from app.models.exit import FnfSettlement
             from sqlalchemy import or_, select
             existing_payment = await self.session.execute(
                 select(FnfSettlement).where(
                     or_(
-                        FnfSettlement.payment_reference == clean_ref,
+                        FnfSettlement.payment_reference.in_([clean_ref, clean_utr]),
                         FnfSettlement.payment_utr.in_([clean_ref, clean_utr]),
                     ),
                     FnfSettlement.id != fnf.id,
@@ -1230,9 +1265,18 @@ class ExitService:
     async def complete_exit(self, exit_uuid: uuid.UUID) -> ExitResponse:
         logger.info("complete_exit | exit_id=%s", exit_uuid)
         try:
-            exit_obj = await self.repo.get_exit_by_id(exit_uuid)
+            exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
+            if exit_obj.status == ExitStatus.COMPLETED.value:
+                return ExitResponse.model_validate(exit_obj)
+
+            effective_exit_date = exit_obj.effective_date or exit_obj.last_working_date
+            if effective_exit_date and date.today() < effective_exit_date:
+                raise AppException(
+                    message="Exit cannot be completed before the authorized effective exit date.",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
 
             # Rule: KT, Assets, clearances, and FNF must be complete
             kt = await self.repo.get_kt_by_exit_id(exit_uuid)

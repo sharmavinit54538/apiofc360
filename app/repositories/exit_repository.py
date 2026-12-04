@@ -48,12 +48,13 @@ class ExitRepository:
         self,
         exit_uuid: uuid.UUID,
         company_id: Optional[uuid.UUID] = None,
+        for_update: bool = False,
     ) -> EmployeeExit | None:
         filters = [EmployeeExit.id == exit_uuid, self._active_filter()]
         if company_id is not None:
             filters.append(EmployeeExit.company_id == company_id)
 
-        result = await self.session.execute(
+        stmt = (
             select(EmployeeExit)
             .where(and_(*filters))
             .options(
@@ -66,6 +67,9 @@ class ExitRepository:
                 selectinload(EmployeeExit.documents),
             )
         )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
     async def get_active_exit_by_employee_id(self, employee_uuid: uuid.UUID) -> EmployeeExit | None:

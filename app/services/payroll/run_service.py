@@ -411,12 +411,15 @@ class PayrollRunService:
         user_id: Optional[uuid.UUID] = None,
         user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
+        comments: Optional[str] = None,
     ) -> PayrollRun:
         """Transition a calculated run from PROCESSED to UNDER_REVIEW."""
         run = await cls._get_locked_run(session, run_id, company_id=company_id)
         PayrollRunStateMachine.assert_transition(run.status, "UNDER_REVIEW", context="submit for review")
         old_status = run.status
         run.status = "UNDER_REVIEW"
+        if comments:
+            run.comments = comments
         await PayrollAuditService.log_event(
             session=session,
             entity_type="PayrollRun",
@@ -723,12 +726,21 @@ class PayrollRunService:
                 slip = slips_by_emp.get(eid)
                 if slip is None:
                     raise HTTPException(status_code=404, detail=f"Payslip for employee '{eid}' not found in this run.")
-                tx_ref = str(entry.get("transaction_reference") or entry.get("utr_number") or clean_ref or "").strip()
+                tx_ref = str(
+                    entry.get("transaction_reference")
+                    or entry.get("utr_number")
+                    or entry.get("bank_utr")
+                    or entry.get("payment_reference")
+                    or clean_ref
+                    or ""
+                ).strip()
                 if not tx_ref:
                     raise HTTPException(status_code=422, detail=f"Transaction reference/UTR is required for employee '{eid}'.")
                 row_status = str(entry.get("status") or "PAID").strip().upper()
                 expected_p = round_paise(as_decimal(slip.net_pay or 0) * 100)
                 amt_p = entry.get("paid_amount_paise")
+                if amt_p is None:
+                    amt_p = entry.get("amount_paise")
                 if amt_p is None and entry.get("amount") is not None:
                     amt_p = rupees_to_paise(entry["amount"])
                 amt_p = int(amt_p) if amt_p is not None else expected_p
@@ -1664,7 +1676,8 @@ class PayrollRunService:
 
         run.validation_status = "BLOCKED" if blocking_count > 0 else ("WARNING" if warning_count > 0 else "VALID")
         run.validation_errors = structured_issues
-        if run.status == "DRAFT" and blocking_count == 0:
+        if run.status in ("DRAFT", "REJECTED", "FAILED") and blocking_count == 0:
+            PayrollRunStateMachine.assert_transition(run.status, "VALIDATED", context="validate payroll run")
             run.status = "VALIDATED"
         elif run.status == "VALIDATED" and blocking_count > 0:
             run.status = "DRAFT"

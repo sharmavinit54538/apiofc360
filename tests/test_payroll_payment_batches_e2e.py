@@ -73,7 +73,7 @@ async def _seed_payment_fixture():
             email=f"maker_{maker_id.hex[:6]}@example.com",
             phone=f"98{maker_id.int % 100000000:08d}",
             password_hash=hash_password("Pass@1234"),
-            role=UserRole.HR_ADMIN,
+            role=UserRole.ORG_OWNER,
             account_status=UserAccountStatus.ACTIVE.value,
             is_active=True,
         )
@@ -84,7 +84,7 @@ async def _seed_payment_fixture():
             email=f"checker_{checker_id.hex[:6]}@example.com",
             phone=f"97{checker_id.int % 100000000:08d}",
             password_hash=hash_password("Pass@1234"),
-            role=UserRole.EXECUTIVE,
+            role=UserRole.FINANCE_ADMIN,
             account_status=UserAccountStatus.ACTIVE.value,
             is_active=True,
         )
