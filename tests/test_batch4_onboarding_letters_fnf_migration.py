@@ -54,7 +54,7 @@ TEST_TABLES = [
     "jobs", "candidates", "applications", "offers", "employee_onboarding",
     "onboarding_task_checklists", "document_templates", "employee_documents",
     "document_versions", "document_signatures", "document_audit_logs",
-    "employee_exits", "asset_returns", "clearance_requests", "fnf_settlements",
+    "employee_exits", "asset_returns", "clearance_requests", "departmental_clearances", "fnf_settlements",
     "exit_documents", "assets", "leave_balances", "data_migration_batches",
     "data_migration_records", "employee_ytd_salaries", "payroll_runs", "payslips",
     "payroll_run_employees", "full_and_final_settlements", "payroll_audit_logs",

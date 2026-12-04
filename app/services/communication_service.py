@@ -607,7 +607,7 @@ class CommunicationService:
                     )
                 if canonical_eid not in resolved_emp_ids:
                     resolved_emp_ids.append(canonical_eid)
-            data["target_employee_ids"] = resolved_emp_ids
+            data["target_employee_ids"] = [str(uid) for uid in resolved_emp_ids]
 
         # Validate non-empty target criteria for targeted visibility scopes
         if vis == "DEPARTMENT" and not (data.get("target_departments") or data.get("department")):

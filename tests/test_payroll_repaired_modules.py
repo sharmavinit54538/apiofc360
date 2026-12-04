@@ -251,7 +251,15 @@ async def test_bank_service_batch_csv_and_status_transitions(db):
     assert len(disb_recs) == 1
     record_id = str(disb_recs[0].id)
 
-    pay_res = await service.mark_as_paid(record_id, transaction_ref="UTR-999888")
+    from app.core.exceptions import ForbiddenException
+
+    # Maker cannot also confirm payment reconciliation (maker-checker dual control)
+    with pytest.raises(ForbiddenException):
+        await service.mark_as_paid(record_id, transaction_ref="UTR-999888")
+
+    checker_user = await _create_user(db, "bank_checker@test.com", RoleEnum.FINANCE_ADMIN)
+    checker_service = BankService(db, company_id=company.id, actor_id=checker_user.id)
+    pay_res = await checker_service.mark_as_paid(record_id, transaction_ref="UTR-999888")
     assert pay_res["status"] == "COMPLETED"
 
     # Verify DB update on disbursement and payslip

@@ -696,7 +696,14 @@ async def _load_authorized_payslip(
     action_label: str = "payslip",
     signed_token: Optional[str] = None,
 ) -> tuple[Payslip, uuid.UUID]:
-    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_PROCESS)
+    _require_payroll_permission(
+        claims,
+        PAYROLL_PAYSLIP_SELF,
+        PAYROLL_READ,
+        PAYROLL_PROCESS,
+        "payroll:view_payslips",
+        "payroll:manage_payslips",
+    )
     c_uuid = _require_tenant_id(claims)
     stmt = (
         select(Payslip)
@@ -897,7 +904,14 @@ async def get_payslip_detail_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_PROCESS)
+    _require_payroll_permission(
+        claims,
+        PAYROLL_PAYSLIP_SELF,
+        PAYROLL_READ,
+        PAYROLL_PROCESS,
+        "payroll:view_payslips",
+        "payroll:manage_payslips",
+    )
     c_uuid = _require_tenant_id(claims)
     if not await _is_payslip_admin_authorized(db, claims, c_uuid):
         caller_emp_id = await _resolve_current_employee_id(db, claims, company_id=c_uuid)
@@ -928,7 +942,14 @@ async def download_provision_slip_pdf(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_PROCESS)
+    _require_payroll_permission(
+        claims,
+        PAYROLL_PAYSLIP_SELF,
+        PAYROLL_READ,
+        PAYROLL_PROCESS,
+        "payroll:view_payslips",
+        "payroll:manage_payslips",
+    )
     c_uuid = _require_tenant_id(claims)
     employee_id: Optional[uuid.UUID] = None
     if not await _is_payslip_admin_authorized(db, claims, c_uuid):

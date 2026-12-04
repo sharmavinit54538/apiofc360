@@ -128,7 +128,7 @@ async def _seed_employee(
             basic_monthly_paise=3333333 if fractional_pay else 3000000,
             hra_monthly_paise=0 if fractional_pay else 1200000,
             special_allowance_monthly_paise=0 if fractional_pay else 600000,
-            status="ACTIVE", effective_date=date(2026, 1, 1),
+            status="ACTIVE", effective_date=date(2024, 1, 1),
         ))
     await db_session.commit()
     return company, employee
@@ -658,7 +658,25 @@ async def test_canonical_run_transitions(db_session):
     with pytest.raises(Exception) as locked_retry:
         await PayrollRunService.retry_run(db_session, run.id)
     assert getattr(locked_retry.value, "status_code", None) == 409
-    await PayrollRunService.mark_paid(db_session, run.id, user_id=actor_id, user_role="hr_admin")
+    # Unverified confirmation without bank batch/UTR is rejected (P-01)
+    with pytest.raises(Exception) as unverified_pay:
+        await PayrollRunService.mark_paid(db_session, run.id, user_id=actor_id, user_role="hr_admin")
+    assert getattr(unverified_pay.value, "status_code", None) == 409
+
+    # Authorized manual reconciliation with exact amount, UTR reference & evidence succeeds
+    slips = (await db_session.execute(select(Payslip).where(Payslip.payroll_run_id == run.id))).scalars().all()
+    expected_total_paise = sum(round_paise(Decimal(str(s.net_pay or 0)) * 100) for s in slips)
+    checker_id = await seed_payroll_actor(db_session, company.id)
+    await PayrollRunService.mark_paid(
+        db_session,
+        run.id,
+        user_id=checker_id,
+        user_role="finance_admin",
+        payment_reference="UTR-CANON-001",
+        paid_amount_paise=expected_total_paise,
+        payment_mode="NEFT",
+        evidence_notes="Verified bank transfer reconciliation statement",
+    )
     assert run.status == "PAID" and run.paid_at is not None
 
 
