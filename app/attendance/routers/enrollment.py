@@ -175,7 +175,7 @@ async def face_enroll(
     # 9. Audit log
     action = "FACE_RE_ENROLLED" if was_already_enrolled else "FACE_ENROLLED"
     details = f"Face {'Re-enrolled' if was_already_enrolled else 'Enrolled'}: Date={now.date()} | Image={image_url} | Liveness={liveness_score:.2f}"
-    await write_audit_log(db, user_id, action, None, details, company_id=company_id)
+    await write_audit_log(db, user_id, action, None, details, company_id=company_id, strict=True)
 
     await db.commit()
     await db.refresh(employee)

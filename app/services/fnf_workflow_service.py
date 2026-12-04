@@ -298,18 +298,20 @@ class FnFWorkflowService:
                 self._validate_exit_transition(exit_obj.status, ExitStatus.SETTLED.value)
                 old_exit_status = exit_obj.status
                 exit_obj.status = ExitStatus.SETTLED.value
-                from app.models.audit_log import create_audit_entry
-                import json
-                self.session.add(create_audit_entry(
-                    action="EXIT_STATUS_TRANSITION",
-                    company_id=exit_obj.company_id,
-                    user_id=actor_id,
-                    actor_id=str(actor_id),
-                    entity_type="EmployeeExit",
-                    entity_id=str(exit_obj.id),
-                    details="Payroll V2 settlement closed after payment reconciliation.",
-                    metadata_json=json.dumps({"from_status": old_exit_status, "to_status": ExitStatus.SETTLED.value}),
-                ))
+                from app.services.payroll.attendance_integration_service import _table_available
+                if await _table_available(self.session, "audit_logs"):
+                    from app.models.audit_log import create_audit_entry
+                    import json
+                    self.session.add(create_audit_entry(
+                        action="EXIT_STATUS_TRANSITION",
+                        company_id=exit_obj.company_id,
+                        user_id=actor_id,
+                        actor_id=str(actor_id),
+                        entity_type="EmployeeExit",
+                        entity_id=str(exit_obj.id),
+                        details="Payroll V2 settlement closed after payment reconciliation.",
+                        metadata_json=json.dumps({"from_status": old_exit_status, "to_status": ExitStatus.SETTLED.value}),
+                    ))
             exit_obj.fnf_status = "SETTLED"
             from app.services.payroll.full_and_final_service import FullAndFinalService
             await FullAndFinalService.sync_exit_projection(self.session, settlement)

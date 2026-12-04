@@ -144,30 +144,44 @@ class BiometricStorage:
             _logger.warning("Biometric image validation failed: %s", exc)
             raise BiometricStorageError(f"Invalid or corrupted image file: {exc}")
     
-    async def upload_base64(
+    @staticmethod
+    async def _run_sync(func, *args, **kwargs):
+        import anyio
+        import asyncio
+        import threading
+        import weakref
+
+        global _storage_loop_limiters, _storage_limiter_lock
+        try:
+            _storage_loop_limiters
+        except NameError:
+            _storage_loop_limiters = weakref.WeakKeyDictionary()
+            _storage_limiter_lock = threading.Lock()
+
+        def _invoke():
+            return func(*args, **kwargs)
+
+        try:
+            loop = asyncio.get_running_loop()
+            with _storage_limiter_lock:
+                limiter = _storage_loop_limiters.get(loop)
+                if limiter is None:
+                    limiter = anyio.CapacityLimiter(8)
+                    _storage_loop_limiters[loop] = limiter
+            return await anyio.to_thread.run_sync(_invoke, limiter=limiter)
+        except RuntimeError:
+            return await anyio.to_thread.run_sync(_invoke)
+
+    def _decode_validate_and_put_base64(
         self,
         image_base64: str,
-        prefix: str = "face",
-        metadata: Optional[dict[str, str]] = None,
+        prefix: str,
+        metadata: Optional[dict[str, str]],
     ) -> dict[str, Any]:
-        """Upload base64-encoded biometric image to object storage.
-        
-        Args:
-            image_base64: Base64 encoded image (raw or data URI)
-            prefix: Prefix for object key (e.g., 'checkin', 'checkout', 'enroll', 'break_start')
-            metadata: Optional metadata to store with object
-            
-        Returns:
-            Dict with object_key, bucket, size, format, dimensions, uploaded_at
-            
-        Raises:
-            HTTPException: On validation or upload failure
-        """
-        # Decode base64
         clean_base64 = image_base64.strip()
         if "," in clean_base64:
             clean_base64 = clean_base64.split(",", 1)[1].strip()
-        
+
         try:
             missing_padding = len(clean_base64) % 4
             if missing_padding:
@@ -181,15 +195,13 @@ class BiometricStorage:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"code": "FACE_QUALITY_LOW", "message": "Malformed base64 image data."},
             )
-        
-        # Validate size
+
         if len(image_data) > MAX_FILE_SIZE:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"code": "FACE_QUALITY_LOW", "message": f"Image too large ({len(image_data) / (1024*1024):.2f}MB). Max: {MAX_FILE_SIZE / (1024*1024)}MB"},
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail={"code": "PAYLOAD_TOO_LARGE", "message": f"Image too large ({len(image_data) / (1024*1024):.2f}MB). Max: {MAX_FILE_SIZE / (1024*1024)}MB"},
             )
-        
-        # Validate image
+
         try:
             fmt, dimensions = self._validate_image(image_data)
         except BiometricStorageError as exc:
@@ -197,12 +209,10 @@ class BiometricStorage:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"code": "FACE_QUALITY_LOW", "message": str(exc)},
             )
-        
-        # Generate object key
+
         ext = "jpg" if fmt in ("JPEG", "JPG") else fmt.lower()
         object_key = self._generate_object_key(prefix, ext)
-        
-        # Prepare metadata
+
         object_metadata = {
             "uploaded_at": datetime.now(timezone.utc).isoformat(),
             "content_type": f"image/{ext}",
@@ -213,8 +223,7 @@ class BiometricStorage:
         }
         if metadata:
             object_metadata.update(metadata)
-        
-        # Upload to S3/GCS
+
         try:
             sse_params = self._get_sse_params()
             self.client.put_object(
@@ -231,9 +240,8 @@ class BiometricStorage:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={"code": "STORAGE_ERROR", "message": "Failed to save biometric image to secure storage."},
             )
-        
+
         _logger.info("Biometric image uploaded: bucket=%s, key=%s, size=%d", self._bucket_name, object_key, len(image_data))
-        
         return {
             "object_key": object_key,
             "bucket": self._bucket_name,
@@ -242,6 +250,20 @@ class BiometricStorage:
             "dimensions": dimensions,
             "uploaded_at": object_metadata["uploaded_at"],
         }
+
+    async def upload_base64(
+        self,
+        image_base64: str,
+        prefix: str = "face",
+        metadata: Optional[dict[str, str]] = None,
+    ) -> dict[str, Any]:
+        """Upload base64-encoded biometric image to object storage without blocking the event loop."""
+        return await self._run_sync(
+            self._decode_validate_and_put_base64,
+            image_base64,
+            prefix,
+            metadata,
+        )
     
     async def upload_file(
         self,
@@ -276,61 +298,60 @@ class BiometricStorage:
                 detail={"code": "FACE_QUALITY_LOW", "message": f"File too large ({len(file_data) / (1024*1024):.2f}MB). Max: {MAX_FILE_SIZE / (1024*1024)}MB"},
             )
         
-        # Validate image
-        try:
-            fmt, dimensions = self._validate_image(file_data)
-        except BiometricStorageError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"code": "FACE_QUALITY_LOW", "message": str(exc)},
-            )
-        
-        # Generate object key
-        ext = "jpg" if fmt in ("JPEG", "JPG") else fmt.lower()
-        if filename:
-            _, file_ext = os.path.splitext(filename.lower())
-            if file_ext.lstrip(".") in ALLOWED_FORMATS:
-                ext = file_ext.lstrip(".")
-        object_key = self._generate_object_key(prefix, ext)
-        
-        # Prepare metadata
-        object_metadata = {
-            "uploaded_at": datetime.now(timezone.utc).isoformat(),
-            "content_type": f"image/{ext}",
-            "original_format": fmt,
-            "width": str(dimensions[0]),
-            "height": str(dimensions[1]),
-            "size_bytes": str(len(file_data)),
-        }
-        if metadata:
-            object_metadata.update(metadata)
-        
-        # Upload
-        try:
-            sse_params = self._get_sse_params()
-            self.client.put_object(
-                Bucket=self._bucket_name,
-                Key=object_key,
-                Body=file_data,
-                ContentType=f"image/{ext}",
-                Metadata=object_metadata,
-                **sse_params,
-            )
-        except (ClientError, BotoCoreError) as exc:
-            _logger.error("Failed to upload biometric file to storage: %s", exc)
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail={"code": "STORAGE_ERROR", "message": "Failed to save biometric image to secure storage."},
-            )
-        
-        return {
-            "object_key": object_key,
-            "bucket": self._bucket_name,
-            "size_bytes": len(file_data),
-            "format": fmt,
-            "dimensions": dimensions,
-            "uploaded_at": object_metadata["uploaded_at"],
-        }
+        def _validate_and_put():
+            try:
+                fmt, dimensions = self._validate_image(file_data)
+            except BiometricStorageError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "FACE_QUALITY_LOW", "message": str(exc)},
+                )
+
+            ext = "jpg" if fmt in ("JPEG", "JPG") else fmt.lower()
+            if filename:
+                _, file_ext = os.path.splitext(filename.lower())
+                if file_ext.lstrip(".") in ALLOWED_FORMATS:
+                    ext = file_ext.lstrip(".")
+            object_key = self._generate_object_key(prefix, ext)
+
+            object_metadata = {
+                "uploaded_at": datetime.now(timezone.utc).isoformat(),
+                "content_type": f"image/{ext}",
+                "original_format": fmt,
+                "width": str(dimensions[0]),
+                "height": str(dimensions[1]),
+                "size_bytes": str(len(file_data)),
+            }
+            if metadata:
+                object_metadata.update(metadata)
+
+            try:
+                sse_params = self._get_sse_params()
+                self.client.put_object(
+                    Bucket=self._bucket_name,
+                    Key=object_key,
+                    Body=file_data,
+                    ContentType=f"image/{ext}",
+                    Metadata=object_metadata,
+                    **sse_params,
+                )
+            except (ClientError, BotoCoreError) as exc:
+                _logger.error("Failed to upload biometric file to storage: %s", exc)
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail={"code": "STORAGE_ERROR", "message": "Failed to save biometric image to secure storage."},
+                )
+
+            return {
+                "object_key": object_key,
+                "bucket": self._bucket_name,
+                "size_bytes": len(file_data),
+                "format": fmt,
+                "dimensions": dimensions,
+                "uploaded_at": object_metadata["uploaded_at"],
+            }
+
+        return await self._run_sync(_validate_and_put)
     
     def generate_presigned_url(
         self,
@@ -361,76 +382,64 @@ class BiometricStorage:
             raise BiometricStorageError(f"Failed to generate secure access URL: {exc}")
     
     async def delete_object(self, object_key: str) -> bool:
-        """Delete biometric image from storage.
-        
-        Args:
-            object_key: Object key to delete
-            
-        Returns:
-            True if deleted, False if not found
-        """
-        try:
-            self.client.delete_object(Bucket=self._bucket_name, Key=object_key)
-            _logger.info("Biometric image deleted: bucket=%s, key=%s", self._bucket_name, object_key)
-            return True
-        except ClientError as exc:
-            if exc.response['Error']['Code'] == 'NoSuchKey':
-                return False
-            _logger.error("Failed to delete biometric image: %s", exc)
-            raise BiometricStorageError(f"Failed to delete biometric image: {exc}")
-    
+        """Delete biometric image from storage off the event loop."""
+        def _do_delete():
+            try:
+                self.client.delete_object(Bucket=self._bucket_name, Key=object_key)
+                _logger.info("Biometric image deleted: bucket=%s, key=%s", self._bucket_name, object_key)
+                return True
+            except ClientError as exc:
+                if exc.response['Error']['Code'] == 'NoSuchKey':
+                    return False
+                _logger.error("Failed to delete biometric image: %s", exc)
+                raise BiometricStorageError(f"Failed to delete biometric image: {exc}")
+
+        return await self._run_sync(_do_delete)
+
     async def delete_objects(self, object_keys: list[str]) -> dict[str, Any]:
-        """Delete multiple biometric images.
-        
-        Args:
-            object_keys: List of object keys to delete
-            
-        Returns:
-            Dict with deleted_count and errors
-        """
+        """Delete multiple biometric images off the event loop."""
         if not object_keys:
             return {"deleted_count": 0, "errors": []}
-        
-        try:
-            objects = [{"Key": key} for key in object_keys]
-            response = self.client.delete_objects(
-                Bucket=self._bucket_name,
-                Delete={"Objects": objects, "Quiet": False}
-            )
-            deleted = response.get("Deleted", [])
-            errors = response.get("Errors", [])
-            _logger.info("Bulk delete: deleted=%d, errors=%d", len(deleted), len(errors))
-            return {"deleted_count": len(deleted), "errors": errors}
-        except (ClientError, BotoCoreError) as exc:
-            _logger.error("Failed bulk delete: %s", exc)
-            raise BiometricStorageError(f"Failed to delete biometric images: {exc}")
-    
+
+        def _do_bulk_delete():
+            try:
+                objects = [{"Key": key} for key in object_keys]
+                response = self.client.delete_objects(
+                    Bucket=self._bucket_name,
+                    Delete={"Objects": objects, "Quiet": False}
+                )
+                deleted = response.get("Deleted", [])
+                errors = response.get("Errors", [])
+                _logger.info("Bulk delete: deleted=%d, errors=%d", len(deleted), len(errors))
+                return {"deleted_count": len(deleted), "errors": errors}
+            except (ClientError, BotoCoreError) as exc:
+                _logger.error("Failed bulk delete: %s", exc)
+                raise BiometricStorageError(f"Failed to delete biometric images: {exc}")
+
+        return await self._run_sync(_do_bulk_delete)
+
     async def get_object_metadata(self, object_key: str) -> Optional[dict[str, Any]]:
-        """Get object metadata without downloading.
-        
-        Args:
-            object_key: Object key
-            
-        Returns:
-            Metadata dict or None if not found
-        """
-        try:
-            response = self.client.head_object(Bucket=self._bucket_name, Key=object_key)
-            return {
-                "object_key": object_key,
-                "bucket": self._bucket_name,
-                "size_bytes": response.get("ContentLength"),
-                "content_type": response.get("ContentType"),
-                "last_modified": response.get("LastModified"),
-                "metadata": response.get("Metadata", {}),
-                "etag": response.get("ETag"),
-                "server_side_encryption": response.get("ServerSideEncryption"),
-            }
-        except ClientError as exc:
-            if exc.response['Error']['Code'] == 'NoSuchKey':
-                return None
-            _logger.error("Failed to get object metadata: %s", exc)
-            raise BiometricStorageError(f"Failed to get object metadata: {exc}")
+        """Get object metadata without blocking the event loop."""
+        def _do_head():
+            try:
+                response = self.client.head_object(Bucket=self._bucket_name, Key=object_key)
+                return {
+                    "object_key": object_key,
+                    "bucket": self._bucket_name,
+                    "size_bytes": response.get("ContentLength"),
+                    "content_type": response.get("ContentType"),
+                    "last_modified": response.get("LastModified"),
+                    "metadata": response.get("Metadata", {}),
+                    "etag": response.get("ETag"),
+                    "server_side_encryption": response.get("ServerSideEncryption"),
+                }
+            except ClientError as exc:
+                if exc.response['Error']['Code'] == 'NoSuchKey':
+                    return None
+                _logger.error("Failed to get object metadata: %s", exc)
+                raise BiometricStorageError(f"Failed to get object metadata: {exc}")
+
+        return await self._run_sync(_do_head)
     
     async def list_objects(
         self,

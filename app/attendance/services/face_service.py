@@ -49,6 +49,8 @@ def _get_face_recognition():
         HAS_FACE_RECOGNITION = False
         return None
 
+_dlib_lock = __import__("threading").Lock()
+
 # Euclidean distance is not a calibrated confidence percentage.
 MATCH_DISTANCE_THRESHOLD: float = 0.50
 
@@ -84,6 +86,17 @@ class FaceRecognitionService:
                 detail={"code": "FACE_QUALITY_LOW", "message": "Image data is required."},
             )
 
+        from app.core.config import settings
+        max_b64_bytes = int(getattr(settings, "ATTENDANCE_MAX_IMAGE_BASE64_BYTES", 8_000_000))
+        if len(image_base64.encode("utf-8")) > max_b64_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail={
+                    "code": "PAYLOAD_TOO_LARGE",
+                    "message": "Base64 face image exceeds maximum allowed size.",
+                },
+            )
+
         clean_base64 = image_base64.strip()
         if "," in clean_base64:
             clean_base64 = clean_base64.split(",", 1)[1].strip()
@@ -110,6 +123,7 @@ class FaceRecognitionService:
             )
 
         try:
+            Image.MAX_IMAGE_PIXELS = 25_000_000
             pil_image = Image.open(io.BytesIO(image_bytes))
             img_format = (pil_image.format or "").upper()
             if img_format not in ("JPEG", "JPG", "PNG", "WEBP"):
@@ -138,6 +152,12 @@ class FaceRecognitionService:
             return _get_np().array(pil_image)
         except HTTPException:
             raise
+        except Image.DecompressionBombError as exc:
+            logger.warning("Rejected potential image decompression bomb: %s", str(exc))
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail={"code": "PAYLOAD_TOO_LARGE", "message": "Image pixel dimensions exceed safe processing limit."},
+            )
         except Exception as exc:
             logger.warning("Failed to process image bytes: %s", str(exc))
             raise HTTPException(
@@ -237,16 +257,20 @@ class FaceRecognitionService:
         rgb_array: np.ndarray,
         face_location: Tuple[int, int, int, int],
     ) -> float:
-        """Passive Anti-Spoofing and Liveness Verification.
-        
-        Analyzes:
-        1. Chromatic Skin Gamut Distribution in YCrCb color space (detects monochrome / paper prints).
-        2. High-Frequency Fourier Moiré Patterns (detects digital screen grids / LCD pixels).
-        3. Specular Reflection / Glare Distribution (detects smartphone screen glass reflection).
-        
-        Returns liveness_score (0.0 to 1.0).
-        Raises HTTPException 400 with LIVENESS_FAILED if score < 0.40.
+        """Hybrid Neural ONNX + Passive Anti-Spoofing and Liveness Verification.
+
+        - When neural anti-spoofing is required (``FACE_LIVENESS_REQUIRED=True`` or
+          production), requires a loaded ONNX PAD model and fails closed with HTTP 503
+          ``LIVENESS_MODEL_UNAVAILABLE`` if unavailable.
+        - Runs ONNX live probability inference when configured, combined with YCrCb skin
+          distribution, HSV glare detection, and FFT screen-moire analysis.
         """
+        from app.attendance.services.liveness_detector import (
+            _get_onnx_liveness_session,
+            _run_onnx_inference,
+        )
+        from app.core.config import settings
+
         top, right, bottom, left = face_location
         # Add slight margin around face crop for context
         margin = 10
@@ -263,10 +287,24 @@ class FaceRecognitionService:
                 detail={"code": "FACE_QUALITY_LOW", "message": "Failed to crop face region."},
             )
 
+        require_neural = bool(
+            getattr(settings, "FACE_LIVENESS_REQUIRED", False)
+            or getattr(settings, "is_production", False)
+            or getattr(settings, "is_neural_liveness_required", False)
+        )
+        onnx_session, load_err = _get_onnx_liveness_session()
+        if require_neural and onnx_session is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "LIVENESS_MODEL_UNAVAILABLE",
+                    "message": load_err or "Neural face anti-spoofing model is unavailable.",
+                },
+            )
+
         cv2 = _get_cv2()
         np = _get_np()
         # 1. Chromatic distribution in YCrCb space
-        # Real human skin typically exhibits Cr in [130, 175] and Cb in [75, 135]
         face_ycrcb = cv2.cvtColor(face_crop, cv2.COLOR_RGB2YCrCb)
         cr = face_ycrcb[:, :, 1]
         cb = face_ycrcb[:, :, 2]
@@ -275,7 +313,6 @@ class FaceRecognitionService:
         skin_ratio = float(np.sum(skin_mask)) / float(total_pixels + 1e-9)
 
         # 2. Specular reflection / screen glare in HSV space
-        # Digital screens produce high-value, very low-saturation glare hotspots
         face_hsv = cv2.cvtColor(face_crop, cv2.COLOR_RGB2HSV)
         sat = face_hsv[:, :, 1]
         val = face_hsv[:, :, 2]
@@ -295,23 +332,50 @@ class FaceRecognitionService:
         total_energy = float(np.sum(np.abs(fshift)) + 1e-9)
         high_freq_ratio = (total_energy - low_energy) / total_energy
 
-        # Composite liveness calculation
+        # 4. Flatness / texture variance check
+        gray_std = float(np.std(face_gray))
+
         chroma_score = min(1.0, max(0.0, skin_ratio * 1.6))
         glare_penalty = min(1.0, max(0.0, glare_ratio * 4.0))
         freq_consistency = 1.0 if 0.05 <= high_freq_ratio <= 0.85 else 0.5
 
-        liveness_score = round(
+        passive_score = round(
             (chroma_score * 0.55) + (freq_consistency * 0.30) + (max(0.0, 1.0 - glare_penalty) * 0.15),
             2,
         )
-        liveness_score = max(0.0, min(1.0, liveness_score))
+        passive_score = max(0.0, min(1.0, passive_score))
+
+        if onnx_session is not None:
+            neural_score = _run_onnx_inference(onnx_session, face_crop)
+            combined_score = round(0.75 * neural_score + 0.25 * passive_score, 3)
+            logger.info(
+                "Neural liveness metrics: neural=%.3f, passive=%.2f, combined=%.3f",
+                neural_score, passive_score, combined_score,
+            )
+            if neural_score < 0.50 or combined_score < 0.45:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "LIVENESS_FAILED",
+                        "message": "Anti-spoofing verification failed. Please present your live face directly to the camera.",
+                    },
+                )
+            return combined_score
 
         logger.info(
             "Liveness metrics: score=%.2f, skin_ratio=%.2f, glare_ratio=%.2f, high_freq_ratio=%.2f",
-            liveness_score, skin_ratio, glare_ratio, high_freq_ratio,
+            passive_score, skin_ratio, glare_ratio, high_freq_ratio,
         )
 
-        # Hard rejections for obvious spoofs
+        if gray_std < 5.0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "LIVENESS_FAILED",
+                    "message": "Anti-spoofing check failed. Uniform or synthetic flat frame detected.",
+                },
+            )
+
         if skin_ratio < 0.15:
             logger.warning("Liveness failed: skin_ratio too low (%.2f)", skin_ratio)
             raise HTTPException(
@@ -332,8 +396,8 @@ class FaceRecognitionService:
                 },
             )
 
-        if liveness_score < 0.40:
-            logger.warning("Liveness failed: composite score %.2f < 0.40", liveness_score)
+        if passive_score < 0.40:
+            logger.warning("Liveness failed: composite score %.2f < 0.40", passive_score)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -342,7 +406,7 @@ class FaceRecognitionService:
                 },
             )
 
-        return liveness_score
+        return passive_score
 
     @classmethod
     def detect_and_validate_single_face(
@@ -413,15 +477,16 @@ class FaceRecognitionService:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={"code": "SYSTEM_ERROR", "message": "Face recognition subsystem is not installed."},
             )
-        encodings = face_recognition.face_encodings(rgb_array, known_face_locations=[location])
-        if not encodings and quality["category"] == "acceptable" and quality["brightness"] < 90:
-            # Retry landmark extraction with mild luminance correction. Detection,
-            # quality and anti-spoofing use only the original capture.
-            cv2 = _get_cv2()
-            lab = cv2.cvtColor(rgb_array, cv2.COLOR_RGB2LAB)
-            lab[:, :, 0] = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8)).apply(lab[:, :, 0])
-            corrected = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
-            encodings = face_recognition.face_encodings(corrected, known_face_locations=[location])
+        with _dlib_lock:
+            encodings = face_recognition.face_encodings(rgb_array, known_face_locations=[location])
+            if not encodings and quality["category"] == "acceptable" and quality["brightness"] < 90:
+                # Retry landmark extraction with mild luminance correction. Detection,
+                # quality and anti-spoofing use only the original capture.
+                cv2 = _get_cv2()
+                lab = cv2.cvtColor(rgb_array, cv2.COLOR_RGB2LAB)
+                lab[:, :, 0] = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8)).apply(lab[:, :, 0])
+                corrected = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+                encodings = face_recognition.face_encodings(corrected, known_face_locations=[location])
         if not encodings:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -433,6 +498,55 @@ class FaceRecognitionService:
 
         embedding: List[float] = [float(x) for x in encodings[0].tolist()]
         return embedding, liveness_score
+
+    @classmethod
+    async def decode_and_extract_async(
+        cls,
+        image_base64: str,
+        *,
+        enforce_liveness: bool = True,
+        for_enrollment: bool = False,
+    ) -> Tuple[List[float], float]:
+        """Run CPU-bound decode + detection + liveness + extraction off the event loop."""
+        from app.attendance.services.liveness_detector import run_in_face_worker
+
+        def _work() -> Tuple[List[float], float]:
+            rgb = cls.decode_base64_image(image_base64)
+            return cls.extract_face_embedding(
+                rgb,
+                enforce_liveness=enforce_liveness,
+                for_enrollment=for_enrollment,
+            )
+
+        return await run_in_face_worker(_work)
+
+    @classmethod
+    async def verify_face_async(
+        cls,
+        image_base64: str,
+        saved_embedding: List[float],
+        *,
+        enforce_liveness: bool = True,
+        threshold: float = MATCH_DISTANCE_THRESHOLD,
+    ) -> Tuple[List[float], float, bool, float]:
+        """Run decode, liveness, embedding extraction, and similarity match off the event loop."""
+        from app.attendance.services.liveness_detector import run_in_face_worker
+
+        def _work() -> Tuple[List[float], float, bool, float]:
+            rgb = cls.decode_base64_image(image_base64)
+            live_embedding, liveness_score = cls.extract_face_embedding(
+                rgb,
+                enforce_liveness=enforce_liveness,
+                for_enrollment=False,
+            )
+            is_match, distance = cls.compare_embeddings(
+                saved_embedding,
+                live_embedding,
+                threshold=threshold,
+            )
+            return live_embedding, liveness_score, is_match, distance
+
+        return await run_in_face_worker(_work)
 
     @staticmethod
     def compare_embeddings(

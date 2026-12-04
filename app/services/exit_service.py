@@ -1176,16 +1176,16 @@ class ExitService:
         except AppException:
             await self.session.rollback()
             raise
+        except SQLAlchemyError as exc:
+            await self.session.rollback()
+            logger.exception("confirm_fnf_payment: db error", exc_info=exc)
+            raise DatabaseException() from exc
         except Exception as exc:
             from fastapi import HTTPException
             if isinstance(exc, HTTPException):
                 await self.session.rollback()
                 raise AppException(message=str(exc.detail), status_code=exc.status_code) from exc
             raise
-        except SQLAlchemyError as exc:
-            await self.session.rollback()
-            logger.exception("confirm_fnf_payment: db error", exc_info=exc)
-            raise DatabaseException() from exc
 
     async def reconcile_fnf_ledgers(self, exit_uuid: uuid.UUID, prefer_legacy: bool | None = None, actor_user_id: uuid.UUID | None = None) -> dict:
         """Inspect legacy and Payroll V2 FnF ledgers without changing money.
@@ -1317,7 +1317,7 @@ class ExitService:
                 )
 
             if existing_fnf is None:
-                existing_fnf = FnfSettlement(exit_id=exit_uuid)
+                existing_fnf = FnfSettlement(id=uuid.uuid4(), exit_id=exit_uuid)
                 self.session.add(existing_fnf)
             self._sync_legacy_fnf_projection(existing_fnf, payroll_fnf)
             exit_obj.notice_period_days_required = payroll_fnf.notice_period_days_required
@@ -1397,14 +1397,14 @@ class ExitService:
             exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
+            completed_before = exit_obj.status == ExitStatus.COMPLETED.value
             effective_exit_date = exit_obj.effective_date or exit_obj.last_working_date
-            if effective_exit_date and datetime.now(INDIA_TIMEZONE).date() < effective_exit_date:
+            if not completed_before and effective_exit_date and datetime.now(INDIA_TIMEZONE).date() < effective_exit_date:
                 raise AppException(
                     message="Exit cannot be completed before the authorized effective exit date.",
                     status_code=status.HTTP_409_CONFLICT,
                 )
 
-            completed_before = exit_obj.status == ExitStatus.COMPLETED.value
             if not completed_before:
                 eligible_statuses = {
                     ExitStatus.HR_APPROVED.value,
@@ -1443,6 +1443,8 @@ class ExitService:
             from app.models.user import User
 
             now_utc = datetime.now(timezone.utc)
+            employee_user_id = getattr(getattr(exit_obj, "employee", None), "user_id", None)
+            employee_company_id = getattr(getattr(exit_obj, "employee", None), "company_id", exit_obj.company_id)
             await self.session.execute(
                 sa_update(Employee)
                 .where(Employee.id == exit_obj.employee_id)
@@ -1455,32 +1457,32 @@ class ExitService:
             )
 
             # 3. Deactivate User credentials & revoke JWT Refresh Tokens
-            if exit_obj.employee.user_id:
+            if employee_user_id:
                 await self.session.execute(
                     sa_update(User)
-                    .where(User.id == exit_obj.employee.user_id)
+                    .where(User.id == employee_user_id)
                     .values(is_active=False, account_status="DEACTIVATED")
                 )
                 await self.session.execute(
                     sa_update(Manager)
-                    .where(Manager.user_id == exit_obj.employee.user_id)
+                    .where(Manager.user_id == employee_user_id)
                     .values(status="ARCHIVED")
                 )
-                await self.auth_repo.revoke_all_user_refresh_tokens(exit_obj.employee.user_id)
+                await self.auth_repo.revoke_all_user_refresh_tokens(employee_user_id)
 
             await self.session.commit()
-            if exit_obj.employee.user_id:
+            if employee_user_id:
                 # DB deactivation is durable before cache/token revocation. An
                 # idempotent retry repeats these external revocations safely.
                 try:
-                    await redis_client.revoke_user_tokens(exit_obj.employee.user_id)
-                    if exit_obj.employee.company_id:
+                    await redis_client.revoke_user_tokens(employee_user_id)
+                    if employee_company_id:
                         from app.middleware.auth import invalidate_auth_active_cache
-                        await invalidate_auth_active_cache(exit_obj.employee.user_id, exit_obj.employee.company_id)
+                        await invalidate_auth_active_cache(employee_user_id, employee_company_id)
                 except Exception as exc:
                     logger.exception("complete_exit: token cache revocation failed", exc_info=exc)
                     raise AppException(message="Account was deactivated, but session revocation could not be confirmed; retry the completion request.", status_code=status.HTTP_503_SERVICE_UNAVAILABLE) from exc
-            logger.info("complete_exit: success | deactivated user_id=%s", exit_obj.employee.user_id)
+            logger.info("complete_exit: success | deactivated user_id=%s", employee_user_id)
             full_exit = await self.repo.get_exit_by_id(exit_uuid)
             return ExitResponse.model_validate(full_exit)
 

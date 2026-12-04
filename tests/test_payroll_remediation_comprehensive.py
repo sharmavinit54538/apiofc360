@@ -771,6 +771,7 @@ async def test_p04_p05_fnf_calculation_accuracy_maker_checker_and_double_pay_gua
         db,
         fnf.id,
         payment_reference="UTR-FNF-2026-01",
+        bank_utr="UTR-FNF-2026-01",
         amount_paise=fnf.net_payable_paise,
         evidence_notes="NEFT UTR verified on HDFC corporate portal",
         user_id=checker_id,
@@ -782,7 +783,7 @@ async def test_p04_p05_fnf_calculation_accuracy_maker_checker_and_double_pay_gua
     # Duplicate settlement payment blocked (409)
     with pytest.raises(HTTPException) as e_dup:
         await FullAndFinalService.confirm_payment(
-            db, fnf.id, payment_reference="UTR-FNF-DUP", amount_paise=fnf.net_payable_paise,
+            db, fnf.id, payment_reference="UTR-FNF-DUP", bank_utr="UTR-FNF-DUP", amount_paise=fnf.net_payable_paise,
             evidence_notes="Retry", user_id=checker_id, user_role="finance_admin", company_id=comp.id,
         )
     assert e_dup.value.status_code == 409

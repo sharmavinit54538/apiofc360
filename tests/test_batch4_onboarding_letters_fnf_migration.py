@@ -58,7 +58,7 @@ TEST_TABLES = [
     "exit_documents", "assets", "leave_balances", "data_migration_batches",
     "data_migration_records", "employee_ytd_salaries", "payroll_runs", "payslips",
     "payroll_run_employees", "full_and_final_settlements", "payroll_payment_transactions",
-    "payment_batches", "payroll_audit_logs",
+    "payment_batches", "payroll_audit_logs", "audit_logs",
 ]
 
 
@@ -299,7 +299,7 @@ async def test_fnf_clearance_settlement_sheet_and_payroll_settled_transition(db)
     exit_obj = EmployeeExit(
         id=uuid.uuid4(), company_id=company.id, employee_id=employee.id, reason="Resignation",
         personal_email=employee.personal_email, personal_phone=employee.phone,
-        last_working_date=date(2026, 10, 31), status="FNF_FINALIZED",
+        last_working_date=date(2026, 10, 31), status="FNF_PENDING",
         notice_period_days_required=30, notice_period_days_served=30,
     )
     db.add(exit_obj)
@@ -310,36 +310,31 @@ async def test_fnf_clearance_settlement_sheet_and_payroll_settled_transition(db)
         finance_clearance=True, admin_clearance=True, manager_clearance=True,
         security_clearance=True, overall_status="CLEARED",
     )
-    fnf = FnfSettlement(
-        id=uuid.uuid4(), exit_id=exit_obj.id, status="FINALIZED", payment_status="PAID",
-        pending_salary=Decimal("50000"), net_payable_amount=Decimal("50000"),
-        settlement_breakup={"pending_salary": 50000, "net_payable_amount": 50000},
-    )
-    db.add_all([asset, clearance, fnf])
-    await db.flush()
-    workflow = FnFWorkflowService(db)
-    with pytest.raises(ValueError, match="100%"):
-        await workflow.assert_clearances(exit_obj.id)
-    asset.return_status = "RETURNED"
-    await db.flush()
-    assert (await workflow.assert_clearances(exit_obj.id))["clearance_complete"] is True
-    settled = await workflow.settle_exit_fnf(exit_obj.id, actor_id=actor.id)
-    assert settled.status == "SETTLED" and settled.settled_at is not None
-    assert exit_obj.status == "SETTLED"
-    assert settled.statement_path and open(settled.statement_path, "rb").read(4) == b"%PDF"
-    exit_documents = (await db.execute(select(ExitDocument).where(ExitDocument.exit_id == exit_obj.id))).scalars().all()
-    assert {document.document_type for document in exit_documents} == {"RELIEVING_LETTER", "EXPERIENCE_LETTER"}
-    # Existing payroll finalization remains FINALIZED; settlement is a separate transition.
     payroll_fnf = FullAndFinalSettlement(
         id=uuid.uuid4(), company_id=company.id, employee_id=employee.id, exit_id=exit_obj.id,
         resignation_date=date(2026, 10, 1), last_working_date=exit_obj.last_working_date,
         exit_type="resignation", reason="Resignation", status="APPROVED",
         net_payable_paise=5_000_000, settlement_breakup={"net_payable_paise": 5_000_000},
     )
-    db.add(payroll_fnf)
+    fnf = FnfSettlement(
+        id=uuid.uuid4(), exit_id=exit_obj.id, status="CALCULATED", payment_status="PENDING",
+        pending_salary=Decimal("50000"), net_payable_amount=Decimal("50000"),
+        settlement_breakup={"pending_salary": 50000, "net_payable_amount": 50000},
+    )
+    db.add_all([asset, clearance, payroll_fnf, fnf])
     await db.flush()
+    workflow = FnFWorkflowService(db)
+    with pytest.raises(ValueError, match="disabled"):
+        await workflow.settle_exit_fnf(exit_obj.id, actor_id=actor.id)
+    with pytest.raises(ValueError, match="100%"):
+        await workflow.assert_clearances(exit_obj.id)
+    asset.return_status = "RETURNED"
+    await db.flush()
+    assert (await workflow.assert_clearances(exit_obj.id))["clearance_complete"] is True
+    # Payroll V2 owns FnF finalization, payment verification, sheet generation, & exit closure
     finalized = await FullAndFinalService.finalize_settlement(db, payroll_fnf.id, user_id=actor.id, user_role="hr_admin")
     assert finalized.status == "FINALIZED"
+    assert exit_obj.status == "FNF_FINALIZED"
     legacy_statement, legacy_filename = await FullAndFinalService.generate_statement(db, payroll_fnf.id)
     assert legacy_filename.endswith(".txt") and b"FULL & FINAL SETTLEMENT STATEMENT" in legacy_statement
     # Authorized Finance checker confirms verified payment before closing exit settlement
@@ -348,6 +343,7 @@ async def test_fnf_clearance_settlement_sheet_and_payroll_settled_transition(db)
         db,
         payroll_fnf.id,
         payment_reference="UTR-B4-FNF-001",
+        bank_utr="UTR-B4-FNF-001",
         amount_paise=5_000_000,
         evidence_notes="Verified settlement bank transfer",
         user_id=finance_checker.id,
@@ -356,6 +352,10 @@ async def test_fnf_clearance_settlement_sheet_and_payroll_settled_transition(db)
     payroll_settled = await workflow.settle_payroll_fnf(payroll_fnf.id, actor_id=finance_checker.id, actor_role="finance_admin")
     assert payroll_settled.status == "SETTLED"
     assert payroll_settled.settlement_sheet_hash
+    assert payroll_settled.statement_path and open(payroll_settled.statement_path, "rb").read(4) == b"%PDF"
+    assert exit_obj.status == "SETTLED"
+    exit_documents = (await db.execute(select(ExitDocument).where(ExitDocument.exit_id == exit_obj.id))).scalars().all()
+    assert {document.document_type for document in exit_documents} == {"RELIEVING_LETTER", "EXPERIENCE_LETTER"}
 
 
 @pytest.mark.asyncio

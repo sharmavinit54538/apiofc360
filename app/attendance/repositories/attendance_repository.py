@@ -35,6 +35,9 @@ _ATTENDANCE_EMPLOYEE_COLUMNS = (
     Employee.shift_id,
     Employee.status,
     Employee.employment_status,
+    Employee.joining_date,
+    Employee.deactivated_at,
+    Employee.role_metadata,
     Employee.is_active,
     Employee.is_deleted,
     Employee.manager_id,
@@ -52,14 +55,39 @@ class AttendanceRepository:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
-    async def get_active_session(self, employee_id: uuid.UUID) -> Optional[Attendance]:
+    async def get_active_session(
+        self,
+        employee_id: uuid.UUID,
+        company_id: Optional[uuid.UUID] = None,
+        for_update: bool = False,
+    ) -> Optional[Attendance]:
         """Finds the most recent check-in record without a checkout timestamp.
 
         Orders by check_in_time DESC to handle legacy duplicates gracefully.
         """
-        stmt = select(Attendance).where(
-            and_(Attendance.employee_id == employee_id, Attendance.check_out_time.is_(None))
-        ).order_by(Attendance.check_in_time.desc())
+        conditions = [Attendance.employee_id == employee_id, Attendance.check_out_time.is_(None)]
+        if company_id is not None:
+            conditions.append(Attendance.company_id == company_id)
+        stmt = select(Attendance).where(and_(*conditions)).order_by(Attendance.check_in_time.desc())
+        if for_update:
+            stmt = stmt.with_for_update()
+        res = await self.db.execute(stmt)
+        return res.scalars().first()
+
+    async def get_record_by_id(
+        self,
+        attendance_id: uuid.UUID,
+        employee_id: uuid.UUID,
+        company_id: Optional[uuid.UUID] = None,
+        for_update: bool = False,
+    ) -> Optional[Attendance]:
+        """Finds an attendance record by ID scoped to employee and company."""
+        conditions = [Attendance.id == attendance_id, Attendance.employee_id == employee_id]
+        if company_id is not None:
+            conditions.append(Attendance.company_id == company_id)
+        stmt = select(Attendance).where(and_(*conditions))
+        if for_update:
+            stmt = stmt.with_for_update()
         res = await self.db.execute(stmt)
         return res.scalars().first()
 
@@ -79,62 +107,118 @@ class AttendanceRepository:
             "date": session.date.isoformat() if session.date else None,
             "shift_name": session.shift_name,
             "is_late": session.is_late,
+            "scheduled_start": session.scheduled_start.isoformat() if session.scheduled_start else None,
+            "scheduled_end": session.scheduled_end.isoformat() if session.scheduled_end else None,
+            "scheduled_break_minutes": session.scheduled_break_minutes,
+            "scheduled_net_hours": session.scheduled_net_hours,
         }
 
-    async def auto_close_stale_session(self, employee_id: uuid.UUID, company_tz, max_shift_hours: int = 16) -> Optional[Attendance]:
+    async def auto_close_stale_session(
+        self,
+        employee_id: uuid.UUID,
+        company_tz,
+        max_shift_hours: Optional[int] = None,
+        company_id: Optional[uuid.UUID] = None,
+        company_settings: Optional[dict] = None,
+    ) -> Optional[Attendance]:
+        """Auto-close an expired active session using shift schedule + grace policy.
+
+        Replaces naive previous-day checks so overnight shifts stay open across
+        midnight until shift completion + configured grace window, and acquires a
+        row lock so concurrent checkouts cannot race. Does not fabricate worked hours.
         """
-        Auto-close a stale active session from a previous day or expired shift.
-        
-        A session is considered stale if:
-        1. Its check_in_time date (in company timezone) is before today, OR
-        2. The session has been active for more than max_shift_hours (default 16 hours)
-        
-        Returns the closed session if one was found and closed, None otherwise.
-        """
-        active_session = await self.get_active_session(employee_id)
-        if not active_session:
+        from app.attendance.utils.session_expiry import (
+            compute_session_expiry_utc,
+            resolve_auto_close_policy,
+        )
+
+        policy = resolve_auto_close_policy(company_settings)
+        if not policy["enabled"]:
             return None
 
-        # Get company timezone to determine business date
+        active_session = await self.get_active_session(
+            employee_id, company_id=company_id, for_update=True
+        )
+        if not active_session or active_session.check_out_time is not None:
+            return None
+
         now_utc = datetime.now(timezone.utc)
-        check_in_local = active_session.check_in_time.astimezone(company_tz) if active_session.check_in_time.tzinfo else active_session.check_in_time.replace(tzinfo=timezone.utc).astimezone(company_tz)
-        today_local = now_utc.astimezone(company_tz).date()
+        check_in_utc = (
+            active_session.check_in_time.astimezone(timezone.utc)
+            if active_session.check_in_time and active_session.check_in_time.tzinfo
+            else (active_session.check_in_time.replace(tzinfo=timezone.utc) if active_session.check_in_time else now_utc)
+        )
+        check_in_local = check_in_utc.astimezone(company_tz)
         session_date = check_in_local.date()
 
-        # Check if session is from a previous day
-        is_previous_day = session_date < today_local
-        
-        # Check if session has exceeded max shift duration
-        session_duration_hours = (now_utc - active_session.check_in_time).total_seconds() / 3600
-        is_expired_shift = session_duration_hours > max_shift_hours
+        effective_max_hours = (
+            max_shift_hours if max_shift_hours is not None else policy["max_shift_hours"]
+        )
+        expiry_utc = compute_session_expiry_utc(
+            check_in_time=check_in_utc,
+            scheduled_end=active_session.scheduled_end,
+            company_tz=company_tz,
+            max_shift_hours=effective_max_hours,
+            post_shift_grace_hours=policy["post_shift_grace_hours"],
+        )
 
-        if not is_previous_day and not is_expired_shift:
-            return None  # Not stale, don't close
+        if now_utc <= expiry_utc:
+            return None
 
-        # Auto-close the stale session
-        auto_close_time = now_utc
+        auto_close_time = min(now_utc, expiry_utc)
         if active_session.scheduled_end:
-            # Use scheduled end time if available and it's in the past
-            scheduled_end_utc = active_session.scheduled_end.astimezone(timezone.utc) if active_session.scheduled_end.tzinfo else active_session.scheduled_end.replace(tzinfo=timezone.utc)
-            if scheduled_end_utc < now_utc:
+            scheduled_end_utc = (
+                active_session.scheduled_end.astimezone(timezone.utc)
+                if active_session.scheduled_end.tzinfo
+                else active_session.scheduled_end.replace(tzinfo=timezone.utc)
+            )
+            if check_in_utc <= scheduled_end_utc <= now_utc:
                 auto_close_time = scheduled_end_utc
 
-        stmt = update(Attendance).where(
-            Attendance.id == active_session.id
-        ).values(
-            check_out_time=auto_close_time,
-            status="Auto-Checked Out",
-            attendance_state=AttendanceState.AUTO_CHECKED_OUT,
-            notes=(active_session.notes or "") + f" [Auto-closed: stale session from {session_date.isoformat()}]",
-            auto_closed=True,
-            auto_closed_at=now_utc,
+        stmt = (
+            update(Attendance)
+            .where(and_(Attendance.id == active_session.id, Attendance.check_out_time.is_(None)))
+            .values(
+                check_out_time=auto_close_time,
+                working_hours=0.0,
+                overtime_hours=0.0,
+                is_early_checkout=False,
+                early_minutes=0,
+                status="Auto-Checked Out",
+                attendance_state=AttendanceState.AUTO_CHECKED_OUT,
+                notes=(active_session.notes or "")
+                + f" [Auto-closed: stale session from {session_date.isoformat()}; hours=0 pending regularization]",
+                auto_closed=True,
+                auto_closed_at=now_utc,
+            )
+            .returning(Attendance.id)
         )
-        await self.db.execute(stmt)
+        updated_id = (await self.db.execute(stmt)).scalar_one_or_none()
+        if not updated_id:
+            return None
         await self.db.flush()
-
-        # Refresh the session to get updated values
         await self.db.refresh(active_session)
         return active_session
+
+    async def get_employee_by_id_for_update(
+        self,
+        employee_id: uuid.UUID,
+        company_id: uuid.UUID,
+    ) -> Optional[Employee]:
+        """Locks employee row with FOR UPDATE for serialized enrollment/check-in state."""
+        stmt = (
+            select(Employee)
+            .where(
+                and_(
+                    Employee.id == employee_id,
+                    Employee.company_id == company_id,
+                    Employee.is_deleted == False,
+                )
+            )
+            .with_for_update()
+        )
+        res = await self.db.execute(stmt)
+        return res.scalars().first()
 
     async def get_record_by_date(self, employee_id: uuid.UUID, dt: date) -> Optional[Attendance]:
         """Finds attendance record for a specific employee on a specific date."""

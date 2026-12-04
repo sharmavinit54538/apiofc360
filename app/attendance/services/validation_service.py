@@ -11,7 +11,13 @@ from zoneinfo import ZoneInfo
 
 from app.attendance.repositories.attendance_repository import AttendanceRepository
 from app.attendance.services.face_service import FaceRecognitionService, MATCH_DISTANCE_THRESHOLD
-from app.attendance.utils.biometric_crypto import decrypt_face_embedding
+from app.attendance.utils.biometric_crypto import (
+    BiometricDecryptionError,
+    BiometricEncryptionError,
+    decrypt_face_embedding,
+)
+from app.attendance.utils.session_expiry import compute_session_expiry_utc, resolve_auto_close_policy
+from app.models.exit import EmployeeExit
 from app.models.employee import Employee
 from app.attendance.utils.timezone import now_utc
 
@@ -73,8 +79,14 @@ class AttendanceValidationService:
                 },
             )
 
-    def validate_employee(self, employee: Employee | None, company_id: uuid.UUID) -> Employee:
-        """Asserts employee profile exists, is active, and matches authenticated company scope."""
+    def validate_employee(
+        self,
+        employee: Employee | None,
+        company_id: uuid.UUID,
+        business_date: Optional[date] = None,
+        allow_checkout_open_session: bool = False,
+    ) -> Employee:
+        """Asserts employee profile exists, is active/joined, and matches company scope."""
         if not employee:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -85,66 +97,154 @@ class AttendanceValidationService:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"code": "TENANT_MISMATCH", "message": "Employee company context mismatch."},
             )
-        if not getattr(employee, "is_active", True) or getattr(employee, "is_deleted", False):
+        if getattr(employee, "is_deleted", False):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"code": "EMPLOYEE_INACTIVE", "message": "Employee account is inactive or deactivated."},
             )
+        if not allow_checkout_open_session:
+            if not getattr(employee, "is_active", True) or getattr(employee, "deactivated_at", None) is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "EMPLOYEE_INACTIVE", "message": "Employee account is inactive or deactivated."},
+                )
+            norm_status = str(getattr(employee, "status", "") or "").strip().upper()
+            norm_emp_status = str(getattr(employee, "employment_status", "") or "").strip().upper()
+            blocked_statuses = {
+                "INACTIVE",
+                "TERMINATED",
+                "EXITED",
+                "SUSPENDED",
+                "ABSCONDED",
+                "DEACTIVATED",
+                "RELIEVED",
+            }
+            if norm_status in blocked_statuses or norm_emp_status in blocked_statuses:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "EMPLOYEE_INACTIVE", "message": "Employee employment status is not eligible for attendance."},
+                )
+            joining_date = getattr(employee, "joining_date", None)
+            if business_date is not None and joining_date is not None and business_date < joining_date:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "EMPLOYMENT_NOT_STARTED",
+                        "message": f"Attendance cannot be marked before joining date ({joining_date.isoformat()}).",
+                    },
+                )
         return employee
 
+    async def validate_employment_eligibility(
+        self,
+        employee: Employee | None,
+        company_id: uuid.UUID,
+        business_date: date,
+        allow_checkout_open_session: bool = False,
+    ) -> Employee:
+        """Full employment eligibility validation including exit / LWD enforcement."""
+        emp = self.validate_employee(
+            employee,
+            company_id,
+            business_date=business_date,
+            allow_checkout_open_session=allow_checkout_open_session,
+        )
+        if allow_checkout_open_session:
+            return emp
+
+        exit_stmt = (
+            select(EmployeeExit)
+            .where(
+                and_(
+                    EmployeeExit.employee_id == emp.id,
+                    EmployeeExit.company_id == company_id,
+                    EmployeeExit.is_deleted == False,
+                )
+            )
+            .order_by(EmployeeExit.created_at.desc())
+        )
+        exit_rec = (await self.repo.db.execute(exit_stmt)).scalars().first()
+        if exit_rec is not None:
+            exit_status = str(getattr(exit_rec, "status", "") or "").strip().upper()
+            if exit_status not in {"CANCELLED", "WITHDRAWN", "REVOKED", "REJECTED"}:
+                if exit_status in {"COMPLETED", "CLOSED", "RELIEVED", "EXITED", "TERMINATED"}:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail={
+                            "code": "EMPLOYEE_EXITED",
+                            "message": "Employee separation/exit has been finalized.",
+                        },
+                    )
+                effective_lwd = getattr(exit_rec, "last_working_date", None) or getattr(
+                    exit_rec, "effective_date", None
+                )
+                if effective_lwd is not None and business_date > effective_lwd:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail={
+                            "code": "EMPLOYEE_EXITED",
+                            "message": f"Attendance is closed after last working date ({effective_lwd.isoformat()}).",
+                        },
+                    )
+        return emp
+
     async def assert_no_active_session_or_auto_close(
-        self, 
-        employee_id: uuid.UUID, 
+        self,
+        employee_id: uuid.UUID,
         company_tz: ZoneInfo,
-        max_shift_hours: int = MAX_SHIFT_HOURS
+        max_shift_hours: Optional[int] = None,
+        company_id: Optional[uuid.UUID] = None,
+        company_settings: Optional[dict] = None,
     ) -> Optional[ActiveSessionInfo]:
-        """
-        Check for active session. If stale (previous day or expired shift), auto-close it.
-        If same-day active session, return ActiveSessionInfo for frontend sync.
-        
-        Returns:
-            - None: No active session or stale session was auto-closed
-            - ActiveSessionInfo: Same-day active session exists (frontend should sync to checked-in state)
-        """
-        # First check for active session with details
-        active_details = await self.repo.get_active_session_with_details(employee_id)
-        
-        if not active_details:
-            return None  # No active session
+        """Check for active session. Only auto-close after resolved shift end + grace.
 
-        # Check if the active session is stale (previous day or expired shift)
-        check_in_time_str = active_details["check_in_time"]
-        if not check_in_time_str:
-            # No check-in time, treat as stale
-            await self.repo.auto_close_stale_session(employee_id, company_tz, max_shift_hours)
+        Preserves active overnight sessions across local midnight until shift expiry.
+        """
+        active_session = await self.repo.get_active_session(employee_id, company_id=company_id)
+        if not active_session:
             return None
 
-        # Parse check-in time and compare with today in company timezone
-        check_in_dt = datetime.fromisoformat(check_in_time_str.replace('Z', '+00:00'))
-        check_in_local = check_in_dt.astimezone(company_tz)
-        today_local = now_utc().astimezone(company_tz).date()
-        session_date = check_in_local.date()
-
-        # Check if session is from previous day
-        is_previous_day = session_date < today_local
-        
-        # Check if session has exceeded max shift duration
-        session_duration_hours = (now_utc() - check_in_dt).total_seconds() / 3600
-        is_expired_shift = session_duration_hours > max_shift_hours
-
-        if is_previous_day or is_expired_shift:
-            # Stale session - auto-close it
-            await self.repo.auto_close_stale_session(employee_id, company_tz, max_shift_hours)
+        policy = resolve_auto_close_policy(company_settings)
+        if not active_session.check_in_time:
+            if policy["enabled"]:
+                await self.repo.auto_close_stale_session(
+                    employee_id,
+                    company_tz,
+                    max_shift_hours=max_shift_hours,
+                    company_id=company_id,
+                    company_settings=company_settings,
+                )
+                return None
             return None
 
-        # Same-day active session - return details for frontend sync
+        effective_max_hours = (
+            max_shift_hours if max_shift_hours is not None else policy["max_shift_hours"]
+        )
+        expiry_utc = compute_session_expiry_utc(
+            check_in_time=active_session.check_in_time,
+            scheduled_end=active_session.scheduled_end,
+            company_tz=company_tz,
+            max_shift_hours=effective_max_hours,
+            post_shift_grace_hours=policy["post_shift_grace_hours"],
+        )
+
+        if policy["enabled"] and now_utc() > expiry_utc:
+            await self.repo.auto_close_stale_session(
+                employee_id,
+                company_tz,
+                max_shift_hours=max_shift_hours,
+                company_id=company_id,
+                company_settings=company_settings,
+            )
+            return None
+
         return ActiveSessionInfo(
-            session_id=active_details["session_id"],
-            check_in_time=active_details["check_in_time"],
-            status=active_details["status"],
-            date=active_details["date"],
-            shift_name=active_details.get("shift_name"),
-            is_late=active_details.get("is_late", False),
+            session_id=str(active_session.id),
+            check_in_time=active_session.check_in_time.isoformat(),
+            status=active_session.status,
+            date=active_session.date.isoformat() if active_session.date else "",
+            shift_name=active_session.shift_name,
+            is_late=bool(active_session.is_late),
         )
 
     async def assert_no_duplicate_checkin(self, employee_id: uuid.UUID, dt: date) -> None:
@@ -161,8 +261,9 @@ class AttendanceValidationService:
 
     def validate_face_enrolled(self, employee: Employee) -> List[float]:
         """Enforces mandatory face enrollment guard and returns decrypted enrolled embedding.
-        
-        Raises HTTPException 403 with FACE_NOT_ENROLLED if face is not enrolled.
+
+        Fails closed with HTTP 503 if encryption keys or ciphertext cannot be verified
+        rather than misreporting decryption failure as FACE_NOT_ENROLLED.
         """
         raw_embedding = getattr(employee, "face_embedding", None)
         is_enrolled = getattr(employee, "is_face_enrolled", False)
@@ -176,13 +277,23 @@ class AttendanceValidationService:
                 },
             )
 
-        decrypted = decrypt_face_embedding(raw_embedding)
+        try:
+            decrypted = decrypt_face_embedding(raw_embedding)
+        except (BiometricEncryptionError, BiometricDecryptionError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "BIOMETRIC_DECRYPTION_FAILED",
+                    "message": str(exc) or "Enrolled biometric template cannot be decrypted with current key configuration.",
+                },
+            )
+
         if not decrypted:
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail={
-                    "code": "FACE_NOT_ENROLLED",
-                    "message": "Enrolled biometric template could not be verified. Please re-enroll your face.",
+                    "code": "BIOMETRIC_DECRYPTION_FAILED",
+                    "message": "Enrolled biometric template is empty or corrupted.",
                 },
             )
         return decrypted

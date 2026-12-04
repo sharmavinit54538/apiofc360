@@ -162,6 +162,7 @@ class MockFnfSettlement:
     def __init__(self, fnf_id, exit_id, **kwargs):
         self.id = fnf_id
         self.exit_id = exit_id
+        self.payroll_settlement_id = kwargs.get("payroll_settlement_id")
         self.last_salary = kwargs.get("last_salary", Decimal("0"))
         self.pending_salary = kwargs.get("pending_salary", Decimal("0"))
         self.leave_encashment = kwargs.get("leave_encashment", Decimal("0"))
@@ -483,6 +484,7 @@ class TestAssetReturnIntegration:
         
         repo.get_exit_by_id = AsyncMock(return_value=mock_exit)
         repo.get_asset_return_by_name = AsyncMock(return_value=mock_asset_return)
+        repo.get_asset_returns_by_exit_id = AsyncMock(return_value=[mock_asset_return])
         
         mock_session.execute = AsyncMock()
         mock_result = MagicMock()
@@ -645,13 +647,49 @@ class TestPreventFakePaidState:
         service = ExitService(session=mock_session, repo=repo, auth_repo=MagicMock(), employee_repo=MagicMock())
         
         mock_exit = create_mock_exit(sample_exit_id, sample_employee.id, "FNF_PENDING")
+        mock_exit.company_id = sample_employee.company_id
         
         repo.get_exit_by_id = AsyncMock(return_value=mock_exit)
         repo.get_fnf_by_exit_id = AsyncMock(return_value=None)
-        
-        # Create a proper mock FnF that will be returned by upsert_fnf
-        mock_fnf = create_mock_fnf(uuid.uuid4(), sample_exit_id, payment_status="PENDING")
-        repo.upsert_fnf = AsyncMock(return_value=mock_fnf)
+        payroll_fnf = MagicMock()
+        payroll_fnf.id = uuid.uuid4()
+        payroll_fnf.exit_id = sample_exit_id
+        payroll_fnf.company_id = sample_employee.company_id
+        payroll_fnf.employee_id = sample_employee.id
+        payroll_fnf.settlement_breakup = {
+            "last_salary": 80,
+            "pending_salary": 100,
+            "leave_encashment": 5,
+            "gratuity": 0,
+            "bonus": 0,
+            "incentives": 0,
+            "notice_recovery": 2,
+            "asset_recovery": 4,
+            "total_loan_recovery_paise": 300,
+            "salary_advance_recovery": 5,
+            "statutory_pf": 6,
+            "statutory_esi": 1,
+            "professional_tax": 1,
+            "tds": 2,
+            "other_deductions": 8,
+        }
+        payroll_fnf.net_payable_paise = 12345
+        payroll_fnf.status = "CALCULATED"
+        payroll_fnf.payment_status = "PENDING"
+        payroll_fnf.payment_date = None
+        payroll_fnf.payment_reference = None
+        payroll_fnf.payment_utr = None
+        payroll_fnf.payment_confirmed_by = None
+        payroll_fnf.payment_confirmed_at = None
+        payroll_fnf.statement_path = None
+        payroll_fnf.settled_at = None
+        payroll_fnf.generated_letters_json = None
+        payroll_fnf.notice_period_days_required = 30
+        payroll_fnf.notice_period_days_served = 30
+        payroll_fnf.shortfall_days = 0
+        mock_result = MagicMock()
+        mock_result.scalar_one_or_none.return_value = None
+        mock_session.execute.return_value = mock_result
         mock_session.commit = AsyncMock()
         
         payload = FnfCreate(
@@ -668,44 +706,23 @@ class TestPreventFakePaidState:
             other_deductions=Decimal("0"),
         )
         
-        preview = {
-            "last_salary": 80,
-            "pending_salary": 100,
-            "leave_encashment": 5,
-            "gratuity": 0,
-            "bonus": 0,
-            "incentives": 0,
-            "recoveries": 30,
-            "notice_recovery": 2,
-            "loan_recovery": 3,
-            "asset_recovery": 4,
-            "salary_advance_recovery": 5,
-            "statutory_pf": 6,
-            "statutory_esi": 1,
-            "professional_tax": 1,
-            "tds": 2,
-            "other_deductions": 8,
-            "required_notice_days": 30,
-            "actual_notice_days": 30,
-            "notice_shortfall_days": 0,
-            "notice_buyout": False,
-            "notice_waived": False,
-        }
-        with patch("app.services.fnf_calculation_service.FnfCalculationService.calculate_fnf_preview", new_callable=AsyncMock, return_value=preview):
+        with patch("app.services.payroll.full_and_final_service.FullAndFinalService.create_settlement", new_callable=AsyncMock, return_value=payroll_fnf) as create_settlement:
             await service.submit_fnf(sample_exit_id, payload)
-
-        
-        call_args = repo.upsert_fnf.call_args
-        assert call_args is not None
-        data = call_args[0][1]
-        assert data.get("payment_status") == "PENDING"
-        assert data.get("pending_salary") == Decimal("100")
-        assert data.get("last_salary") == Decimal("80")
-        assert data.get("recoveries") == Decimal("0.00")
-        assert data.get("other_deductions") == Decimal("23")
-        assert data.get("notice_recovery") == Decimal("2")
-        assert data.get("asset_recovery") == Decimal("4")
-        assert data.get("loan_recovery") == Decimal("3")
+        create_settlement.assert_awaited_once()
+        assert create_settlement.await_args.kwargs["exit_id"] == sample_exit_id
+        assert create_settlement.await_args.kwargs["initial_status"] == "CALCULATED"
+        assert create_settlement.await_args.kwargs["commit"] is False
+        legacy_projection = mock_session.add.call_args.args[0]
+        assert legacy_projection.payroll_settlement_id == payroll_fnf.id
+        assert legacy_projection.payment_status == "PENDING"
+        assert legacy_projection.pending_salary == Decimal("100")
+        assert legacy_projection.last_salary == Decimal("80")
+        assert legacy_projection.recoveries == Decimal("0.00")
+        assert legacy_projection.other_deductions == Decimal("23")
+        assert legacy_projection.notice_recovery == Decimal("2")
+        assert legacy_projection.asset_recovery == Decimal("4")
+        assert legacy_projection.loan_recovery == Decimal("3")
+        assert legacy_projection.net_payable_amount == Decimal("123.45")
 
 
 
@@ -1330,7 +1347,7 @@ class TestExitSecurityAndPaymentGuards:
         repo.get_fnf_by_exit_id = AsyncMock(return_value=fnf)
         with pytest.raises(AppException) as exc:
             await service.confirm_fnf_payment(sample_exit_id, "REF-1234", Decimal("100"), date.today(), uuid.uuid4(), "finance_admin")
-        assert exc.value.status_code == 400
+        assert exc.value.status_code == 422
         assert "UTR" in exc.value.message
         mock_session.rollback.assert_awaited()
 
@@ -1345,7 +1362,7 @@ class TestExitSecurityAndPaymentGuards:
         repo.get_fnf_by_exit_id = AsyncMock(return_value=fnf)
         with pytest.raises(AppException) as exc:
             await service.confirm_fnf_payment(sample_exit_id, "REF-1234", Decimal("100"), date.today() + timedelta(days=1), uuid.uuid4(), "finance_admin", bank_utr="UTR-1234")
-        assert exc.value.status_code == 400
+        assert exc.value.status_code == 422
         assert "future" in exc.value.message
 
     @pytest.mark.asyncio
@@ -1362,7 +1379,7 @@ class TestExitSecurityAndPaymentGuards:
         assert exc.value.status_code == 409
 
     @pytest.mark.asyncio
-    async def test_duplicate_payment_reference_or_utr_is_rejected(self, mock_session, sample_employee, sample_exit_id):
+    async def test_legacy_payment_without_authoritative_link_is_rejected(self, mock_session, sample_employee, sample_exit_id):
         from app.core.exceptions import AppException
         repo = ExitRepository(mock_session)
         service = ExitService(session=mock_session, repo=repo, auth_repo=MagicMock(), employee_repo=MagicMock())
@@ -1370,13 +1387,10 @@ class TestExitSecurityAndPaymentGuards:
         fnf = create_mock_fnf(uuid.uuid4(), sample_exit_id, status="FINALIZED", payment_status="PENDING", net_payable_amount=Decimal("100"))
         repo.get_exit_by_id = AsyncMock(return_value=exit_obj)
         repo.get_fnf_by_exit_id = AsyncMock(return_value=fnf)
-        duplicate_result = MagicMock()
-        duplicate_result.scalars.return_value.first.return_value = create_mock_fnf(uuid.uuid4(), uuid.uuid4())
-        mock_session.execute.return_value = duplicate_result
         with pytest.raises(AppException) as exc:
             await service.confirm_fnf_payment(sample_exit_id, "REF-1234", Decimal("100"), date.today(), uuid.uuid4(), "finance_admin", bank_utr="UTR-1234")
         assert exc.value.status_code == 409
-        assert "already used" in exc.value.message
+        assert "linked Payroll V2 settlement" in exc.value.message
         assert fnf.payment_status == "PENDING"
         mock_session.commit.assert_not_awaited()
 
@@ -1467,7 +1481,8 @@ class TestExitCompletionGuards:
         repo.get_exit_by_id = AsyncMock(return_value=exit_obj)
         result = await service.complete_exit(sample_exit_id)
         assert result.status == "COMPLETED"
-        mock_session.execute.assert_not_awaited()
+        mock_session.execute.assert_awaited_once()
+        mock_session.commit.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_exit_repository_requests_lock_for_completion(self, mock_session, sample_exit_id):
