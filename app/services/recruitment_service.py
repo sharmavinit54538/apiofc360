@@ -459,47 +459,18 @@ class RecruitmentService:
         skills: list[str],
         experience: str | None = None,
     ) -> str:
-        from app.services.ollama_client import ollama_client
-        is_healthy = await ollama_client.check_health()
-        if not is_healthy:
-            raise AppException(message="Local Ollama AI service is currently unavailable.", status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
-            
-        skills_str = ", ".join(skills) if skills else "relevant industry skills"
-        prompt = f"""Generate a professional and comprehensive job description for the following position:
-Role Title: {title}
-Department: {department}
-Employment Type: {employment_type}
-Location: {location}
-Required Skills: {skills_str}
-Experience: {experience or 'not specified'}
+        from app.services.jd_generator_service import get_jd_generator_service
 
-Please structure the description using Markdown with these exact headings:
-# Job Title
-# About the Role
-# Key Responsibilities
-# Required Skills
-# Preferred Skills
-# Qualifications
-# Experience (AI Suggested)
-# Location
-# Employment Type (AI Suggested)
-# Salary (Optional Placeholder)
-# Benefits
-# Why Join Us
-# Hiring Process
-
-Generate realistic content under each heading. Make the tone professional, encouraging, and clear. Do not write any preamble or conversational intro/outro. Return ONLY the markdown job description."""
-
-        system_prompt = "You are an expert technical recruiter and HR copywriter. Write a clean, well-formatted markdown job description."
-        
-        response = await ollama_client.generate_completion(
-            prompt=prompt,
-            system_prompt=system_prompt,
-            options={"num_predict": 1024, "temperature": 0.5}
+        req = JobDescriptionStructuredRequest(
+            job_title=title,
+            department=department,
+            employment_type=employment_type,
+            location=location,
+            skills=skills,
+            experience=experience,
         )
-        if not response:
-            raise AppException(message="AI failed to generate description. Please check local Ollama logs.", status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        return response
+        res = await get_jd_generator_service().generate_structured_jd(req)
+        return res.formatted_jd
 
     # ------------------------------------------------------------------
     # Career Portal (Public Pages)

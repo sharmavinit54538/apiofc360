@@ -222,8 +222,10 @@ class JobDescriptionStructuredRequest(BaseModel):
     education: list[str] | str | None = Field(None, description="Education requirements")
     company_benefits: list[str] | str | None = Field(None, description="Benefits provided by company (never invented)")
     additional_requirements: str | None = Field(None, description="Additional instructions")
-    tone: str = Field("Professional", description="Professional, Startup, Corporate, or Technical")
-    length: str = Field("Standard", description="Short, Standard, or Detailed")
+    tone: str = Field("Professional", description="Professional, Concise, Detailed, Technical, Fresher-friendly, Senior-level, Startup, or Corporate")
+    length: str = Field("Standard", description="Short, Concise, Standard, or Detailed")
+    section: str | None = Field(None, description="Optional target section: overview, responsibilities, qualifications")
+    auto_apply_normalizations: bool = Field(True, description="Automatically apply confident spelling/casing corrections and record in normalization_changes")
 
     @model_validator(mode="before")
     @classmethod
@@ -332,17 +334,23 @@ class JobDescriptionStructuredResponse(BaseModel):
     """Structured, recruiter-editable Job Description response."""
     model_config = ConfigDict(extra="ignore")
 
+    job_title: str = ""
     title: str
+    job_overview: str = ""
     summary: str
-    about_role: str
+    about_role: str = ""
+    key_responsibilities: list[str] = Field(default_factory=list)
     responsibilities: list[str] = Field(default_factory=list)
     required_skills: list[str] = Field(default_factory=list)
     preferred_skills: list[str] = Field(default_factory=list)
+    recommended_skills: list[str] = Field(default_factory=list)
     experience: JobDescriptionExperienceSchema = Field(default_factory=JobDescriptionExperienceSchema)
     education: list[str] = Field(default_factory=list)
     qualifications: list[str] = Field(default_factory=list)
     nice_to_have: list[str] = Field(default_factory=list)
     benefits: list[str] = Field(default_factory=list)
+    company_overview: str | None = None
+    additional_information: list[str] = Field(default_factory=list)
     formatted_jd: str = ""
     location: str
     work_mode: str
@@ -352,14 +360,31 @@ class JobDescriptionStructuredResponse(BaseModel):
     ats_keywords: list[str] = Field(default_factory=list)
     suggested_salary_range: dict[str, Any] | None = None
     hiring_process_steps: list[str] = Field(default_factory=list)
+    normalization_changes: list[dict[str, Any]] = Field(default_factory=list)
+    validation_warnings: list[str] = Field(default_factory=list)
+    suggested_corrections: list[dict[str, Any]] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class JobDescriptionModifyStructuredRequest(BaseModel):
     """Request to modify/rewrite an existing generated JD."""
     current_jd: dict[str, Any] | str = Field(..., description="Current structured JD dictionary or markdown text")
-    action: str = Field("improve", description="improve, expand, shorten, professional, startup, technical, custom")
+    action: str = Field("improve", description="improve, expand, shorten, professional, concise, detailed, fresher-friendly, senior-level, startup, technical, custom")
     custom_instruction: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_modify_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if "current_description" in d and "current_jd" not in d:
+            d["current_jd"] = d["current_description"]
+        if "instruction" in d and "custom_instruction" not in d:
+            d["custom_instruction"] = d["instruction"]
+            if not d.get("action"):
+                d["action"] = "custom"
+        return d
 
 
 class JobUpdate(BaseModel):

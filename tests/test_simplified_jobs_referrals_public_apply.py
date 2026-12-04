@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -175,8 +176,104 @@ async def test_universal_jd_role_fidelity_and_no_invented_benefits(
         skills=[],
         benefits=None,
     )
-    with patch.object(svc, "_generate_from_llm", new=AsyncMock(return_value=None)):
-        res = await svc.generate_structured_jd(payload)
+    role_json_map = {
+        "Accountant": {
+            "job_title": "Accountant",
+            "job_overview": "Manage statutory financial reporting, bookkeeping, and GST filings cleanly on-site.",
+            "key_responsibilities": [
+                "Prepare monthly financial statements and general ledger reconciliations.",
+                "File timely GST returns and coordinate statutory bookkeeping compliance.",
+                "Verify vendor invoices, expense vouchers, and bank reconciliations.",
+            ],
+            "qualifications": ["B.Com or equivalent accounting degree with strong bookkeeping skills."],
+            "recommended_skills": ["Tally ERP", "GST Compliance", "Microsoft Excel"],
+            "benefits": ["Health insurance"],  # Deliberately injected to prove anti-hallucination strips it
+        },
+        "Sales Executive": {
+            "job_title": "Sales Executive",
+            "job_overview": "Drive new client acquisition and manage regional sales pipeline on-site.",
+            "key_responsibilities": [
+                "Identify prospective B2B/B2C clients and conduct product demonstrations.",
+                "Achieve monthly sales targets through consultative account follow-ups.",
+                "Maintain CRM pipeline records and coordinate client onboarding handoffs.",
+            ],
+            "qualifications": ["Strong communication, client acquisition, and negotiation skills."],
+            "recommended_skills": ["CRM", "Negotiation"],
+            "benefits": [],
+        },
+        "HR Executive": {
+            "job_title": "HR Executive",
+            "job_overview": "Manage employee onboarding, HR operations, and recruitment coordination on-site.",
+            "key_responsibilities": [
+                "Coordinate end-to-end recruitment scheduling and candidate communication.",
+                "Lead new-hire onboarding documentation and HRMS records maintenance.",
+                "Support employee engagement and HR policy administration.",
+            ],
+            "qualifications": ["Degree in HR or Business with understanding of HR onboarding workflows."],
+            "recommended_skills": ["Recruitment", "HRMS"],
+            "benefits": [],
+        },
+        "Delivery Executive": {
+            "job_title": "Delivery Executive",
+            "job_overview": "Ensure accurate route planning and timely last-mile delivery of shipments on-site.",
+            "key_responsibilities": [
+                "Plan daily delivery routes and verify customer order manifests prior to dispatch.",
+                "Ensure timely doorstep delivery and collect proof-of-delivery confirmations.",
+                "Coordinate with hub operations regarding damaged or rescheduled parcels.",
+            ],
+            "qualifications": ["Valid driving license and familiarity with local city route maps."],
+            "recommended_skills": ["Route Planning", "Time Management"],
+            "benefits": [],
+        },
+        "Office Assistant": {
+            "job_title": "Office Assistant",
+            "job_overview": "Coordinate daily administrative tasks, front-desk reception, and office logistics on-site.",
+            "key_responsibilities": [
+                "Manage office administrative schedules, courier logs, and visitor coordination.",
+                "Maintain stationery inventory, vendor bills, and internal filing systems.",
+                "Assist department teams with meeting room setup and administrative documentation.",
+            ],
+            "qualifications": ["High school diploma or bachelor's degree with office coordination skills."],
+            "recommended_skills": ["Office Administration", "Microsoft Excel"],
+            "benefits": [],
+        },
+        "Software Engineer": {
+            "job_title": "Software Engineer",
+            "job_overview": "Design, develop, and maintain reliable software architecture and backend services on-site.",
+            "key_responsibilities": [
+                "Implement modular application architecture and maintainable API endpoints.",
+                "Write unit and integration tests and participate in peer code reviews.",
+                "Troubleshoot production issues and optimize system performance.",
+            ],
+            "qualifications": ["Bachelor's degree in CS/IT or equivalent software development skills."],
+            "recommended_skills": ["Python", "SQL", "Git"],
+            "benefits": [],
+        },
+        "QA Engineer": {
+            "job_title": "QA Engineer",
+            "job_overview": "Ensure software quality across web and API surfaces through structured manual and automated tests on-site.",
+            "key_responsibilities": [
+                "Design clear test plans, test cases, and regression suites for upcoming releases.",
+                "Execute API and UI test automation and log actionable defect reports.",
+                "Collaborate with developers during triage to verify bug fixes reliably.",
+            ],
+            "qualifications": ["Strong quality assurance fundamentals and experience with test tooling."],
+            "recommended_skills": ["Manual Testing", "API Testing", "Playwright"],
+            "benefits": [],
+        },
+    }
+    mock_resp = SimpleNamespace(
+        content=json.dumps(role_json_map[title]),
+        finish_reason="stop",
+        model="qwen2.5:14b",
+        provider="ollama",
+        prompt_tokens=180,
+        completion_tokens=220,
+        latency_ms=420.0,
+    )
+    svc.llm = MagicMock()
+    svc.llm.chat_full = AsyncMock(return_value=mock_resp)
+    res = await svc.generate_structured_jd(payload)
 
     combined = f"{res.summary}\n{res.about_role}\n{res.responsibilities}\n{res.formatted_jd}".lower()
     assert any(kw in combined for kw in expected_keywords), f"Expected one of {expected_keywords} in {title} JD"

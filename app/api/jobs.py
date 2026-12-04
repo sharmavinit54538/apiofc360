@@ -346,26 +346,17 @@ async def patch_job_status(
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
+async def check_ai_jd_rate_limit(request: Request) -> None:
+    """Rate limit AI JD generation and refinement to 25 requests per minute per client."""
+    from app.core.rate_limiter import rate_limit_check
+
+    await rate_limit_check("ai_jd_generation", request, limit=25, window_seconds=60)
+
+
 async def _extract_company_context(db: AsyncSession, claims: dict) -> dict | None:
-    co_id_str = claims.get("company_id") if isinstance(claims, dict) else None
-    if not co_id_str:
-        return None
-    try:
-        from app.models.company import Company
-        from sqlalchemy import select
-        co_uuid = uuid.UUID(str(co_id_str))
-        res = await db.execute(select(Company).where(Company.id == co_uuid))
-        comp = res.scalar_one_or_none()
-        if comp:
-            prof = comp.company_profile or {}
-            return {
-                "name": comp.name,
-                "industry": prof.get("industry") or "",
-                "domain": prof.get("domain"),
-            }
-    except Exception:
-        pass
-    return None
+    from app.services.jd_normalizer import extract_authorized_company_context
+
+    return await extract_authorized_company_context(db, claims)
 
 
 @router.post(
@@ -414,6 +405,7 @@ async def duplicate_job(
     "/generate-description",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[JobDescriptionStructuredResponse],
+    dependencies=[Depends(check_ai_jd_rate_limit)],
     summary="Generate AI job description",
 )
 async def generate_description(
@@ -470,11 +462,12 @@ class JobAiAutofillResponse(BaseModel):
     "/ai-autofill",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[JobAiAutofillResponse],
+    dependencies=[Depends(check_ai_jd_rate_limit)],
     summary="One-click AI Auto-fill for Create Job",
 )
 async def ai_autofill(
     payload: JobAiAutofillRequest,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
 ) -> APIResponse[JobAiAutofillResponse]:
     """Auto-fill job posting fields using local Ollama LLM. Admin and HR only."""
     from app.services.recruitment_ai_service import RecruitmentAIService
@@ -516,13 +509,14 @@ class JobDescriptionModifyRequest(BaseModel):
     "/modify-description",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[Any],
+    dependencies=[Depends(check_ai_jd_rate_limit)],
     summary="Modify AI job description",
 )
 async def modify_description(
     payload: JobDescriptionModifyRequest,
-    claims: Annotated[dict, Depends(require_tenant_admin)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
 ) -> APIResponse[Any]:
-    """Modify the job description using multi-provider AI (improve, expand, shorten, professional, startup, technical, custom). Admin and HR only."""
+    """Modify the job description using multi-provider AI (improve, expand, shorten, professional, concise, detailed, fresher-friendly, senior-level, technical, custom)."""
     from app.services.jd_generator_service import get_jd_generator_service
     generator = get_jd_generator_service()
     modified = await generator.modify_job_description(

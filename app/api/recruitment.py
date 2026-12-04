@@ -6,6 +6,7 @@ from typing import Annotated, Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Form, Query, Request, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.jobs import check_ai_jd_rate_limit
 from app.core.rate_limiter import rate_limiter
 from app.core.rbac import require_recruitment_writer
 from app.db.database import get_db_session
@@ -242,6 +243,7 @@ async def match_candidates_for_job(
     "/jobs/generate-description",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[JobDescriptionStructuredResponse],
+    dependencies=[Depends(check_ai_jd_rate_limit)],
     summary="Generate AI structured job description under recruitment prefix",
 )
 async def generate_recruitment_job_description(
@@ -251,26 +253,9 @@ async def generate_recruitment_job_description(
 ) -> APIResponse[JobDescriptionStructuredResponse]:
     """Generate a structured, role-specific job description using AI."""
     from app.services.jd_generator_service import get_jd_generator_service
-    from app.models.company import Company
-    from sqlalchemy import select
+    from app.services.jd_normalizer import extract_authorized_company_context
 
-    company_ctx = None
-    co_id_str = claims.get("company_id") if isinstance(claims, dict) else None
-    if co_id_str:
-        try:
-            co_uuid = uuid.UUID(str(co_id_str))
-            res = await db.execute(select(Company).where(Company.id == co_uuid))
-            comp = res.scalar_one_or_none()
-            if comp:
-                prof = comp.company_profile or {}
-                company_ctx = {
-                    "name": comp.name,
-                    "industry": prof.get("industry") or "",
-                    "domain": prof.get("domain"),
-                }
-        except Exception:
-            pass
-
+    company_ctx = await extract_authorized_company_context(db, claims)
     generator = get_jd_generator_service()
     structured_jd = await generator.generate_structured_jd(payload, company_ctx)
     return APIResponse[JobDescriptionStructuredResponse](
@@ -285,6 +270,7 @@ async def generate_recruitment_job_description(
     "/jobs/modify-description",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[Any],
+    dependencies=[Depends(check_ai_jd_rate_limit)],
     summary="Modify AI structured job description under recruitment prefix",
 )
 async def modify_recruitment_job_description(
