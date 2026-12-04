@@ -10,7 +10,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from app.api.payroll.dependencies import Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _role, _uid
+from app.api.payroll.permissions import (
+    PAYROLL_APPROVE,
+    PAYROLL_PAYMENT_INITIATE,
+    PAYROLL_PAYMENT_RECONCILE,
+    PAYROLL_PAYSLIP_SELF,
+    PAYROLL_PROCESS,
+    PAYROLL_READ,
+    PAYROLL_SALARY_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+    _role,
+    _uid,
+    resolve_payroll_permissions,
+)
 from app.db.database import get_db_session
 from app.models.employee import Employee
 from app.schemas.payroll_v2.compensation import EmployeeCompensationRevisionCreateRequest
@@ -63,10 +76,12 @@ async def _resolve_current_employee(session: AsyncSession, claims: Claims) -> Op
 async def _authorize_employee_scope(
     session: AsyncSession, employee_id: uuid.UUID, claims: Claims, *, action_label: str = "records"
 ) -> Employee:
-    from app.api.payroll.permissions import _is_admin_or_manager, _require_tenant_id
-
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
-    if not _is_admin_or_manager(claims):
+    c_uuid = _require_tenant_id(claims)
+    effective = resolve_payroll_permissions(claims)
+    is_payroll_staff = bool(
+        effective & {PAYROLL_READ, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS}
+    )
+    if not is_payroll_staff:
         caller_emp = await _resolve_current_employee(session, claims)
         if not caller_emp or caller_emp.id != employee_id:
             raise HTTPException(
@@ -78,10 +93,12 @@ async def _authorize_employee_scope(
     emp_stmt = (
         select(Employee)
         .options(load_only(*_PAYROLL_SCOPE_EMPLOYEE_COLUMNS))
-        .where(Employee.id == employee_id, Employee.is_deleted == False)  # noqa: E712
+        .where(
+            Employee.id == employee_id,
+            Employee.company_id == c_uuid,
+            Employee.is_deleted == False,  # noqa: E712
+        )
     )
-    if c_uuid is not None:
-        emp_stmt = emp_stmt.where(Employee.company_id == c_uuid)
     emp = (await session.execute(emp_stmt)).scalar_one_or_none()
     if not emp:
         raise HTTPException(
@@ -97,6 +114,8 @@ async def get_current_employee_dashboard(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     emp = await _resolve_current_employee(db, claims)
     if not emp:
         raise HTTPException(
@@ -104,13 +123,11 @@ async def get_current_employee_dashboard(
             detail="No employee profile linked to the authenticated account.",
         )
 
-    company_id_str = claims.get("company_id") if isinstance(claims, dict) else None
-    c_uuid = uuid.UUID(str(company_id_str)) if company_id_str else None
-    if c_uuid is not None and emp.company_id != c_uuid:
+    if emp.company_id != c_uuid:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-organization access denied.")
 
     data = await EmployeePayrollService.get_dashboard(
-        session=db, employee_id=emp.id, company_id=c_uuid or emp.company_id
+        session=db, employee_id=emp.id, company_id=c_uuid
     )
     return _ok(data, "Employee dashboard retrieved successfully")
 
@@ -121,9 +138,13 @@ async def get_current_employee_provision_slips(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
     emp = await _resolve_current_employee(db, claims)
     if not emp:
         return _ok([], "No provision slips found")
+    if emp.company_id != c_uuid:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-organization access denied.")
 
     slips = await PayslipService.list_provision_slips(session=db, employee_id=emp.id)
     res = [
@@ -153,8 +174,10 @@ async def get_employee_compensation(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     await _authorize_employee_scope(db, employeeId, claims, action_label="compensation details")
-    comp = await CompensationService.get_employee_compensation(db, employee_id=employeeId, company_id=uuid.UUID(str(claims["company_id"])))
+    comp = await CompensationService.get_employee_compensation(db, employee_id=employeeId, company_id=c_uuid)
     return _ok({
         "id": str(comp.id),
         "employee_id": str(comp.employee_id),
@@ -181,13 +204,14 @@ async def create_employee_compensation_revision(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_APPROVE)
+    c_uuid = _require_tenant_id(claims)
     await _authorize_employee_scope(db, employeeId, claims, action_label="compensation revisions")
     user_id = _uid(claims)
     rev = await CompensationService.create_compensation_revision(
         session=db,
         employee_id=employeeId,
-        company_id=uuid.UUID(str(claims["company_id"])),
+        company_id=c_uuid,
         new_ctc_annual_paise=payload.new_ctc_annual_paise,
         effective_date=payload.effective_date,
         reason=payload.reason,
@@ -215,8 +239,9 @@ async def get_employee_payslips_v2(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    from app.api.payroll.permissions import _is_payslip_admin_authorized, _require_tenant_id
+    from app.api.payroll.permissions import _is_payslip_admin_authorized
 
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_PROCESS)
     c_uuid = _require_tenant_id(claims)
     if not await _is_payslip_admin_authorized(db, claims, c_uuid):
         caller_emp = await _resolve_current_employee(db, claims)
@@ -267,12 +292,16 @@ async def reveal_employee_bank_account(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    from app.api.payroll.permissions import _require_tenant_id
-
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(
+        claims,
+        PAYROLL_READ,
+        PAYROLL_SALARY_MANAGE,
+        PAYROLL_PAYMENT_INITIATE,
+        PAYROLL_PAYMENT_RECONCILE,
+    )
     user_id = _uid(claims)
     user_role = _role(claims)
-    c_uuid = _require_tenant_id(claims, allow_super_admin_global=True)
+    c_uuid = _require_tenant_id(claims)
 
     revealed = await EmployeePayrollService.reveal_bank_account(
         session=db,

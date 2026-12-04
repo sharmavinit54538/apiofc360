@@ -10,8 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
 from app.api.payroll.permissions import (
-    _reject_super_admin,
-    _require_admin_or_manager,
+    PAYROLL_APPROVE,
+    PAYROLL_PAYMENT_INITIATE,
+    PAYROLL_PAYMENT_RECONCILE,
+    PAYROLL_READ,
+    PAYROLL_REPORTS,
+    PAYROLL_VALIDATE,
+    _require_payroll_permission,
     _require_tenant_id,
     _role,
     _uid,
@@ -44,9 +49,14 @@ async def _payment_batch_scope(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    """Enforce company-scoped payroll roles and reject platform Super Admin."""
-    _require_admin_or_manager(claims)
-    _reject_super_admin(claims)
+    """Enforce company-scoped payroll permissions and reject platform Super Admin."""
+    _require_payroll_permission(
+        claims,
+        PAYROLL_READ,
+        PAYROLL_PAYMENT_INITIATE,
+        PAYROLL_PAYMENT_RECONCILE,
+        PAYROLL_APPROVE,
+    )
     tenant_uuid = _require_tenant_id(claims)
     batch_id = request.path_params.get("batchId")
     if batch_id:
@@ -111,6 +121,7 @@ async def create_payment_batch(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
     c_uuid = _require_tenant_id(claims)
     try:
         run_uuid = uuid.UUID(str(payload.run_id))
@@ -238,6 +249,7 @@ async def update_payment_batch(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
     c_uuid = _require_tenant_id(claims)
     batch = await PaymentBatchService.update_draft_batch(
         session=db,
@@ -259,6 +271,7 @@ async def delete_payment_batch(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
     c_uuid = _require_tenant_id(claims)
     res = await PaymentBatchService.delete_draft_batch(
         session=db,
@@ -277,6 +290,7 @@ async def cancel_payment_batch(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE, PAYROLL_APPROVE)
     c_uuid = _require_tenant_id(claims)
     reason = (payload.reason if payload and payload.reason else None) or "Cancelled by payroll operator"
     batch = await PaymentBatchService.cancel_batch(
@@ -307,6 +321,7 @@ async def validate_payment_batch(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE, PAYROLL_VALIDATE)
     c_uuid = _require_tenant_id(claims)
     val_res = await PaymentBatchService.validate_batch(
         session=db,
@@ -327,6 +342,7 @@ async def submit_payment_batch_for_approval(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
     c_uuid = _require_tenant_id(claims)
     batch = await PaymentBatchService.submit_for_approval(
         session=db,
@@ -346,6 +362,7 @@ async def approve_payment_batch(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_APPROVE, PAYROLL_PAYMENT_RECONCILE)
     c_uuid = _require_tenant_id(claims)
     batch = await PaymentBatchService.approve_batch(
         session=db,
@@ -365,6 +382,7 @@ async def reject_payment_batch(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_APPROVE, PAYROLL_PAYMENT_RECONCILE)
     c_uuid = _require_tenant_id(claims)
     batch = await PaymentBatchService.reject_batch(
         session=db,
@@ -401,6 +419,7 @@ async def generate_bank_file(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
     c_uuid = _require_tenant_id(claims)
     bank_file = await PaymentBatchService.generate_bank_file(
         session=db,
@@ -454,6 +473,7 @@ async def submit_payment_batch(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
     c_uuid = _require_tenant_id(claims)
     batch = await PaymentBatchService.submit_batch(
         session=db,
@@ -551,6 +571,7 @@ async def hold_batch_item(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
     c_uuid = _require_tenant_id(claims)
     item = await PaymentBatchService.hold_item(
         session=db,
@@ -573,6 +594,7 @@ async def release_batch_item(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
     c_uuid = _require_tenant_id(claims)
     item = await PaymentBatchService.release_item(
         session=db,
@@ -595,6 +617,7 @@ async def retry_batch_item(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE, PAYROLL_PAYMENT_RECONCILE)
     c_uuid = _require_tenant_id(claims)
     item = await PaymentBatchService.retry_item(
         session=db,
@@ -617,6 +640,7 @@ async def preview_bank_response(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE)
     c_uuid = _require_tenant_id(claims)
     preview = await PaymentBatchService.preview_bank_response(
         session=db, batch_id=batchId, file=file, company_id=c_uuid
@@ -631,6 +655,7 @@ async def apply_bank_response(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE)
     c_uuid = _require_tenant_id(claims)
     res = await PaymentBatchService.apply_bank_response(
         session=db,
@@ -651,6 +676,7 @@ async def record_payment_results(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE)
     c_uuid = _require_tenant_id(claims)
     res = await PaymentBatchService.record_payment_results(
         session=db,
@@ -682,6 +708,7 @@ async def reconcile_payment_batch(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE)
     c_uuid = _require_tenant_id(claims)
     if payload is not None and payload.rows:
         result = await PaymentBatchService.reconcile_bank_feed(
@@ -714,6 +741,7 @@ async def retry_failed_batch_items(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE, PAYROLL_PAYMENT_RECONCILE)
     c_uuid = _require_tenant_id(claims)
     retry_batch = await PaymentBatchService.retry_failed_items(
         session=db,

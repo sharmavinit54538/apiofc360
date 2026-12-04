@@ -11,7 +11,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import reject_super_admin_operational_access
-from app.db.database import get_db
+from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.models.company import Branch
 from app.schemas.auth import APIResponse
@@ -56,7 +56,7 @@ def _company_id_from_claims(claims: dict[str, Any]) -> uuid.UUID:
 )
 async def list_branches(
     claims: Annotated[dict[str, Any], Depends(get_current_user_claims)],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
     search: str | None = Query(None, max_length=120),
     is_active: bool | None = Query(None),
     page: int = Query(1, ge=1),
@@ -109,7 +109,7 @@ async def list_branches(
 async def get_branch(
     branch_id: uuid.UUID,
     claims: Annotated[dict[str, Any], Depends(get_current_user_claims)],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[dict[str, Any]]:
     company_id = _company_id_from_claims(claims)
     branch = (

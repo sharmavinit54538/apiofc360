@@ -223,6 +223,7 @@ async def test_manager_team_scope_enforcement():
         used_days=Decimal("0.0"),
     )
     service.repo.get_employee_leave_policy_by_type = AsyncMock(return_value=policy)
+    service.repo.get_employee_leave_policy_by_type_for_date = AsyncMock(return_value=policy)
     
     # Mock the attendance period check
     with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock):

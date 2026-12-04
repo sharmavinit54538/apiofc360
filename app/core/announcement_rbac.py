@@ -11,7 +11,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import normalize_operational_role, reject_super_admin_operational_access
-from app.db.database import get_db
+from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.models.company import Company
 from app.models.department import Department
@@ -320,7 +320,7 @@ async def _load_manager_team_scope(
 
 async def get_announcement_actor(
     claims: Annotated[dict[str, Any], Depends(get_current_user_claims)],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> AnnouncementActor:
     """Resolve authenticated tenant user and strict announcement permissions."""
     _reject_if_super_admin(claims)

@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
 
 from app.api.payroll.dependencies import Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_tenant_id
+from app.api.payroll.permissions import PAYROLL_READ, PAYROLL_REPORTS, _require_payroll_permission, _require_tenant_id
 from app.db.database import get_db_session
 from app.schemas.payroll_v2.reports import PayrollReportExportRequest
 from app.services.payroll.report_service import PayrollReportService
@@ -49,7 +49,7 @@ async def get_parallel_payroll_comparison(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
     company_id = _require_tenant_id(claims)
     if reportId:
         report = await ParallelPayrollComparisonService.get_report(db, reportId, company_id)
@@ -92,7 +92,7 @@ async def get_payroll_report(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
     c_uuid = _require_tenant_id(claims)
 
     filters = {
@@ -133,7 +133,7 @@ async def export_payroll_report(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS)
     company_id = _require_tenant_id(claims)
     export_id = uuid.uuid4()
     job_id = await dispatch_report_export(
@@ -156,7 +156,7 @@ async def download_report_export(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
     company_id = _require_tenant_id(claims)
     content_bytes, filename = await PayrollReportService.get_export_download(
         db, export_id=exportId, company_id=company_id

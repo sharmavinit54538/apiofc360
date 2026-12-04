@@ -8,7 +8,17 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
-from app.api.payroll.permissions import _require_admin_or_manager, _require_tenant_id, _role, _uid
+from app.api.payroll.permissions import (
+    PAYROLL_APPROVE,
+    PAYROLL_CALCULATE,
+    PAYROLL_PROCESS,
+    PAYROLL_READ,
+    PAYROLL_SALARY_MANAGE,
+    _require_payroll_permission,
+    _require_tenant_id,
+    _role,
+    _uid,
+)
 from app.db.database import get_db_session
 from app.schemas.payroll_v2.variable_inputs import (
     VariableInputApproveRequest,
@@ -59,7 +69,7 @@ async def list_variable_inputs(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
     c_uuid = _require_tenant_id(claims)
     res = await VariableInputService.list_inputs(
         session=db,
@@ -87,7 +97,7 @@ async def create_variable_input(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS, PAYROLL_CALCULATE)
     user_id = _uid(claims)
     user_role = _role(claims)
     c_uuid = _require_tenant_id(claims)
@@ -108,7 +118,7 @@ async def preview_variable_inputs_bulk(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS, PAYROLL_CALCULATE)
     c_uuid = _require_tenant_id(claims)
     preview = await VariableInputService.preview_bulk_inputs(
         session=db, file=file, company_id=c_uuid
@@ -123,7 +133,7 @@ async def apply_variable_inputs_bulk(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS, PAYROLL_CALCULATE)
     user_id = _uid(claims)
     user_role = _role(claims)
     c_uuid = _require_tenant_id(claims)
@@ -145,7 +155,7 @@ async def approve_variable_input(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_APPROVE)
     user_id = _uid(claims)
     user_role = _role(claims)
     remarks = payload.remarks if payload else None
@@ -168,7 +178,7 @@ async def reject_variable_input(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
-    _require_admin_or_manager(claims)
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_APPROVE)
     user_id = _uid(claims)
     user_role = _role(claims)
     item = await VariableInputService.reject_input(
@@ -180,3 +190,23 @@ async def reject_variable_input(
         reason=payload.reason,
     )
     return _ok(_var_dict(item), "Variable input rejected")
+
+
+# 7. POST /api/v2/payroll/variable-inputs/{id}/cancel
+@router.post("/variable-inputs/{id}/cancel", summary="Cancel variable input")
+async def cancel_variable_input(
+    id: uuid.UUID,
+    payload: Optional[VariableInputRejectRequest] = None,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
+    item = await VariableInputService.cancel_input(
+        session=db,
+        input_id=id,
+        company_id=_require_tenant_id(claims),
+        user_id=_uid(claims),
+        user_role=_role(claims),
+        reason=payload.reason if payload else None,
+    )
+    return _ok(_var_dict(item), "Variable input cancelled")

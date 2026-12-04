@@ -24,7 +24,7 @@ from app.core.exceptions import (
     DatabaseException,
 )
 from app.db.base import tenant_id_ctx
-from app.db.database import get_db
+from app.db.database import get_db_session
 from app.middleware.request_id import get_current_request_id
 from app.models.company import Branch, Company
 from app.models.department import Department
@@ -2844,6 +2844,6 @@ class CommunicationService:
 
 
 async def get_communication_service(
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db_session),
 ) -> CommunicationService:
     return CommunicationService(db)
