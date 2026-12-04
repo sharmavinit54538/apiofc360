@@ -99,6 +99,7 @@ def _make_job_obj(
         or {"skills": "optional", "linkedin": "optional", "cover_letter": "optional", "current_location": "required"},
         created_by=uuid.uuid4(),
         hiring_manager_id=None,
+        is_deleted=False,
         created_at=now,
         updated_at=now,
         skills=[],
@@ -177,7 +178,7 @@ async def test_universal_jd_role_fidelity_and_no_invented_benefits(
     with patch.object(svc, "_generate_from_llm", new=AsyncMock(return_value=None)):
         res = await svc.generate_structured_jd(payload)
 
-    combined = f"{res.job_overview}\n{res.key_responsibilities}\n{res.formatted_jd}".lower()
+    combined = f"{res.summary}\n{res.about_role}\n{res.responsibilities}\n{res.formatted_jd}".lower()
     assert any(kw in combined for kw in expected_keywords), f"Expected one of {expected_keywords} in {title} JD"
     for bad in forbidden_keywords:
         assert bad not in combined, f"Unexpected tech jargon '{bad}' in {title} JD"
@@ -195,6 +196,7 @@ def test_job_create_accepts_universal_categories_and_modes():
         location="Delhi NCR",
         vacancies=5,
         currency="INR",
+        job_description="Manage daily field delivery coordination and dispatch schedules.",
         salary_visible=True,
         min_salary=Decimal("240000"),
         max_salary=Decimal("320000"),
@@ -231,8 +233,8 @@ def test_qr_endpoint_returns_real_public_url_png_and_svg():
     mock_svc = MagicMock()
     mock_svc.repo = MagicMock()
     mock_svc.repo.get_job_by_id = AsyncMock(return_value=job)
-    mock_svc._ensure_publish_channels_for_job = AsyncMock(
-        return_value=SimpleNamespace(unique_key="pub-sales-exec-ukey123")
+    mock_svc.get_or_create_sourcing_link = AsyncMock(
+        return_value=("https://www.ofc360.com/jobs/apply/pub-sales-exec-ukey123", "pub-sales-exec-ukey123")
     )
     mock_db = _mock_db_session()
 
@@ -272,7 +274,8 @@ async def test_public_job_detail_hides_salary_when_not_disclosed():
     chan_res.scalar_one_or_none.return_value = SimpleNamespace(unique_key="ukey-hidden")
     comp_res = MagicMock()
     comp_res.scalar_one_or_none.return_value = SimpleNamespace(
-        company_name="Acme Corp",
+        name="Acme Corp",
+        brand_display_name=None,
         brand_logo_url=None,
         company_profile={},
     )
@@ -516,6 +519,7 @@ def test_rbac_blocks_super_admin_and_unpermitted_manager_but_allows_hr_admin():
             benefits=job_created.benefits,
             status=job_created.status,
             application_deadline=job_created.application_deadline,
+            interview_process_description=None,
             referral_enabled=job_created.referral_enabled,
             referral_bonus_amount=job_created.referral_bonus_amount,
             referral_deadline=job_created.referral_deadline,

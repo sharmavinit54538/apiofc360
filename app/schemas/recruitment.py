@@ -499,8 +499,8 @@ class JobResponse(BaseModel):
     responsibilities: str | None
     requirements: str | None
     benefits: str | None
-    application_deadline: date | None
-    interview_process_description: str | None
+    application_deadline: date | None = None
+    interview_process_description: str | None = None
     referral_enabled: bool = False
     referral_bonus_amount: Decimal | None = None
     referral_deadline: date | None = None

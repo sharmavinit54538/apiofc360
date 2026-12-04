@@ -506,7 +506,7 @@ Generate realistic content under each heading. Make the tone professional, encou
     # ------------------------------------------------------------------
 
     def _ensure_job_accepting_applications(self, job: Job | None) -> Job:
-        if not job or job.is_deleted or job.status != "PUBLISHED":
+        if not job or getattr(job, "is_deleted", False) or job.status != "PUBLISHED":
             raise AppException(
                 message="This job posting is not published or is no longer accepting applications.",
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -655,7 +655,7 @@ Generate realistic content under each heading. Make the tone professional, encou
         normalized_email = str(payload.email).lower().strip()
         existing_app = await self.repo.get_application_by_job_and_email(job.id, normalized_email)
         if existing_app:
-            raise ConflictException("You have already submitted an application for this position.")
+            raise ConflictException(message="You have already submitted an application for this position.")
 
         # Resume file validation & sanitization
         clean_name, ext = _sanitize_resume_filename(resume_file.filename)
@@ -2230,7 +2230,7 @@ Generate realistic content under each heading. Make the tone professional, encou
                 if payload.job_id:
                     dup = await self.repo.get_referral_by_job_and_email(payload.job_id, c_email)
                     if dup:
-                        raise ConflictException("This candidate has already been referred for this position.")
+                        raise ConflictException(message="This candidate has already been referred for this position.")
 
             ref = await self.repo.create_referral(**data)
             await self.session.commit()
@@ -2397,11 +2397,11 @@ Generate realistic content under each heading. Make the tone professional, encou
 
         existing_ref = await self.repo.get_referral_by_job_and_email(job.id, norm_email)
         if existing_ref:
-            raise ConflictException("This candidate has already been referred for this position.")
+            raise ConflictException(message="This candidate has already been referred for this position.")
 
         existing_app = await self.repo.get_application_by_job_and_email(job.id, norm_email)
         if existing_app:
-            raise ConflictException("This candidate has already applied directly for this position.")
+            raise ConflictException(message="This candidate has already applied directly for this position.")
 
         parts = payload.candidate_name.strip().split(None, 1)
         first_name = parts[0]

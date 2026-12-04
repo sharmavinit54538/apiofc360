@@ -564,6 +564,8 @@ class JDGeneratorService:
 
         try:
             result_dict = await self._generate_from_llm(payload, company_name, industry)
+            if not isinstance(result_dict, dict):
+                result_dict = self._build_structured_fallback(payload, company_name, industry)
             elapsed_ms = (time.perf_counter() - start_time) * 1000.0
             logger.info("SUCCESS AI JD Generation | title='%s' | elapsed=%.1fms", payload.job_title, elapsed_ms)
 
