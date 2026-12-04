@@ -119,6 +119,7 @@ class AttendanceSecurityService:
         expires_at = now + timedelta(seconds=ttl)
         raw_token = secrets.token_urlsafe(32)
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        nonce = secrets.token_hex(16)
 
         record = AttendanceVerificationChallenge(
             id=uuid.uuid4(),
@@ -127,6 +128,7 @@ class AttendanceSecurityService:
             employee_id=employee_id,
             operation=op,
             token_hash=token_hash,
+            nonce=nonce,
             expires_at=expires_at,
             consumed_at=None,
             request_ip=(ip_address or "")[:45] or None,
@@ -139,6 +141,7 @@ class AttendanceSecurityService:
         return {
             "challenge_token": raw_token,
             "challenge_id": str(record.id),
+            "nonce": nonce,
             "operation": op,
             "expires_at": expires_at.isoformat(),
             "expires_in_seconds": ttl,

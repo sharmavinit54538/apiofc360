@@ -43,7 +43,7 @@ async def get_attendance_history(
     employee_id: Optional[uuid.UUID] = Query(None, description="Employee ID filter (Admins/Managers only)"),
     page: int = Query(1, ge=1, description="Page number"),
     limit: int = Query(20, ge=1, le=100, description="Records limit per page"),
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_tenant_employee_or_above)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> dict:
     """Retrieve historical daily check-in log records with date range and employee filters."""

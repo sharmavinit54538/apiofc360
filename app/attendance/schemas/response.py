@@ -35,12 +35,18 @@ class AttendanceResponse(BaseModel):
     ip_address: Optional[str] = None
     working_hours: Optional[float] = None
     break_duration: Optional[float] = 0.0
+    overtime_hours: Optional[float] = 0.0
+    is_early_checkout: Optional[bool] = False
+    early_minutes: Optional[int] = 0
     liveness_score: Optional[float] = None
     face_distance: Optional[float] = None
     is_late: Optional[bool] = False
     late_minutes: Optional[int] = 0
     shift_id: Optional[uuid.UUID] = None
     shift_name: Optional[str] = None
+    scheduled_break_minutes: Optional[int] = None
+    scheduled_net_hours: Optional[float] = None
+    attendance_state: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 

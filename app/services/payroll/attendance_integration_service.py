@@ -11,6 +11,7 @@ import uuid
 
 from sqlalchemy import inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.attendance.models.attendance import Attendance
 from app.models.calendar.holiday import HolidayCalendar
@@ -105,10 +106,30 @@ class AttendanceIntegrationService:
         # 2. Daily biometric / face Attendance logs (1 bulk query)
         att_by_emp: dict[uuid.UUID, dict[date, Attendance]] = {}
         if await _table_available(session, "attendances"):
-            stmt = select(Attendance).where(
-                Attendance.employee_id.in_(employee_ids),
-                Attendance.date >= period_start,
-                Attendance.date <= period_end,
+            stmt = (
+                select(Attendance)
+                .options(
+                    load_only(
+                        Attendance.id,
+                        Attendance.employee_id,
+                        Attendance.company_id,
+                        Attendance.date,
+                        Attendance.status,
+                        Attendance.verified,
+                        Attendance.attendance_state,
+                        Attendance.is_late,
+                        Attendance.late_minutes,
+                        Attendance.is_early_checkout,
+                        Attendance.early_minutes,
+                        Attendance.working_hours,
+                        Attendance.overtime_hours,
+                    )
+                )
+                .where(
+                    Attendance.employee_id.in_(employee_ids),
+                    Attendance.date >= period_start,
+                    Attendance.date <= period_end,
+                )
             )
             if company_id is not None:
                 stmt = stmt.where(Attendance.company_id == company_id)

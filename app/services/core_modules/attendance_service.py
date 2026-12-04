@@ -194,19 +194,19 @@ class AttendanceCoreService:
             except Exception as e:
                 logger.warning("Failed to emit late attendance notification: %s", e)
 
+        await self.session.flush()
+        await write_audit_log(
+            self.session,
+            emp.user_id,
+            "CHECK_IN",
+            payload.ip_address,
+            f"Check-In: Date={business_date} | Source={source} | Late={eval_result.is_late} ({eval_result.late_minutes}m) | GPS={payload.latitude},{payload.longitude}",
+            company_id=actual_company_id,
+            strict=True,
+        )
         await self.session.commit()
         await self.session.refresh(record)
-        
-        # Audit log
-        try:
-            await write_audit_log(
-                self.session, emp.user_id, "CHECK_IN", payload.ip_address,
-                f"Check-In: Date={business_date} | Source={source} | Late={eval_result.is_late} ({eval_result.late_minutes}m) | GPS={payload.latitude},{payload.longitude}",
-                company_id=actual_company_id
-            )
-        except Exception:
-            pass
-        
+
         return record
 
     async def notify_missed_checkout(self, attendance_id: uuid.UUID) -> None:
@@ -363,20 +363,20 @@ class AttendanceCoreService:
             if payload.notes:
                 record.notes = f"{record.notes or ''}; Out: {payload.notes}"
 
+        await self.session.flush()
+        user_id_for_audit = emp.user_id if emp else None
+        await write_audit_log(
+            self.session,
+            user_id_for_audit,
+            "CHECK_OUT",
+            payload.ip_address,
+            f"Check-Out: Date={record.date} | NetHours={eval_result.working_hours} | Overtime={eval_result.overtime_hours}h | Early={eval_result.is_early_checkout} ({eval_result.early_minutes}m) | GPS={payload.latitude},{payload.longitude}",
+            company_id=actual_company_id,
+            strict=True,
+        )
         await self.session.commit()
         await self.session.refresh(record)
-        
-        # Audit log
-        try:
-            user_id_for_audit = emp.user_id if emp else None
-            await write_audit_log(
-                self.session, user_id_for_audit, "CHECK_OUT", payload.ip_address,
-                f"Check-Out: Date={record.date} | NetHours={eval_result.working_hours} | Overtime={eval_result.overtime_hours}h | Early={eval_result.is_early_checkout} ({eval_result.early_minutes}m) | GPS={payload.latitude},{payload.longitude}",
-                company_id=actual_company_id
-            )
-        except Exception:
-            pass
-        
+
         return record
 
     async def update_attendance(

@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.attendance.models.attendance import Attendance, AttendanceState
 from app.models.employee import Employee
@@ -202,7 +203,25 @@ class AttendanceToPayrollSyncService:
             bucket["ot_rate"] = round_paise(Decimal(amount) / as_decimal(hours)) if hours else 0
 
         # Shift allowances are earned per eligible attended day.
-        att_stmt = select(Attendance).where(Attendance.date >= start_date, Attendance.date <= end_date)
+        att_stmt = (
+            select(Attendance)
+            .options(
+                load_only(
+                    Attendance.id,
+                    Attendance.employee_id,
+                    Attendance.company_id,
+                    Attendance.date,
+                    Attendance.status,
+                    Attendance.verified,
+                    Attendance.attendance_state,
+                    Attendance.shift_id,
+                    Attendance.shift_name,
+                    Attendance.is_off_day_work,
+                    Attendance.is_holiday_work,
+                )
+            )
+            .where(Attendance.date >= start_date, Attendance.date <= end_date)
+        )
         if company_id is not None:
             att_stmt = att_stmt.where(Attendance.company_id == company_id)
         attendance_rows = (await session.execute(att_stmt)).scalars().all()
