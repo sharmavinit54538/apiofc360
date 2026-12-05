@@ -32,15 +32,18 @@ class EmployeeExit(Base):
         Index("ix_employee_exits_company_date", "company_id", "last_working_date"),
         Index("ix_employee_exits_exit_type", "exit_type"),
         Index("ix_employee_exits_initiated_by", "initiated_by"),
+
         Index(
             "ix_one_active_exit_per_employee",
             "employee_id",
             unique=True,
             postgresql_where=text(
                 "is_deleted = false AND status NOT IN "
-                "('COMPLETED', 'CANCELLED', 'MANAGER_REJECTED', 'HR_REJECTED', 'SETTLED')"
+                "('COMPLETED', 'CANCELLED', "
+                "'MANAGER_REJECTED', 'HR_REJECTED')"
             ),
         ),
+
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -117,6 +120,16 @@ class AssetReturn(Base):
 
     __tablename__ = "asset_returns"
 
+    __table_args__ = (
+        Index(
+            "uq_exit_asset_return",
+            "exit_id",
+            text("lower(trim(asset_name))"),
+            unique=True,
+        ),
+    )
+
+
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     exit_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employee_exits.id", ondelete="CASCADE"), nullable=False)
 
@@ -151,33 +164,40 @@ class ClearanceRequest(Base):
 
 class DepartmentalClearance(Base):
     """Auditable departmental No Dues approval records.
-    
+
     Each department (IT, HR, Finance, Admin, Manager, Security) has a separate
     approval record with authorized approver, status, comments, timestamp, and evidence.
     """
 
     __tablename__ = "departmental_clearances"
+
     __table_args__ = (
         Index("ix_dept_clearance_exit_id", "exit_id"),
         Index("ix_dept_clearance_department", "department"),
         Index("ix_dept_clearance_approver_id", "approver_id"),
         Index("ix_dept_clearance_status", "status"),
+        Index(
+            "uq_exit_department_clearance",
+            "exit_id",
+            text("upper(trim(department))"),
+            unique=True,
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     exit_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employee_exits.id", ondelete="CASCADE"), nullable=False)
-    
+
     department: Mapped[str] = mapped_column(String(50), nullable=False)  # IT, HR, FINANCE, ADMIN, MANAGER, SECURITY
-    
+
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")  # PENDING, APPROVED, REJECTED, NOT_APPLICABLE
-    
+
     approver_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     approver_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     approver_role: Mapped[str | None] = mapped_column(String(50), nullable=True)
-    
+
     comments: Mapped[str | None] = mapped_column(Text, nullable=True)
     evidence_reference: Mapped[str | None] = mapped_column(String(500), nullable=True)  # Document ID, ticket number, etc.
-    
+
     actioned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
@@ -254,14 +274,14 @@ class FnfSettlement(Base):
     net_payable_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=0.0)
     payment_status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")  # PENDING/PAID
     payment_date: Mapped[date | None] = mapped_column(Date, nullable=True)
-    
+
     # Payment confirmation audit fields
     payment_reference: Mapped[str | None] = mapped_column(String(100), nullable=True)
     payment_utr: Mapped[str | None] = mapped_column(String(100), nullable=True)
     payment_confirmed_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     payment_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     payment_remarks: Mapped[str | None] = mapped_column(Text, nullable=True)
-    
+
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="DRAFT", server_default=text("'DRAFT'"))
     settlement_breakup: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     statement_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -276,6 +296,20 @@ class ExitDocument(Base):
     """Generated Exit Documents (Relieving, Experience, Salary etc.)."""
 
     __tablename__ = "exit_documents"
+
+    __table_args__ = (
+        Index(
+            "uq_exit_document_standard_letter",
+            "exit_id",
+            text("upper(trim(document_type))"),
+            unique=True,
+            postgresql_where=text(
+                "upper(trim(document_type)) IN "
+                "('RELIEVING_LETTER', 'EXPERIENCE_LETTER')"
+            ),
+        ),
+    )
+
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     exit_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employee_exits.id", ondelete="CASCADE"), nullable=False)

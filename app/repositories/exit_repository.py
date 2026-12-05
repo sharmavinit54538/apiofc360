@@ -62,6 +62,7 @@ class ExitRepository:
                 selectinload(EmployeeExit.knowledge_transfers),
                 selectinload(EmployeeExit.asset_returns),
                 selectinload(EmployeeExit.clearances),
+                selectinload(EmployeeExit.departmental_clearances),
                 selectinload(EmployeeExit.exit_interviews),
                 selectinload(EmployeeExit.fnf_settlements),
                 selectinload(EmployeeExit.documents),
@@ -72,19 +73,44 @@ class ExitRepository:
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def get_active_exit_by_employee_id(self, employee_uuid: uuid.UUID) -> EmployeeExit | None:
+    
+    async def get_active_exit_by_employee_id(
+        self,
+        employee_uuid: uuid.UUID,
+    ) -> EmployeeExit | None:
+        from app.core.exit_state_machine import (
+            ACTIVE_STATUSES,
+        )
+        from app.core.exceptions import ConflictException
+
+        active_statuses = [
+            item.value for item in ACTIVE_STATUSES
+        ]
+
         result = await self.session.execute(
             select(EmployeeExit)
             .where(
-                and_(
-                    EmployeeExit.employee_id == employee_uuid,
-                    self._active_filter(),
-                    EmployeeExit.status != "COMPLETED",
-                    EmployeeExit.status != "CANCELLED",
+                EmployeeExit.employee_id == employee_uuid,
+                self._active_filter(),
+                EmployeeExit.status.in_(active_statuses),
+            )
+            .order_by(EmployeeExit.created_at.desc())
+            .limit(2)
+        )
+
+        rows = result.scalars().all()
+
+        if len(rows) > 1:
+            raise ConflictException(
+                message=(
+                    "Multiple active exit requests detected "
+                    "for this employee. Authorized "
+                    "reconciliation is required."
                 )
             )
-        )
-        return result.scalar_one_or_none()
+
+        return rows[0] if rows else None
+
 
     async def get_exit_by_employee_id_raw(self, employee_uuid: uuid.UUID) -> EmployeeExit | None:
         result = await self.session.execute(
@@ -153,31 +179,95 @@ class ExitRepository:
         result = await self.session.execute(stmt)
         return result.scalar_one()
 
-    async def update_exit_status(self, exit_uuid: uuid.UUID, status: str, **kwargs: Any) -> None:
+ 
+    async def update_exit_status(
+        self,
+        exit_uuid: uuid.UUID,
+        status: str,
+        **kwargs: Any,
+    ) -> None:
+        import json
+
+        from app.core.exceptions import AppException
+        from app.core.exit_state_machine import (
+            validate_transition,
+        )
+        from app.models.audit_log import create_audit_entry
+
         actor_user_id = kwargs.pop("actor_user_id", None)
-        vals = {"status": status.upper()}
-        vals.update(kwargs)
-        current = (await self.session.execute(
-            select(EmployeeExit.status, EmployeeExit.company_id)
-            .where(EmployeeExit.id == exit_uuid)
+        target_status = status.strip().upper()
+
+        result = await self.session.execute(
+            select(
+                EmployeeExit.status,
+                EmployeeExit.company_id,
+            )
+            .where(
+                EmployeeExit.id == exit_uuid,
+                self._active_filter(),
+            )
             .with_for_update()
-        )).one_or_none()
-        current_status = getattr(current, "status", None) if current is not None else None
-        if isinstance(current_status, str) and current_status.upper() != status.upper():
-            import json
-            from app.models.audit_log import create_audit_entry
-            self.session.add(create_audit_entry(
+        )
+
+        current = result.one_or_none()
+
+        if current is None:
+            raise AppException(
+                message="Active exit record not found.",
+                status_code=404,
+            )
+
+        current_status = current.status.upper()
+
+        if current_status == target_status:
+            return
+
+        transition = validate_transition(
+            current_status,
+            target_status,
+        )
+
+        if not transition.allowed:
+            raise AppException(
+                message=(
+                    transition.reason
+                    or "Invalid exit status transition."
+                ),
+                status_code=409,
+            )
+
+        vals = dict(kwargs)
+        vals["status"] = target_status
+
+        await self.session.execute(
+            update(EmployeeExit)
+            .where(
+                EmployeeExit.id == exit_uuid,
+                self._active_filter(),
+            )
+            .values(**vals)
+        )
+
+        self.session.add(
+            create_audit_entry(
                 action="EXIT_STATUS_TRANSITION",
-                company_id=getattr(current, "company_id", None),
+                company_id=current.company_id,
                 user_id=actor_user_id,
-                actor_id=str(actor_user_id) if actor_user_id else None,
+                actor_id=(
+                    str(actor_user_id)
+                    if actor_user_id else None
+                ),
                 entity_type="EmployeeExit",
                 entity_id=str(exit_uuid),
-                metadata_json=json.dumps({"from_status": current_status, "to_status": status.upper()}),
-            ))
-        await self.session.execute(
-            update(EmployeeExit).where(EmployeeExit.id == exit_uuid).values(**vals)
+                metadata_json=json.dumps({
+                    "from_status": current_status,
+                    "to_status": target_status,
+                }),
+            )
         )
+
+        await self.session.flush()
+
 
     async def soft_delete_exit(self, exit_uuid: uuid.UUID) -> None:
         await self.session.execute(
@@ -371,16 +461,40 @@ class ExitRepository:
         )
         return list(result.scalars().all())
 
-    async def get_departmental_clearance(self, exit_uuid: uuid.UUID, department: str) -> DepartmentalClearance | None:
+    
+    async def get_departmental_clearance(
+        self,
+        exit_uuid: uuid.UUID,
+        department: str,
+    ) -> DepartmentalClearance | None:
+        from app.core.exceptions import ConflictException
+
+        dept_upper = department.strip().upper()
+
         result = await self.session.execute(
-            select(DepartmentalClearance).where(
-                and_(
-                    DepartmentalClearance.exit_id == exit_uuid,
-                    DepartmentalClearance.department == department.upper()
+            select(DepartmentalClearance)
+            .where(
+                DepartmentalClearance.exit_id == exit_uuid,
+                func.upper(
+                    DepartmentalClearance.department
+                ) == dept_upper,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        rows = result.scalars().all()
+
+        if len(rows) > 1:
+            raise ConflictException(
+                message=(
+                    f"Duplicate clearance records found "
+                    f"for department {dept_upper}."
                 )
             )
-        )
-        return result.scalar_one_or_none()
+
+        return rows[0] if rows else None
+
 
     async def upsert_departmental_clearance(self, exit_uuid: uuid.UUID, department: str, data: dict) -> DepartmentalClearance:
         existing = await self.get_departmental_clearance(exit_uuid, department)

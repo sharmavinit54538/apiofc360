@@ -49,7 +49,9 @@ class FnFWorkflowService:
             AssetReturn.exit_id == exit_id
         ))).scalars().all()
         outstanding_assets = (await self.session.execute(select(Asset).where(
-            Asset.employee_id == exit_obj.employee_id
+            Asset.employee_id == exit_obj.employee_id,
+            Asset.company_id == exit_obj.company_id,
+            Asset.is_deleted.is_(False),
         ))).scalars().all()
         returned = sum(1 for item in returns if item.return_status in {"RETURNED", "NOT_APPLICABLE"})
         if outstanding_assets:
@@ -64,9 +66,26 @@ class FnFWorkflowService:
             DepartmentalClearance.exit_id == exit_id
         ))).scalars().all()
         
-        required_departments = DepartmentalClearance.get_required_departments()
-        completed_departments = sum(1 for dc in dept_clearances if dc.status in {"APPROVED", "NOT_APPLICABLE"})
-        department_percentage = round(completed_departments * 100 / len(required_departments), 2) if required_departments else 100.0
+        required_departments = {
+            str(dept).strip().upper()
+            for dept in DepartmentalClearance.get_required_departments()
+        }
+        statuses_by_department: dict[str, list[str]] = {}
+        for dc in dept_clearances:
+            dept = str(dc.department or "").strip().upper()
+            if dept in required_departments:
+                statuses_by_department.setdefault(dept, []).append(
+                    str(dc.status or "").strip().upper()
+                )
+        completed_departments = sum(
+            1 for dept in required_departments
+            if len(statuses_by_department.get(dept, [])) == 1
+            and statuses_by_department[dept][0] in {"APPROVED", "NOT_APPLICABLE"}
+        )
+        department_percentage = (
+            round(completed_departments * 100 / len(required_departments), 2)
+            if required_departments else 100.0
+        )
         
         # Also check legacy for backward compatibility
         clearance = (await self.session.execute(select(ClearanceRequest).where(
@@ -168,31 +187,73 @@ class FnFWorkflowService:
         self, exit_obj: EmployeeExit, employee: Employee, actor_id: uuid.UUID,
         created_paths: list[str] | None = None,
     ) -> list[dict[str, Any]]:
+        """Reuse only documents explicitly linked to this exit."""
+        if employee.id != exit_obj.employee_id or employee.company_id != exit_obj.company_id:
+            raise ValueError("Exit letter employee or tenant mismatch.")
+
+        from app.services.storage_service import DOCUMENTS_DIR_ABSOLUTE
+
         generated: list[dict[str, Any]] = []
+        root = os.path.realpath(DOCUMENTS_DIR_ABSOLUTE)
         for letter_type in ("RELIEVING", "EXPERIENCE"):
             document_type = f"{letter_type}_LETTER"
-            existing = (await self.session.execute(select(EmployeeDocument).where(
-                EmployeeDocument.employee_id == employee.id,
-                EmployeeDocument.document_type == document_type,
-                EmployeeDocument.is_deleted == False,  # noqa: E712
-            ))).scalars().first()
-            if existing is not None:
-                generated.append({"document_type": document_type, "document_id": str(existing.id), "file_path": existing.file_path})
+            aliases = (letter_type, document_type)
+            links = (await self.session.execute(
+                select(ExitDocument).where(
+                    ExitDocument.exit_id == exit_obj.id,
+                    ExitDocument.document_type.in_(aliases),
+                )
+            )).scalars().all()
+
+            if len(links) > 1:
+                raise ValueError(f"Duplicate {document_type} links require reconciliation.")
+
+            if links:
+                path = links[0].file_path
+                if not path or os.path.commonpath([root, os.path.realpath(path)]) != root or not os.path.isfile(path):
+                    raise ValueError(f"Linked {document_type} file is unavailable or invalid.")
+                other_links = (await self.session.execute(
+                    select(ExitDocument.id).where(
+                        ExitDocument.file_path == path,
+                        ExitDocument.exit_id != exit_obj.id,
+                    ).limit(1)
+                )).scalars().all()
+                if other_links:
+                    raise ValueError(f"{document_type} is shared by multiple exits; reconciliation required.")
+                docs = (await self.session.execute(
+                    select(EmployeeDocument).where(
+                        EmployeeDocument.employee_id == employee.id,
+                        EmployeeDocument.document_type.in_(aliases),
+                        EmployeeDocument.file_path == path,
+                        EmployeeDocument.is_deleted.is_(False),
+                    )
+                )).scalars().all()
+                if len(docs) != 1:
+                    raise ValueError(f"Linked {document_type} employee document cannot be verified.")
+                doc = docs[0]
             else:
+                # Do not render a historical exit using a newer employment's joining date.
+                if employee.joining_date and employee.joining_date > exit_obj.last_working_date:
+                    raise ValueError("Historical exit letter requires verified employment history.")
                 result = await self.letters.generate_letter(
                     letter_type, employee.id, company_id=employee.company_id,
                     fields={"last_working_day": exit_obj.last_working_date.isoformat()},
                     actor_id=actor_id, save=True, commit=False,
                 )
-                existing = await self.session.get(EmployeeDocument, uuid.UUID(result["document_id"]))
-                if created_paths is not None:
-                    created_paths.append(existing.file_path)
-                generated.append({"document_type": document_type, "document_id": result["document_id"], "file_path": existing.file_path})
-            exit_doc = (await self.session.execute(select(ExitDocument).where(
-                ExitDocument.exit_id == exit_obj.id, ExitDocument.document_type == document_type,
-            ))).scalars().first()
-            if exit_doc is None:
-                self.session.add(ExitDocument(exit_id=exit_obj.id, document_type=document_type, file_path=existing.file_path))
+                doc = await self.session.get(EmployeeDocument, uuid.UUID(result["document_id"]))
+                if doc is not None and doc.file_path and created_paths is not None:
+                    created_paths.append(doc.file_path)
+                if (
+                    doc is None or doc.employee_id != employee.id or doc.is_deleted
+                    or doc.document_type not in aliases or not doc.file_path
+                ):
+                    raise ValueError(f"Generated {document_type} could not be verified.")
+                self.session.add(ExitDocument(
+                    exit_id=exit_obj.id, document_type=document_type, file_path=doc.file_path,
+                ))
+            generated.append({
+                "document_type": document_type, "document_id": str(doc.id), "file_path": doc.file_path,
+            })
         await self.session.flush()
         return generated
 
@@ -247,30 +308,53 @@ class FnFWorkflowService:
     async def settle_payroll_fnf(
         self, fnf_id: uuid.UUID, *, actor_id: uuid.UUID, actor_role: str | None = None,
     ) -> FullAndFinalSettlement:
-        """Move a payroll FnF from FINALIZED to SETTLED without changing legacy finalize."""
-        settlement = (await self.session.execute(
-            select(FullAndFinalSettlement).where(FullAndFinalSettlement.id == fnf_id).with_for_update()
-        )).scalar_one_or_none()
-        if settlement is None:
-            raise ValueError("Payroll FnF settlement not found.")
-        if settlement.status not in {"SETTLED", "FINALIZED", "PAYMENT_PENDING", "PAID"}:
-            raise ValueError("Payroll FnF must be FINALIZED/PAID before it can be SETTLED.")
-        if settlement.status != "SETTLED" and str(getattr(settlement, "payment_status", "") or "").upper() != "PAID":
-            raise ValueError("Payroll FnF payment must be confirmed PAID before closing settlement.")
-        exit_obj = (await self.session.execute(
-            select(EmployeeExit).where(EmployeeExit.id == settlement.exit_id).with_for_update()
-        )).scalar_one_or_none() if settlement.exit_id else None
-        if exit_obj is None:
-            exit_obj = (await self.session.execute(select(EmployeeExit).where(
-                EmployeeExit.employee_id == settlement.employee_id, EmployeeExit.is_deleted == False,  # noqa: E712
-            ).order_by(EmployeeExit.created_at.desc()))).scalars().first()
-        if exit_obj is None:
-            raise ValueError("A linked exit with asset/department clearance is required.")
-        if settlement.status != "SETTLED":
-            await self.assert_clearances(exit_obj.id)
-        employee = await self.session.get(Employee, settlement.employee_id)
+        """Close the explicitly linked, paid Payroll V2 settlement."""
         created_paths: list[str] = []
         try:
+            settlement = (await self.session.execute(
+                select(FullAndFinalSettlement)
+                .where(FullAndFinalSettlement.id == fnf_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )).scalar_one_or_none()
+            if settlement is None:
+                raise ValueError("Payroll FnF settlement not found.")
+            old_status = settlement.status
+            if old_status not in {"SETTLED", "FINALIZED", "PAYMENT_PENDING", "PAID"}:
+                raise ValueError("Payroll FnF must be FINALIZED/PAID before settlement.")
+            if str(settlement.payment_status or "").upper() != "PAID":
+                raise ValueError("Payroll FnF payment must be confirmed PAID before closing settlement.")
+            if settlement.exit_id is None:
+                raise ValueError("Payroll FnF has no explicit exit link; authorized reconciliation is required.")
+
+            exit_obj = (await self.session.execute(
+                select(EmployeeExit).where(
+                    EmployeeExit.id == settlement.exit_id,
+                    EmployeeExit.employee_id == settlement.employee_id,
+                    EmployeeExit.company_id == settlement.company_id,
+                    EmployeeExit.is_deleted.is_(False),
+                ).with_for_update().execution_options(populate_existing=True)
+            )).scalar_one_or_none()
+            if exit_obj is None:
+                raise ValueError("Linked exit does not match settlement employee or tenant.")
+
+            employee = (await self.session.execute(
+                select(Employee).where(
+                    Employee.id == settlement.employee_id,
+                    Employee.company_id == settlement.company_id,
+                    Employee.is_deleted.is_(False),
+                ).execution_options(populate_existing=True)
+            )).scalar_one_or_none()
+            if employee is None:
+                raise ValueError("Settlement employee not found in the current tenant.")
+
+            if old_status != "SETTLED":
+                from app.services.payroll.state_machine import FnFStateMachine
+                FnFStateMachine.assert_transition(old_status, "SETTLED", context="settle_payroll_fnf")
+                await self.assert_clearances(exit_obj.id)
+            if exit_obj.status not in {ExitStatus.SETTLED.value, ExitStatus.COMPLETED.value}:
+                self._validate_exit_transition(exit_obj.status, ExitStatus.SETTLED.value)
+
             if not settlement.statement_path:
                 breakup = dict(settlement.settlement_breakup or {})
                 breakup["net_payable_paise"] = settlement.net_payable_paise
@@ -281,21 +365,16 @@ class FnFWorkflowService:
                 settlement.statement_path = sheet.file_path
                 settlement.settlement_sheet_hash = sheet.document_hash
                 created_paths.append(sheet.file_path)
+
             settlement.generated_letters_json = await self._generate_exit_letters(
                 exit_obj, employee, actor_id, created_paths=created_paths,
             )
-            old_status = settlement.status
-            old_status = settlement.status
-            if settlement.status != "SETTLED":
-                from app.services.payroll.state_machine import FnFStateMachine
-                FnFStateMachine.assert_transition(settlement.status, "SETTLED", context="settle_payroll_fnf")
-            settlement.status = "SETTLED"
-            settlement.settled_at = datetime.now(timezone.utc)
-            settlement.exit_id = exit_obj.id
-            # Employment deactivation is handled by the effective-date exit
-            # action, independently from payment and document completion.
+
+            if old_status != "SETTLED":
+                settlement.status = "SETTLED"
+                settlement.settled_at = datetime.now(timezone.utc)
+
             if exit_obj.status not in {ExitStatus.SETTLED.value, ExitStatus.COMPLETED.value}:
-                self._validate_exit_transition(exit_obj.status, ExitStatus.SETTLED.value)
                 old_exit_status = exit_obj.status
                 exit_obj.status = ExitStatus.SETTLED.value
                 from app.services.payroll.attendance_integration_service import _table_available
@@ -312,15 +391,17 @@ class FnFWorkflowService:
                         details="Payroll V2 settlement closed after payment reconciliation.",
                         metadata_json=json.dumps({"from_status": old_exit_status, "to_status": ExitStatus.SETTLED.value}),
                     ))
+
             exit_obj.fnf_status = "SETTLED"
             from app.services.payroll.full_and_final_service import FullAndFinalService
             await FullAndFinalService.sync_exit_projection(self.session, settlement)
-            from app.services.payroll.audit_service import PayrollAuditService
-            await PayrollAuditService.log_event(
-                session=self.session, entity_type="FullAndFinalSettlement", entity_id=settlement.id,
-                action="SETTLE", company_id=settlement.company_id, actor_id=actor_id, actor_role=actor_role,
-                before_status=old_status, after_status="SETTLED", reason="Settlement paid; clearance and document workflow completed",
-            )
+            if old_status != "SETTLED":
+                from app.services.payroll.audit_service import PayrollAuditService
+                await PayrollAuditService.log_event(
+                    session=self.session, entity_type="FullAndFinalSettlement", entity_id=settlement.id,
+                    action="SETTLE", company_id=settlement.company_id, actor_id=actor_id, actor_role=actor_role,
+                    before_status=old_status, after_status="SETTLED", reason="Settlement paid; clearance and document workflow completed",
+                )
             await self.session.commit()
             return settlement
         except Exception:
