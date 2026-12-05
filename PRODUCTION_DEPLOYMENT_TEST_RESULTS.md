@@ -1,0 +1,16 @@
+# Validation results (2026-12-05)
+
+| Check | Actual result |
+| --- | --- |
+| Alembic heads | One head: `20261205130000` |
+| Alembic current (configured local DB) | `20261205130000` |
+| Alembic check | Failed: extensive non-table model/schema differences |
+| Read-only schema inspection (configured local DB) | Revision matches; 0 missing tables, 0 missing columns |
+| `pytest tests/test_alembic_single_head.py tests/test_migrations_match_models.py` | 4 passed, 1 skipped |
+| `python -m compileall -q app alembic scripts` | Passed |
+| YAML parsing | Passed |
+| `git diff --check` | Passed |
+| Bash syntax | Not verified: Git Bash failed to start in this Windows environment |
+| Docker build / disposable PostgreSQL / production readiness / Celery / rollback | Not run: Docker unavailable and production connection not provided |
+
+The exact two production table names, a safe corrective migration, backup restore test, and a successful authorized deployment remain outstanding. No production data or secrets were changed and nothing was pushed.

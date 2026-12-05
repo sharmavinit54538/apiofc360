@@ -27,12 +27,14 @@ from app.core.config import settings
 from urllib.parse import urlsplit
 assert settings.ENVIRONMENT.lower() in {"production", "prod", "staging"}, "ENVIRONMENT must be production or staging"
 assert not settings.DEBUG, "DEBUG must be disabled"
-assert urlsplit(settings.DATABASE_URL).hostname == "db", "External database requires an approved, verified snapshot; local pg_dump is unsafe"
+target = urlsplit(settings.DATABASE_URL)
+assert target.hostname == "db", "External database requires an approved, verified snapshot; local pg_dump is unsafe"
+assert target.username == settings.POSTGRES_USER and target.path.lstrip("/") == settings.POSTGRES_DB, "Compose backup target differs from application database"
 print("[Deploy] Production settings and local database target validated")
 '
 
 docker compose up -d --wait --no-recreate db redis
-backup_dir="${DEPLOY_BACKUP_DIR:-/root/ofc360-backups}"
+backup_dir="${DEPLOY_BACKUP_DIR:-$HOME/ofc360-backups}"
 mkdir -p "$backup_dir"
 chmod 700 "$backup_dir"
 backup_file="$backup_dir/ofc360-${GITHUB_RUN_ID:-manual}-$(date -u +%Y%m%dT%H%M%SZ).dump"
