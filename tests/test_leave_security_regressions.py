@@ -1,6 +1,8 @@
 """Focused leave authorization and allocation regressions."""
 
 import uuid
+from datetime import date
+from types import SimpleNamespace
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,7 +10,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy.dialects import postgresql
 
-from app.core.exceptions import AppException
+from app.core.exceptions import AppException, BadRequestException
 from app.api.leaves import _get_current_employee_id, get_employee_balances
 from app.api.settings import get_leave_settings as get_legacy_leave_settings
 from app.routers.settings import get_leave_settings as get_core_leave_settings
@@ -148,6 +150,21 @@ async def test_own_balance_rejects_employee_from_different_company():
                 AsyncMock(),
             )
     assert error.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_leave_approval_does_not_overwrite_real_attendance():
+    session = AsyncMock()
+    result = MagicMock()
+    result.scalars.return_value.first.return_value = SimpleNamespace(punch_verified_by="FACE")
+    session.execute.return_value = result
+    leave = SimpleNamespace(
+        employee_id=uuid.uuid4(), start_date=date(2026, 12, 10), end_date=date(2026, 12, 10),
+        duration_type="FULL_DAY", half_day_dates=None,
+    )
+    with pytest.raises(BadRequestException, match="Attendance already exists"):
+        await LeaveService(session)._sync_attendance_for_approved_leave(leave)
+    session.commit.assert_not_awaited()
 
 
 @pytest.mark.asyncio
