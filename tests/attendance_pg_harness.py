@@ -69,8 +69,9 @@ def start_temp_postgres18():
                 "start",
             ],
             check=True,
-            capture_output=True,
-            text=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
 
         subprocess.run(
@@ -133,8 +134,9 @@ def stop_temp_postgres18(cluster: dict) -> None:
     if data_dir and Path(data_dir).exists() and pg_ctl.exists():
         subprocess.run(
             [str(pg_ctl), "-D", str(data_dir), "-m", "immediate", "stop"],
-            capture_output=True,
-            text=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
     if base_dir and Path(base_dir).exists():
         shutil.rmtree(base_dir, ignore_errors=True)

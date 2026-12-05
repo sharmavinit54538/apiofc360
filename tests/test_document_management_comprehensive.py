@@ -214,7 +214,7 @@ async def test_manager_reporting_hierarchy_access(transport):
             file_path=s1["file_path"],
             file_name="offer.pdf",
             file_size=s1["file_size"],
-            visibility="PRIVATE",
+            visibility="MANAGER_ONLY",
             status="PENDING",
             is_verified=False,
         )
@@ -567,6 +567,9 @@ async def test_file_upload_validation_and_magic_bytes(transport):
 
         hr = await _create_test_user_and_emp(session, comp_id, role="hr_admin")
         cat = (await session.execute(select(DocumentCategory).where(DocumentCategory.is_company == False).limit(1))).scalar_one()
+        # The API request uses a different database session, so persist its
+        # synthetic principal before issuing authenticated upload requests.
+        await session.commit()
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # 1. Fake extension: .exe disguised as pdf

@@ -54,7 +54,9 @@ async def run_in_face_worker(func: Callable[..., T], *args: Any, **kwargs: Any) 
 
     try:
         with anyio.fail_after(timeout_seconds):
-            return await anyio.to_thread.run_sync(_runner, limiter=limiter)
+            return await anyio.to_thread.run_sync(
+                _runner, abandon_on_cancel=True, limiter=limiter
+            )
     except TimeoutError as exc:
         logger.warning("Face processing exceeded timeout of %.1fs", timeout_seconds)
         raise HTTPException(

@@ -78,14 +78,14 @@ def _get_fernet() -> Fernet:
     """Return the active Fernet cipher from BIOMETRIC_ENCRYPTION_KEY. Fail closed if missing."""
     keys = _configured_primary_keys()
     if not keys:
-        raise RuntimeError("Biometric encryption key is not configured.")
+        raise BiometricEncryptionError("Biometric encryption key is not configured.")
     return _validate_fernet_key(keys[0])
 
 
 def _get_active_ring() -> list[Tuple[str, Fernet]]:
     keys = _configured_primary_keys()
     if not keys:
-        raise RuntimeError("Biometric encryption key is not configured.")
+        raise BiometricEncryptionError("Biometric encryption key is not configured.")
     ring: list[Tuple[str, Fernet]] = []
     for key_text in keys:
         ring.append((_key_fingerprint(key_text), _validate_fernet_key(key_text)))
