@@ -84,6 +84,7 @@ services:
     environment:
       - RUN_MIGRATIONS=false
       - USE_CELERY=true
+      - ENVIRONMENT=${ENVIRONMENT:-local}
     env_file:
       - .env
     extra_hosts:
@@ -115,6 +116,7 @@ services:
     command: celery -A app.workers.celery_app worker -Q default,resume_parsing,notifications --concurrency=1 --max-tasks-per-child=50 --loglevel=info
     environment:
       - RUN_MIGRATIONS=false
+      - ENVIRONMENT=${ENVIRONMENT:-local}
     env_file:
       - .env
     extra_hosts:
@@ -149,6 +151,7 @@ services:
     environment:
       - RUN_MIGRATIONS=false
       - USE_CELERY=true
+      - ENVIRONMENT=${ENVIRONMENT:-local}
     env_file:
       - .env
     extra_hosts:
@@ -178,6 +181,7 @@ services:
     command: celery -A app.workers.celery_app beat --loglevel=info
     environment:
       - RUN_MIGRATIONS=false
+      - ENVIRONMENT=${ENVIRONMENT:-local}
     env_file:
       - .env
     extra_hosts:
