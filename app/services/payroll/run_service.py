@@ -2379,7 +2379,7 @@ class PayrollRunService:
             )
         pay_components = list((await session.execute(component_stmt)).scalars().all())
 
-        pending_arrears = await ArrearService.pending_for_run(session, run)
+        pending_arrears = await ArrearService.pending_for_run(session, run, claim=True)
         arrears_by_employee: dict[uuid.UUID, list[ArrearLedger]] = {}
         for arrear in pending_arrears:
             arrears_by_employee.setdefault(arrear.employee_id, []).append(arrear)
@@ -3617,7 +3617,7 @@ class PayrollRunService:
             arrear for emp in eligible_employees
             for arrear in arrears_by_employee.get(emp.id, [])
         ]
-        ArrearService.mark_applied(consumed_arrears, run.id)
+        ArrearService.mark_applied(consumed_arrears, run.id, target_period_id=run.period_id)
         run.total_employees = processed_count
         run.total_gross_paise = total_gross_paise
         run.total_deductions_paise = total_deductions_paise
