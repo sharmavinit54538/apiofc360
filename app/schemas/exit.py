@@ -356,6 +356,9 @@ class FnfPreviewResponse(BaseModel):
     net_payable_amount: float
     payment_status: str
 
+    # None means the calculator did not supply reconciliation diagnostics.
+    finalization_blockers: list[str] | None = None
+
 
 # ---------------------------------------------------------------------------
 # Exit Document Schemas

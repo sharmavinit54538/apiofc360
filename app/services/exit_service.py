@@ -1592,11 +1592,43 @@ class ExitService:
             logger.exception("reconcile_fnf_ledgers error", exc_info=exc)
             raise AppException(message="Failed to inspect FNF ledger reconciliation state.", status_code=status.HTTP_400_BAD_REQUEST) from exc
 
-    async def submit_fnf(self, exit_uuid: uuid.UUID, payload: FnfCreate) -> FnfResponse:
+    async def submit_fnf(
+        self,
+        exit_uuid: uuid.UUID,
+        payload: FnfCreate,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+        actor_role: str | None = None,
+        actor_company_id: uuid.UUID | None = None,
+    ) -> FnfResponse:
         try:
+            if (
+                not isinstance(actor_user_id, uuid.UUID)
+                or not actor_user_id.int
+                or not isinstance(actor_company_id, uuid.UUID)
+                or not actor_company_id.int
+                or not actor_role
+                or self._normalize_role(actor_role) in {"super_admin", "superadmin", "platform_admin", "root", "super_administrator"}
+            ):
+                raise AppException(message="Authenticated tenant financial actor required.", status_code=status.HTTP_403_FORBIDDEN)
             exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+            if exit_obj.company_id != actor_company_id or exit_obj.is_deleted:
+                raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+            # Trusted internal callers must supply the authenticated tenant context.
+            # The API boundary independently enforces PAYROLL_FNF_MANAGE.
+            actor_employee = await self.employee_repo.get_by_user_id(actor_user_id)
+            if actor_employee is not None:
+                if (
+                    actor_employee.company_id != actor_company_id
+                    or actor_employee.user_id != actor_user_id
+                    or actor_employee.is_deleted
+                    or actor_employee.id == exit_obj.employee_id
+                ):
+                    raise AppException(message="Cannot submit FnF for your own profile or another organization.", status_code=status.HTTP_403_FORBIDDEN)
 
             eligible_statuses = {
                 ExitStatus.HR_APPROVED.value,
@@ -1661,8 +1693,8 @@ class ExitService:
                     exit_details=exit_details,
                     remarks="Created from Exit Management using the authoritative Payroll V2 calculator.",
                     company_id=exit_obj.company_id,
-                    user_id=exit_obj.initiated_by,
-                    user_role=exit_obj.initiated_by_role,
+                    user_id=actor_user_id,
+                    user_role=actor_role,
                     exit_id=exit_uuid,
                     initial_status="CALCULATED",
                     commit=False,

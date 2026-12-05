@@ -328,7 +328,7 @@ class TestExitDocumentAuthorization:
         from app.core.exceptions import AppException
 
         other_employee_id = uuid.uuid4()
-        claims = {"role": "employee", "company_id": str(sample_employee.company_id), "sub": str(uuid.uuid4())}
+        claims = {"role": "employee", "company_id": str(sample_employee.company_id), "sub": str(sample_employee.user_id)}
 
         mock_exit = create_mock_exit(sample_exit_id, other_employee_id, "SUBMITTED")
         mock_exit.company_id = sample_employee.company_id
@@ -807,8 +807,16 @@ class TestPreventFakePaidState:
         )
 
         with patch("app.services.payroll.full_and_final_service.FullAndFinalService.create_settlement", new_callable=AsyncMock, return_value=payroll_fnf) as create_settlement:
-            await service.submit_fnf(sample_exit_id, payload)
+            actor_id = uuid.uuid4()
+            maker = MockEmployee(uuid.uuid4(), sample_employee.company_id, actor_id)
+            service.employee_repo.get_by_user_id = AsyncMock(return_value=maker)
+            await service.submit_fnf(
+                sample_exit_id, payload, actor_user_id=actor_id,
+                actor_role="hr_admin", actor_company_id=sample_employee.company_id,
+            )
         create_settlement.assert_awaited_once()
+        assert create_settlement.await_args.kwargs["user_id"] == actor_id
+        assert create_settlement.await_args.kwargs["user_role"] == "hr_admin"
         assert create_settlement.await_args.kwargs["exit_id"] == sample_exit_id
         assert create_settlement.await_args.kwargs["initial_status"] == "CALCULATED"
         assert create_settlement.await_args.kwargs["commit"] is False

@@ -29,7 +29,9 @@ class ExitStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
-# Terminal statuses that cannot be transitioned from
+# Rejected exits are inactive for uniqueness purposes. The explicit legacy
+# re-application transition remains for compatibility; new applications should
+# create a new exit record, and callers must enforce the employment lifecycle.
 TERMINAL_STATUSES: FrozenSet[ExitStatus] = frozenset({
     ExitStatus.COMPLETED,
     ExitStatus.CANCELLED,
@@ -37,25 +39,14 @@ TERMINAL_STATUSES: FrozenSet[ExitStatus] = frozenset({
     ExitStatus.HR_REJECTED,
 })
 
-# Statuses that represent an "active" exit (not terminal)
-ACTIVE_STATUSES: FrozenSet[ExitStatus] = frozenset({
-    ExitStatus.DRAFT,
-    ExitStatus.SUBMITTED,
-    ExitStatus.PENDING_MANAGER_APPROVAL,
-    ExitStatus.MANAGER_APPROVED,
-    ExitStatus.PENDING_HR_APPROVAL,
-    ExitStatus.HR_APPROVED,
-    ExitStatus.NOTICE_PERIOD,
-    ExitStatus.KNOWLEDGE_TRANSFER_PENDING,
-    ExitStatus.ASSET_RETURN_PENDING,
-    ExitStatus.NO_DUES_PENDING,
-    ExitStatus.EXIT_INTERVIEW_PENDING,
-    ExitStatus.FNF_PENDING,
-    ExitStatus.FNF_FINALIZED,
-    ExitStatus.SETTLED,
-})
+# Keep this partition aligned with the database partial unique index.
+ACTIVE_STATUSES: FrozenSet[ExitStatus] = frozenset(ExitStatus) - TERMINAL_STATUSES
 
 
+# This graph validates status edges only. Authorization, effective-date
+# deactivation, checklist completion and financial evidence belong to the
+# calling services. Early COMPLETED edges are intentionally retained for the
+# existing effective-date deactivation contract, not proof of payment.
 # Allowed transitions: from_status -> set of allowed to_statuses
 ALLOWED_TRANSITIONS: dict[ExitStatus, FrozenSet[ExitStatus]] = {
     ExitStatus.DRAFT: frozenset({ExitStatus.SUBMITTED, ExitStatus.CANCELLED}),
@@ -73,8 +64,8 @@ ALLOWED_TRANSITIONS: dict[ExitStatus, FrozenSet[ExitStatus]] = {
     ExitStatus.NO_DUES_PENDING: frozenset({ExitStatus.EXIT_INTERVIEW_PENDING, ExitStatus.FNF_PENDING, ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
     ExitStatus.EXIT_INTERVIEW_PENDING: frozenset({ExitStatus.FNF_PENDING, ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
     ExitStatus.FNF_PENDING: frozenset({ExitStatus.FNF_FINALIZED, ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
-    ExitStatus.FNF_FINALIZED: frozenset({ExitStatus.SETTLED, ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
-    ExitStatus.SETTLED: frozenset({ExitStatus.COMPLETED, ExitStatus.CANCELLED}),
+    ExitStatus.FNF_FINALIZED: frozenset({ExitStatus.SETTLED, ExitStatus.COMPLETED}),
+    ExitStatus.SETTLED: frozenset({ExitStatus.COMPLETED}),
     ExitStatus.COMPLETED: frozenset(),  # Terminal
     ExitStatus.CANCELLED: frozenset(),  # Terminal
 }
@@ -82,87 +73,66 @@ ALLOWED_TRANSITIONS: dict[ExitStatus, FrozenSet[ExitStatus]] = {
 
 @dataclass(frozen=True)
 class TransitionResult:
-    """Result of a state transition validation."""
+    """Result of a state transition validation; invalid inputs have no enum."""
     allowed: bool
-    from_status: ExitStatus
-    to_status: ExitStatus
+    from_status: ExitStatus | None
+    to_status: ExitStatus | None
     reason: str | None = None
 
 
-def validate_transition(from_status: str, to_status: str) -> TransitionResult:
-    """Validate if a status transition is allowed.
-    
-    Args:
-        from_status: Current status
-        to_status: Target status
-        
-    Returns:
-        TransitionResult with validation outcome
-    """
+def _parse_status(status: object) -> ExitStatus | None:
+    """Parse canonical strings/enums without silently normalizing legacy states."""
+    if isinstance(status, ExitStatus):
+        return status
+    if not isinstance(status, str):
+        return None
     try:
-        from_enum = ExitStatus(from_status.upper())
-        to_enum = ExitStatus(to_status.upper())
-    except ValueError as e:
-        return TransitionResult(
-            allowed=False,
-            from_status=ExitStatus(from_status.upper()) if from_status.upper() in ExitStatus.__members__ else ExitStatus.DRAFT,
-            to_status=ExitStatus(to_status.upper()) if to_status.upper() in ExitStatus.__members__ else ExitStatus.DRAFT,
-            reason=f"Invalid status value: {e}"
-        )
-    
-    # Terminal states cannot transition out (except explicit re-application from rejection)
-    if from_enum in TERMINAL_STATUSES:
-        # Allow re-application from rejection states
-        if from_enum in {ExitStatus.MANAGER_REJECTED, ExitStatus.HR_REJECTED} and to_enum == ExitStatus.SUBMITTED:
-            return TransitionResult(allowed=True, from_status=from_enum, to_status=to_enum)
+        return ExitStatus(status.strip().upper())
+    except ValueError:
+        return None
+
+
+def validate_transition(from_status: str, to_status: str) -> TransitionResult:
+    """Validate a structural status edge, not authorization or prerequisites."""
+    from_enum = _parse_status(from_status)
+    to_enum = _parse_status(to_status)
+    if from_enum is None or to_enum is None:
         return TransitionResult(
             allowed=False,
             from_status=from_enum,
             to_status=to_enum,
-            reason=f"Cannot transition from terminal status '{from_enum.value}'"
+            reason="Invalid status value: current and target must be canonical exit statuses.",
         )
-    
+
     allowed_targets = ALLOWED_TRANSITIONS.get(from_enum, frozenset())
     if to_enum not in allowed_targets:
-        return TransitionResult(
-            allowed=False,
-            from_status=from_enum,
-            to_status=to_enum,
-            reason=f"Invalid transition from '{from_enum.value}' to '{to_enum.value}'. Allowed: {[s.value for s in allowed_targets]}"
+        reason = (
+            f"Cannot transition from terminal status '{from_enum.value}'"
+            if from_enum in TERMINAL_STATUSES
+            else f"Invalid transition from '{from_enum.value}' to '{to_enum.value}'. "
+                 f"Allowed: {sorted(s.value for s in allowed_targets)}"
         )
-    
-    return TransitionResult(allowed=True, from_status=from_enum, to_status=to_enum)
+        return TransitionResult(False, from_enum, to_enum, reason)
+
+    return TransitionResult(True, from_enum, to_enum)
 
 
 def get_allowed_transitions(from_status: str) -> list[str]:
-    """Get list of allowed next statuses from current status."""
-    try:
-        from_enum = ExitStatus(from_status.upper())
-    except ValueError:
+    """Return deterministic structural targets; callers must enforce guards."""
+    from_enum = _parse_status(from_status)
+    if from_enum is None:
         return []
-    
-    if from_enum in TERMINAL_STATUSES:
-        if from_enum in {ExitStatus.MANAGER_REJECTED, ExitStatus.HR_REJECTED}:
-            return [ExitStatus.SUBMITTED.value]
-        return []
-    
-    return [s.value for s in ALLOWED_TRANSITIONS.get(from_enum, frozenset())]
+    return sorted(s.value for s in ALLOWED_TRANSITIONS.get(from_enum, frozenset()))
 
 
 def is_terminal(status: str) -> bool:
-    """Check if a status is terminal."""
-    try:
-        return ExitStatus(status.upper()) in TERMINAL_STATUSES
-    except ValueError:
-        return False
+    """Check whether a canonical status is inactive/terminal."""
+    return _parse_status(status) in TERMINAL_STATUSES
 
 
 def is_active(status: str) -> bool:
-    """Check if a status represents an active (non-terminal) exit."""
-    try:
-        return ExitStatus(status.upper()) in ACTIVE_STATUSES
-    except ValueError:
-        return False
+    """Check whether a canonical status is active for exit uniqueness."""
+    return _parse_status(status) in ACTIVE_STATUSES
 
 
 def get_status_display_name(status: str) -> str:
@@ -187,10 +157,10 @@ def get_status_display_name(status: str) -> str:
         ExitStatus.COMPLETED: "Completed",
         ExitStatus.CANCELLED: "Cancelled",
     }
-    try:
-        return display_names[ExitStatus(status.upper())]
-    except ValueError:
-        return status
+    parsed = _parse_status(status)
+    if parsed is not None:
+        return display_names[parsed]
+    return status if isinstance(status, str) else "Unknown"
 
 
 # Legacy status mapping for backward compatibility
@@ -203,11 +173,15 @@ LEGACY_STATUS_MAP = {
 }
 
 def normalize_legacy_status(status: str) -> ExitStatus:
-    """Normalize legacy status values to canonical ones."""
-    upper = status.upper()
-    if upper in ExitStatus.__members__:
-        return ExitStatus(upper)
-    return LEGACY_STATUS_MAP.get(upper, ExitStatus.SUBMITTED)
+    """Normalize only recognized values; unknown states require reconciliation."""
+    parsed = _parse_status(status)
+    if parsed is not None:
+        return parsed
+    if isinstance(status, str):
+        legacy = LEGACY_STATUS_MAP.get(status.strip().upper())
+        if legacy is not None:
+            return legacy
+    raise ValueError("Unknown exit status; explicit reconciliation is required.")
 
 
 __all__ = [

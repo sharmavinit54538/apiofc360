@@ -5,7 +5,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, status
 
-from app.core.rbac import require_tenant_admin, require_tenant_hr_admin, reject_super_admin_operational_access
+from app.core.rbac import normalize_operational_role, require_tenant_admin, require_tenant_hr_admin
 from app.core.exceptions import AppException
 from app.middleware.auth import get_current_user_claims
 from app.schemas.auth import APIResponse
@@ -32,10 +32,68 @@ from app.services.exit_service import ExitService, get_exit_service
 
 router = APIRouter(prefix="/exits", tags=["Exit Management"])
 
+def _tenant_context(claims: dict, *, roles: set[str] | None = None, hide_platform: bool = False) -> tuple[uuid.UUID, uuid.UUID, str]:
+    """Verified JWT context only. Normalize aliases consistently with tenant RBAC."""
+    if not isinstance(claims, dict) or not claims.get("sub"):
+        raise AppException(message="Authentication required.", status_code=401)
+    role = normalize_operational_role(claims)
+    if role == "super_admin":
+        raise AppException(message="Exit request not found." if hide_platform else "Platform administrators cannot access tenant exit workflows.", status_code=404 if hide_platform else 403)
+    if not role or (roles is not None and role not in roles):
+        raise AppException(message="Access denied.", status_code=403)
+    try:
+        actor_id = uuid.UUID(str(claims["sub"]))
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise AppException(message="Invalid authenticated user identity.", status_code=401) from exc
+    try:
+        company_id = uuid.UUID(str(claims["company_id"]))
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise AppException(message="Valid organization context required.", status_code=403) from exc
+    if not actor_id.int or not company_id.int:
+        raise AppException(message="Invalid user or organization context.", status_code=403)
+    return actor_id, company_id, role
+
+
+async def _tenant_exit(service: ExitService, exit_id: uuid.UUID, company_id: uuid.UUID):
+    """Scope the query itself; retain defensive ownership checks on the returned row."""
+    exit_obj = await service.repo.get_exit_by_id(exit_id, company_id=company_id)
+    if (not exit_obj or exit_obj.company_id != company_id or exit_obj.is_deleted):
+        raise AppException(message="Exit request not found.", status_code=404)
+    return exit_obj
+
+
+async def _own_employee(service: ExitService, actor_id: uuid.UUID, company_id: uuid.UUID):
+    employee = await service.employee_repo.get_by_user_id(actor_id)
+    if (not employee or employee.company_id != company_id or employee.user_id != actor_id or employee.is_deleted):
+        raise AppException(message="Access denied: valid employee profile required.", status_code=403)
+    return employee
+
+
+async def _direct_report(service: ExitService, exit_obj, actor_id: uuid.UUID, company_id: uuid.UUID):
+    manager = await _own_employee(service, actor_id, company_id)
+    target = await service.employee_repo.get_by_id(exit_obj.employee_id)
+    if (not target or target.id != exit_obj.employee_id or target.company_id != company_id or target.is_deleted or target.id == manager.id or target.manager_id != manager.id):
+        raise AppException(message="Access denied: not your direct report.", status_code=403)
+
+
+async def _authorize_read(service: ExitService, exit_id: uuid.UUID, claims: dict):
+    actor_id, company_id, role = _tenant_context(claims, hide_platform=True)
+    exit_obj = await _tenant_exit(service, exit_id, company_id)
+    if role == "hr_admin":
+        return exit_obj
+    if role == "manager":
+        await _direct_report(service, exit_obj, actor_id, company_id)
+    else:
+        employee = await _own_employee(service, actor_id, company_id)
+        if employee.id != exit_obj.employee_id:
+            raise AppException(message="Access denied.", status_code=403)
+    return exit_obj
+
+
 
 # Helper dependency to enforce Manager, HR or Admin role
 async def require_manager_or_hr_or_admin(claims: Annotated[dict, Depends(get_current_user_claims)]) -> dict:
-    role = reject_super_admin_operational_access(claims)
+    _, _, role = _tenant_context(claims)
     if role not in {"hr_admin", "manager"}:
         raise AppException(message="Access denied.", status_code=status.HTTP_403_FORBIDDEN)
     normalized_claims = dict(claims)
@@ -44,7 +102,7 @@ async def require_manager_or_hr_or_admin(claims: Annotated[dict, Depends(get_cur
 
 
 async def require_exit_manager(claims: Annotated[dict, Depends(get_current_user_claims)]) -> dict:
-    role = reject_super_admin_operational_access(claims)
+    _, _, role = _tenant_context(claims)
     if role != "manager":
         raise AppException(message="Manager access required.", status_code=status.HTTP_403_FORBIDDEN)
     normalized_claims = dict(claims)
@@ -68,7 +126,8 @@ async def submit_resignation(
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitResponse]:
     """Submit resignation request. Employee only. Enforces one active request rule."""
-    user_id = uuid.UUID(claims["sub"])
+    user_id, company_id, _ = _tenant_context(claims)
+    await _own_employee(service, user_id, company_id)
     res = await service.submit_resignation(user_id, payload)
     return APIResponse[ExitResponse](
         success=True,
@@ -94,16 +153,19 @@ async def hr_initiate_exit(
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitResponse]:
     """HR/Admin initiates exit on behalf of employee.
-    
+
     Supports: termination, retirement, contract_end, layoff, mutual_separation,
     probation_failure, medical_separation, death.
-    
+
     Requires employee_id, last_working_date, exit_type, reason.
     For termination/layoff: effective_date recommended.
     For retirement/contract_end: effective_date mandatory.
     """
-    actor_user_id = uuid.UUID(claims["sub"])
-    actor_role = claims.get("role")
+    actor_user_id, company_id, actor_role = _tenant_context(claims, roles={"hr_admin"})
+    await _own_employee(service, actor_user_id, company_id)
+    target = await service.employee_repo.get_by_id(payload.employee_id)
+    if not target or target.company_id != company_id or target.is_deleted:
+        raise AppException(message="Employee not found.", status_code=404)
     res = await service.hr_initiate_exit(payload, actor_user_id, actor_role)
     return APIResponse[ExitResponse](
         success=True,
@@ -123,7 +185,8 @@ async def get_my_request(
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitResponse]:
     """Retrieve details of own resignation request."""
-    user_id = uuid.UUID(claims["sub"])
+    user_id, company_id, _ = _tenant_context(claims)
+    await _own_employee(service, user_id, company_id)
     res = await service.get_my_request(user_id)
     return APIResponse[ExitResponse](
         success=True,
@@ -143,7 +206,8 @@ async def cancel_my_request(
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[None]:
     """Cancel own active resignation request. Allowed only before HR/Notice period starts."""
-    user_id = uuid.UUID(claims["sub"])
+    user_id, company_id, _ = _tenant_context(claims)
+    await _own_employee(service, user_id, company_id)
     await service.cancel_my_request(user_id)
     return APIResponse[None](
         success=True,
@@ -168,8 +232,8 @@ async def get_exit_stats(
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitDashboardStats]:
     """Retrieve offboarding metrics counts. Admin and HR only with tenant scoping."""
-    # The service layer handles tenant filtering via the repository
-    stats = await service.get_dashboard_stats(uuid.UUID(claims["company_id"]))
+    _, company_id, _ = _tenant_context(claims, roles={"hr_admin"})
+    stats = await service.get_dashboard_stats(company_id)
     return APIResponse[ExitDashboardStats](
         success=True,
         message="Exit dashboard statistics retrieved successfully.",
@@ -192,13 +256,13 @@ async def list_exits(
     limit: int = Query(20, ge=1, le=100),
 ) -> APIResponse[ExitListResponse]:
     """List exits. Admin and HR only with tenant scoping."""
-    # The service layer handles tenant filtering via the repository
+    _, company_id, _ = _tenant_context(claims, roles={"hr_admin"})
     result = await service.list_exits(
         status_filter=status_filter,
         search=search,
         page=page,
         limit=limit,
-        company_id=uuid.UUID(claims["company_id"]),
+        company_id=company_id,
     )
     return APIResponse[ExitListResponse](
         success=True,
@@ -219,31 +283,7 @@ async def get_exit(
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitResponse]:
     """Retrieve full exit details. Manager, HR, and Admin only with tenant validation."""
-    user_id = uuid.UUID(claims["sub"])
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate resource ownership
-    if role not in {"hr_admin", "manager"}:
-        employee = await service.employee_repo.get_by_user_id(user_id)
-        if not employee or employee.id != exit_obj.employee_id:
-            raise AppException(message="Access denied.", status_code=status.HTTP_403_FORBIDDEN)
-    elif role == "manager":
-        employee = await service.employee_repo.get_by_user_id(user_id)
-        if not employee:
-            raise AppException(message="Access denied.", status_code=status.HTTP_403_FORBIDDEN)
-        exit_employee = await service.employee_repo.get_by_id(exit_obj.employee_id)
-        if not exit_employee or exit_employee.manager_id != employee.id:
-            raise AppException(message="Access denied: not your direct report.", status_code=status.HTTP_403_FORBIDDEN)
-    
+    await _authorize_read(service, id, claims)
     res = await service.get_exit(id)
     return APIResponse[ExitResponse](
         success=True,
@@ -265,18 +305,8 @@ async def hr_approve(
     remarks: str | None = Query(None),
 ) -> APIResponse[ExitResponse]:
     """HR approves candidate resignation request. Admin and HR only with tenant validation."""
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    actor_id = uuid.UUID(str(claims["sub"])) if claims.get("sub") else None
+    actor_id, company_id, _ = _tenant_context(claims, roles={"hr_admin"})
+    await _tenant_exit(service, id, company_id)
     res = await service.hr_approve(id, remarks, actor_user_id=actor_id)
     return APIResponse[ExitResponse](
         success=True,
@@ -298,18 +328,8 @@ async def hr_reject(
     remarks: str | None = Query(None),
 ) -> APIResponse[ExitResponse]:
     """HR rejects resignation request. Admin and HR only with tenant validation."""
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    actor_id = uuid.UUID(str(claims["sub"])) if claims.get("sub") else None
+    actor_id, company_id, _ = _tenant_context(claims, roles={"hr_admin"})
+    await _tenant_exit(service, id, company_id)
     res = await service.hr_reject(id, remarks, actor_user_id=actor_id)
     return APIResponse[ExitResponse](
         success=True,
@@ -330,18 +350,8 @@ async def start_notice_period(
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitResponse]:
     """HR triggers notice period status transition. Admin and HR only with tenant validation."""
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    actor_id = uuid.UUID(str(claims["sub"])) if claims.get("sub") else None
+    actor_id, company_id, _ = _tenant_context(claims, roles={"hr_admin"})
+    await _tenant_exit(service, id, company_id)
     res = await service.start_notice_period(id, actor_user_id=actor_id)
     return APIResponse[ExitResponse](
         success=True,
@@ -361,19 +371,9 @@ async def complete_exit(
     claims: Annotated[dict, Depends(require_tenant_hr_admin)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitResponse]:
-    """Trigger final exit completion. Validates KT, asset returns, clearances, and FNF payment. Deactivates employee login account. Admin and HR only with tenant validation."""
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    actor_id = uuid.UUID(str(claims["sub"])) if claims.get("sub") else None
+    """Deactivate access at the authorized effective date; settlement follows its own workflow."""
+    actor_id, company_id, _ = _tenant_context(claims, roles={"hr_admin"})
+    await _tenant_exit(service, id, company_id)
     res = await service.complete_exit(id, actor_user_id=actor_id)
     return APIResponse[ExitResponse](
         success=True,
@@ -400,7 +400,9 @@ async def manager_approve(
     remarks: str | None = Query(None),
 ) -> APIResponse[ExitResponse]:
     """Manager approves employee resignation. Manager/HR/Admin only."""
-    actor_user_id = uuid.UUID(claims["sub"])
+    actor_user_id, company_id, _ = _tenant_context(claims, roles={"manager"})
+    exit_obj = await _tenant_exit(service, id, company_id)
+    await _direct_report(service, exit_obj, actor_user_id, company_id)
     res = await service.manager_approve(id, remarks, actor_user_id)
     return APIResponse[ExitResponse](
         success=True,
@@ -422,7 +424,9 @@ async def manager_reject(
     remarks: str | None = Query(None),
 ) -> APIResponse[ExitResponse]:
     """Manager rejects employee resignation. Manager/HR/Admin only."""
-    actor_user_id = uuid.UUID(claims["sub"])
+    actor_user_id, company_id, _ = _tenant_context(claims, roles={"manager"})
+    exit_obj = await _tenant_exit(service, id, company_id)
+    await _direct_report(service, exit_obj, actor_user_id, company_id)
     res = await service.manager_reject(id, remarks, actor_user_id)
     return APIResponse[ExitResponse](
         success=True,
@@ -444,23 +448,10 @@ async def knowledge_transfer_complete(
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[KTResponse]:
     """Verify and complete candidate knowledge transfer details. Manager/HR/Admin only with tenant validation."""
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
+    actor_id, company_id, role = _tenant_context(claims, roles={"hr_admin", "manager"})
+    exit_obj = await _tenant_exit(service, id, company_id)
     if role == "manager":
-        manager = await service.employee_repo.get_by_user_id(uuid.UUID(claims["sub"]))
-        target = await service.employee_repo.get_by_id(exit_obj.employee_id)
-        if not manager or not target or target.manager_id != manager.id:
-            raise AppException(message="Access denied: not your direct report.", status_code=status.HTTP_403_FORBIDDEN)
-    
+        await _direct_report(service, exit_obj, actor_id, company_id)
     kt = await service.complete_kt(id, payload)
     return APIResponse[KTResponse](
         success=True,
@@ -487,31 +478,7 @@ async def get_assets_checklist(
 ) -> APIResponse[list[AssetReturnResponse]]:
     """Get checklist details of assigned assets and return status.
     Validates tenant ownership and employee/HR/manager authorization."""
-    user_id = uuid.UUID(claims["sub"])
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate resource ownership
-    if role not in {"hr_admin", "manager"}:
-        employee = await service.employee_repo.get_by_user_id(user_id)
-        if not employee or employee.id != exit_obj.employee_id:
-            raise AppException(message="Access denied.", status_code=status.HTTP_403_FORBIDDEN)
-    elif role == "manager":
-        employee = await service.employee_repo.get_by_user_id(user_id)
-        if not employee:
-            raise AppException(message="Access denied.", status_code=status.HTTP_403_FORBIDDEN)
-        exit_employee = await service.employee_repo.get_by_id(exit_obj.employee_id)
-        if not exit_employee or exit_employee.manager_id != employee.id:
-            raise AppException(message="Access denied: not your direct report.", status_code=status.HTTP_403_FORBIDDEN)
-    
+    await _authorize_read(service, id, claims)
     res = await service.get_assets(id)
     return APIResponse[list[AssetReturnResponse]](
         success=True,
@@ -534,18 +501,8 @@ async def return_asset(
 ) -> APIResponse[AssetReturnResponse]:
     """Verify and update company asset return status. Admin and HR only with tenant validation.
     Also syncs with canonical Asset Inventory when marked RETURNED."""
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    actor_user_id = uuid.UUID(claims["sub"])
-    
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
+    actor_user_id, company_id, _ = _tenant_context(claims, roles={"hr_admin", "it_admin"})
+    await _tenant_exit(service, id, company_id)
     res = await service.return_asset(id, payload, actor_user_id)
     return APIResponse[AssetReturnResponse](
         success=True,
@@ -573,14 +530,10 @@ async def update_clearance(
 ) -> APIResponse[ClearanceResponse]:
     """Verify and check IT, HR, Finance, Admin clearance statuses. Admin and HR only with tenant validation.
     Creates auditable DepartmentalClearance records with approver identity and timestamp."""
-    role = reject_super_admin_operational_access(claims)
-    company_id = uuid.UUID(claims["company_id"])
-    actor_user_id = uuid.UUID(claims["sub"])
-    
-    exit_obj = await service.repo.get_exit_by_id(id, company_id=company_id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
+    actor_user_id, company_id, role = _tenant_context(
+        claims, roles={"hr_admin", "it_admin", "finance_admin", "payroll_admin", "org_owner", "manager"}
+    )
+    await _tenant_exit(service, id, company_id)
     res = await service.update_clearance(id, payload, actor_user_id, role)
     return APIResponse[ClearanceResponse](
         success=True,
@@ -607,17 +560,8 @@ async def submit_exit_interview(
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitInterviewResponse]:
     """Submit details of conducting exit interview. Admin and HR only with tenant validation."""
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
+    _, company_id, _ = _tenant_context(claims, roles={"hr_admin"})
+    await _tenant_exit(service, id, company_id)
     res = await service.submit_exit_interview(id, payload)
     return APIResponse[ExitInterviewResponse](
         success=True,
@@ -651,12 +595,10 @@ async def get_fnf_preview(
         _require_tenant_id,
     )
 
+    _tenant_context(claims)
     _require_payroll_permission(claims, PAYROLL_FNF_MANAGE, PAYROLL_FNF_APPROVE, PAYROLL_READ)
     company_id = _require_tenant_id(claims)
-
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
+    await _tenant_exit(service, id, company_id)
 
     res = await service.get_fnf_preview(id)
     return APIResponse[FnfPreviewResponse](
@@ -682,14 +624,13 @@ async def submit_fnf(
     """HR creates/calculates FNF settlement numbers with tenant isolation and approval workflow."""
     from app.api.payroll.permissions import PAYROLL_FNF_MANAGE, _require_payroll_permission, _require_tenant_id
 
+    actor_id, _, role = _tenant_context(claims)
     _require_payroll_permission(claims, PAYROLL_FNF_MANAGE)
     company_id = _require_tenant_id(claims)
-
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-
-    res = await service.submit_fnf(id, payload)
+    await _tenant_exit(service, id, company_id)
+    res = await service.submit_fnf(
+        id, payload, actor_user_id=actor_id, actor_role=role, actor_company_id=company_id
+    )
     return APIResponse[FnfResponse](
         success=True,
         message="Full & Final settlement details updated.",
@@ -709,7 +650,7 @@ from datetime import date
 
 class FnfPaymentConfirmRequest(BaseModel):
     payment_reference: str = Field(..., min_length=4, max_length=100, description="Payment reference used for authorized manual reconciliation")
-    payment_amount: Decimal = Field(..., ge=0, description="Payment amount in INR")
+    payment_amount: Decimal = Field(..., gt=0, decimal_places=2, description="Actual confirmed payment amount in INR")
     payment_date: date = Field(..., description="Date of payment")
     bank_utr: str = Field(..., min_length=4, max_length=100, description="Bank UTR required for authorized manual reconciliation")
     remarks: str | None = Field(None, max_length=1000)
@@ -729,21 +670,20 @@ async def confirm_fnf_payment(
 ) -> APIResponse[FnfResponse]:
     """Confirm FNF payment with full audit trail, maker-checker, exact amount, and UTR."""
     from app.api.payroll.permissions import (
-        PAYROLL_FNF_APPROVE,
         PAYROLL_PAYMENT_RECONCILE,
         _require_payroll_permission,
         _require_tenant_id,
     )
 
-    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE, PAYROLL_FNF_APPROVE)
+    actor_user_id, _, role = _tenant_context(claims)
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE)
     company_id = _require_tenant_id(claims)
-    role = claims.get("role")
-    actor_user_id = uuid.UUID(claims["sub"])
+    await _tenant_exit(service, id, company_id)
+    if not payload.remarks or not payload.remarks.strip():
+        raise AppException(message="Authorized bank reconciliation evidence is required in remarks.", status_code=422)
+    if len(payload.payment_reference.strip()) < 4 or len(payload.bank_utr.strip()) < 4:
+        raise AppException(message="Payment reference and bank UTR are required.", status_code=422)
 
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
     res = await service.confirm_fnf_payment(
         exit_uuid=id,
         payment_reference=payload.payment_reference,
@@ -752,7 +692,7 @@ async def confirm_fnf_payment(
         actor_user_id=actor_user_id,
         actor_role=role,
         bank_utr=payload.bank_utr,
-        remarks=payload.remarks,
+        remarks=payload.remarks.strip(),
     )
     return APIResponse[FnfResponse](
         success=True,
@@ -779,32 +719,7 @@ async def get_exit_documents(
 ) -> APIResponse[list[ExitDocumentResponse]]:
     """Retrieve experience, relieving letters, and salary certificates for the exit request.
     Validates tenant ownership and employee/HR/manager authorization."""
-    user_id = uuid.UUID(claims["sub"])
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate resource ownership: employee can access own, HR/Admin/Manager can access
-    if role not in {"hr_admin", "manager"}:
-        employee = await service.employee_repo.get_by_user_id(user_id)
-        if not employee or employee.id != exit_obj.employee_id:
-            raise AppException(message="Access denied.", status_code=status.HTTP_403_FORBIDDEN)
-    elif role == "manager":
-        # Manager must manage this employee
-        employee = await service.employee_repo.get_by_user_id(user_id)
-        if not employee:
-            raise AppException(message="Access denied.", status_code=status.HTTP_403_FORBIDDEN)
-        exit_employee = await service.employee_repo.get_by_id(exit_obj.employee_id)
-        if not exit_employee or exit_employee.manager_id != employee.id:
-            raise AppException(message="Access denied: not your direct report.", status_code=status.HTTP_403_FORBIDDEN)
-    
+    await _authorize_read(service, id, claims)
     res = await service.get_documents(id)
     return APIResponse[list[ExitDocumentResponse]](
         success=True,
@@ -825,18 +740,9 @@ async def generate_exit_documents(
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[list[ExitDocumentResponse]]:
     """Trigger generation of Relieving and Experience letters. Admin and HR only with tenant validation."""
-    role = claims.get("role")
-    company_id = claims.get("company_id")
-    
-    exit_obj = await service.repo.get_exit_by_id(id)
-    if not exit_obj:
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    # Validate tenant isolation
-    if role == "super_admin" or not company_id or str(exit_obj.company_id) != str(company_id):
-        raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
-    
-    res = await service.generate_exit_documents(id, actor_id=uuid.UUID(claims["sub"]))
+    actor_id, company_id, _ = _tenant_context(claims, roles={"hr_admin"})
+    await _tenant_exit(service, id, company_id)
+    res = await service.generate_exit_documents(id, actor_id=actor_id)
     return APIResponse[list[ExitDocumentResponse]](
         success=True,
         message="Exit documents generated successfully.",
