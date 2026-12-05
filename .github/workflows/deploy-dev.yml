@@ -1,97 +1,52 @@
 name: Deploy Dev Server
 
 on:
-  push:
-    branches:
-      - dev
   workflow_dispatch:
 
-env:
-  COMPOSE_PROJECT_NAME: apiofc360
+concurrency:
+  group: ofc360-compose-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   deploy:
-    name: Deploy via Docker Compose
     runs-on: dev
-
+    timeout-minutes: 90
     steps:
-      - name: Ensure clean workspace permissions
-        run: sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" 2>/dev/null || true
-
-      - name: Sync latest code in workspace
-        uses: actions/checkout@v4
-
-      - name: Setup .env
+      - uses: actions/checkout@v4
+      - name: Load deployment environment
         env:
           DEV_ENV: ${{ secrets.DEV_ENV }}
         run: |
+          set -euo pipefail
+          umask 077
           if [ -n "$DEV_ENV" ]; then
             printf '%s\n' "$DEV_ENV" > .env
-            echo "[Deploy] Loaded .env from DEV_ENV secret."
           elif [ -r /root/apiofc360/.env ]; then
             cp /root/apiofc360/.env .env
-            echo "[Deploy] Copied .env from /root/apiofc360/.env."
-          elif sudo -n test -f /root/apiofc360/.env 2>/dev/null; then
-            sudo -n cp /root/apiofc360/.env .env
-            sudo -n chown "$(id -u):$(id -g)" .env
-            echo "[Deploy] Copied .env from /root/apiofc360/.env (via sudo)."
-          elif [ -f .env ]; then
-            echo "[Deploy] Using existing workspace .env."
           else
-            echo "[Deploy] ERROR: .env missing. Set DEV_ENV secret or place .env at /root/apiofc360/.env."
+            echo '[Deploy] No readable environment file.' >&2
             exit 1
           fi
           docker compose config --quiet
-          echo "[Deploy] .env verified."
-
-      - name: Tag current image for rollback
+      - name: Preserve current healthy image
         run: |
-          docker tag apiofc360-app:latest ofc360-app:rollback 2>/dev/null || true
-          echo "[Deploy] Tagged current image as :rollback"
-
-      - name: Build new Docker image with new git hash
-        env:
-          SHORT_SHA: ${{ github.sha }}
-        run: |
-          SHORT_SHA="${SHORT_SHA:0:7}"
-          echo "[Deploy] Building single shared Docker image for git hash: $SHORT_SHA"
-          docker compose build api
-          docker tag apiofc360-app:latest "ofc360-app:${SHORT_SHA}" 2>/dev/null || true
-
-      - name: Restart app containers
-        id: restart
-        run: |
-          docker compose up -d --wait --no-recreate db redis
-          docker compose --profile ai up -d --no-recreate ollama
-          docker compose up -d --force-recreate --no-build --no-deps api celery_worker celery_beat
-
-      - name: Health check
-        run: |
-          for i in $(seq 1 12); do
-            echo "[Deploy] Health check attempt $i/12..."
-            if curl -sf http://127.0.0.1:8000/health >/dev/null || curl -sf -k https://api.ofc360.com/health >/dev/null; then
-              echo "[Deploy] Health check passed."
-              exit 0
-            fi
-            sleep 5
-          done
-
-          echo "[Deploy] ERROR: Health check failed!"
-          docker compose ps
-          docker compose logs --tail=100 api celery_worker celery_beat
-          exit 1
-
-      - name: Rollback on failure
-        if: failure() && steps.restart.outcome != 'skipped'
-        run: |
-          if docker image inspect ofc360-app:rollback >/dev/null 2>&1; then
-            docker tag ofc360-app:rollback apiofc360-app:latest
-            docker compose up -d --force-recreate --no-build --no-deps api celery_worker celery_beat
-            echo "[Deploy] Rollback completed."
-          else
-            echo "[Deploy] Warning: No :rollback image found."
+          set -euo pipefail
+          previous_image="$(docker compose images -q api | head -n 1)"
+          if [ -n "$previous_image" ]; then
+            docker tag "$previous_image" "ofc360-app:rollback-${GITHUB_RUN_ID}"
           fi
-
-      - name: Clean up old images
-        if: success()
-        run: docker image prune -f
+      - name: Build and validate image
+        run: |
+          set -euo pipefail
+          docker compose build api
+          docker compose run --rm --no-deps -e RUN_MIGRATIONS=false api python -m compileall -q app alembic scripts
+          docker compose run --rm --no-deps -e RUN_MIGRATIONS=false api python -m pytest -q tests/test_alembic_single_head.py tests/test_migrations_match_models.py
+      - name: Deploy after protected backup
+        env:
+          HEALTH_CHECK_MAX_ATTEMPTS: 30
+          HEALTH_CHECK_INTERVAL_SECONDS: 5
+          HEALTH_CHECK_REQUEST_TIMEOUT_SECONDS: 10
+        run: bash scripts/deploy_compose.sh

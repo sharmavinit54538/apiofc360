@@ -82,7 +82,7 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      - RUN_MIGRATIONS=true
+      - RUN_MIGRATIONS=false
       - USE_CELERY=true
     env_file:
       - .env
@@ -95,6 +95,12 @@ services:
         condition: service_healthy
     volumes:
       - uploads_data:/app/uploads
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--max-time", "5", "http://127.0.0.1:8000/health/ready"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 60s
     deploy:
       resources:
         limits:
@@ -147,6 +153,12 @@ services:
       - .env
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.workers.celery_app inspect ping -d celery@$$HOSTNAME"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     depends_on:
       redis:
         condition: service_healthy
@@ -179,6 +191,12 @@ services:
         condition: service_started
     volumes:
       - uploads_data:/app/uploads
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f '[c]elery.*beat' >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     deploy:
       resources:
         limits:

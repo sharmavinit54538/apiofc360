@@ -919,6 +919,95 @@ class PayrollRunService:
         return run
 
     @classmethod
+    async def _lock_calculated_sources(cls, session: AsyncSession, run: PayrollRun) -> None:
+        """Reconcile existing regular-payroll source snapshots before finalization.
+
+        This is not a shared FnF reservation protocol. Missing or stale source
+        evidence requires review; do not silently lock unrelated period inputs.
+        Called while the caller holds the payroll run row lock.
+        """
+        def conflict(message: str) -> None:
+            raise HTTPException(status_code=409, detail={
+                "code": "PAYROLL_SOURCE_RECONCILIATION_REQUIRED",
+                "message": message,
+            })
+
+        if run.company_id is None:
+            conflict("Payroll run has no tenant; source reconciliation is required.")
+        lines = list((await session.execute(
+            select(PayrollRunEmployee).where(PayrollRunEmployee.run_id == run.id)
+        )).scalars().all())
+        if len(lines) != run.total_employees or not lines:
+            conflict("Committed employee postings are missing or do not match run totals.")
+
+        expected_vars: dict[uuid.UUID, tuple[uuid.UUID, dict]] = {}
+        expected_arrears: dict[uuid.UUID, tuple[uuid.UUID, dict]] = {}
+        for line in lines:
+            if line.company_id != run.company_id:
+                conflict("Employee posting belongs to a different tenant.")
+            snapshot = line.applied_inputs_snapshot
+            if not isinstance(snapshot, dict):
+                conflict("Employee source snapshot is missing. Reconciliation is required.")
+            for field, expected in (("arrears", expected_arrears), ("variable_inputs", expected_vars)):
+                entries = snapshot.get(field)
+                if not isinstance(entries, list):
+                    conflict(f"Source snapshot {field} is missing or invalid.")
+                for entry in entries:
+                    if not isinstance(entry, dict) or type(entry.get("amount_paise")) is not int:
+                        conflict(f"Invalid amount in {field} snapshot.")
+                    try:
+                        source_id = uuid.UUID(str(entry.get("id")))
+                    except (ValueError, TypeError, AttributeError):
+                        conflict(f"Invalid ID in {field} snapshot.")
+                    if source_id in expected:
+                        conflict(f"Duplicate source {source_id} in {field} snapshot.")
+                    expected[source_id] = (line.employee_id, entry)
+
+        # Check all arrears assigned to this run, including unexpected postings.
+        # The calculation must have applied exactly its recorded arrear sources.
+        if await _table_available(session, "arrear_ledgers"):
+            arrear_stmt = select(ArrearLedger).where(
+                or_(ArrearLedger.applied_run_id == run.id,
+                    ArrearLedger.id.in_(list(expected_arrears))),
+            ).order_by(ArrearLedger.id).with_for_update().execution_options(populate_existing=True)
+            arrear_rows = list((await session.execute(arrear_stmt)).scalars().all())
+            if {row.id for row in arrear_rows} != set(expected_arrears):
+                conflict("Applied arrears differ from the committed calculation snapshot.")
+            for row in arrear_rows:
+                employee_id, entry = expected_arrears[row.id]
+                if (row.company_id != run.company_id or row.employee_id != employee_id
+                        or row.status != "APPLIED" or row.applied_run_id != run.id
+                        or row.target_period_id != run.period_id
+                        or row.amount_paise != entry["amount_paise"]):
+                    conflict(f"Arrear {row.id} no longer matches this run's snapshot.")
+        elif expected_arrears:
+            conflict("Arrear ledger is unavailable.")
+
+        if not expected_vars:
+            return
+        if run.period_id is None or not await _table_available(session, "variable_inputs"):
+            conflict("Variable input source table or payroll period is unavailable.")
+        var_stmt = select(VariableInput).where(
+            VariableInput.id.in_(list(expected_vars)),
+            VariableInput.company_id == run.company_id,
+        ).order_by(VariableInput.id).with_for_update().execution_options(populate_existing=True)
+        var_rows = list((await session.execute(var_stmt)).scalars().all())
+        if {row.id for row in var_rows} != set(expected_vars):
+            conflict("One or more variable inputs are missing or outside the tenant.")
+        for row in var_rows:
+            employee_id, entry = expected_vars[row.id]
+            if (row.employee_id != employee_id or row.period_id != run.period_id
+                    or row.status != "APPROVED" or row.is_locked
+                    or row.amount_paise != entry["amount_paise"]
+                    or str(row.type) != entry.get("type")
+                    or str(row.approved_by or "") != str(entry.get("approved_by") or "")
+                    or (row.approved_at.isoformat() if row.approved_at else None) != entry.get("approved_at")):
+                conflict(f"Variable input {row.id} has changed or is already locked.")
+        # Do not mutate any source until the complete set has passed validation.
+        for row in var_rows:
+            row.is_locked = True
+
+    @classmethod
     async def finalize_run(
         cls,
         session: AsyncSession,
@@ -937,25 +1026,16 @@ class PayrollRunService:
         # Enforce strict maker-checker for finalization too.
         await cls._check_maker_checker(session, run, user_id, user_role, action="FINALIZE" if legacy else "LOCK")
 
+        # Validate and lock only the sources in this run's committed snapshots.
+        # No status change is made if any source cannot be reconciled.
+        await cls._lock_calculated_sources(session, run)
+
         old_status = run.status
         run.status = target_status
         run.is_locked = True  # Finalized runs are strictly immutable (P-02)
         run.finalized_by = user_id
         run.finalized_at = datetime.now(UTC)
         run.notes = notes
-
-        # Lock all approved VariableInputs consumed in this period/company (P-06)
-        if run.period_id is not None and await _table_available(session, "variable_inputs"):
-            lock_stmt = (
-                update(VariableInput)
-                .where(
-                    VariableInput.period_id == run.period_id,
-                    VariableInput.status == "APPROVED",
-                )
-            )
-            if run.company_id is not None:
-                lock_stmt = lock_stmt.where(VariableInput.company_id == run.company_id)
-            await session.execute(lock_stmt.values(is_locked=True))
 
         # Freeze PayrollRunEmployee rows in this finalized run
         await session.execute(
@@ -3531,7 +3611,13 @@ class PayrollRunService:
             total_net_paise += net_paise
             processed_count += 1
 
-        ArrearService.mark_applied(pending_arrears, run.id)
+        # Only arrears actually included in employee postings may be consumed.
+        # Excluded employees / other legal entities keep their pending entries.
+        consumed_arrears = [
+            arrear for emp in eligible_employees
+            for arrear in arrears_by_employee.get(emp.id, [])
+        ]
+        ArrearService.mark_applied(consumed_arrears, run.id)
         run.total_employees = processed_count
         run.total_gross_paise = total_gross_paise
         run.total_deductions_paise = total_deductions_paise

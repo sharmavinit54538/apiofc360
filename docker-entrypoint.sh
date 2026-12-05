@@ -21,7 +21,7 @@ if [ "$(id -u)" = "0" ]; then
 fi
 
 # Run database migrations only for the API container
-if [ "$RUN_MIGRATIONS" = "true" ]; then
+if [ "${RUN_MIGRATIONS:-false}" = "true" ]; then
     echo "[Entrypoint] Running database migrations via scripts/run_migrations.py..."
     python scripts/run_migrations.py || {
         echo "[Entrypoint] FATAL: Database migration failed. Aborting startup."
@@ -30,7 +30,7 @@ if [ "$RUN_MIGRATIONS" = "true" ]; then
 fi
 
 # Pull Ollama models if AI_AUTO_PULL_MODELS is enabled
-if [ "$AI_AUTO_PULL_MODELS" = "true" ] && [ "$RUN_MIGRATIONS" = "true" ]; then
+if [ "${AI_AUTO_PULL_MODELS:-false}" = "true" ] && [ "${RUN_MIGRATIONS:-false}" = "true" ]; then
     echo "[Entrypoint] AI_AUTO_PULL_MODELS=true - pulling Ollama models..."
     OLLAMA_HOST="${OLLAMA_BASE_URL:-http://ollama:11434}"
     DEFAULT_MODEL="${OLLAMA_DEFAULT_MODEL:-llama3.2:3b}"

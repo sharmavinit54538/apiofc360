@@ -1,11 +1,14 @@
 """Read-only schema and dependency admission checks. Never performs DDL."""
 import asyncio
+import logging
 from functools import lru_cache
 from pathlib import Path
 from sqlalchemy import text
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
@@ -45,28 +48,38 @@ async def inspect_schema_drift(engine) -> dict:
     for table_name, column_name in rows:
         db_columns.setdefault(table_name, set()).add(column_name)
 
-    missing_tables = 0
-    missing_columns = 0
+    missing_table_names = []
+    missing_column_names = []
     for table_name, table in Base.metadata.tables.items():
         if table_name not in db_columns:
-            missing_tables += 1
+            missing_table_names.append(table_name)
             continue
         existing = db_columns[table_name]
         for col in table.columns:
             if col.name not in existing:
-                missing_columns += 1
+                missing_column_names.append(f"{table_name}.{col.name}")
 
     expected = expected_revisions()
+    missing_table_names.sort()
+    missing_column_names.sort()
     return {
         "revision_match": revisions == expected,
-        "missing_tables": missing_tables,
-        "missing_columns": missing_columns,
-        "schema_drift": (revisions != expected) or missing_tables > 0 or missing_columns > 0,
+        "database_revisions": sorted(revisions),
+        "expected_revisions": sorted(expected),
+        "missing_tables": len(missing_table_names),
+        "missing_columns": len(missing_column_names),
+        "missing_table_names": missing_table_names,
+        "missing_column_names": missing_column_names,
+        "schema_drift": (revisions != expected) or bool(missing_table_names) or bool(missing_column_names),
     }
 
 
 async def check_schema(engine):
     report = await inspect_schema_drift(engine)
+    if report["schema_drift"]:
+        logger.error("Schema drift: revisions=%s expected=%s missing_tables=%s missing_columns=%s",
+                     report["database_revisions"], report["expected_revisions"],
+                     report["missing_table_names"], report["missing_column_names"])
     if not report["revision_match"]:
         raise RuntimeError("Database migrations must be applied before release")
     if report["missing_tables"] > 0 or report["missing_columns"] > 0:
@@ -82,6 +95,10 @@ async def readiness(engine):
         drift_summary = await asyncio.wait_for(inspect_schema_drift(engine), timeout=5)
         checks["database"] = True
         checks["schema"] = not drift_summary["schema_drift"]
+        if drift_summary["schema_drift"]:
+            logger.error("Readiness schema drift: revisions=%s expected=%s missing_tables=%s missing_columns=%s",
+                         drift_summary["database_revisions"], drift_summary["expected_revisions"],
+                         drift_summary["missing_table_names"], drift_summary["missing_column_names"])
     except Exception:
         pass
     try:

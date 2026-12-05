@@ -70,6 +70,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
     libopenblas0 \
     curl \
+    procps \
     gosu \
     && rm -rf /var/lib/apt/lists/*
 
