@@ -106,14 +106,14 @@ class FnfCalculationService:
     @staticmethod
     def _calculate_completed_years(joining_date: date, last_working_date: date) -> tuple[int, bool]:
         """Calculate completed years of service using calendar anniversaries.
-        
+
         Returns:
             (completed_years, rounded_up) where rounded_up indicates if the final
             partial year exceeded 6 months and was rounded up (for calculation purposes only).
         """
         if last_working_date <= joining_date:
             return 0, False
-        
+
         # Helper to get anniversary date for a given year, handling Feb 29
         def get_anniversary(year: int) -> date:
             try:
@@ -121,7 +121,7 @@ class FnfCalculationService:
             except ValueError:
                 # Feb 29 in non-leap year -> Feb 28
                 return date(year, 2, 28)
-        
+
         # Count completed anniversaries (anniversaries that have passed)
         completed_years = 0
         current_year = joining_date.year + 1
@@ -132,18 +132,18 @@ class FnfCalculationService:
                 current_year += 1
             else:
                 break
-        
+
         # Find the last completed anniversary
         if completed_years > 0:
             last_anniversary = get_anniversary(joining_date.year + completed_years)
         else:
             # No completed anniversaries yet
             last_anniversary = joining_date
-        
+
         # Check if partial year exceeds 6 months (182.5 days)
         days_past_anniversary = (last_working_date - last_anniversary).days
         rounded_up = days_past_anniversary > 182
-        
+
         return completed_years, rounded_up
 
     @staticmethod
@@ -159,10 +159,10 @@ class FnfCalculationService:
     ) -> Decimal:
         """Compute Gratuity per Payment of Gratuity Act 1972:
         Gratuity = (last_drawn_basic / 26) * 15 * completed_years_of_service.
-        
+
         Eligible if employee has completed 5+ years (60+ months) of continuous service.
         If service in final year exceeds 6 months, it is rounded up to next full year.
-        
+
         Uses calendar-based anniversary calculation for accurate service duration.
         """
         if not joining_date or not last_working_date or last_working_date <= joining_date:
@@ -192,13 +192,13 @@ class FnfCalculationService:
 
         # Regular employees: calendar-based completed years
         completed_years, rounded_up = FnfCalculationService._calculate_completed_years(joining_date, last_working_date)
-        
+
         if completed_years < min_years_required:
             return Decimal("0.00")
 
         # Apply rounding up for calculation purposes only (after eligibility is confirmed)
         calculation_years = completed_years + (1 if rounded_up else 0)
-        
+
         gratuity = (Decimal("15.0") / Decimal("26.0")) * basic_da_monthly * Decimal(str(calculation_years))
         if ceiling is not None:
             gratuity = min(gratuity, ceiling)
@@ -270,79 +270,198 @@ class FnfCalculationService:
         other_deductions_override: Decimal | None = None,
     ) -> dict[str, Any]:
         """Compute complete itemized Indian FnF settlement in exact Decimal & integer paise (P-05)."""
-        emp = (
-            await self.db.execute(select(Employee).where(Employee.id == employee_id))
-        ).scalar_one_or_none()
-        if not emp:
-            raise ValueError("Employee not found for FnF calculation.")
 
-        company_id = emp.company_id or (exit_obj.company_id if exit_obj else None)
+        emp = (
+            await self.db.execute(
+                select(Employee).where(
+                    Employee.id == employee_id,
+                    Employee.is_deleted.is_(False),
+                )
+            )
+        ).scalar_one_or_none()
+
+        if emp is None:
+            raise ValueError(
+                "Employee not found for FnF calculation."
+            )
+
+        company_id = emp.company_id
+        sources: list[dict[str, Any]] = []
+        blockers: set[str] = set()
+
+        def record_source(kind, row, amount_paise, period=None):
+            sources.append({
+                "type": kind, "id": str(row.id),
+                "employee_id": str(emp.id), "company_id": str(company_id),
+                "amount_paise": int(amount_paise),
+                "period": str(period) if period is not None else None,
+                "status": str(getattr(row, "status", "") or ""),
+                "updated_at": str(getattr(row, "updated_at", "") or ""),
+            })
+
+        if company_id is None:
+            raise ValueError(
+                "Employee organization is missing."
+            )
+
+        if emp.joining_date is None:
+            raise ValueError(
+                "Employee joining date is missing."
+            )
+
+        if last_working_date < emp.joining_date:
+            raise ValueError(
+                "Last working date cannot be before joining date."
+            )
+
+        if exit_id is not None and exit_obj is None:
+            exit_obj = (
+                await self.db.execute(
+                    select(EmployeeExit).where(
+                        EmployeeExit.id == exit_id,
+                        EmployeeExit.employee_id == emp.id,
+                        EmployeeExit.company_id == company_id,
+                        EmployeeExit.is_deleted.is_(False),
+                    )
+                )
+            ).scalar_one_or_none()
+
+            if exit_obj is None:
+                raise ValueError(
+                    "Valid linked exit request not found."
+                )
+
+        if exit_obj is not None:
+            if exit_obj.is_deleted:
+                raise ValueError("Exit request has been deleted.")
+
+            if exit_id is not None and exit_obj.id != exit_id:
+                raise ValueError("Exit ID mismatch.")
+
+            if exit_obj.employee_id != emp.id:
+                raise ValueError("Exit employee mismatch.")
+
+            if exit_obj.company_id != company_id:
+                raise ValueError("Exit organization mismatch.")
+
+            if exit_obj.last_working_date != last_working_date:
+                raise ValueError("Exit last working date mismatch.")
+
+            if exit_obj.status in {
+                "CANCELLED",
+                "MANAGER_REJECTED",
+                "HR_REJECTED",
+            }:
+                raise ValueError(
+                    "FnF cannot be calculated for a "
+                    "cancelled or rejected exit."
+                )
+
+            exit_id = exit_obj.id
+
+        for name, value in {
+            "da_monthly": da_monthly, "unpaid_salary": unpaid_salary,
+            "arrears": arrears, "variable_bonus": variable_bonus,
+            "asset_recovery_override": asset_recovery_override,
+            "other_deductions_override": other_deductions_override,
+        }.items():
+            if value is not None:
+                amount = as_decimal(value)
+                if not amount.is_finite() or amount < 0:
+                    raise ValueError(f"Invalid financial override: {name}.")
+                blockers.add("MANUAL_OVERRIDE_REQUIRES_AUTHORIZED_RECONCILIATION")
+        if any(v is not None for v in (leave_basis, leave_divisor, notice_waived, notice_buyout)):
+            blockers.add("MANUAL_OVERRIDE_REQUIRES_AUTHORIZED_RECONCILIATION")
 
         # 1. Resolve effective-dated Compensation first, falling back to SalaryStructure
         comp: Optional[Compensation] = None
+
         if await _table_available(self.db, "compensations"):
             comp_rows = list(
                 (
                     await self.db.execute(
                         select(Compensation).where(
                             Compensation.employee_id == emp.id,
-                            Compensation.status.in_(("ACTIVE", "SCHEDULED", "SUPERSEDED")),
+                            Compensation.company_id == company_id,
+                            Compensation.status.in_(
+                                ("ACTIVE", "SCHEDULED", "SUPERSEDED")
+                            ),
                         )
                     )
-                )
-                .scalars()
-                .all()
+                ).scalars().all()
             )
+
             segs = CompensationService.resolve_period_compensation_segments(
-                comp_rows, last_working_date, last_working_date
+                comp_rows,
+                last_working_date,
+                last_working_date,
             )
+
             if segs:
                 comp = segs[-1][0]
-            elif comp_rows:
-                # Fallback to most recent historical effective version <= last_working_date
-                past_rows = [c for c in comp_rows if c.effective_date <= last_working_date]
-                if past_rows:
-                    past_rows.sort(key=lambda c: (c.effective_date, int(getattr(c, "version_number", 1) or 1)))
-                    comp = past_rows[-1]
 
         sal_struct = (
             await self.db.execute(
                 select(SalaryStructure)
                 .where(
                     SalaryStructure.employee_id == emp.id,
-                    SalaryStructure.is_active == True,  # noqa: E712
+                    SalaryStructure.company_id == company_id,
+                    SalaryStructure.is_active.is_(True),
                     SalaryStructure.effective_from <= last_working_date,
+                    or_(
+                        SalaryStructure.effective_to.is_(None),
+                        SalaryStructure.effective_to >= last_working_date,
+                    ),
                 )
-                .order_by(SalaryStructure.effective_from.desc())
+                .order_by(
+                    SalaryStructure.effective_from.desc()
+                )
             )
         ).scalars().first()
-        if sal_struct is None:
-            sal_struct = (
-                await self.db.execute(
-                    select(SalaryStructure)
-                    .where(
-                        SalaryStructure.employee_id == emp.id,
-                        SalaryStructure.is_active == True,  # noqa: E712
-                    )
-                    .order_by(SalaryStructure.effective_from.desc())
-                )
-            ).scalars().first()
 
         if comp is not None:
-            basic_monthly = paise_to_rupees(int(comp.basic_monthly_paise or 0))
-            hra_monthly = paise_to_rupees(int(comp.hra_monthly_paise or 0))
-            special_monthly = paise_to_rupees(int(comp.special_allowance_monthly_paise or 0))
-            conveyance_monthly = as_decimal(getattr(sal_struct, "conveyance_monthly", 0) or 0) if sal_struct else Decimal("0.00")
+            if str(comp.currency or "INR").upper() != "INR":
+                raise ValueError("Non-INR compensation requires currency reconciliation.")
+            if sal_struct is not None:
+                blockers.add("MIXED_COMPENSATION_ALLOWANCES_REQUIRE_RECONCILIATION")
+            basic_monthly = paise_to_rupees(
+                int(comp.basic_monthly_paise or 0)
+            )
+            hra_monthly = paise_to_rupees(
+                int(comp.hra_monthly_paise or 0)
+            )
+            special_monthly = paise_to_rupees(
+                int(comp.special_allowance_monthly_paise or 0)
+            )
+            conveyance_monthly = (
+                as_decimal(
+                    getattr(sal_struct, "conveyance_monthly", 0) or 0
+                )
+                if sal_struct
+                else Decimal("0.00")
+            )
+
         elif sal_struct is not None:
-            basic_monthly = as_decimal(sal_struct.basic_monthly or 0)
-            hra_monthly = as_decimal(sal_struct.hra_monthly or 0)
-            conveyance_monthly = as_decimal(getattr(sal_struct, "conveyance_monthly", 0) or 0)
-            special_monthly = as_decimal(sal_struct.special_allowance_monthly or 0)
+            if str(sal_struct.currency or "INR").upper() != "INR":
+                raise ValueError("Non-INR salary requires currency reconciliation.")
+            basic_monthly = as_decimal(
+                sal_struct.basic_monthly or 0
+            )
+            hra_monthly = as_decimal(
+                sal_struct.hra_monthly or 0
+            )
+            conveyance_monthly = as_decimal(
+                getattr(sal_struct, "conveyance_monthly", 0) or 0
+            )
+            special_monthly = as_decimal(
+                sal_struct.special_allowance_monthly or 0
+            )
+
         else:
-            basic_monthly = as_decimal(getattr(emp, "basic_salary", 0) or 0)
-            hra_monthly = as_decimal(getattr(emp, "hra", 0) or 0)
-            conveyance_monthly = Decimal("0.00")
-            special_monthly = Decimal("0.00")
+            raise ValueError(
+                "No applicable compensation or salary structure "
+                "found for the employee's last working date."
+            )
 
         allowances = (sal_struct.other_allowances or {}) if sal_struct else {}
         detected_da = Decimal("0.00")
@@ -359,21 +478,46 @@ class FnfCalculationService:
             basic_monthly + hra_monthly + conveyance_monthly + special_monthly + other_allowances_total + da
         ).quantize(Decimal("0.01"))
 
-        # Load active statutory config
-        cfg: Optional[StatutoryComplianceConfig] = None
-        if company_id is not None:
-            cfg = (
-                await self.db.execute(
-                    select(StatutoryComplianceConfig)
-                    .where(
-                        StatutoryComplianceConfig.company_id == company_id,
-                        StatutoryComplianceConfig.is_active == True,  # noqa: E712
-                    )
-                    .order_by(StatutoryComplianceConfig.effective_from.desc())
+
+        # Resolve an active statutory configuration applicable
+        # to the settlement calculation date.
+        cfg: Optional[StatutoryComplianceConfig] = (
+            await self.db.execute(
+                select(StatutoryComplianceConfig)
+                .where(
+                    StatutoryComplianceConfig.company_id == company_id,
+                    StatutoryComplianceConfig.is_active.is_(True),
+                    StatutoryComplianceConfig.effective_from
+                    <= last_working_date,
                 )
-            ).scalars().first()
-        effective_cfg = cfg or StatutoryComplianceConfig()
-        fixed_term_pro_rata = bool(getattr(effective_cfg, "fixed_term_pro_rata_gratuity_enabled", True))
+                .order_by(
+                    StatutoryComplianceConfig.effective_from.desc()
+                )
+            )
+        ).scalars().first()
+
+        if cfg is None:
+            raise ValueError(
+                "Applicable statutory configuration not found. "
+                "Payroll configuration must be verified before FnF."
+            )
+
+        effective_cfg = cfg
+        if any(bool(getattr(cfg, name, False)) for name in (
+            "needs_ca_validation_pf_rates", "needs_ca_validation_esi_rates",
+            "needs_ca_validation_pt_slabs", "needs_ca_validation_tds_slabs",
+            "needs_ca_validation_gratuity", "needs_ca_validation_labour_codes",
+        )):
+            blockers.add("STATUTORY_CONFIGURATION_REQUIRES_VALIDATION")
+
+        fixed_term_pro_rata = bool(
+            getattr(
+                effective_cfg,
+                "fixed_term_pro_rata_gratuity_enabled",
+                True,
+            )
+        )
+
 
         # 2. Gratuity (Payment of Gratuity Act 1972 / Code on Social Security)
         gratuity = self.compute_gratuity(
@@ -386,6 +530,8 @@ class FnfCalculationService:
             gratuity_ceiling=Decimal("2000000.00"),
         )
         gratuity_paise = rupees_to_paise(gratuity)
+        if gratuity_paise or self.is_fixed_term(emp.employment_type):
+            blockers.add("GRATUITY_ENTITLEMENT_AND_TAX_REVIEW_REQUIRED")
 
         # 3. Leave Encashment
         leave_breakup: list[dict] = []
@@ -393,23 +539,46 @@ class FnfCalculationService:
         if await _table_available(self.db, "leave_balances"):
             from app.models.leave_balance import LeaveBalance
 
+
             balances = (
                 await self.db.execute(
                     select(LeaveBalance).where(
                         LeaveBalance.employee_id == emp.id,
-                        or_(LeaveBalance.year.is_(None), LeaveBalance.year == fy_start),
+                        or_(
+                            LeaveBalance.year.is_(None),
+                            LeaveBalance.year == fy_start,
+                        ),
                     )
                 )
             ).scalars().all()
+
+            seen_leave_types = set()
+
+            for balance in balances:
+                leave_key = (
+                    balance.leave_type or ""
+                ).strip().upper()
+
+                if not leave_key:
+                    raise ValueError("Invalid leave balance type.")
+
+                if leave_key in seen_leave_types:
+                    raise ValueError(
+                        f"Multiple leave balances found for {leave_key}. "
+                        "Reconcile balances before FnF calculation."
+                    )
+
+                seen_leave_types.add(leave_key)
+
         else:
             balances = []
+
         if balances:
             for balance in balances:
                 leave_name = balance.leave_type or ""
                 inferred = (
                     any(token in leave_name.lower() for token in ("earned", "privilege"))
                     or leave_name.strip().lower() == "el"
-                    or Decimal(str(balance.carried_forward_days or 0)) > 0
                 )
                 if balance.encashable is False or (balance.encashable is None and not inferred):
                     continue
@@ -420,20 +589,47 @@ class FnfCalculationService:
                 divisor = leave_divisor or balance.encashment_divisor or 30
                 amount = self.compute_leave_encashment(days, basic_monthly, basis, gross_monthly, divisor)
                 if days > 0:
+                    record_source("leave_balance", balance, rupees_to_paise(amount), balance.year)
                     leave_breakup.append(
                         {"leave_type": leave_name, "days": days, "basis": basis, "divisor": divisor, "amount": amount}
                     )
+
         elif await _table_available(self.db, "employee_leave_policies"):
             leave_policies = (
                 await self.db.execute(
-                    select(EmployeeLeavePolicy).where(EmployeeLeavePolicy.employee_id == emp.id)
+                    select(EmployeeLeavePolicy).where(
+                        EmployeeLeavePolicy.employee_id == emp.id,
+                        or_(
+                            EmployeeLeavePolicy.effective_from.is_(None),
+                            EmployeeLeavePolicy.effective_from
+                            <= last_working_date,
+                        ),
+                        or_(
+                            EmployeeLeavePolicy.effective_to.is_(None),
+                            EmployeeLeavePolicy.effective_to
+                            >= last_working_date,
+                        ),
+                    )
                 )
             ).scalars().all()
+
+            seen_policy_types = set()
+
+            for policy in leave_policies:
+                policy_key = (policy.leave_type or "").strip().upper()
+
+                if policy_key in seen_policy_types:
+                    raise ValueError(
+                        f"Overlapping leave policies for {policy_key}. "
+                        "Authorized reconciliation is required."
+                    )
+
+                seen_policy_types.add(policy_key)
+
             for policy in leave_policies:
                 inferred = (
                     any(token in (policy.leave_type or "").lower() for token in ("earned", "privilege"))
                     or (policy.leave_type or "").strip().lower() == "el"
-                    or policy.carry_forward
                 )
                 if policy.encashable is False or (policy.encashable is None and not inferred):
                     continue
@@ -444,23 +640,33 @@ class FnfCalculationService:
                 divisor = leave_divisor or policy.encashment_divisor or 30
                 amount = self.compute_leave_encashment(days, basic_monthly, basis, gross_monthly, divisor)
                 if days > 0:
+                    record_source("leave_policy", policy, rupees_to_paise(amount), fy_start)
                     leave_breakup.append(
                         {"leave_type": policy.leave_type, "days": days, "basis": basis, "divisor": divisor, "amount": amount}
                     )
         unused_leave_days = sum((item["days"] for item in leave_breakup), Decimal("0.00"))
         leave_encashment_paise = sum((rupees_to_paise(item["amount"]) for item in leave_breakup))
         leave_encashment = paise_to_rupees(leave_encashment_paise)
+        if leave_encashment_paise:
+            blockers.add("LEAVE_CONSUMPTION_AND_TAX_RECONCILIATION_REQUIRED")
 
         # 4. Notice Period Recovery / Compensation
-        req_notice = (
-            required_notice_days
-            if required_notice_days is not None
-            else (
-                exit_obj.notice_period_days_required
-                if exit_obj and exit_obj.notice_period_days_required is not None
-                else (getattr(emp, "notice_period_days", 30) or 30)
+
+        if required_notice_days is not None:
+            req_notice = required_notice_days
+        elif (
+            exit_obj is not None
+            and exit_obj.notice_period_days_required is not None
+        ):
+            req_notice = exit_obj.notice_period_days_required
+        else:
+            employee_notice = getattr(emp, "notice_period_days", None)
+            req_notice = (
+                employee_notice
+                if employee_notice is not None
+                else 30
             )
-        )
+
         act_notice = (
             served_notice_days
             if served_notice_days is not None
@@ -494,8 +700,20 @@ class FnfCalculationService:
                     )
                 )
                 act_notice = int(att_cnt or 0)
-            if not act_notice:
-                act_notice = max(0, (last_working_date - resig_ref).days)
+
+            if act_notice is None:
+                act_notice = max(
+                    0, (last_working_date - resig_ref).days
+                )
+
+        if req_notice < 0 or act_notice < 0:
+            raise ValueError("Notice period days cannot be negative.")
+
+        if resig_ref > last_working_date:
+            raise ValueError(
+                "Notice start date cannot be after last working date."
+            )
+
 
         waived = (exit_obj.notice_waived if exit_obj else False) if notice_waived is None else notice_waived
         buyout = (exit_obj.notice_buyout if exit_obj else False) if notice_buyout is None else notice_buyout
@@ -509,6 +727,10 @@ class FnfCalculationService:
         notice_recovery_paise = rupees_to_paise(notice_recovery)
         notice_payout_paise = rupees_to_paise(notice_payout)
         shortfall_days = max(0, req_notice - int(act_notice))
+        if notice_recovery_paise or notice_payout_paise:
+            blockers.add("NOTICE_POLICY_AND_PAYMENT_RECONCILIATION_REQUIRED")
+        if waived or buyout:
+            blockers.add("NOTICE_WAIVER_OR_BUYOUT_REQUIRES_REVIEW")
 
         # 5. Outstanding Loans & Salary Advances (split cleanly)
         loan_recovery_paise = 0
@@ -517,12 +739,19 @@ class FnfCalculationService:
             loans = (
                 await self.db.execute(
                     select(AdvanceLoan).where(
-                        AdvanceLoan.employee_id == emp.id, AdvanceLoan.status == "ACTIVE"
+                        AdvanceLoan.employee_id == emp.id,
+                        AdvanceLoan.company_id == company_id, AdvanceLoan.status == "ACTIVE"
                     )
                 )
             ).scalars().all()
             for loan in loans:
                 bal_paise = rupees_to_paise(loan.outstanding_balance or 0)
+                if bal_paise < 0:
+                    raise ValueError("Negative outstanding loan balance.")
+                if not bal_paise:
+                    continue
+                record_source("advance_loan", loan, bal_paise)
+                blockers.add("LOAN_CONSUMPTION_RECONCILIATION_REQUIRED")
                 if "ADVANCE" in str(getattr(loan, "loan_type", "") or "").upper():
                     advance_recovery_paise += bal_paise
                 else:
@@ -541,13 +770,14 @@ class FnfCalculationService:
                     .outerjoin(PayrollRun, Payslip.payroll_run_id == PayrollRun.id)
                     .where(
                         Payslip.employee_id == emp.id,
+                        Payslip.company_id == company_id,
                         Payslip.period_month == last_working_date.month,
                         Payslip.period_year == last_working_date.year,
                     )
                 )
             ).all()
         )
-        already_paid_exit_month = any(
+        regular_payroll_owns_exit_month = any(
             (
                 str(ps.payment_status or "").upper() == "PAID"
                 or (
@@ -560,7 +790,16 @@ class FnfCalculationService:
             for ps, pr in exit_month_slips
         )
 
-        # Unpaid finalized/processed prior-month runs strictly before exit month (never double counted)
+        already_paid_exit_month = any(
+            str(ps.payment_status or "").upper() == "PAID"
+            and (pr is None or str(pr.status or "").upper() not in {"CANCELLED", "VOID", "REJECTED"})
+            for ps, pr in exit_month_slips
+        )
+        # A regular payroll can own a salary liability without having paid it.
+        # Keep preview amounts distinct; the unresolved liability must be reconciled before finalization.
+        if exit_month_slips:
+            blockers.add("EXIT_MONTH_PAYROLL_OWNERSHIP_REQUIRES_RECONCILIATION")
+        # Unpaid finalized/processed prior-month runs strictly before exit month
         pending_salary_paise = 0
         if unpaid_salary is not None:
             pending_salary_paise = rupees_to_paise(unpaid_salary)
@@ -577,17 +816,25 @@ class FnfCalculationService:
                     .join(PayrollPeriod, PayrollRun.period_id == PayrollPeriod.id)
                     .where(
                         PayrollRunEmployee.employee_id == emp.id,
+                        PayrollRunEmployee.company_id == company_id,
+                        PayrollRun.company_id == company_id,
+                        PayrollPeriod.company_id == company_id,
                         PayrollPeriod.end_date < exit_month_start,
                         PayrollRun.status.in_(("PROCESSED", "UNDER_REVIEW", "APPROVED", "FINALIZED", "LOCKED")),
                         PayrollRunEmployee.status.in_(("PENDING", "PROCESSED", "FINALIZED")),
                     )
                 )
             ).scalars().all()
-            pending_salary_paise = sum(int(r.net_pay_paise or 0) for r in unpaid_rows)
+            # These are net liabilities, not new gross salary. Keep them out of
+            # taxable earnings and require reconciliation through their owning payroll.
+            for row in unpaid_rows:
+                record_source("prior_payroll_liability", row, int(row.net_pay_paise or 0))
+            if unpaid_rows:
+                blockers.add("PRIOR_PAYROLL_LIABILITY_REQUIRES_RECONCILIATION")
 
         # Prorated salary for exit month worked days (only if regular payroll did NOT already pay/finalize it!)
         prorated_salary_paise = 0
-        if not already_paid_exit_month and unpaid_salary is None:
+        if not regular_payroll_owns_exit_month and unpaid_salary is None:
             eff_start = max(exit_month_start, emp.joining_date) if emp.joining_date else exit_month_start
             if last_working_date >= eff_start:
                 worked_days = Decimal((last_working_date - eff_start).days + 1)
@@ -596,30 +843,51 @@ class FnfCalculationService:
                     Decimal(gross_month_paise) * worked_days / Decimal(exit_month_days)
                 )
 
-        # 7. Approved Arrears, Bonus, Incentives, Reimbursements & Variable Deductions (strictly APPROVED!)
+        if pending_salary_paise or prorated_salary_paise:
+            blockers.add("SALARY_SHARED_RESERVATION_AND_PRORATION_REQUIRED")
+
+        # 7. Approved Arrears, Bonus, Incentives, Reimbursements & Variable Deductions
         attendance_row = None
         if await _table_available(self.db, "payroll_attendance_inputs"):
             attendance_row = (
                 await self.db.execute(
                     select(PayrollAttendanceInput).where(
                         PayrollAttendanceInput.employee_id == emp.id,
+                        PayrollAttendanceInput.company_id == company_id,
                         PayrollAttendanceInput.period_month == last_working_date.month,
                         PayrollAttendanceInput.period_year == last_working_date.year,
                     )
                 )
             ).scalar_one_or_none()
 
+        if attendance_row is not None:
+            record_source("payroll_attendance_input", attendance_row, 0, f"{last_working_date:%Y-%m}")
+            blockers.add("ATTENDANCE_INPUT_RECONCILIATION_REQUIRED")
+
         ledger_arrears_paise = 0
-        if await _table_available(self.db, "arrear_ledger"):
+        ledger_arrear_recovery_paise = 0
+
+        if await _table_available(self.db, "arrear_ledgers"):
             pending_arrears = (
                 await self.db.execute(
                     select(ArrearLedger).where(
                         ArrearLedger.employee_id == emp.id,
+                        ArrearLedger.company_id == company_id,
                         ArrearLedger.status == "PENDING",
                     )
                 )
             ).scalars().all()
-            ledger_arrears_paise = sum(int(a.amount_paise or 0) for a in pending_arrears)
+
+            for row in pending_arrears:
+                amount = int(row.amount_paise or 0)
+                if not amount:
+                    continue
+                record_source("arrear_ledger", row, amount, row.target_period_id)
+                if amount > 0:
+                    ledger_arrears_paise += amount
+                else:
+                    ledger_arrear_recovery_paise += -amount
+                blockers.add("ARREAR_SHARED_RESERVATION_REQUIRED")
 
         reimbursements_paise = 0
         if await _table_available(self.db, "reimbursement_claims"):
@@ -627,11 +895,23 @@ class FnfCalculationService:
                 await self.db.execute(
                     select(ReimbursementClaim).where(
                         ReimbursementClaim.employee_id == emp.id,
+                        ReimbursementClaim.company_id == company_id,
+                        ReimbursementClaim.deleted_at.is_(None),
+                        ReimbursementClaim.claim_date <= last_working_date,
                         ReimbursementClaim.status.in_(("APPROVED", "QUEUED")),
                     )
                 )
             ).scalars().all()
-            reimbursements_paise += sum(rupees_to_paise(r.amount or 0) for r in reimb_rows)
+            for row in reimb_rows:
+                if str(row.currency or "INR").upper() != "INR":
+                    raise ValueError("Non-INR reimbursement requires reconciliation.")
+                amount = rupees_to_paise(row.amount or 0)
+                if amount < 0:
+                    raise ValueError("Negative reimbursement amount.")
+                if amount:
+                    reimbursements_paise += amount
+                    record_source("reimbursement_claim", row, amount, row.claim_date)
+                    blockers.add("REIMBURSEMENT_SHARED_RESERVATION_REQUIRED")
 
         approved_bonus_award_paise = 0
         if await _table_available(self.db, "bonus_awards"):
@@ -639,11 +919,19 @@ class FnfCalculationService:
                 await self.db.execute(
                     select(BonusAward).where(
                         BonusAward.employee_id == emp.id,
+                        BonusAward.company_id == company_id,
                         BonusAward.status.in_(("APPROVED", "QUEUED")),
                     )
                 )
             ).scalars().all()
-            approved_bonus_award_paise += sum(rupees_to_paise(b.amount or 0) for b in award_rows)
+            for row in award_rows:
+                amount = rupees_to_paise(row.amount or 0)
+                if amount < 0:
+                    raise ValueError("Negative bonus amount.")
+                if amount:
+                    approved_bonus_award_paise += amount
+                    record_source("bonus_award", row, amount, row.pay_cycle_id)
+                    blockers.add("BONUS_SHARED_RESERVATION_REQUIRED")
 
         var_bonus_paise = 0
         var_incentive_paise = 0
@@ -656,6 +944,7 @@ class FnfCalculationService:
                 await self.db.execute(
                     select(VariableInput).where(
                         VariableInput.employee_id == emp.id,
+                        VariableInput.company_id == company_id,
                         VariableInput.status == "APPROVED",
                         VariableInput.is_locked == False,  # noqa: E712
                     )
@@ -665,7 +954,14 @@ class FnfCalculationService:
                 vt = str(v.type or "").lower()
                 amt = int(v.amount_paise or 0)
                 if amt <= 0:
+                    if amt < 0:
+                        blockers.add("SIGNED_VARIABLE_INPUT_REQUIRES_RECONCILIATION")
                     continue
+                if vt not in {"bonus", "one_time_bonus", "statutory_bonus", "incentive", "commission", "overtime", "reimbursement", "asset_recovery", "deduction", "recovery", "advance_recovery", "loan_recovery", "fine"}:
+                    blockers.add("UNMAPPED_VARIABLE_INPUT_REQUIRES_RECONCILIATION")
+                    continue
+                record_source("variable_input", v, amt, v.period_id)
+                blockers.add("VARIABLE_INPUT_SHARED_RESERVATION_REQUIRED")
                 if vt in {"bonus", "one_time_bonus", "statutory_bonus"}:
                     var_bonus_paise += amt
                 elif vt in {"incentive", "commission"}:
@@ -687,18 +983,14 @@ class FnfCalculationService:
         )
         reimbursements_paise += var_reimb_paise
 
-        annual_bonus_part_paise = (
-            round_paise(as_decimal(sal_struct.annual_bonus or 0) * 100 / Decimal("12"))
-            if sal_struct and getattr(sal_struct, "annual_bonus", None)
-            else 0
-        )
+        # Contractual annual bonus is not itself an approved payable award.
         bonus_paise = (
-            annual_bonus_part_paise
-            + rupees_to_paise(attendance_row.one_time_bonus if attendance_row else 0)
+            rupees_to_paise(attendance_row.one_time_bonus if attendance_row else 0)
             + rupees_to_paise(variable_bonus or 0)
             + approved_bonus_award_paise
             + var_bonus_paise
         )
+
         incentives_paise = var_incentive_paise
 
         # 8. Asset recovery deductions (unreturned / damaged exit assets + override/variable)
@@ -713,9 +1005,10 @@ class FnfCalculationService:
                 )
             ).scalars().all()
             for a_ret in bad_assets:
-                asset_recovery_paise += rupees_to_paise(getattr(a_ret, "recovery_amount", 0) or 0)
+                record_source("asset_return", a_ret, 0)
+                blockers.add("ASSET_RECOVERY_REQUIRES_AUTHORIZED_AMOUNT")
 
-        other_deductions_paise = rupees_to_paise(other_deductions_override or 0) + var_other_ded_paise
+        other_deductions_paise = rupees_to_paise(other_deductions_override or 0) + var_other_ded_paise + ledger_arrear_recovery_paise
 
         # 9. Statutory deductions on taxable settlement salary/earnings (PF, ESI, PT, TDS)
         taxable_salary_part_paise = pending_salary_paise + prorated_salary_paise + arrears_paise + bonus_paise + incentives_paise
@@ -724,7 +1017,7 @@ class FnfCalculationService:
         statutory_pt_paise = 0
         tds_paise = 0
 
-        if not already_paid_exit_month and taxable_salary_part_paise > 0:
+        if not regular_payroll_owns_exit_month and taxable_salary_part_paise > 0:
             # Prorated basic wage share for PF calculation
             eff_start = max(exit_month_start, emp.joining_date) if emp.joining_date else exit_month_start
             worked_ratio = (
@@ -750,10 +1043,9 @@ class FnfCalculationService:
                 gross_monthly_paise=prorated_salary_paise,
                 config=effective_cfg,
                 contribution_wage_paise=prorated_salary_paise,
-                coverage_wage_paise=prorated_salary_paise,
+                coverage_wage_paise=rupees_to_paise(gross_monthly),
                 is_pwd=bool(getattr(emp, "is_pwd", False)),
-                covered_at_period_start=bool(getattr(emp, "esi_covered_at_period_start", False))
-                or prorated_salary_paise <= rupees_to_paise(getattr(effective_cfg, "esi_wage_ceiling", 21000) or 21000),
+                covered_at_period_start=bool(getattr(emp, "esi_covered_at_period_start", False)),
                 as_of_date=last_working_date,
             )
             statutory_esi_paise = esi_res["employee_esi_paise"]
@@ -777,6 +1069,7 @@ class FnfCalculationService:
             ytd_gross_paise = 0
             ytd_tds_paise = 0
             if await _table_available(self.db, "payslips"):
+                fy_end = date(fy_start + 1, 4, 1)
                 ytd_row = (
                     await self.db.execute(
                         select(
@@ -784,8 +1077,11 @@ class FnfCalculationService:
                             func.coalesce(func.sum(Payslip.tds), 0),
                         ).where(
                             Payslip.employee_id == emp.id,
-                            Payslip.period_year >= fy_start,
-                            or_(Payslip.payment_date.is_(None), Payslip.payment_date >= fy_date_start),
+                            Payslip.company_id == company_id,
+                            Payslip.payment_status == "PAID",
+                            Payslip.payment_date >= fy_date_start,
+                            Payslip.payment_date < fy_end,
+                            Payslip.payment_date <= last_working_date,
                         )
                     )
                 ).one()
@@ -813,6 +1109,9 @@ class FnfCalculationService:
                 ytd_tds_paise=ytd_tds_paise,
             )
             tds_paise = tds_res["current_month_tds_paise"]
+
+        if taxable_salary_part_paise or gratuity_paise or leave_encashment_paise or notice_payout_paise:
+            blockers.add("FINAL_STATUTORY_AND_PAYMENT_DATE_RECONCILIATION_REQUIRED")
 
         gross_earnings_paise = (
             pending_salary_paise
@@ -908,6 +1207,11 @@ class FnfCalculationService:
             "total_deductions_paise": total_deductions_paise,
             "net_payable_paise": net_payable_paise,
             "already_paid_exit_month": already_paid_exit_month,
+            "regular_payroll_owns_exit_month": regular_payroll_owns_exit_month,
+            "source_manifest_version": 1,
+            "financial_sources": sorted(sources, key=lambda row: (row["type"], row["id"])),
+            "finalization_blockers": sorted(blockers),
+            "calculation_is_provisional": bool(blockers),
         }
 
     async def calculate_fnf_preview(
@@ -924,15 +1228,39 @@ class FnfCalculationService:
         variable_bonus: Decimal | None = None,
     ) -> dict:
         """Calculate a complete, reproducible FnF breakup from real ledgers."""
+
         exit_obj = (
             await self.db.execute(
                 select(EmployeeExit)
-                .where(EmployeeExit.id == exit_id)
+                .where(
+                    EmployeeExit.id == exit_id,
+                    EmployeeExit.is_deleted.is_(False),
+                )
                 .options(selectinload(EmployeeExit.employee))
             )
         ).scalar_one_or_none()
+
         if not exit_obj or not exit_obj.employee:
             raise ValueError("Exit request or employee not found.")
+
+        if exit_obj.employee.is_deleted:
+            raise ValueError("Employee has been deleted.")
+
+        if (
+            exit_obj.company_id is None
+            or exit_obj.employee.company_id != exit_obj.company_id
+        ):
+            raise ValueError("Employee and exit company mismatch.")
+
+        if exit_obj.status in {
+            "CANCELLED",
+            "MANAGER_REJECTED",
+            "HR_REJECTED",
+        }:
+            raise ValueError(
+                "FnF cannot be calculated for a cancelled or rejected exit."
+            )
+
         return await self.calculate_settlement_for_employee(
             employee_id=exit_obj.employee.id,
             last_working_date=exit_obj.last_working_date,

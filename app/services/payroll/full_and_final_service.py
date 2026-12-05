@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import uuid
@@ -37,6 +38,14 @@ class FullAndFinalService:
         """Keep an existing compatibility row synchronized to Payroll V2."""
         if settlement.exit_id is None:
             return
+        linked = (await session.execute(select(EmployeeExit.id).where(
+            EmployeeExit.id == settlement.exit_id,
+            EmployeeExit.employee_id == settlement.employee_id,
+            EmployeeExit.company_id == settlement.company_id,
+            EmployeeExit.is_deleted.is_(False),
+        ))).scalar_one_or_none()
+        if linked is None:
+            raise HTTPException(status_code=409, detail="Invalid linked exit for FnF projection.")
         from app.models.exit import FnfSettlement
         legacy = (await session.execute(
             select(FnfSettlement).where(FnfSettlement.exit_id == settlement.exit_id).with_for_update()
@@ -57,9 +66,12 @@ class FullAndFinalService:
         *,
         lock: bool = False,
     ) -> FullAndFinalSettlement:
-        stmt = select(FullAndFinalSettlement).where(FullAndFinalSettlement.id == fnf_id)
-        if company_id is not None:
-            stmt = stmt.where(FullAndFinalSettlement.company_id == company_id)
+        if company_id is None:
+            raise HTTPException(status_code=403, detail="Organization context is required.")
+        stmt = select(FullAndFinalSettlement).where(
+            FullAndFinalSettlement.id == fnf_id,
+            FullAndFinalSettlement.company_id == company_id,
+        )
         if lock:
             stmt = stmt.with_for_update()
         res = await session.execute(stmt.execution_options(populate_existing=True))
@@ -86,8 +98,11 @@ class FullAndFinalService:
             select(FullAndFinalSettlement)
             .join(Employee, FullAndFinalSettlement.employee_id == Employee.id)
         )
-        if company_id:
-            stmt = stmt.where(FullAndFinalSettlement.company_id == company_id)
+        if company_id is None:
+            raise HTTPException(status_code=403, detail="Organization context is required.")
+        if page < 1 or not 1 <= limit <= 100:
+            raise HTTPException(status_code=422, detail="Invalid pagination.")
+        stmt = stmt.where(FullAndFinalSettlement.company_id == company_id, Employee.company_id == company_id)
         if status_filter:
             stmt = stmt.where(func.upper(FullAndFinalSettlement.status) == status_filter.upper())
         if department:
@@ -129,29 +144,68 @@ class FullAndFinalService:
     ) -> dict[str, Any]:
         from app.services.fnf_calculation_service import FnfCalculationService
 
-        exit_obj: Optional[EmployeeExit] = None
-        if await _table_available(session, "employee_exits"):
-            if exit_id is not None:
-                exit_obj = await session.get(EmployeeExit, exit_id)
+        exit_obj = None
+        if exit_id is not None:
+            exit_obj = (await session.execute(select(EmployeeExit).join(
+                Employee, Employee.id == EmployeeExit.employee_id
+            ).where(
+                EmployeeExit.id == exit_id,
+                EmployeeExit.employee_id == employee_id,
+                EmployeeExit.company_id == Employee.company_id,
+                EmployeeExit.is_deleted.is_(False), Employee.is_deleted.is_(False),
+            ))).scalar_one_or_none()
             if exit_obj is None:
-                exit_obj = (
-                    await session.execute(
-                        select(EmployeeExit)
-                        .where(EmployeeExit.employee_id == employee_id, EmployeeExit.is_deleted == False)  # noqa: E712
-                        .order_by(desc(EmployeeExit.created_at))
-                    )
-                ).scalars().first()
+                raise HTTPException(status_code=404, detail="Valid linked exit not found.")
+        try:
+            breakup = await FnfCalculationService(session).calculate_settlement_for_employee(
+                employee_id=employee_id, last_working_date=last_working_date,
+                resignation_date=resignation_date, exit_id=exit_id, exit_obj=exit_obj,
+                required_notice_days=notice_required, served_notice_days=notice_served,
+            )
+            cls._validate_breakup(breakup)
+            return breakup
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        calc = FnfCalculationService(session)
-        return await calc.calculate_settlement_for_employee(
-            employee_id=employee_id,
-            last_working_date=last_working_date,
-            resignation_date=resignation_date,
-            exit_id=exit_obj.id if exit_obj else exit_id,
-            exit_obj=exit_obj,
-            required_notice_days=notice_required,
-            served_notice_days=notice_served,
-        )
+    @staticmethod
+    def _validate_breakup(breakup: dict[str, Any]) -> None:
+        earnings = ("pending_salary_paise", "prorated_salary_paise", "arrears_paise", "leave_encashment_paise", "gratuity_paise", "bonus_paise", "incentives_paise", "reimbursements_paise", "notice_payout_paise")
+        deductions = ("notice_recovery_paise", "total_loan_recovery_paise", "asset_recovery_paise", "statutory_pf_paise", "statutory_esi_paise", "professional_tax_paise", "tds_paise", "other_deductions_paise")
+        keys = earnings + deductions + ("gross_earnings_paise", "total_deductions_paise", "net_payable_paise")
+        if any(type(breakup.get(key)) is not int for key in keys):
+            raise ValueError("Settlement requires exact integer-paise amounts.")
+        if any(breakup[key] < 0 for key in earnings + deductions):
+            raise ValueError("Negative earning or deduction component requires reconciliation.")
+        gross = sum(breakup[key] for key in earnings)
+        deductions_total = sum(breakup[key] for key in deductions)
+        if (gross, deductions_total, gross - deductions_total) != (breakup["gross_earnings_paise"], breakup["total_deductions_paise"], breakup["net_payable_paise"]):
+            raise ValueError("Settlement monetary breakdown does not reconcile.")
+
+    @staticmethod
+    def _require_actor(user_id):
+        if user_id is None:
+            raise HTTPException(status_code=403, detail="Authenticated financial actor required.")
+
+    @classmethod
+    def _require_reconciled_breakup(cls, settlement):
+        breakup = settlement.settlement_breakup
+        if not isinstance(breakup, dict) or breakup.get("source_manifest_version") != 1:
+            raise HTTPException(status_code=409, detail="Recalculate the settlement using the current source manifest.")
+        try:
+            cls._validate_breakup(breakup)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if any(getattr(settlement, field) != breakup[field] for field in ("gross_earnings_paise", "total_deductions_paise", "net_payable_paise")):
+            raise HTTPException(status_code=409, detail="Settlement totals differ from approved breakdown.")
+        if not isinstance(breakup.get("finalization_blockers"), list) or not isinstance(breakup.get("financial_sources"), list):
+            raise HTTPException(status_code=409, detail="Incomplete financial source manifest.")
+        if breakup["finalization_blockers"] or breakup["financial_sources"]:
+            raise HTTPException(status_code=409, detail={
+                "message": "Financial source reconciliation is required; shared payroll consumption is not yet implemented.",
+                "blockers": breakup.get("finalization_blockers", []),
+            })
+        if settlement.net_payable_paise <= 0:
+            raise HTTPException(status_code=409, detail="Zero/negative settlement requires a separate authorized closure workflow.")
 
     @classmethod
     async def create_settlement(
@@ -167,30 +221,50 @@ class FullAndFinalService:
         initial_status: str = "DRAFT",
         commit: bool = True,
     ) -> FullAndFinalSettlement:
-        emp_stmt = select(Employee).where(Employee.id == employee_id)
-        if company_id is not None:
-            emp_stmt = emp_stmt.where(Employee.company_id == company_id)
-        emp = (await session.execute(emp_stmt)).scalar_one_or_none()
-        if not emp:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Employee '{employee_id}' not found.",
-            )
-
-        target_company_id = company_id or emp.company_id
-
+        cls._require_actor(user_id)
+        if company_id is None:
+            raise HTTPException(status_code=403, detail="Organization context is required.")
+        emp = (await session.execute(select(Employee).where(
+            Employee.id == employee_id, Employee.company_id == company_id,
+            Employee.is_deleted.is_(False),
+        ))).scalar_one_or_none()
+        if emp is None:
+            raise HTTPException(status_code=404, detail="Employee not found in this organization.")
+        target_company_id = company_id
+        if exit_details.last_working_date < exit_details.resignation_date:
+            raise HTTPException(status_code=422, detail="Invalid exit dates.")
+        if min(exit_details.notice_period_days_required, exit_details.notice_period_days_served) < 0 or exit_details.shortfall_days != max(0, exit_details.notice_period_days_required - exit_details.notice_period_days_served):
+            raise HTTPException(status_code=422, detail="Invalid notice period details.")
+        if session.get_bind().dialect.name == "postgresql":
+            key = int.from_bytes(hashlib.sha256(f"fnf-create:{company_id}:{employee_id}".encode()).digest()[:8], "big", signed=True)
+            if not await session.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": key}):
+                raise HTTPException(status_code=409, detail="Concurrent FnF creation in progress.")
+        if exit_id is None:
+            active = (await session.execute(select(EmployeeExit).where(
+                EmployeeExit.employee_id == employee_id, EmployeeExit.company_id == company_id,
+                EmployeeExit.is_deleted.is_(False),
+                EmployeeExit.status.notin_(("CANCELLED", "MANAGER_REJECTED", "HR_REJECTED", "COMPLETED")),
+            ).limit(2))).scalars().all()
+            if len(active) > 1:
+                raise HTTPException(status_code=409, detail="Multiple active exits require reconciliation.")
+            if active:
+                exit_id = active[0].id
         if exit_id is not None:
-            linked_exit = await session.get(EmployeeExit, exit_id)
-            if linked_exit is None or linked_exit.employee_id != employee_id or linked_exit.company_id != target_company_id:
-                raise HTTPException(status_code=404, detail="Linked exit was not found for this employee and tenant.")
-
-            existing_for_exit = await session.execute(
-                select(FullAndFinalSettlement)
-                .where(FullAndFinalSettlement.exit_id == exit_id)
-                .with_for_update()
-            )
-            if existing_for_exit.scalars().first() is not None:
-                raise HTTPException(status_code=409, detail="An FnF settlement is already linked to this exit.")
+            linked_exit = (await session.execute(select(EmployeeExit).where(
+                EmployeeExit.id == exit_id, EmployeeExit.employee_id == employee_id,
+                EmployeeExit.company_id == company_id, EmployeeExit.is_deleted.is_(False),
+            ))).scalar_one_or_none()
+            if linked_exit is None:
+                raise HTTPException(status_code=404, detail="Valid linked exit not found.")
+            if linked_exit.status in {"CANCELLED", "MANAGER_REJECTED", "HR_REJECTED", "COMPLETED", "SETTLED"} or linked_exit.last_working_date != exit_details.last_working_date:
+                raise HTTPException(status_code=409, detail="Linked exit is not eligible for a new settlement.")
+            if linked_exit.notice_period_days_required is not None and linked_exit.notice_period_days_required != exit_details.notice_period_days_required:
+                raise HTTPException(status_code=409, detail="Notice requirement differs from approved exit.")
+            if linked_exit.notice_period_days_served is not None and linked_exit.notice_period_days_served != exit_details.notice_period_days_served:
+                raise HTTPException(status_code=409, detail="Notice served differs from approved exit.")
+            existing = (await session.execute(select(FullAndFinalSettlement.id).where(FullAndFinalSettlement.exit_id == exit_id).limit(1))).scalar_one_or_none()
+            if existing is not None:
+                raise HTTPException(status_code=409, detail="FnF settlement already exists for this exit.")
 
         if initial_status not in {"DRAFT", "CALCULATED"}:
             raise HTTPException(status_code=422, detail="Initial settlement status must be DRAFT or CALCULATED.")
@@ -273,6 +347,7 @@ class FullAndFinalService:
         company_id: Optional[uuid.UUID] = None,
     ) -> FullAndFinalSettlement:
         """Recalculate all FnF components from live records and transition DRAFT|REJECTED|CALCULATED -> CALCULATED."""
+        cls._require_actor(user_id)
         settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
         FnFStateMachine.assert_mutable(settlement.status)
         old_status = settlement.status
@@ -291,6 +366,8 @@ class FullAndFinalService:
         settlement.total_deductions_paise = int(breakup["total_deductions_paise"])
         settlement.net_payable_paise = int(breakup["net_payable_paise"])
         settlement.settlement_breakup = breakup
+        settlement.statement_path = None
+        settlement.settlement_sheet_hash = None
         settlement.status = "CALCULATED"
         if user_id is not None:
             settlement.processed_by = user_id
@@ -323,6 +400,7 @@ class FullAndFinalService:
         company_id: Optional[uuid.UUID] = None,
     ) -> FullAndFinalSettlement:
         """Transition CALCULATED -> UNDER_REVIEW for independent maker-checker review."""
+        cls._require_actor(user_id)
         settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
         old_status = settlement.status
         FnFStateMachine.assert_transition(old_status, "UNDER_REVIEW", context="submit_for_review")
@@ -362,6 +440,7 @@ class FullAndFinalService:
         user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> FullAndFinalSettlement:
+        cls._require_actor(user_id)
         settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
         old_status = settlement.status
         FnFStateMachine.assert_transition(old_status, "APPROVED", context="approve_settlement")
@@ -409,6 +488,7 @@ class FullAndFinalService:
         user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> FullAndFinalSettlement:
+        cls._require_actor(user_id)
         settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
         old_status = settlement.status
         FnFStateMachine.assert_transition(old_status, "FINALIZED", context="finalize_settlement")
@@ -423,6 +503,17 @@ class FullAndFinalService:
             action="FINALIZE",
         )
 
+        cls._require_reconciled_breakup(settlement)
+        fresh = await cls._compute_real_breakup(
+            session, employee_id=settlement.employee_id,
+            last_working_date=settlement.last_working_date,
+            resignation_date=settlement.resignation_date,
+            notice_required=settlement.notice_period_days_required,
+            notice_served=settlement.notice_period_days_served,
+            exit_id=settlement.exit_id,
+        )
+        if fresh != settlement.settlement_breakup:
+            raise HTTPException(status_code=409, detail="Financial inputs changed after approval; recalculate and reapprove.")
         settlement.status = "FINALIZED"
         settlement.finalized_by = user_id
         settlement.finalized_at = datetime.now(UTC)
@@ -432,9 +523,18 @@ class FullAndFinalService:
             from app.models.exit import EmployeeExit
             from app.core.exit_state_machine import ExitStatus, validate_transition
             exit_obj = (await session.execute(
-                select(EmployeeExit).where(EmployeeExit.id == settlement.exit_id).with_for_update()
+                select(EmployeeExit).where(
+                    EmployeeExit.id == settlement.exit_id,
+                    EmployeeExit.employee_id == settlement.employee_id,
+                    EmployeeExit.company_id == settlement.company_id,
+                    EmployeeExit.is_deleted.is_(False),
+                ).with_for_update()
             )).scalar_one_or_none()
-            if exit_obj is not None and exit_obj.status not in (
+            if exit_obj is None or exit_obj.last_working_date != settlement.last_working_date:
+                raise HTTPException(status_code=409, detail="Linked exit missing or dates inconsistent.")
+            if exit_obj.status in (ExitStatus.SETTLED.value, ExitStatus.COMPLETED.value):
+                raise HTTPException(status_code=409, detail="Exit is already settled or completed.")
+            if exit_obj.status not in (
                 ExitStatus.FNF_FINALIZED.value,
                 ExitStatus.SETTLED.value,
                 ExitStatus.COMPLETED.value,
@@ -459,33 +559,9 @@ class FullAndFinalService:
                     ))
         await cls.sync_exit_projection(session, settlement)
 
-        # Lock eligible variable inputs & mark pending arrears settled so regular payroll cannot double-pay
-        if await _table_available(session, "variable_inputs"):
-            vis = (
-                await session.execute(
-                    select(VariableInput).where(
-                        VariableInput.employee_id == settlement.employee_id,
-                        VariableInput.company_id == settlement.company_id,
-                        VariableInput.status == "APPROVED",
-                        VariableInput.is_locked == False,  # noqa: E712
-                    )
-                )
-            ).scalars().all()
-            for v in vis:
-                v.is_locked = True
-        if await _table_available(session, "arrear_ledger"):
-            arrs = (
-                await session.execute(
-                    select(ArrearLedger).where(
-                        ArrearLedger.employee_id == settlement.employee_id,
-                        ArrearLedger.company_id == settlement.company_id,
-                        ArrearLedger.status == "PENDING",
-                    )
-                )
-            ).scalars().all()
-            for a in arrs:
-                a.status = "APPLIED"
-                a.applied_at = datetime.now(UTC)
+        # Do not bulk lock/consume unrelated variable inputs or arrear_ledgers.
+        # A coordinated reservation protocol with regular payroll is required.
+        # _require_reconciled_breakup rejects any shared/unverified sources.
 
         await PayrollAuditService.log_event(
             session=session,
@@ -516,12 +592,18 @@ class FullAndFinalService:
         company_id: Optional[uuid.UUID] = None,
     ) -> FullAndFinalSettlement:
         """Transition FINALIZED -> PAYMENT_PENDING before confirmed bank UTR reconciliation."""
+        cls._require_actor(user_id)
         settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
         old_status = settlement.status
         FnFStateMachine.assert_transition(old_status, "PAYMENT_PENDING", context="initiate_payment")
         if str(settlement.payment_status or "").upper() == "PAID":
             raise HTTPException(status_code=409, detail="FnF settlement has already been paid.")
 
+        cls._require_reconciled_breakup(settlement)
+        if not await _table_available(session, "payroll_payment_transactions"):
+            raise HTTPException(status_code=503, detail="Payment ledger unavailable.")
+        if int(settlement.paid_amount_paise or 0) != 0:
+            raise HTTPException(status_code=409, detail="Existing payment requires reconciliation.")
         now = datetime.now(UTC)
         settlement.status = "PAYMENT_PENDING"
         settlement.payment_status = "INITIATED"
@@ -567,55 +649,57 @@ class FullAndFinalService:
         commit: bool = True,
     ) -> FullAndFinalSettlement:
         """Confirm bank payment for FINALIZED/PAYMENT_PENDING FnF settlement with UTR, exact amount & maker-checker."""
+        cls._require_actor(user_id)
         settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
         old_status = settlement.status
-        if old_status not in FnFStateMachine.PAYMENT_ELIGIBLE_STATUSES:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"FnF settlement must be APPROVED & FINALIZED before confirming payment (current: {old_status}).",
-            )
-
         clean_ref = str(payment_reference or "").strip()
         clean_utr = str(bank_utr or "").strip()
-        if len(clean_ref) < 4 or len(clean_utr) < 4:
-            raise HTTPException(
-                status_code=422,
-                detail="Payment reference and verified bank UTR (min 4 characters each) are required.",
-            )
-        if payment_date_val is not None and payment_date_val > datetime.now(UTC).date():
+        if not (4 <= len(clean_ref) <= 150 and 4 <= len(clean_utr) <= 150):
+            raise HTTPException(status_code=422, detail="Valid reference and bank UTR required.")
+        if payment_date_val is not None and payment_date_val > date.today():
             raise HTTPException(status_code=422, detail="Payment date cannot be in the future.")
-
-        clean_idem = str(idempotency_key or "").strip() or None
-        has_ppt = await _table_available(session, "payroll_payment_transactions")
-        if clean_idem and has_ppt and settlement.company_id is not None:
-            existing_tx = (
-                await session.execute(
-                    select(PayrollPaymentTransaction).where(
-                        PayrollPaymentTransaction.company_id == settlement.company_id,
-                        PayrollPaymentTransaction.idempotency_key == clean_idem,
-                    )
-                )
-            ).scalars().first()
-            if existing_tx is not None:
-                if existing_tx.fnf_id != settlement.id:
-                    raise HTTPException(status_code=409, detail="Idempotency-Key already used by another payment.")
-                return settlement
-
-        if str(settlement.payment_status or "").upper() == "PAID":
-            raise HTTPException(status_code=409, detail="Duplicate settlement payment blocked: FnF is already PAID.")
-
+        if not await _table_available(session, "payroll_payment_transactions"):
+            raise HTTPException(status_code=503, detail="Payment ledger unavailable.")
+        has_ppt = True
         expected_paise = int(settlement.net_payable_paise or 0)
-        paid_now_paise = expected_paise if amount_paise is None else int(amount_paise)
-        if paid_now_paise != expected_paise:
-            raise HTTPException(
-                status_code=422,
-                detail=f"FnF payment amount mismatch: expected {expected_paise} paise, got {paid_now_paise} paise.",
-            )
+        if type(amount_paise) is not int or expected_paise <= 0 or amount_paise != expected_paise:
+            raise HTTPException(status_code=422, detail="Actual positive payment amount must equal approved net paise.")
+        paid_now_paise = amount_paise
+        clean_idem = str(idempotency_key or "").strip() or "fnf:" + hashlib.sha256(f"{settlement.id}:{clean_utr}".encode()).hexdigest()
+        if len(clean_idem) > 150:
+            raise HTTPException(status_code=422, detail="Idempotency key too long.")
+        existing_tx = (await session.execute(select(PayrollPaymentTransaction).where(
+            PayrollPaymentTransaction.company_id == settlement.company_id,
+            PayrollPaymentTransaction.idempotency_key == clean_idem,
+        ))).scalar_one_or_none()
+        if existing_tx is not None:
+            if (existing_tx.fnf_id != settlement.id or existing_tx.employee_id != settlement.employee_id
+                or existing_tx.transaction_reference != clean_ref or existing_tx.utr_number != clean_utr
+                or existing_tx.paid_amount_paise != paid_now_paise or existing_tx.expected_amount_paise != expected_paise
+                or (payment_date_val is not None and existing_tx.payment_date != payment_date_val)
+                or (evidence_notes is not None and existing_tx.evidence_notes != evidence_notes)):
+                raise HTTPException(status_code=409, detail="Idempotency key reused with different payment details.")
+            if (existing_tx.status == "PAID" and settlement.status in {"PAID", "SETTLED"}
+                and settlement.payment_status == "PAID" and settlement.paid_amount_paise == paid_now_paise
+                and settlement.payment_reference == clean_ref and settlement.payment_utr == clean_utr):
+                if commit:
+                    await session.commit()
+                    await session.refresh(settlement)
+                return settlement
+            raise HTTPException(status_code=409, detail="Existing transaction requires reconciliation.")
+        if old_status not in FnFStateMachine.PAYMENT_ELIGIBLE_STATUSES:
+            raise HTTPException(status_code=409, detail=f"Payment not allowed in status {old_status}.")
+        if settlement.payment_status == "PAID" or int(settlement.paid_amount_paise or 0) != 0:
+            raise HTTPException(status_code=409, detail="Existing payment requires reconciliation.")
+        cls._require_reconciled_breakup(settlement)
+        if not str(evidence_notes or "").strip():
+            raise HTTPException(status_code=422, detail="Authorized bank reconciliation evidence is required.")
+        if payment_date_val is None:
+            raise HTTPException(status_code=422, detail="Actual bank payment date is required.")
 
         # Cross-field duplicates (a new reference matching an old UTR, or vice
         # versa) are duplicates too. Transaction advisory locks serialize the
         # check across concurrent settlements on PostgreSQL.
-        import hashlib
         lock_values = sorted({clean_ref, clean_utr})
         if session.get_bind().dialect.name == "postgresql":
             for value in lock_values:
@@ -641,6 +725,13 @@ class FullAndFinalService:
         ).scalar_one_or_none()
         if dup_ref is not None:
             raise HTTPException(status_code=409, detail=f"Payment reference '{clean_ref}' is already reconciled on another settlement.")
+
+        duplicate_tx = (await session.execute(select(PayrollPaymentTransaction.id).where(
+            PayrollPaymentTransaction.company_id == settlement.company_id,
+            or_(PayrollPaymentTransaction.transaction_reference.in_(lock_values), PayrollPaymentTransaction.utr_number.in_(lock_values)),
+        ).limit(1))).scalar_one_or_none()
+        if duplicate_tx is not None:
+            raise HTTPException(status_code=409, detail="Reference or UTR already exists in payment ledger.")
 
         from app.api.payroll.permissions import enforce_maker_checker
         await enforce_maker_checker(
@@ -684,7 +775,7 @@ class FullAndFinalService:
                     status="PAID",
                     transaction_reference=clean_ref,
                     utr_number=clean_utr,
-                    evidence_notes=evidence_notes or "Verified FnF payment reconciliation",
+                    evidence_notes=evidence_notes,
                     initiated_by=settlement.payment_initiated_by or settlement.created_by,
                     initiated_at=settlement.payment_initiated_at or now,
                     reconciled_by=user_id,
@@ -708,6 +799,7 @@ class FullAndFinalService:
             reason=evidence_notes or f"Confirmed FnF payment ref={clean_ref}",
             extra_data={"utr": clean_utr, "amount_paise": paid_now_paise},
         )
+        await session.flush()
         if commit:
             await session.commit()
             await session.refresh(settlement)
@@ -723,6 +815,7 @@ class FullAndFinalService:
         user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> FullAndFinalSettlement:
+        cls._require_actor(user_id)
         settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
         old_status = settlement.status
         FnFStateMachine.assert_transition(old_status, "REJECTED", context="reject_settlement")
@@ -755,13 +848,16 @@ class FullAndFinalService:
         fnf_id: uuid.UUID,
         company_id: Optional[uuid.UUID] = None,
     ) -> tuple[bytes, str]:
-        import os
         settlement = await cls.get_settlement(session, fnf_id, company_id=company_id)
-        if settlement.statement_path and os.path.isfile(settlement.statement_path):
-            with open(settlement.statement_path, "rb") as handle:
-                return handle.read(), f"FnF_Settlement_{settlement.id}.pdf"
-        emp_stmt = select(Employee).where(Employee.id == settlement.employee_id)
-        emp = (await session.execute(emp_stmt)).scalar_one_or_none()
+        # Avoid arbitrary filesystem reads and stale PDF snapshots. The API
+        # serves this fresh text statement with text/plain content type.
+        emp = (await session.execute(select(Employee).where(
+            Employee.id == settlement.employee_id,
+            Employee.company_id == settlement.company_id,
+        ))).scalar_one_or_none()
+        if emp is None:
+            raise HTTPException(status_code=404, detail="Settlement employee not found in this organization.")
+
         br = settlement.settlement_breakup if isinstance(settlement.settlement_breakup, dict) else {}
 
         def _fmt_p(key: str, alt_rupee_key: Optional[str] = None) -> str:
@@ -783,6 +879,7 @@ class FullAndFinalService:
             f"Notice Required / Served: {settlement.notice_period_days_required} / {settlement.notice_period_days_served} days\n"
             f"Shortfall: {settlement.shortfall_days} days\n"
             f"Approval Status: {settlement.status}\n"
+            f"Provisional / reconciliation blockers: {br.get('finalization_blockers', ['UNVERIFIED_LEGACY_SNAPSHOT'])}\n"
             f"Payment Status: {getattr(settlement, 'payment_status', 'PENDING')}\n"
             f"Payment Reference / UTR: {getattr(settlement, 'payment_utr', None) or getattr(settlement, 'payment_reference', None) or 'PENDING'}\n"
             f"-----------------------------------\n"
