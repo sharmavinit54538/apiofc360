@@ -395,6 +395,8 @@ class VariableInput(Base):
         Index("ix_variable_inputs_period_id", "period_id"),
         Index("ix_variable_inputs_company_id", "company_id"),
         Index("ix_variable_inputs_type", "type"),
+        # Matches the deployed P-12 index used by run calculation and approval.
+        Index("ix_variable_inputs_company_period_status", "company_id", "period_id", "status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

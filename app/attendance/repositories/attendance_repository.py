@@ -70,7 +70,7 @@ class AttendanceRepository:
             conditions.append(Attendance.company_id == company_id)
         stmt = select(Attendance).where(and_(*conditions)).order_by(Attendance.check_in_time.desc())
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         res = await self.db.execute(stmt)
         return res.scalars().first()
 
@@ -87,7 +87,7 @@ class AttendanceRepository:
             conditions.append(Attendance.company_id == company_id)
         stmt = select(Attendance).where(and_(*conditions))
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         res = await self.db.execute(stmt)
         return res.scalars().first()
 
@@ -216,6 +216,7 @@ class AttendanceRepository:
                 )
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         res = await self.db.execute(stmt)
         return res.scalars().first()

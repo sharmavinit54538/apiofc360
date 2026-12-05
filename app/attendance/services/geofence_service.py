@@ -168,17 +168,27 @@ class GeofenceService:
     async def _get_company_geofence_policy(self, company: Company) -> Dict[str, Any]:
         """Get company geofence policy from hr_settings or company_profile JSON fields."""
         policy: Dict[str, Any] = {}
-        # Check hr_settings first
-        if company.hr_settings and isinstance(company.hr_settings, dict):
-            policy.update(company.hr_settings.get("geofence", {}) or {})
-        # Check company_profile as fallback (hr_settings takes precedence if keys overlap)
-        if company.company_profile and isinstance(company.company_profile, dict):
-            profile_geo = company.company_profile.get("geofence", {}) or {}
-            for k, v in profile_geo.items():
-                policy.setdefault(k, v)
+        hr = company.hr_settings if isinstance(company.hr_settings, dict) else {}
+        profile = company.company_profile if isinstance(company.company_profile, dict) else {}
+        hr_cfg = hr.get("hr_config") if isinstance(hr.get("hr_config"), dict) else {}
 
-        # Defaults
-        mode = str(policy.get("mode", "flexible") or "flexible").strip().lower()
+        # Merge from lowest to highest precedence (attendance/geofence sections across profile & hr_settings)
+        for src in (
+            profile.get("attendance"),
+            profile.get("geofence"),
+            hr_cfg.get("attendance"),
+            hr_cfg.get("geofence"),
+            hr.get("attendance"),
+            hr.get("geofence"),
+        ):
+            if isinstance(src, dict):
+                policy.update(src)
+
+        if policy.get("geofence_enabled") is False or policy.get("enabled") is False:
+            raw_mode = "disabled"
+        else:
+            raw_mode = policy.get("mode") or policy.get("geofence_mode") or hr.get("geofence_mode") or "flexible"
+        mode = str(raw_mode or "flexible").strip().lower()
         if mode not in ("strict", "flexible", "disabled", "remote_allowed"):
             mode = "flexible"
 

@@ -3,27 +3,85 @@
 from __future__ import annotations
 
 import base64
-import logging
-import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+import logging
+import math
+from typing import Any, Optional, Tuple
+import uuid
 
 from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from zoneinfo import ZoneInfo
 
 from app.attendance.models.attendance import Attendance, AttendanceState
 from app.attendance.repositories.attendance_repository import AttendanceRepository
-from app.attendance.services.face_service import FaceRecognitionService, MATCH_DISTANCE_THRESHOLD
+from app.attendance.services.face_service import (
+    MATCH_DISTANCE_THRESHOLD,
+    FaceRecognitionService,
+)
 from app.attendance.services.geofence_service import GeofenceService
 from app.attendance.services.shift_service import CheckinEval, ShiftService
 from app.attendance.services.validation_service import AttendanceValidationService
 from app.attendance.utils.helpers import save_base64_image, write_audit_log
 from app.attendance.utils.timezone import get_company_tz, get_employee_tz, now_utc
+from app.models.company import Company
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_optional_finite_float(
+    raw_value: Any,
+    *,
+    field_name: str,
+    min_value: Optional[float] = None,
+    max_value: Optional[float] = None,
+) -> Optional[float]:
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, bool):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_LOCATION",
+                "message": f"Invalid boolean value for location field '{field_name}'.",
+            },
+        )
+    try:
+        parsed = float(raw_value)
+    except (ValueError, TypeError, OverflowError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_LOCATION",
+                "message": f"Location field '{field_name}' must be a finite number.",
+            },
+        )
+    if not math.isfinite(parsed):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_LOCATION",
+                "message": f"Location field '{field_name}' must be finite (NaN/Inf rejected).",
+            },
+        )
+    if min_value is not None and parsed < min_value:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_LOCATION",
+                "message": f"Location field '{field_name}' is out of valid range.",
+            },
+        )
+    if max_value is not None and parsed > max_value:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_LOCATION",
+                "message": f"Location field '{field_name}' is out of valid range.",
+            },
+        )
+    return parsed
 
 
 class AttendanceCheckInService:
@@ -36,6 +94,47 @@ class AttendanceCheckInService:
         self.shift_service = ShiftService(db)
         self.geofence_service = GeofenceService(db)
 
+    @staticmethod
+    def _extract_location_coords(
+        location: Optional[dict[str, Any]],
+    ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+        """Parse finite GPS coordinates without conflating 0.0 with None."""
+        if location is None:
+            return None, None, None
+        if not isinstance(location, dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "code": "INVALID_LOCATION",
+                    "message": "Location payload must be a JSON object.",
+                },
+            )
+
+        if "latitude" in location and location["latitude"] is not None:
+            lat_raw = location["latitude"]
+        else:
+            lat_raw = location.get("lat")
+
+        if "longitude" in location and location["longitude"] is not None:
+            lng_raw = location["longitude"]
+        elif "lng" in location and location["lng"] is not None:
+            lng_raw = location["lng"]
+        else:
+            lng_raw = location.get("long")
+
+        acc_raw = location.get("accuracy")
+
+        lat_val = _parse_optional_finite_float(
+            lat_raw, field_name="latitude", min_value=-90.0, max_value=90.0
+        )
+        lng_val = _parse_optional_finite_float(
+            lng_raw, field_name="longitude", min_value=-180.0, max_value=180.0
+        )
+        acc_val = _parse_optional_finite_float(
+            acc_raw, field_name="accuracy", min_value=0.0
+        )
+        return lat_val, lng_val, acc_val
+
     async def check_in_with_face_base64(
         self,
         user_id: uuid.UUID,
@@ -47,189 +146,245 @@ class AttendanceCheckInService:
         ip_address: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         work_mode: Optional[str] = None,
+        challenge_token: Optional[str] = None,
+        require_challenge: bool = False,
     ) -> Attendance:
-        """Execute AI face verification check-in.
-
-        Steps:
-        1. Resolve employee and validate company/active status.
-        2. Validate face is enrolled.
-        3. Check for active session - auto-close stale sessions (previous day/expired shift),
-           return active session details for same-day sessions for frontend sync.
-        4. Decode image, run quality checks & passive anti-spoofing liveness verification.
-        5. Extract 128-d face embedding (exactly 1 face).
-        6. Biometric comparison against enrolled baseline embedding.
-        7. Geofence verification against database-configured office location.
-        8. Shift engine evaluation (shift timing, grace period, late arrival calculation).
-        9. Transactionally persist Attendance record (DB partial unique index prevents duplicate active sessions).
-        10. Write security audit log.
-        """
-        # 1. Resolve employee
-        employee = await self.repo.get_employee_by_user_id(user_id)
-        employee = self.validator.validate_employee(employee, company_id)
-
-        # 2. Mandatory enrollment check
-        self.validator.validate_face_enrolled(employee)
-
-        # 3. Check for active session - auto-close stale, return details for same-day
-        company_tz = await get_company_tz(self.db, str(company_id))
-        tz = await get_employee_tz(self.db, employee, fallback_company_tz=company_tz)
-        now_dt = now_utc()
-        active_session_info = await self.validator.assert_no_active_session_or_auto_close(
-            employee.id, tz
+        """Execute AI face verification check-in with row locking, shift snapshot, challenge, and idempotency."""
+        from app.attendance.services.attendance_security_service import (
+            AttendanceSecurityService,
+            compute_canonical_request_hash,
+            hash_image_fingerprint,
         )
-        
-        if active_session_info:
-            # Same-day active session exists - return 409 with session details for frontend sync
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={
-                    "code": "ALREADY_CHECKED_IN",
-                    "message": f"Active check-in session exists since {active_session_info.check_in_time}. Please check out first.",
-                    "active_session": active_session_info.to_dict(),
-                },
+        from app.attendance.services.policy_service import validate_biometric_evidence
+        from app.attendance.utils.biometric_storage import delete_biometric_image
+
+        # 1. Resolve employee & validate employment eligibility
+        employee = await self.repo.get_employee_by_user_id(user_id)
+        company_tz = await get_company_tz(self.db, str(company_id))
+        tz = (
+            await get_employee_tz(self.db, employee, fallback_company_tz=company_tz)
+            if employee
+            else company_tz
+        )
+        now_dt = now_utc()
+        initial_business_date = now_dt.astimezone(tz).date()
+        employee = await self.validator.validate_employment_eligibility(
+            employee, company_id, business_date=initial_business_date
+        )
+        lat_val, lng_val, accuracy_val = self._extract_location_coords(location)
+
+        # 2. Claim idempotency BEFORE challenge consumption (so valid replay never burns or fails on reused token)
+        security_svc = AttendanceSecurityService(self.db)
+        req_hash = compute_canonical_request_hash(
+            {
+                "op": "FACE_CHECK_IN",
+                "company_id": str(company_id),
+                "employee_id": str(employee.id),
+                "image_sha256": hash_image_fingerprint(image_base64),
+                "lat": lat_val,
+                "lng": lng_val,
+                "accuracy": accuracy_val,
+                "work_mode": work_mode,
+                "notes": notes,
+            }
+        )
+        claim_id, replay = await security_svc.claim_idempotency(
+            company_id=company_id,
+            employee_id=employee.id,
+            operation="FACE_CHECK_IN",
+            idempotency_key=idempotency_key,
+            request_hash=req_hash,
+        )
+        if replay is not None:
+            _status, replay_body = replay
+            existing_id = replay_body.get("id")
+            if existing_id:
+                existing_rec = await self.repo.get_record_by_id(
+                    uuid.UUID(existing_id), employee.id, company_id=company_id
+                )
+                if existing_rec is not None:
+                    existing_rec.employee_name = f"{employee.first_name} {employee.last_name}"
+                    existing_rec._idempotent_replay_payload = replay_body
+                    return existing_rec
+            replay_stub = type("IdempotentReplay", (), replay_body)()
+            replay_stub._idempotent_replay_payload = replay_body
+            return replay_stub
+
+        consumed_challenge_id: Optional[uuid.UUID] = None
+        uploaded_image_key: Optional[str] = None
+        try:
+            # 3. Consume single-use verification challenge
+            if require_challenge or challenge_token is not None:
+                consumed_challenge_id = await security_svc.consume_challenge(
+                    challenge_token=challenge_token,
+                    company_id=company_id,
+                    user_id=user_id,
+                    employee_id=employee.id,
+                    operation="FACE_CHECK_IN",
+                )
+
+            # 4. Acquire FOR UPDATE lock on employee row to serialize concurrent punches
+            locked_employee = await self.repo.get_employee_by_id_for_update(employee.id, company_id)
+            if locked_employee is not None:
+                employee = locked_employee
+
+            # 5. Mandatory biometric enrollment validation (fails closed on decryption error)
+            self.validator.validate_face_enrolled(employee)
+
+            # 6. Resolve shift & business date (re-validate employment eligibility on resolved date)
+            resolved, business_date = await self.shift_service.resolve_for_timestamp(
+                employee, now_dt, tz
+            )
+            if business_date != initial_business_date:
+                await self.validator.validate_employment_eligibility(
+                    employee, company_id, business_date=business_date
+                )
+
+            company = await self.db.get(Company, company_id)
+            company_settings = company.hr_settings if company else None
+
+            # 7. Check active session (overnight shifts stay open until shift end + grace)
+            active_session_info = await self.validator.assert_no_active_session_or_auto_close(
+                employee.id,
+                tz,
+                company_id=company_id,
+                company_settings=company_settings,
+            )
+            if active_session_info:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "ALREADY_CHECKED_IN",
+                        "message": f"Active check-in session exists since {active_session_info.check_in_time}. Please check out first.",
+                        "active_session": active_session_info.to_dict(),
+                    },
+                )
+
+            # 8. One attendance per business date rule
+            await self.validator.assert_no_duplicate_checkin(employee.id, business_date)
+
+            # 9. Non-blocking image decode, quality check, passive + neural liveness, and embedding extraction
+            live_embedding, liveness_score = await FaceRecognitionService.decode_and_extract_async(
+                image_base64, enforce_liveness=True, for_enrollment=False
             )
 
-        # 4. One attendance per day rule (date-based unique constraint)
-        resolved, business_date = await self.shift_service.resolve_for_timestamp(employee, now_dt, tz)
-        await self.validator.assert_no_duplicate_checkin(employee.id, business_date)
+            # 10. Biometric matching against enrolled baseline
+            distance = self.validator.validate_face_match(
+                employee=employee,
+                live_embedding=live_embedding,
+                threshold=MATCH_DISTANCE_THRESHOLD,
+            )
 
-        # 5 & 6. Decode image, quality checks, anti-spoofing liveness, and embedding extraction
-        rgb_array = FaceRecognitionService.decode_base64_image(image_base64)
-        live_embedding, liveness_score = FaceRecognitionService.extract_face_embedding(
-            rgb_array, enforce_liveness=True
-        )
-
-        # 7. Biometric comparison against stored baseline
-        distance = self.validator.validate_face_match(
-            employee=employee,
-            live_embedding=live_embedding,
-            threshold=MATCH_DISTANCE_THRESHOLD,
-        )
-
-        # 8. Geofence verification
-        lat_val: Optional[float] = None
-        lng_val: Optional[float] = None
-        accuracy_val: Optional[float] = None
-        if location and isinstance(location, dict):
-            try:
-                lat_raw = location.get("latitude") or location.get("lat")
-                lng_raw = location.get("longitude") or location.get("lng") or location.get("long")
-                acc_raw = location.get("accuracy")
-                if lat_raw is not None:
-                    lat_val = float(lat_raw)
-                if lng_raw is not None:
-                    lng_val = float(lng_raw)
-                if acc_raw is not None:
-                    accuracy_val = float(acc_raw)
-            except (ValueError, TypeError):
-                pass
-        
-        # Use work_mode parameter passed from router (preserves office/remote/field mode)
-        # Do not overwrite with None - the parameter carries the client's declared work mode
-
-        geofence_res = await self.geofence_service.verify_geofence(
-            employee=employee,
-            company_id=company_id,
-            latitude=lat_val,
-            longitude=lng_val,
-            accuracy=accuracy_val,
-            work_mode=work_mode,
-        )
-
-        # Handle geofence results based on status
-        if not geofence_res["inside_geofence"]:
-            # Block punch for strict mode outside geofence or missing coordinates
-            if geofence_res["status"] in ("OUTSIDE_GEOFENCE", "LOCATION_MISSING", "INVALID_COORDINATES", "GEOFENCE_REQUIRED_NOT_CONFIGURED"):
+            # 11. Geofence verification (respects disabled mode, DB remote/field eligibility, finite 0,0 coords)
+            geofence_res = await self.geofence_service.verify_geofence(
+                employee=employee,
+                company_id=company_id,
+                latitude=lat_val,
+                longitude=lng_val,
+                accuracy=accuracy_val,
+                work_mode=work_mode,
+            )
+            geo_status = str(geofence_res.get("status") or "")
+            if not geofence_res.get("inside_geofence", False):
+                if geo_status in ("UNAUTHORIZED_REMOTE_WORK", "UNAUTHORIZED_FIELD_WORK", "TENANT_MISMATCH"):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail={
+                            "code": geo_status,
+                            "message": geofence_res.get("message"),
+                            "data": geofence_res,
+                        },
+                    )
+                if geo_status == "GEOFENCE_SETTINGS_UNAVAILABLE":
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail={
+                            "code": geo_status,
+                            "message": geofence_res.get("message"),
+                            "data": geofence_res,
+                        },
+                    )
+                err_code = "SUSPICIOUS_LOCATION" if geo_status == "ACCURACY_LOW" else (geo_status or "OUTSIDE_GEOFENCE")
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail={
-                        "code": geofence_res["status"],
-                        "message": geofence_res["message"],
+                        "code": err_code,
+                        "message": geofence_res.get("message"),
                         "data": geofence_res,
                     },
                 )
-        if geofence_res["status"] == "ACCURACY_LOW":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "code": "SUSPICIOUS_LOCATION",
-                    "message": geofence_res["message"],
-                    "data": geofence_res,
-                },
+            if geo_status == "ACCURACY_LOW":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "SUSPICIOUS_LOCATION",
+                        "message": geofence_res.get("message"),
+                        "data": geofence_res,
+                    },
+                )
+
+            if geofence_res.get("flexible_mode_warning"):
+                logger.warning(
+                    "Flexible geofence mode: employee %s checked in outside geofence (distance: %.0fm)",
+                    employee.id,
+                    geofence_res.get("distance", 0) or 0,
+                )
+
+            # 12. Evaluate shift timing & late arrival
+            eval_result: CheckinEval = self.shift_service.evaluate_checkin(resolved, now_dt)
+
+            # 13. Persist biometric capture privately (never stored in profile_photo_url)
+            image_url = await save_base64_image(image_base64, prefix="checkin")
+            uploaded_image_key = image_url
+            validate_biometric_evidence(image_url, distance, liveness_score)
+
+            # 14. Insert Attendance record with shift duration snapshots (A18) inside transaction
+            record = Attendance(
+                id=uuid.uuid4(),
+                employee_id=employee.id,
+                company_id=company_id,
+                date=business_date,
+                check_in_time=now_dt,
+                check_out_time=None,
+                face_image_url=image_url,
+                captured_face_url=image_url,
+                status="Present",
+                punch_type="IN",
+                verified=True,
+                punch_verified_by="FACE",
+                attendance_state=AttendanceState.CHECKED_IN,
+                notes=notes,
+                latitude=lat_val,
+                longitude=lng_val,
+                location_accuracy=accuracy_val,
+                liveness_score=liveness_score,
+                face_distance=distance,
+                is_late=eval_result.is_late,
+                late_minutes=eval_result.late_minutes,
+                shift_id=resolved.shift_id,
+                shift_name=resolved.shift_name,
+                shift_source=resolved.source,
+                scheduled_start=resolved.start_dt,
+                scheduled_end=resolved.end_dt,
+                scheduled_break_minutes=resolved.break_duration_mins,
+                scheduled_net_hours=resolved.scheduled_net_hours,
+                is_off_day_work=eval_result.is_off_day_work,
+                is_holiday_work=eval_result.is_holiday_work,
+                break_duration=0.0,
+                device_info=device_info,
+                ip_address=ip_address,
             )
-        
-        # Log flexible mode warnings
-        if geofence_res.get("flexible_mode_warning"):
-            logger.warning("Flexible geofence mode: employee %s checked in outside geofence (distance: %.0fm)", employee.id, geofence_res.get("distance", 0))
+            self.db.add(record)
 
-        # 9. Shift engine evaluation (timezone-aware)
-        eval_result: CheckinEval = self.shift_service.evaluate_checkin(resolved, now_dt)
-
-        # 10. Save image proof locally
-        image_url = await save_base64_image(image_base64, prefix="checkin")
-        from app.attendance.services.policy_service import validate_biometric_evidence
-        validate_biometric_evidence(image_url, distance, liveness_score)
-
-        # 11. Persist Attendance record with race-condition guard via DB partial unique index
-        record = Attendance(
-            id=uuid.uuid4(),
-            employee_id=employee.id,
-            company_id=company_id,
-            date=business_date,
-            check_in_time=now_dt,
-            check_out_time=None,
-            face_image_url=image_url,
-            captured_face_url=image_url,
-            status="Present",
-            punch_type="IN",
-            verified=True,
-            punch_verified_by="FACE",
-            attendance_state=AttendanceState.CHECKED_IN,
-            notes=notes,
-            latitude=lat_val,
-            longitude=lng_val,
-            location_accuracy=accuracy_val,
-            liveness_score=liveness_score,
-            face_distance=distance,
-            is_late=eval_result.is_late,
-            late_minutes=eval_result.late_minutes,
-            shift_id=resolved.shift_id,
-            shift_name=resolved.shift_name,
-            shift_source=resolved.source,
-            scheduled_start=resolved.start_dt,
-            scheduled_end=resolved.end_dt,
-            is_off_day_work=eval_result.is_off_day_work,
-            is_holiday_work=eval_result.is_holiday_work,
-            break_duration=0.0,
-            device_info=device_info,
-            ip_address=ip_address,
-        )
-        self.db.add(record)
-
-        try:
-            await self.db.commit()
-            await self.db.refresh(record)
-        except IntegrityError as exc:
-            await self.db.rollback()
-            # Distinguish between partial unique index (active session) and date unique constraint (already checked in today)
-            error_msg = str(exc.orig) if hasattr(exc, 'orig') and exc.orig else str(exc)
-            if "uq_attendance_open_session" in error_msg:
-                # Active session exists - employee hasn't checked out
-                active_session = await self.repo.get_active_session(employee.id)
-                if active_session:
-                    check_in_str = active_session.check_in_time.isoformat() if active_session.check_in_time else "unknown"
-                    # Also get session details for frontend sync
+            try:
+                await self.db.flush()
+            except IntegrityError as exc:
+                await self.db.rollback()
+                error_msg = str(exc.orig) if hasattr(exc, "orig") and exc.orig else str(exc)
+                if "uq_attendance_open_session" in error_msg:
                     active_details = await self.repo.get_active_session_with_details(employee.id)
-                    session_info = {}
-                    if active_details:
-                        session_info = {
-                            "session_id": active_details["session_id"],
-                            "check_in_time": active_details["check_in_time"],
-                            "status": active_details["status"],
-                            "date": active_details["date"],
-                            "shift_name": active_details.get("shift_name"),
-                            "is_late": active_details.get("is_late", False),
-                        }
+                    session_info = dict(active_details) if active_details else {}
+                    check_in_str = session_info.get("check_in_time") or "unknown"
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
                         detail={
@@ -238,35 +393,76 @@ class AttendanceCheckInService:
                             "active_session": session_info,
                         },
                     )
-            # Fall back to date-based duplicate check
-            if "uq_employee_date_attendance" in error_msg:
+                if "uq_employee_date_attendance" in error_msg:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "ALREADY_CHECKED_IN",
+                            "message": f"Attendance already recorded for {business_date.isoformat()}. Only one attendance per day is allowed.",
+                        },
+                    )
+                logger.exception("Unexpected integrity error during check-in: %s", error_msg)
                 raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail={
-                        "code": "ALREADY_CHECKED_IN",
-                        "message": f"Attendance already recorded for {business_date.isoformat()}. Only one attendance per day is allowed.",
+                        "code": "DATABASE_ERROR",
+                        "message": "Failed to record attendance due to a database constraint violation.",
                     },
                 )
-            # Re-raise unexpected integrity errors
-            logger.exception("Unexpected integrity error during check-in: %s", error_msg)
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail={
-                    "code": "DATABASE_ERROR",
-                    "message": "Failed to record attendance due to a database constraint violation.",
-                },
+
+            # 15. Write strict atomic security audit log BEFORE commit (A07)
+            details = (
+                f"Face Check-In Verified: Date={business_date} | Dist={distance:.3f} | "
+                f"Liveness={liveness_score:.2f} | Late={eval_result.is_late} ({eval_result.late_minutes}m) | "
+                f"GPS={lat_val},{lng_val} ({geo_status})"
+            )
+            await write_audit_log(
+                self.db,
+                user_id,
+                "FACE_CHECK_IN",
+                ip_address,
+                details,
+                company_id=company_id,
+                strict=True,
+            )
+            await security_svc.attach_challenge_attendance(consumed_challenge_id, record.id)
+
+            response_snapshot = {
+                "id": str(record.id),
+                "employee_id": str(record.employee_id),
+                "company_id": str(record.company_id),
+                "date": record.date.isoformat() if record.date else None,
+                "check_in_time": record.check_in_time.isoformat() if record.check_in_time else None,
+                "check_out_time": None,
+                "status": record.status,
+                "attendance_state": AttendanceState.CHECKED_IN,
+                "is_late": bool(record.is_late),
+                "late_minutes": int(record.late_minutes or 0),
+                "shift_id": str(record.shift_id) if record.shift_id else None,
+                "shift_name": record.shift_name,
+                "scheduled_break_minutes": record.scheduled_break_minutes,
+                "scheduled_net_hours": record.scheduled_net_hours,
+                "liveness_score": liveness_score,
+                "face_distance": distance,
+            }
+            await security_svc.complete_idempotency(
+                claim_id, status_code=201, response_body=response_snapshot, attendance_id=record.id
             )
 
-        # 12. Write security audit log
-        details = (
-            f"Face Check-In Verified: Date={business_date} | Dist={distance:.3f} | "
-            f"Liveness={liveness_score:.2f} | Late={eval_result.is_late} ({eval_result.late_minutes}m) | "
-            f"GPS={lat_val},{lng_val} ({geofence_res.get('status')})"
-        )
-        await write_audit_log(self.db, user_id, "FACE_CHECK_IN", ip_address, details, company_id=company_id, strict=True)
+            await self.db.commit()
+            await self.db.refresh(record)
 
-        record.employee_name = f"{employee.first_name} {employee.last_name}"
-        return record
+            record.employee_name = f"{employee.first_name} {employee.last_name}"
+            return record
+        except Exception:
+            await self.db.rollback()
+            if uploaded_image_key:
+                try:
+                    await delete_biometric_image(uploaded_image_key)
+                except Exception:
+                    pass
+            await security_svc.burn_consumed_challenge_after_rollback(consumed_challenge_id)
+            raise
 
     async def check_in(
         self,
@@ -278,6 +474,11 @@ class AttendanceCheckInService:
         accuracy: Optional[float] = None,
         device_info: Optional[str] = None,
         ip_address: Optional[str] = None,
+        work_mode: Optional[str] = None,
+        notes: Optional[str] = None,
+        challenge_token: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        require_challenge: bool = False,
     ) -> Attendance:
         """Multipart check-in route with full face biometric verification."""
         self.validator.validate_image(file)
@@ -293,6 +494,11 @@ class AttendanceCheckInService:
             company_id=company_id,
             image_base64=image_b64,
             location=loc_dict,
+            notes=notes,
             device_info=device_info,
             ip_address=ip_address,
+            idempotency_key=idempotency_key,
+            work_mode=work_mode,
+            challenge_token=challenge_token,
+            require_challenge=require_challenge,
         )

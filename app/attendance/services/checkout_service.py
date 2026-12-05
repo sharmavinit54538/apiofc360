@@ -20,7 +20,7 @@ from app.attendance.services.geofence_service import GeofenceService
 from app.attendance.services.shift_service import CheckoutEval, ShiftService
 from app.attendance.services.validation_service import AttendanceValidationService
 from app.attendance.utils.helpers import save_base64_image, write_audit_log
-from app.attendance.utils.timezone import elapsed_seconds, get_company_tz, get_employee_tz, now_utc
+from app.attendance.utils.timezone import company_today, elapsed_seconds, get_company_tz, get_employee_tz, now_utc
 
 logger = logging.getLogger(__name__)
 

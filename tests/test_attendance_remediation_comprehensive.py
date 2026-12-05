@@ -412,7 +412,7 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
                     ("GET", "/api/v1/attendance/face-status", None),
                     ("POST", "/api/v1/attendance/face/challenge", {"operation": "FACE_CHECK_IN"}),
                     ("POST", "/api/v1/attendance/geofence/verify", {"latitude": 0.0, "longitude": 0.0}),
-                    ("GET", "/api/v1/attendance/me/today", None),
+                    ("GET", "/api/v1/attendance/face/me", None),
                     ("GET", "/api/v1/attendance/face/history", None),
                     ("GET", "/api/v1/attendance/status", None),
                     ("GET", "/api/v1/attendance/history", None),

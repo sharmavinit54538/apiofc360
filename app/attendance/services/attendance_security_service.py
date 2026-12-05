@@ -383,7 +383,8 @@ class AttendanceSecurityService:
         # Existing active record found — inspect payload hash and completion status.
         existing = (
             await self.db.execute(
-                select(AttendanceIdempotencyRecord).where(
+                select(AttendanceIdempotencyRecord)
+                .where(
                     and_(
                         AttendanceIdempotencyRecord.company_id == company_id,
                         AttendanceIdempotencyRecord.employee_id == employee_id,
@@ -391,6 +392,7 @@ class AttendanceSecurityService:
                         AttendanceIdempotencyRecord.idempotency_key == norm_key,
                     )
                 )
+                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
 
@@ -422,6 +424,10 @@ class AttendanceSecurityService:
         if existing.status == "COMPLETED" and existing.response_json is not None:
             replayed_body = dict(existing.response_json)
             replayed_body["idempotent_replay"] = True
+            if isinstance(replayed_body.get("data"), dict):
+                replayed_data = dict(replayed_body["data"])
+                replayed_data["idempotent_replay"] = True
+                replayed_body["data"] = replayed_data
             return None, (int(existing.status_code or 200), replayed_body)
 
         raise HTTPException(

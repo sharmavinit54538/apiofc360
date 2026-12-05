@@ -30,6 +30,17 @@ class EmployeeExit(Base):
         Index("ix_employee_exits_status", "status"),
         Index("ix_employee_exits_is_deleted", "is_deleted"),
         Index("ix_employee_exits_company_date", "company_id", "last_working_date"),
+        Index("ix_employee_exits_exit_type", "exit_type"),
+        Index("ix_employee_exits_initiated_by", "initiated_by"),
+        Index(
+            "ix_one_active_exit_per_employee",
+            "employee_id",
+            unique=True,
+            postgresql_where=text(
+                "is_deleted = false AND status NOT IN "
+                "('COMPLETED', 'CANCELLED', 'MANAGER_REJECTED', 'HR_REJECTED', 'SETTLED')"
+            ),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -84,6 +95,7 @@ class KnowledgeTransfer(Base):
     """Knowledge Transfer handovers tracking."""
 
     __tablename__ = "knowledge_transfers"
+    __table_args__ = (Index("ix_kt_one_per_exit", "exit_id", unique=True),)
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     exit_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employee_exits.id", ondelete="CASCADE"), nullable=False)
@@ -120,6 +132,7 @@ class ClearanceRequest(Base):
     """No Dues Department Clearances - legacy summary fields for backward compatibility."""
 
     __tablename__ = "clearance_requests"
+    __table_args__ = (Index("ix_clearance_one_per_exit", "exit_id", unique=True),)
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     exit_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employee_exits.id", ondelete="CASCADE"), nullable=False)
@@ -182,6 +195,7 @@ class ExitInterview(Base):
     """Exit Interview details."""
 
     __tablename__ = "exit_interviews"
+    __table_args__ = (Index("ix_exit_interview_one_per_exit", "exit_id", unique=True),)
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     exit_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employee_exits.id", ondelete="CASCADE"), nullable=False)
@@ -208,6 +222,10 @@ class FnfSettlement(Base):
             unique=True,
             postgresql_where=text("payroll_settlement_id IS NOT NULL"),
         ),
+        # One legacy projection per exit; the Payroll V2 settlement is authoritative.
+        Index("ix_fnf_one_per_exit", "exit_id", unique=True),
+        Index("ix_fnf_payment_confirmed_by", "payment_confirmed_by"),
+        Index("ix_fnf_payment_reference", "payment_reference", unique=True),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -238,7 +256,7 @@ class FnfSettlement(Base):
     payment_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     
     # Payment confirmation audit fields
-    payment_reference: Mapped[str | None] = mapped_column(String(100), nullable=True, unique=True)
+    payment_reference: Mapped[str | None] = mapped_column(String(100), nullable=True)
     payment_utr: Mapped[str | None] = mapped_column(String(100), nullable=True)
     payment_confirmed_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     payment_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

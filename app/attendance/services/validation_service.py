@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 from typing import List, Optional, Union
 
 from fastapi import HTTPException, UploadFile, status
+from sqlalchemy import and_, select
 from zoneinfo import ZoneInfo
 
 from app.attendance.repositories.attendance_repository import AttendanceRepository
@@ -166,7 +167,14 @@ class AttendanceValidationService:
         exit_rec = (await self.repo.db.execute(exit_stmt)).scalars().first()
         if exit_rec is not None:
             exit_status = str(getattr(exit_rec, "status", "") or "").strip().upper()
-            if exit_status not in {"CANCELLED", "WITHDRAWN", "REVOKED", "REJECTED"}:
+            if exit_status not in {
+                "CANCELLED",
+                "WITHDRAWN",
+                "REVOKED",
+                "REJECTED",
+                "HR_REJECTED",
+                "MANAGER_REJECTED",
+            }:
                 if exit_status in {"COMPLETED", "CLOSED", "RELIEVED", "EXITED", "TERMINATED"}:
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,

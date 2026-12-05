@@ -3370,12 +3370,6 @@ class PaymentBatchService:
         for bf in bank_files:
             await session.delete(bf)
 
-        items = (
-            await session.execute(select(PaymentBatchItem).where(PaymentBatchItem.batch_id == batch.id))
-        ).scalars().all()
-        for item in items:
-            await session.delete(item)
-
         await PayrollAuditService.log_event(
             session=session,
             entity_type="PaymentBatch",
