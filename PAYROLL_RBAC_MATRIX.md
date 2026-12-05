@@ -1,5 +1,9 @@
 # OFC360 Payroll RBAC & Authorization Matrix
 
+## Verification Addendum — 2026-12-05
+
+The 15 core granular permissions and role mappings remain documented below and are defined in `app/api/payroll/permissions.py`. Current focused PostgreSQL regression evidence includes the RBAC suites and passed within the 158-test run. P-03 remains backend verified within those covered routes; this does not claim a new exhaustive route-by-route authorization audit. Frontend gating is not a security boundary: the backend remains authoritative and tenant scoped. Global OpenAPI generation remains blocked by unrelated wellness forward references.
+
 > **Enforcement Architecture**: [`app/api/payroll/permissions.py`](file:///c:/Users/Dell/OneDrive/Desktop/ofcb/apiofc360/app/api/payroll/permissions.py)  
 > **Discovery Endpoint**: `GET /api/v2/payroll/me/permissions` ([`app/api/v2/payroll/router.py`](file:///c:/Users/Dell/OneDrive/Desktop/ofcb/apiofc360/app/api/v2/payroll/router.py#L39))
 

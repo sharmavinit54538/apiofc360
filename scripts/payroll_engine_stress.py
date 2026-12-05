@@ -82,10 +82,10 @@ def scenarios(count: int, seed: int) -> list[dict]:
             deductions = [200_000 if negative else 0, 0]
             edge_kind = "negative" if negative else ("zero_net" if edge == 0 else "one_paise_net")
         joining = date(year, month, 15).isoformat() if index % 19 == 0 else "2020-01-01"
-        # The engine consumes explicit attendance; automatic hire/exit date
-        # proration is intentionally not claimed by this harness.
+        # Explicit LOP covers only dates in employment. The attendance service
+        # separately accounts for calendar days before the joining date.
         if joining != "2020-01-01" and edge_kind == "ordinary":
-            lop = "14"
+            lop = "0"
         period_end = date(year, month, calendar.monthrange(year, month)[1])
         payment_date = period_end
         if (year, month) == (2026, 3):
@@ -127,7 +127,14 @@ def expected_gross(item: dict) -> int:
     base, remainder = divmod(item["annual_ctc_paise"], 12)
     special = item["special_paise"] + (item["month"] <= remainder)
     assert item["basic_paise"] + item["hra_paise"] + item["special_paise"] == base
-    ratio = (Decimal(item["denominator"]) - Decimal(item["lop_days"])) / item["denominator"]
+    period_start = date(item["year"], item["month"], 1)
+    period_end = date(item["year"], item["month"], calendar.monthrange(item["year"], item["month"])[1])
+    joining = date.fromisoformat(item["joining_date"])
+    eligible_start = max(period_start, joining)
+    eligible_days = max(0, (period_end - eligible_start).days + 1)
+    outside_employment_days = max(0, (period_end - period_start).days + 1 - eligible_days)
+    payable_days = max(Decimal("0"), Decimal(item["denominator"]) - Decimal(item["lop_days"]) - outside_employment_days)
+    ratio = payable_days / Decimal(item["denominator"])
     rounded = lambda value: int((Decimal(value) * ratio).quantize(Decimal(1), rounding=ROUND_HALF_UP))
     return sum(rounded(v) for v in [item["basic_paise"], item["hra_paise"], special]) + item["overtime_paise"] + item["bonus_paise"] + item["arrear_paise"]
 
@@ -513,7 +520,7 @@ async def main(args: argparse.Namespace) -> int:
         "database": {"driver": url.drivername, "host": url.host, "port": url.port, "name": url.database},
         "code_sha256": code_digest, "coverage": dict(cover), "actual_engine": "PayrollRunService.execute_run_calculation",
         "annual_ctc_result": annual_result,
-        "limitations": ["Automatic joining/exit proration is not implemented by this engine; explicit attendance overrides were tested.",
+        "limitations": ["Synthetic joining-date proration and in-service LOP are checked against an independent day-count oracle; the harness does not simulate complete exit/FnF settlement.",
             "Salary revision coverage uses superseded and active persisted compensation rows; approval workflow is separate.",
             "Statutory deductions use configured application rules; this harness does not certify legal correctness.",
             "No external bank settlement or provider payment execution; only persisted payment instructions."]}

@@ -27,6 +27,7 @@ DATABASES = (
     "payroll_verify_stress",
     "payroll_verify_suite_snapshot",
     "payroll_verify_fresh_20261205",
+    "payroll_verify_perf_20261205",
 )
 
 

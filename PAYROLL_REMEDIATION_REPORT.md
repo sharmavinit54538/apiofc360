@@ -1,5 +1,13 @@
 # OFC360 Payroll Production Remediation Report
 
+## Verification Addendum — 2026-12-05
+
+This dated addendum supersedes earlier test and migration summaries below where they differ. Current disposable PostgreSQL head is `20261205100000`. Migration upgrade from a historical revision, clean fresh upgrade, downgrade to `20261204150000`, and re-upgrade to head succeeded. A payroll-dependent `employee_exits.reason` width migration was added, ORM metadata was aligned for payroll/exit indexes, and duplicate child deletion in payment batch draft deletion was removed. The payment batch end-to-end test passes with `SAWarning` treated as an error.
+
+Current evidence: the focused PostgreSQL regression set passed 158/158 (0 failed/errors/skipped); batch4 onboarding/letters/FnF passed 10/10; payment batch warning-as-error passed 1/1. The corrected PostgreSQL stress run passed 10,000/10,000 evaluations and 222 payroll runs in 166.024 seconds; 12 annual CTC runs reconciled exactly to 10,000,007 paise. Evidence is under `verification/payroll-pg-20261115/pg-10k-corrected-20261205-results/summary.json`.
+
+New findings: `R-14` was a payroll schema width mismatch (FIXED); `R-15` was ORM metadata missing deployed payroll/exit indexes (FIXED); `R-16` was duplicate ORM child deletion producing a SQLAlchemy warning (FIXED); `R-17` was a stress harness missing maker/checker identities and miscounting joining-date proration (FIXED in the harness; production code was not changed for this finding). Global ORM parity still reports 19 differences in non-payroll tables. Global OpenAPI generation has four unresolved wellness route annotations; repository-wide lint reports 36 unrelated findings. Redis-backed Celery infrastructure verification, independent statutory legal certification, and frontend integration remain NOT VERIFIED/BLOCKED. See the dated addenda and focused reports for issue-level evidence and limitations. No production data or production database was used.
+
 > **Workspace**: [`c:/Users/Dell/OneDrive/Desktop/ofcb/apiofc360`](file:///c:/Users/Dell/OneDrive/Desktop/ofcb/apiofc360)  
 > **Scope**: Backend API (FastAPI / Async SQLAlchemy / PostgreSQL / Alembic).  
 > **Frontend Status (P-13)**: The React / TanStack Start / Vite frontend repository is **not present in this workspace**, so frontend UI components and frontend build checks (`tsc`, `lint`, `vitest`, `vite build`) remain **`BLOCKED`**. All P-13 backend API contracts (`/api/v2/payroll/me/permissions`, `/api/v2/payroll/runs/{runId}/exceptions`, and `/resolve`) are implemented and verified.

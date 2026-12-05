@@ -1,5 +1,9 @@
 # OFC360 Payroll Production Release Checklist
 
+## Verification Addendum — 2026-12-05
+
+**Current verdict: BACKEND RELEASE BLOCKED.** Focused payroll tests and the corrected 10k synthetic PostgreSQL benchmark passed. Production release approval is held because global schema parity remains nonzero (19 non-payroll differences), global OpenAPI document generation is blocked by four wellness route annotations, independent statutory legal verification is incomplete, Redis-backed Celery worker integration was not available/verified, and frontend integration is unavailable. Do not run production migrations, deploy, or initiate salary payments from this verification. Before release: resolve/accept the non-payroll schema gate at the appropriate owner, fix wellness OpenAPI references, verify applicable statutory rules against current authoritative law, execute Redis/PostgreSQL/Celery delivery and recovery checks, and complete frontend contract integration plus payment-provider sandbox reconciliation. Use a verified backup, run the head migration in the deployment window, validate API and worker readiness, and retain a rollback path using a tested database restore; do not downgrade across the new reason-width migration when values exceed 100 characters.
+
 > **Overall Verdict**: **Backend GO (All P-01..P-13 Backend Remediations Verified)** | **Full-Stack Release NO-GO until P-13 Frontend Repository is Remediated & Verified (`BLOCKED`)**
 
 ---

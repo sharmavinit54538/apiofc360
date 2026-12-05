@@ -1,5 +1,9 @@
 # OFC360 Payroll Database Migration Report
 
+## Verification Addendum — 2026-12-05
+
+Current Alembic head: **`20261205100000`** (single head). Historical database upgrade, clean database fresh upgrade, downgrade to `20261204150000`, and upgrade back to head succeeded on the isolated PostgreSQL 18 cluster. New revision `alembic/versions/20261205100000_expand_employee_exit_reason.py` expands `employee_exits.reason` to 500 characters with guarded upgrade and data-preserving downgrade checks. Payroll/exit ORM index metadata now matches deployed indexes. Payroll-dependent parity differences were resolved. A full application parity run still has **19 non-payroll differences** in applications, assets, branches, employees, legal entities, interview invitations, managers, users, and visitors; those remain outside payroll scope and the global parity gate is not green. No production migration was executed.
+
 > **Primary Remediation Revision**: [`20261204120000_remediate_payroll_lifecycle_and_security.py`](file:///c:/Users/Dell/OneDrive/Desktop/ofcb/apiofc360/alembic/versions/20261204120000_remediate_payroll_lifecycle_and_security.py)  
 > **Active Single Alembic Head (Workspace)**: `20261204150000` (verified by [`test_alembic_single_head.py`](file:///c:/Users/Dell/OneDrive/Desktop/ofcb/apiofc360/tests/test_alembic_single_head.py), `4 passed`).  
 > **Safety Note**: **NEVER** applied directly to production `equnixsphere_prod`; upgrade, downgrade roundtrip, and schema diffs (`20261204120000` -> `20261204130000` -> `20261204140000`) were executed and verified against disposable PostgreSQL 18 database `payroll_verify_remediation` (subsequently dropped cleanly). Concurrent revision `20261204150000` arrived afterward and was verified as the sole Alembic head by `test_alembic_single_head.py`.

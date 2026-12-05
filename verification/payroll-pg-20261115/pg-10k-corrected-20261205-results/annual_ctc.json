@@ -1,0 +1,67 @@
+{
+  "annual_ctc_paise": 10000007,
+  "allocated_ctc_paise": 10000007,
+  "variance_rupees": "0.000000",
+  "monthly_runs": [
+    {
+      "month": 1,
+      "run_id": "209e190e-ee30-401f-8726-6212e829a33d",
+      "gross_paise": 833334
+    },
+    {
+      "month": 2,
+      "run_id": "708e0257-0606-45b4-8c98-2cb780e88667",
+      "gross_paise": 833334
+    },
+    {
+      "month": 3,
+      "run_id": "4b117adf-fdbd-411f-b71a-14b64c746812",
+      "gross_paise": 833334
+    },
+    {
+      "month": 4,
+      "run_id": "bf2afb31-6bba-448c-bd47-3d0b519809fb",
+      "gross_paise": 833334
+    },
+    {
+      "month": 5,
+      "run_id": "87e14093-24a5-42b3-91aa-53dcafedfdd4",
+      "gross_paise": 833334
+    },
+    {
+      "month": 6,
+      "run_id": "c7b42e47-4d35-4977-97da-9f516486c6f1",
+      "gross_paise": 833334
+    },
+    {
+      "month": 7,
+      "run_id": "24b064ce-e870-49aa-9c10-0f2f20c31764",
+      "gross_paise": 833334
+    },
+    {
+      "month": 8,
+      "run_id": "cdf014f3-bf6c-4c81-a0e1-0d7dc597c120",
+      "gross_paise": 833334
+    },
+    {
+      "month": 9,
+      "run_id": "6ce91c7c-3f1c-4dbe-91ef-309180662e0f",
+      "gross_paise": 833334
+    },
+    {
+      "month": 10,
+      "run_id": "b900d131-ea2c-49bd-9d9e-6781aace814e",
+      "gross_paise": 833334
+    },
+    {
+      "month": 11,
+      "run_id": "71b4dfbc-341c-473e-be56-31737a6324a7",
+      "gross_paise": 833334
+    },
+    {
+      "month": 12,
+      "run_id": "f122c822-cc34-4592-b632-61c0cbc25e59",
+      "gross_paise": 833333
+    }
+  ]
+}

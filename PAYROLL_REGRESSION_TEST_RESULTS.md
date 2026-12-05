@@ -1,5 +1,13 @@
 # OFC360 Payroll Regression & Scale Test Results
 
+## Verification Addendum — 2026-12-05
+
+Latest focused PostgreSQL run: **158 passed, 0 failed, 0 errors, 0 skipped** in 284.71 seconds. Suites covered payroll remediation/full-suite, payment batches, phases 1–2, lock/arrears/OT parallelism, worker recovery, PF ECR, payslip, FnF/gratuity, Alembic head, compliance/leave, RBAC, stress scenarios, and exit management. Separate batch4 run: 10 passed. Payment batch E2E with `-W error::sqlalchemy.exc.SAWarning`: 1 passed, no warning. These separate runs overlap and must not be added as unique test counts.
+
+Corrected disposable-PG benchmark: 10,000 logical scenarios passed, 0 failed; 222 runs passed; 166.024 sec engine elapsed (60.232 evaluations/sec); 12 annual CTC months reconciled with zero paise variance. Run wrapper exit code 0 and DB `payroll_verify_perf_20261205` on loopback port 55441. Artifacts: `verification/payroll-pg-20261115/pg-10k-corrected-20261205-results/`. This is synthetic local performance evidence, not production capacity certification.
+
+The warning is fixed and warning-as-error verification passed. Full global schema parity still fails on 19 identified non-payroll differences; repository-wide static lint has 36 unrelated findings. Global OpenAPI generation is blocked by wellness route forward references. All tests used isolated disposable resources; production was not accessed.
+
 > **Execution Environment**: Windows 11, Python 3.14, Async SQLAlchemy, FastAPI ASGI TestClient (`httpx.AsyncClient`), Isolated In-Memory SQLite (unit/scale suites), and Disposable PostgreSQL 18 (`payroll_verify_remediation` migrated cleanly via Alembic before execution and dropped after completion).  
 > **Production DB Safety**: All SQLite suites ran with `DATABASE_URL` pointed to a non-routable dummy URI (`never_connect_prod`); all PostgreSQL suites ran strictly against `payroll_verify_remediation`. Zero tests touched production `.env` `equnixsphere_prod`.  
 > **Recency**: All runs below executed strictly **after** the final source/test edits.
