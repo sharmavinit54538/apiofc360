@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
-    BigInteger, Boolean, Date, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, func, text
+    BigInteger, Boolean, Date, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, func, text
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship, synonym
@@ -110,6 +110,40 @@ class LeaveRequest(Base):
             name = f"{first} {last}".strip()
             return name if name else None
         return None
+
+
+class LeaveBalanceTransaction(Base):
+    """Immutable identity for one leave balance debit or restoration."""
+
+    __tablename__ = "leave_balance_transactions"
+    __table_args__ = (
+        UniqueConstraint("leave_request_id", "operation", name="uq_leave_balance_transaction_operation"),
+        Index("ix_leave_balance_transactions_company_employee", "company_id", "employee_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("companies.id"), nullable=False)
+    employee_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employees.id"), nullable=False)
+    leave_request_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("leave_requests.id"), nullable=False)
+    actor_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    operation: Mapped[str] = mapped_column(String(24), nullable=False)
+    days: Mapped[Decimal] = mapped_column(Numeric(6, 1), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class LeaveReviewEvent(Base):
+    """Durable review history; one event for each final outcome."""
+
+    __tablename__ = "leave_review_events"
+    __table_args__ = (UniqueConstraint("leave_request_id", "outcome", name="uq_leave_review_event_outcome"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("companies.id"), nullable=False)
+    leave_request_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("leave_requests.id"), nullable=False)
+    actor_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
 class CompOffLedger(Base):

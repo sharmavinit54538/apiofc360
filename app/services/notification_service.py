@@ -148,6 +148,8 @@ async def notify(
     metadata: Optional[Dict[str, Any]] = None,
     dedupe_key: Optional[str] = None,
     mandatory: bool = False,
+    strict: bool = False,
+    broadcast: bool = True,
 ) -> List[UserNotification]:
     """Emit DB-backed, tenant-scoped notifications to recipients.
     
@@ -276,20 +278,23 @@ async def notify(
             created = created_objs
 
         await session.flush()
-        for obj in created:
-            try:
-                broadcast_notification(
-                    obj.recipient_id,
-                    {"id": str(obj.id), "data": serialize_notification(obj)},
-                )
-            except Exception as b_err:
-                logger.debug("Broadcast notification error: %s", b_err)
+        if broadcast:
+            for obj in created:
+                try:
+                    broadcast_notification(
+                        obj.recipient_id,
+                        {"id": str(obj.id), "data": serialize_notification(obj)},
+                    )
+                except Exception as b_err:
+                    logger.debug("Broadcast notification error: %s", b_err)
         if created and module != "automation":
             from app.services.notification_automation import record_event
             await record_event(session, company_id, actor_id, type, dedupe_key or str(created[0].id))
         return created
     except Exception as e:
         logger.warning("Failed to emit notification type=%s: %s", type, e, exc_info=True)
+        if strict:
+            raise
         return []
 
 

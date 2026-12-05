@@ -32,10 +32,49 @@ def upgrade() -> None:
     if "ix_attendances_leave_request_id" not in indexes:
         op.create_index("ix_attendances_leave_request_id", "attendances", ["leave_request_id"])
 
+    if not inspector.has_table("leave_balance_transactions"):
+        op.create_table(
+            "leave_balance_transactions",
+            sa.Column("id", sa.UUID(), primary_key=True),
+            sa.Column("company_id", sa.UUID(), sa.ForeignKey("companies.id"), nullable=False),
+            sa.Column("employee_id", sa.UUID(), sa.ForeignKey("employees.id"), nullable=False),
+            sa.Column("leave_request_id", sa.UUID(), sa.ForeignKey("leave_requests.id"), nullable=False),
+            sa.Column("actor_id", sa.UUID(), sa.ForeignKey("users.id"), nullable=False),
+            sa.Column("operation", sa.String(24), nullable=False),
+            sa.Column("days", sa.Numeric(6, 1), nullable=False),
+            sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+            sa.UniqueConstraint("leave_request_id", "operation", name="uq_leave_balance_transaction_operation"),
+        )
+    if "ix_leave_balance_transactions_company_employee" not in {i["name"] for i in sa.inspect(bind).get_indexes("leave_balance_transactions")}:
+        op.create_index("ix_leave_balance_transactions_company_employee", "leave_balance_transactions", ["company_id", "employee_id"])
+
+    if not inspector.has_table("leave_review_events"):
+        op.create_table(
+            "leave_review_events",
+            sa.Column("id", sa.UUID(), primary_key=True),
+            sa.Column("company_id", sa.UUID(), sa.ForeignKey("companies.id"), nullable=False),
+            sa.Column("leave_request_id", sa.UUID(), sa.ForeignKey("leave_requests.id"), nullable=False),
+            sa.Column("actor_id", sa.UUID(), sa.ForeignKey("users.id"), nullable=False),
+            sa.Column("outcome", sa.String(16), nullable=False),
+            sa.Column("reason", sa.Text(), nullable=True),
+            sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+            sa.UniqueConstraint("leave_request_id", "outcome", name="uq_leave_review_event_outcome"),
+        )
+
 
 def downgrade() -> None:
     bind = op.get_bind()
     inspector = sa.inspect(bind)
+    for table_name in ("leave_review_events", "leave_balance_transactions"):
+        if inspector.has_table(table_name) and bind.execute(sa.text(f"SELECT 1 FROM {table_name} LIMIT 1")).first():
+            raise RuntimeError(f"Cannot downgrade {table_name} while audit data exists")
+    if inspector.has_table("attendances") and "leave_request_id" in {c["name"] for c in inspector.get_columns("attendances")}:
+        if bind.execute(sa.text("SELECT 1 FROM attendances WHERE leave_request_id IS NOT NULL LIMIT 1")).first():
+            raise RuntimeError("Cannot downgrade linked leave attendance without losing provenance")
+    if inspector.has_table("leave_review_events"):
+        op.drop_table("leave_review_events")
+    if inspector.has_table("leave_balance_transactions"):
+        op.drop_table("leave_balance_transactions")
     if "ix_attendances_leave_request_id" in {i["name"] for i in inspector.get_indexes("attendances")}:
         op.drop_index("ix_attendances_leave_request_id", table_name="attendances")
     if "fk_attendances_leave_request_id" in {c["name"] for c in inspector.get_foreign_keys("attendances")}:
