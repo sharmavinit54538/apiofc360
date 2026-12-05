@@ -761,6 +761,11 @@ class LeaveService:
         else:
             raise BadRequestException(message=f"Invalid review status: {status}")
 
+        # Surface leave, balance and attendance write failures before the
+        # notification helper (which treats delivery failures as optional).
+        # A failed flush aborts the request transaction and preserves its SQLSTATE.
+        await self.session.flush()
+
         # Notify requester
         if emp and emp.user_id and emp.company_id:
             from app.services import notification_service
