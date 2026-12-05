@@ -21,3 +21,9 @@ This report records targeted statutory source checks, not a legal compliance cer
 - **Status:** NOT VERIFIED.
 
 No unverified statutory rule was invented or changed. Treat any previous “verified” phrasing as software regression evidence only, not independent legal confirmation.
+
+## Source verification update - 2026-12-05
+
+The operative source has now been opened on the Ministry of Labour site: S.O. 5109(E) dated 17 September 2026 supersedes S.O. 2702(E) and sets the Chapter III wage ceiling at INR 25,000 from publication. The official EPFO PDUNASS-hosted Employees' Provident Funds Scheme, 2026 supplies the separate contribution rule: paragraph 18(3) makes contributions subject to the notified ceiling and limits employer/employee contributions above it, subject to paragraph 9(4) and higher-wage pension provisions; paragraph 18(5) requires nearest-rupee rounding. This supports the service's ceiling cap and rounding method. Paragraph 9(4) requires a joint written option for contribution above the ceiling; this review has not verified that the application's higher-wage flags are backed by an employee-specific written authorization workflow. Transitional membership and EPS eligibility still require review, as do ESI, state PT/LWF, TDS, gratuity, and complete filing acceptance. STAT-01: FIXED for effective ceiling and contribution cap; PARTIALLY VERIFIED for member-specific options. STAT-02 remains NOT VERIFIED.
+
+Sources: [S.O. 5109(E), Ministry-hosted Gazette](https://www.labour.gov.in/static/uploads/2026/09/2b0f1dbbd3769fc388416186ec145328.pdf), [Employees' Provident Funds Scheme, 2026](https://pdunass.epfo.gov.in/wp-content/uploads/pdunass-documents/research/e-resources/labour-codes/schemes-2026/epf-scheme-2026.pdf).

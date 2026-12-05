@@ -320,54 +320,21 @@ class LeaveBalanceCalculator:
         # Use the most recent policy
         policy = policies[0]
 
-        # Get leave balance ledger entries
-        balance_stmt = select(LeaveBalance).where(
-            LeaveBalance.employee_id == employee_id,
-            LeaveBalance.leave_type == leave_type,
-            or_(LeaveBalance.year.is_(None), LeaveBalance.year <= as_of_date.year),
-        ).order_by(LeaveBalance.year.desc().nullslast())
-        balance_result = await self.session.execute(balance_stmt)
-        balances = list(balance_result.scalars().all())
-
-        # Calculate components
+        # EmployeeLeavePolicy is the ledger updated by application, approval and
+        # cancellation. LeaveBalance is maintained by other workflows and cannot
+        # be added to it without counting entitlement or usage twice.
         opening_balance = Decimal("0")
-        annual_entitlement = Decimal("0")
+        annual_entitlement = Decimal(str(policy.total_days or 0))
         accrued_leaves = Decimal("0")
         carry_forward_balance = Decimal("0")
         manual_credits = Decimal("0")
-
-        for bal in balances:
-            if bal.year is None or bal.year < as_of_date.year:
-                carry_forward_balance += bal.carried_forward_days or Decimal("0")
-                opening_balance += bal.balance_days or Decimal("0")
-            elif bal.year == as_of_date.year:
-                annual_entitlement += bal.allocated_days or Decimal("0")
-                accrued_leaves += (bal.allocated_days or Decimal("0")) - (bal.carried_forward_days or Decimal("0"))
-            manual_credits += (bal.balance_days or Decimal("0")) - (bal.allocated_days or Decimal("0")) - (bal.carried_forward_days or Decimal("0"))
-
-        # If no explicit balance, derive from policy
-        if not balances:
-            annual_entitlement = policy.total_days
-            used_leaves = policy.used_days
-            carry_forward_balance = Decimal("0")
-            opening_balance = Decimal("0")
-        else:
-            used_leaves = sum(b.used_days or Decimal("0") for b in balances)
+        used_leaves = Decimal(str(policy.used_days or 0))
 
         # Get pending reserved leaves
         pending_days = await self.repo.get_pending_leave_days_by_type(employee_id, leave_type)
 
-        # Calculate expired leaves (carry-forward that expired)
         expired_leaves = Decimal("0")
-        for bal in balances:
-            if bal.year is not None and bal.year < as_of_date.year:
-                # Check if carry-forward has expired based on policy
-                # This would need a carry_forward_expiry_date field or policy config
-                pass
-
-        # Encashment deductions
         encashment_deductions = Decimal("0")
-        # Would need to query encashment ledger
 
         # Valid total credits = opening + annual + accrued + carry_forward + manual
         valid_total_credits = (
@@ -412,8 +379,8 @@ class LeaveBalanceCalculator:
         ]
 
         results = []
-        for policy in sorted(active_policies, key=lambda p: p.leave_type):
-            balance = await self.calculate_comprehensive_balance(employee_id, policy.leave_type)
+        for leave_type in sorted({policy.leave_type for policy in active_policies}):
+            balance = await self.calculate_comprehensive_balance(employee_id, leave_type)
             results.append(balance)
 
         return results
@@ -427,18 +394,17 @@ class LeaveService:
 
     async def get_leave_balances(self, employee_id: uuid.UUID) -> list[LeaveBalanceResponse]:
         """Return only leave types allocated to this employee; reads never allocate leave."""
-        policies = await self.repo.get_employee_leave_policies(employee_id)
-        today = date.today()
+        details = await self.balance_calculator.get_all_balances(employee_id)
         return [
             LeaveBalanceResponse(
-                leave_type=p.leave_type,
-                total_days=float(p.total_days),
-                used_days=float(p.used_days),
-                remaining_days=float(p.total_days - p.used_days),
+                leave_type=balance.leave_type,
+                total_days=float(balance.annual_entitlement),
+                used_days=float(balance.used_leaves),
+                remaining_days=float(balance.remaining_balance),
+                pending_days=float(balance.pending_reserved_leaves),
+                available_days=float(balance.available_balance),
             )
-            for p in sorted(policies, key=lambda policy: policy.leave_type)
-            if (p.effective_from is None or p.effective_from <= today)
-            and (p.effective_to is None or p.effective_to >= today)
+            for balance in details
         ]
 
     async def get_comprehensive_balances(self, employee_id: uuid.UUID) -> list[LeaveBalanceDetailResponse]:
@@ -523,7 +489,7 @@ class LeaveService:
 
         # Check policy coverage for the start_date
         policy = await self.repo.get_employee_leave_policy_by_type_for_date(
-            employee_id, data.leave_type, target_date=data.start_date
+            employee_id, data.leave_type, target_date=data.start_date, for_update=True
         )
         if not policy:
             raise BadRequestException(message=f"No active leave allocation for {data.leave_type}.")

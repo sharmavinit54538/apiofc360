@@ -97,14 +97,11 @@ class AuthService:
         """Register a new company and its HR Admin owner (pending email verification)."""
 
         import uuid
-        from decimal import Decimal
         from app.models.company import Company
         from app.models.employee import Employee
         from app.models.department import Department
-        from app.models.employee_leave_policy import EmployeeLeavePolicy
         from app.models.user.role import UserRole, UserAccountStatus
         from app.utils.employee import generate_employee_id
-        from app.services.leave_service import DEFAULT_LEAVE_ALLOCATIONS
 
         log_context = _registration_log_context(str(payload.email), payload.phone)
         try:
@@ -213,23 +210,6 @@ class AuthService:
             )
             self.session.add(employee)
             await self.session.flush()
-
-            # Seed default leave policies for the HR Admin employee using the single source of truth
-            now_year = datetime.now(timezone.utc).year
-            for alloc in DEFAULT_LEAVE_ALLOCATIONS:
-                policy = EmployeeLeavePolicy(
-                    id=uuid.uuid4(),
-                    employee_id=employee.id,
-                    leave_type=alloc["leave_type"],
-                    total_days=alloc["total_days"],
-                    used_days=Decimal("0.0"),
-                    carry_forward=False,
-                    effective_from=date(now_year, 1, 1),
-                    effective_to=date(now_year, 12, 31),
-                )
-                self.session.add(policy)
-            await self.session.flush()
-
 
             # Store verification OTP
             otp_issued_at = datetime.now(timezone.utc)

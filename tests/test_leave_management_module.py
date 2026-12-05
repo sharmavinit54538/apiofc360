@@ -602,7 +602,13 @@ async def test_leave_balances_returns_all_three_types_in_fixed_order():
             used_days=Decimal("2.0"),
         )
     ]
-    service.repo.get_employee_leave_policies = AsyncMock(return_value=existing_policies)
+    policy_result = MagicMock()
+    policy_result.scalars.return_value.all.return_value = existing_policies
+    active_result = MagicMock()
+    active_result.scalars.return_value.all.return_value = existing_policies
+    pending_result = MagicMock()
+    pending_result.scalar.return_value = Decimal("0")
+    mock_session.execute = AsyncMock(side_effect=[policy_result, active_result, pending_result])
 
     balances = await service.get_leave_balances(emp_id)
 

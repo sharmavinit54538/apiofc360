@@ -60,10 +60,11 @@ async def _get_current_employee_id(claims: dict, db: Any) -> uuid.UUID:
         raise AppException(message="Invalid user association.", status_code=status.HTTP_401_UNAUTHORIZED)
 
     user_id = uuid.UUID(str(user_id_raw))
-    emp_id = await LeaveRepository(db).get_employee_id_by_user_id(user_id)
-    if not emp_id:
+    company_id = _resolve_company_id(claims)
+    employee = await LeaveRepository(db).get_employee_by_user_id(user_id)
+    if not employee or employee.company_id != company_id:
         raise AppException(message="Employee profile not found.", status_code=status.HTTP_404_NOT_FOUND)
-    return emp_id
+    return employee.id
 
 
 @router.get(

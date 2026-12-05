@@ -32,3 +32,7 @@ The remediation code and achievable focused backend verification are complete fo
 ### Tested snapshot and release gate
 
 Migration head is verified against the working tree. This workspace has uncommitted changes, including unrelated edits to `app/api/v2/performance_api.py` and `app/routers/performance.py`, which were preserved and are not part of this payroll remediation. The focused payroll verification was run against the same current payroll implementation; capture and review the final complete working-tree diff before creating a release commit. Do not approve production deployment until the blocked and unverified gates above are resolved or formally accepted by the responsible owners.
+
+### Statutory source verification update - 2026-12-05
+
+Official Gazette S.O. 5109(E) and EPF Scheme 2026 paragraphs 18(3) and 18(5) now substantiate the 17 September 2026 ceiling change, the cap on employer/employee contributions and nearest-rupee rounding. `PAYROLL_STATUTORY_COMPLIANCE_REPORT.md` records these sources. Full statutory sign-off remains incomplete because employee-specific transition/option handling and ESI, state PT/LWF, TDS and gratuity are not comprehensively verified.

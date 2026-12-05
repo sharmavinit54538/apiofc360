@@ -63,6 +63,8 @@ class LeaveBalanceResponse(BaseModel):
     total_days: float
     used_days: float
     remaining_days: float
+    pending_days: float = 0
+    available_days: float = 0
 
 
 class LeaveBalanceDetailResponse(BaseModel):
