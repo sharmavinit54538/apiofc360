@@ -317,19 +317,20 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
 
                     # Shift 9h gross, 60m break -> 8.0h net; and Night Shift 22:00-06:00
                     day_shift_id, night_shift_id = uuid.uuid4(), uuid.uuid4()
+                    all_days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
                     s.add(Shift(
                         id=day_shift_id, company_id=cid_b, code="DAY-96", name="Day Shift 9-6",
                         start_time=dt_time(9, 0), end_time=dt_time(18, 0),
                         is_overnight=False, duration_minutes=540, grace_period_minutes=15,
                         break_duration_minutes=60, work_hours=8.0, is_night_shift=False,
-                        night_premium_percent=0, is_active=True, is_default=True,
+                        night_premium_percent=0, working_days=all_days, is_active=True, is_default=True,
                     ))
                     s.add(Shift(
                         id=night_shift_id, company_id=cid_a, code="NIGHT-226", name="Night Shift",
                         start_time=dt_time(22, 0), end_time=dt_time(6, 0),
                         is_overnight=True, duration_minutes=480, grace_period_minutes=15,
                         break_duration_minutes=60, work_hours=7.0, is_night_shift=True,
-                        night_premium_percent=15, is_active=True, is_default=True,
+                        night_premium_percent=15, working_days=all_days, is_active=True, is_default=True,
                     ))
 
                     # HR Admin A, HR Admin B, Super Admin
@@ -443,11 +444,11 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
                 )
                 assert r_a1_out.status_code == 200, r_a1_out.text
 
-                # --- A02: Unauthorized client work_mode="remote"/"field" rejected (403) even when allow_remote_work=True! ---
-                # Switch Comp A to strict so remote override attempt hits authorization logic
+                # --- A02: Unauthorized client work_mode="remote"/"field" rejected even when allow_remote_work=True! ---
+                # Switch Comp A to remote_allowed + add HQ office: unapproved client work_mode="remote" MUST still fail!
                 async with db_mod.AsyncSessionLocal() as s:
                     c_a = await s.get(Company, cid_a)
-                    c_a.hr_settings = {"timezone": "Asia/Kolkata", "attendance": {"geofence_mode": "strict", "allow_remote_work": True}}
+                    c_a.hr_settings = {"timezone": "Asia/Kolkata", "attendance": {"geofence_mode": "remote_allowed", "allow_remote_work": True}}
                     s.add(OfficeLocation(id=uuid.uuid4(), company_id=cid_a, name="A HQ", latitude=12.97, longitude=77.59, radius_meters=150, is_active=True))
                     await s.commit()
 
@@ -460,7 +461,7 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
                 assert r_rem.json()["data"]["inside_geofence"] is False
                 assert r_rem.json()["data"]["status"] == "UNAUTHORIZED_REMOTE_WORK"
 
-                # Authorized via DB approved WFH roster -> now permitted!
+                # Authorized via DB approved WFH roster -> now permitted under remote_allowed!
                 async with db_mod.AsyncSessionLocal() as s:
                     plan = ShiftPlan(
                         id=uuid.uuid4(), company_id=cid_a, plan_type="WEEKLY",
@@ -471,7 +472,7 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
                     await s.flush()
                     s.add(ShiftPlanEntry(
                         id=uuid.uuid4(), company_id=cid_a, plan_id=plan.id, employee_id=e_a1,
-                        shift_date=date.today(), shift_type="WORK", work_location="WFH",
+                        shift_date=date.today(), shift_type="DAY", work_location="WFH",
                         approval_status="APPROVED", is_published_active=True,
                     ))
                     await s.commit()
@@ -482,7 +483,21 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
                 )
                 assert r_rem_ok.status_code == 200
                 assert r_rem_ok.json()["data"]["inside_geofence"] is True
-                assert r_rem_ok.json()["data"]["status"] == "REMOTE_ALLOWED"
+                assert r_rem_ok.json()["data"]["status"] == "REMOTE_WORK_ALLOWED"
+
+                # Switch Comp A to strict: even with WFH roster, strict mode rejects remote exemption!
+                async with db_mod.AsyncSessionLocal() as s:
+                    c_a = await s.get(Company, cid_a)
+                    c_a.hr_settings = {"timezone": "Asia/Kolkata", "attendance": {"geofence_mode": "strict", "allow_remote_work": True}}
+                    await s.commit()
+                r_strict_rem = await client.post(
+                    "/api/v1/attendance/geofence/verify",
+                    headers=h_a1,
+                    json={"latitude": 28.0, "longitude": 77.0, "work_mode": "remote"},
+                )
+                assert r_strict_rem.status_code == 200
+                assert r_strict_rem.json()["data"]["inside_geofence"] is False
+                assert r_strict_rem.json()["data"]["status"] == "UNAUTHORIZED_REMOTE_WORK"
 
                 # --- A03 + A04 + A11: Zero coords, bad JSON types, bool coords, oversize payload, strict checkout geofence ---
                 r_nondict = await client.post("/api/v1/attendance/face/check-in", headers=h_b1, json=[1, 2, 3])
@@ -642,7 +657,7 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
                         id=uuid.uuid4(),
                         employee_id=e_a1,
                         company_id=cid_a,
-                        date=(date.today() - timedelta(days=1)),
+                        date=(date.today() - timedelta(days=3)),
                         check_in_time=overnight_start,
                         check_out_time=None,
                         status="Present",

@@ -58,11 +58,11 @@ def compute_session_expiry_utc(
     naive local-midnight date comparison, so overnight shifts remain open across
     00:00 until shift completion + grace.
     """
-    check_in_utc = to_utc(check_in_time, company_tz)
+    check_in_utc = to_utc(check_in_time)
     hard_cap_utc = check_in_utc + timedelta(hours=max(1, int(max_shift_hours)))
 
     if scheduled_end is not None:
-        sched_end_utc = to_utc(scheduled_end, company_tz)
+        sched_end_utc = to_utc(scheduled_end)
         # Ensure late check-ins near/after scheduled_end still get a minimum window
         # (unless hard_cap_utc is shorter).
         grace_window = sched_end_utc + timedelta(hours=max(0, int(post_shift_grace_hours)))

@@ -21,7 +21,13 @@ ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "scratch" / "payroll-verification-20261115"
 BIN = Path(r"C:\Program Files\PostgreSQL\18\bin")
 PORT = 55441
-DATABASES = ("payroll_verify_focused", "payroll_verify_suite", "payroll_verify_stress", "payroll_verify_suite_snapshot")
+DATABASES = (
+    "payroll_verify_focused",
+    "payroll_verify_suite",
+    "payroll_verify_stress",
+    "payroll_verify_suite_snapshot",
+    "payroll_verify_fresh_20261205",
+)
 
 
 def execute(command, **kwargs):
@@ -95,7 +101,7 @@ async def create_database(database):
 
 def environment(database):
     if database not in DATABASES:
-        raise ValueError("Only this script's three disposable databases are allowed")
+        raise ValueError("Only this script's disposable databases are allowed")
     credentials = json.loads((STATE / "credentials.json").read_text(encoding="utf-8"))
     url = f"postgresql+asyncpg://payroll_verify_runner:{credentials['test_password']}@127.0.0.1:{PORT}/{database}"
     env = os.environ.copy()
