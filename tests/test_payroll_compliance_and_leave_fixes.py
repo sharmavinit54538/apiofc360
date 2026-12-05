@@ -10,7 +10,7 @@ import socket
 import subprocess
 import tempfile
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +22,7 @@ from alembic.operations import Operations
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import text
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -57,6 +57,9 @@ from app.models.payroll_compliance import ComplianceDueDate, PayrollCompliance
 from app.models.payroll_models import PaymentBatch, PaymentBatchItem, PayrollPeriod, PayrollRunEmployee
 from app.models.user import User, UserRole
 from app.repositories.employee_repository import EmployeeRepository
+from app.services.leave_service import LeaveService
+from app.attendance.models.attendance import Attendance
+from app.core.exceptions import BadRequestException
 
 pytestmark = pytest.mark.asyncio
 
@@ -200,6 +203,105 @@ def _auth_header(user: User) -> dict[str, str]:
 # ==============================================================================
 # 1. Compliance Migration & Composite Index Migration Tests (PostgreSQL)
 # ==============================================================================
+
+
+async def test_long_leave_type_review_migration_and_atomic_rollback(pg_session: AsyncSession):
+    """A 21-50 character leave type must survive attendance sync and never partly deduct balance."""
+    migration = _load_migration("20261205110000_expand_attendance_status_for_leave_types.py")
+    leave_type = "Extended Compensatory Leave"  # 28 characters, valid leave type
+    assert 20 < len(leave_type) <= 50
+    company = Company(id=uuid.uuid4(), name=f"LeaveReview-{uuid.uuid4().hex[:8]}", currency="INR")
+    pg_session.add(company)
+    await pg_session.flush()
+    reviewer = await _seed_user(
+        pg_session, company_id=company.id, role=UserRole.HR_ADMIN,
+        name="Synthetic Reviewer", email=f"reviewer-{uuid.uuid4().hex[:8]}@test.local",
+    )
+    requester = await _seed_user(
+        pg_session, company_id=company.id, role=UserRole.EMPLOYEE,
+        name="Synthetic Requester", email=f"requester-{uuid.uuid4().hex[:8]}@test.local",
+    )
+    employee = Employee(
+        id=uuid.uuid4(), user_id=requester.id, company_id=company.id,
+        employee_id=f"LR-{uuid.uuid4().hex[:8]}", first_name="Synthetic", last_name="Requester",
+        personal_email=f"employee-{uuid.uuid4().hex[:8]}@test.local", phone="9876543210",
+        department="Testing", designation="Tester", joining_date=date(2025, 1, 1),
+        status="ACTIVE", employment_status="ACTIVE", is_active=True, is_deleted=False,
+    )
+    pg_session.add(employee)
+    await pg_session.flush()
+    policy = EmployeeLeavePolicy(
+        employee_id=employee.id, leave_type=leave_type,
+        total_days=Decimal("10.0"), used_days=Decimal("0.0"),
+    )
+    start = date.today() + timedelta(days=30)
+    approval = LeaveRequest(
+        id=uuid.uuid4(), employee_id=employee.id, leave_type=leave_type,
+        start_date=start, end_date=start, total_days=Decimal("1.0"),
+        reason="Synthetic approval", status="PENDING",
+    )
+    rejection = LeaveRequest(
+        id=uuid.uuid4(), employee_id=employee.id, leave_type=leave_type,
+        start_date=start + timedelta(days=2), end_date=start + timedelta(days=2),
+        total_days=Decimal("1.0"), reason="Synthetic rejection", status="PENDING",
+    )
+    pg_session.add_all([policy, approval, rejection])
+    await pg_session.commit()
+
+    # Recreate the old schema in a disposable cluster only.
+    async with pg_session.bind.begin() as connection:
+        def downgrade(sync_connection):
+            with Operations.context(MigrationContext.configure(sync_connection)):
+                migration.downgrade()
+        await connection.run_sync(downgrade)
+
+    with pytest.raises(DBAPIError) as error:
+        await LeaveService(pg_session).review_leave(
+            approval.id, "APPROVED", reviewer.id, "hr_admin", company.id,
+        )
+    assert getattr(error.value.orig, "sqlstate", None) == "22001"
+    await pg_session.rollback()
+    row = (await pg_session.execute(text(
+        "SELECT status FROM leave_requests WHERE id = :id"
+    ), {"id": approval.id})).scalar_one()
+    used = (await pg_session.execute(text(
+        "SELECT used_days FROM employee_leave_policies WHERE employee_id = :id"
+    ), {"id": employee.id})).scalar_one()
+    attendance_count = (await pg_session.execute(text(
+        "SELECT count(*) FROM attendances WHERE employee_id = :id"
+    ), {"id": employee.id})).scalar_one()
+    assert (row, used, attendance_count) == ("PENDING", Decimal("0.0"), 0)
+    await pg_session.rollback()
+
+    async with pg_session.bind.begin() as connection:
+        def upgrade(sync_connection):
+            with Operations.context(MigrationContext.configure(sync_connection)):
+                migration.upgrade()
+        await connection.run_sync(upgrade)
+
+    reviewed = await LeaveService(pg_session).review_leave(
+        approval.id, "APPROVED", reviewer.id, "hr_admin", company.id,
+    )
+    assert reviewed.status == "APPROVED"
+    attendance_status = (await pg_session.execute(text(
+        "SELECT status FROM attendances WHERE employee_id = :id AND date = :day"
+    ), {"id": employee.id, "day": start})).scalar_one()
+    assert attendance_status == leave_type
+    assert (await pg_session.execute(text(
+        "SELECT used_days FROM employee_leave_policies WHERE employee_id = :id"
+    ), {"id": employee.id})).scalar_one() == Decimal("1.0")
+    with pytest.raises(BadRequestException):
+        await LeaveService(pg_session).review_leave(
+            approval.id, "APPROVED", reviewer.id, "hr_admin", company.id,
+        )
+    rejected = await LeaveService(pg_session).review_leave(
+        rejection.id, "REJECTED", reviewer.id, "hr_admin", company.id,
+        rejection_reason="Synthetic reason",
+    )
+    assert rejected.status == "REJECTED"
+    assert (await pg_session.execute(text(
+        "SELECT used_days FROM employee_leave_policies WHERE employee_id = :id"
+    ), {"id": employee.id})).scalar_one() == Decimal("1.0")
 
 async def test_compliance_due_date_and_perf_index_migrations_preserve_data(pg_cluster_url):
     """Simulate drifted DB missing filing_frequency/metadata columns & indexes, run migrations, and verify row preservation."""

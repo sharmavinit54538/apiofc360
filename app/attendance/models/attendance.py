@@ -69,7 +69,8 @@ class Attendance(Base):
     captured_face_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     checkout_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="Present", server_default=text("'Present'"))
+    # Approved leave uses the leave type as the attendance status (up to 50 characters).
+    status: Mapped[str] = mapped_column(String(50), nullable=False, default="Present", server_default=text("'Present'"))
     punch_type: Mapped[str] = mapped_column(String(10), nullable=False, default="IN", server_default=text("'IN'"))
     verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     punch_verified_by: Mapped[str | None] = mapped_column(String(20), nullable=True, default="FACE", server_default=text("'FACE'"))
