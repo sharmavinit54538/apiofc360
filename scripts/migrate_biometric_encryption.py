@@ -28,7 +28,7 @@ from sqlalchemy import and_, select
 from app.attendance.utils.biometric_crypto import (
     BiometricDecryptionError,
     BiometricEncryptionError,
-    get_active_key_id,
+    active_biometric_key_id,
     migrate_biometric_payload,
 )
 from app.db.database import async_session_factory
@@ -48,7 +48,7 @@ def _is_biometric_photo_url(val: str | None) -> bool:
 
 async def run_migration(*, apply_changes: bool) -> dict:
     # Validate active encryption key upfront (fail closed)
-    active_key_id = get_active_key_id()
+    active_key_id = active_biometric_key_id()
     report = {
         "mode": "apply" if apply_changes else "dry-run",
         "active_key_id": active_key_id,

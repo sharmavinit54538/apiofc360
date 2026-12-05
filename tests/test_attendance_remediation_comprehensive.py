@@ -81,7 +81,7 @@ async def _issue_challenge(client: AsyncClient, headers: dict, op: str) -> str:
     return resp.json()["data"]["challenge_token"]
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def isolated_pg_env():
     cluster = start_temp_postgres18()
     run_alembic(["upgrade", "head"], cluster["sync_url"])
@@ -348,8 +348,13 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
                         (u_future, cid_a, UserRole.EMPLOYEE, "Future Emp", 6),
                         (u_exit, cid_a, UserRole.EMPLOYEE, "Exit Emp", 7),
                     ]:
+                        user_email = (
+                            "superadmin@ofc360.com"
+                            if role == UserRole.SUPER_ADMIN
+                            else f"u{idx}_{uid.hex[:5]}@ex.com"
+                        )
                         s.add(User(
-                            id=uid, company_id=cid, name=name, email=f"u{idx}_{uid.hex[:5]}@ex.com",
+                            id=uid, company_id=cid, name=name, email=user_email,
                             phone=f"99{idx:02d}{uid.int % 1000000:06d}", password_hash="x",
                             role=role, account_status="ACTIVE", is_active=True, is_verified=True,
                         ))
@@ -385,20 +390,20 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
                     ))
                     s.add(EmployeeExit(
                         id=uuid.uuid4(), employee_id=e_exit, company_id=cid_a,
-                        exit_type="RESIGNATION", status="APPROVED",
+                        exit_type="resignation", status="HR_APPROVED",
                         reason="Personal", personal_email="ex@ex.com", personal_phone="9000000004",
                         last_working_date=date.today() - timedelta(days=2), is_deleted=False,
                     ))
                     await s.commit()
 
-                def _hdr(uid, role, cid):
-                    return {"Authorization": f"Bearer {create_access_token(user_id=uid, role=role, company_id=cid, email='t@ex.com')}"}
+                def _hdr(uid, role, cid, email="t@ex.com"):
+                    return {"Authorization": f"Bearer {create_access_token(user_id=uid, role=role, company_id=cid, email=email)}"}
 
                 h_a1 = _hdr(u_a1, "employee", cid_a)
                 h_b1 = _hdr(u_b1, "employee", cid_b)
                 h_hr_a = _hdr(u_hr_a, "hr_admin", cid_a)
                 h_hr_b = _hdr(u_hr_b, "hr_admin", cid_b)
-                h_sa = _hdr(u_sa, "super_admin", None)
+                h_sa = _hdr(u_sa, "super_admin", None, "superadmin@ofc360.com")
                 h_fut = _hdr(u_future, "employee", cid_a)
                 h_exit = _hdr(u_exit, "employee", cid_a)
 
@@ -666,16 +671,16 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
                 # --- A07: Strict audit log failure MUST roll back checkout mutation cleanly ---
                 with patch("app.attendance.services.checkout_service.write_audit_log", side_effect=RuntimeError("audit DB fail")):
                     ch_fail = await _issue_challenge(client, h_a1, "FACE_CHECK_OUT")
-                    with pytest.raises(RuntimeError):
-                        await client.post(
-                            "/api/v1/attendance/face/check-out",
-                            headers=h_a1,
-                            json={
-                                "image_base64": img_b64,
-                                "location": {"latitude": 12.97, "longitude": 77.59, "accuracy": 10.0},
-                                "challenge_token": ch_fail,
-                            },
-                        )
+                    r_fail = await client.post(
+                        "/api/v1/attendance/face/check-out",
+                        headers=h_a1,
+                        json={
+                            "image_base64": img_b64,
+                            "location": {"latitude": 12.97, "longitude": 77.59, "accuracy": 10.0},
+                            "challenge_token": ch_fail,
+                        },
+                    )
+                    assert r_fail.status_code == 500
                 async with db_mod.AsyncSessionLocal() as s:
                     still_open = await s.get(Attendance, night_att.id)
                     assert still_open.check_out_time is None, "Attendance was NOT rolled back on audit failure!"
@@ -719,7 +724,9 @@ def test_a09_a19_migration_script_cli_dry_run_and_apply(isolated_pg_env):
             enc_v1 = encrypt_face_embedding(_unit_vec(77))
             settings.BIOMETRIC_ENCRYPTION_KEY = old_k
 
+            from sqlalchemy import text
             async with db_mod.AsyncSessionLocal() as s:
+                await s.execute(text("TRUNCATE TABLE companies, users CASCADE"))
                 cid, uid, eid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
                 s.add(Company(id=cid, name="ScriptCorp", onboarding_completed=True))
                 s.add(User(id=uid, company_id=cid, name="S", email="s@ex.com", phone="9001122334", password_hash="x", role=UserRole.EMPLOYEE, account_status="ACTIVE", is_active=True, is_verified=True))
@@ -751,10 +758,10 @@ def test_a09_a19_migration_script_cli_dry_run_and_apply(isolated_pg_env):
         [sys.executable, "scripts/migrate_biometric_encryption.py", "--dry-run"],
         cwd=str(BACKEND_ROOT),
         env=env,
-        check=True,
         capture_output=True,
         text=True,
     )
+    assert dry.returncode == 0, f"dry-run failed ({dry.returncode}):\nSTDOUT:\n{dry.stdout}\nSTDERR:\n{dry.stderr}"
     dry_report = json.loads(dry.stdout)
     assert dry_report["mode"] == "dry-run"
     assert dry_report["migrated"] == 1
@@ -764,10 +771,10 @@ def test_a09_a19_migration_script_cli_dry_run_and_apply(isolated_pg_env):
         [sys.executable, "scripts/migrate_biometric_encryption.py", "--apply"],
         cwd=str(BACKEND_ROOT),
         env=env,
-        check=True,
         capture_output=True,
         text=True,
     )
+    assert apply.returncode == 0, f"apply failed ({apply.returncode}):\nSTDOUT:\n{apply.stdout}\nSTDERR:\n{apply.stderr}"
     apply_report = json.loads(apply.stdout)
     assert apply_report["mode"] == "apply"
     assert apply_report["migrated"] == 1
@@ -777,10 +784,10 @@ def test_a09_a19_migration_script_cli_dry_run_and_apply(isolated_pg_env):
         [sys.executable, "scripts/migrate_biometric_encryption.py", "--dry-run"],
         cwd=str(BACKEND_ROOT),
         env=env,
-        check=True,
         capture_output=True,
         text=True,
     )
+    assert verify.returncode == 0, f"verify failed ({verify.returncode}):\nSTDOUT:\n{verify.stdout}\nSTDERR:\n{verify.stderr}"
     verify_report = json.loads(verify.stdout)
     assert verify_report["already_current"] == 1
     assert verify_report["migrated"] == 0
