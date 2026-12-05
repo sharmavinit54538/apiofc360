@@ -818,7 +818,12 @@ class LeaveService:
                 is_half_day = True
 
             if existing:
-                # Update existing record
+                # Never replace an actual punch or an independently managed
+                # attendance state with a leave status.
+                if existing.punch_verified_by != "LEAVE_APPROVAL":
+                    raise BadRequestException(
+                        message=f"Attendance already exists for {current_date}; resolve the conflict before approving leave."
+                    )
                 if leave.leave_type == "Unpaid Leave":
                     existing.status = "LOP"
                 elif is_half_day:
@@ -946,11 +951,8 @@ class LeaveService:
             existing_result = await self.session.execute(existing_stmt)
             existing = existing_result.scalars().first()
 
-            if existing and existing.notes and "Leave approved" in existing.notes:
-                # Revert to previous state or mark as absent if no other record
-                existing.status = "Absent"
-                existing.attendance_state = "CORRECTED"
-                existing.notes = f"Leave cancelled: {leave.leave_type}"
+            if existing and existing.punch_verified_by == "LEAVE_APPROVAL":
+                await self.session.delete(existing)
 
             current_date += timedelta(days=1)
 
