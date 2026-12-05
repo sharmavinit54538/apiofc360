@@ -152,6 +152,7 @@ async def main(args: argparse.Namespace) -> int:
     import app.models  # noqa: F401
     from app.models.company import Company
     from app.models.employee import Employee
+    from app.models.user import User, UserRole
     from app.models.payroll import (
         AdvanceLoan,
         AdvanceLoanInstallment,
@@ -206,11 +207,29 @@ async def main(args: argparse.Namespace) -> int:
         async with semaphore:
             first = items[0]
             prefix = f"stress-{namespace.hex[:10]}-{batch_index}-{repetition}"
-            company_id, period_id, run_id = [uuid.uuid5(namespace, prefix + suffix) for suffix in ("tenant", "period", "run")]
+            company_id, period_id, run_id, maker_id, checker_id = [
+                uuid.uuid5(namespace, prefix + suffix)
+                for suffix in ("tenant", "period", "run", "maker", "checker")
+            ]
             employee_ids = {item["scenario"]: uuid.uuid5(namespace, prefix + f"-{item['scenario']}") for item in items}
             try:
                 async with sessions() as session:
                     session.add(Company(id=company_id, name=prefix))
+                    await session.flush()
+                    session.add_all([
+                        User(
+                            id=maker_id, company_id=company_id, name="Synthetic Payroll Maker",
+                            email=f"{maker_id.hex}@example.test", phone=f"{maker_id.int % 10**10:010d}",
+                            password_hash="synthetic-benchmark-account-not-for-login",
+                            role=UserRole.PAYROLL_ADMIN, is_active=True, is_verified=True, account_status="ACTIVE",
+                        ),
+                        User(
+                            id=checker_id, company_id=company_id, name="Synthetic Finance Checker",
+                            email=f"{checker_id.hex}@example.test", phone=f"{checker_id.int % 10**10:010d}",
+                            password_hash="synthetic-benchmark-account-not-for-login",
+                            role=UserRole.FINANCE_ADMIN, is_active=True, is_verified=True, account_status="ACTIVE",
+                        ),
+                    ])
                     await session.flush()
                     config = StatutoryComplianceConfig(
                         id=uuid.uuid5(namespace, prefix + "config"), company_id=company_id,
@@ -242,8 +261,10 @@ async def main(args: argparse.Namespace) -> int:
                             is_deleted=False, status="ACTIVE",
                         ))
                     await session.flush()
-                    session.add(PayrollRun(id=run_id, company_id=company_id, period_id=period_id,
-                        run_number=prefix, period_month=first["month"], period_year=first["year"], status="VALIDATED"))
+                    session.add(PayrollRun(
+                        id=run_id, company_id=company_id, period_id=period_id, run_number=prefix,
+                        period_month=first["month"], period_year=first["year"], status="VALIDATED", created_by=maker_id,
+                    ))
                     for item in items:
                         eid = employee_ids[item["scenario"]]
                         common = {"company_id": company_id, "employee_id": eid}
@@ -289,9 +310,15 @@ async def main(args: argparse.Namespace) -> int:
                         counters["negative_rejections_and_recoveries"] += len(items)
                     else:
                         await PayrollRunService.execute_run_calculation(session, run_id, company_id=company_id)
-                    await PayrollRunService.submit_for_approval(session, run_id, company_id=company_id)
-                    await PayrollRunService.approve_run(session, run_id, company_id=company_id)
-                    await PayrollRunService.finalize_run(session, run_id, company_id=company_id)
+                    await PayrollRunService.submit_for_approval(
+                        session, run_id, user_id=maker_id, user_role="payroll_admin", company_id=company_id,
+                    )
+                    await PayrollRunService.approve_run(
+                        session, run_id, user_id=checker_id, user_role="finance_admin", company_id=company_id,
+                    )
+                    await PayrollRunService.finalize_run(
+                        session, run_id, user_id=checker_id, user_role="finance_admin", company_id=company_id,
+                    )
                     payment_kwargs = {"run_id": run_id, "source_account_id": "stress-test-only", "payment_mode": "NEFT"}
                     if "company_id" in inspect.signature(PaymentBatchService.create_batch_from_run).parameters:
                         payment_kwargs["company_id"] = company_id
@@ -396,9 +423,26 @@ async def main(args: argparse.Namespace) -> int:
         annual = 10_000_007
         company_id = uuid.uuid5(namespace, "annual-tenant")
         employee_id = uuid.uuid5(namespace, "annual-employee")
+        maker_id = uuid.uuid5(namespace, "annual-maker")
+        checker_id = uuid.uuid5(namespace, "annual-checker")
         actual = []
         async with sessions() as session:
             session.add(Company(id=company_id, name=f"Annual CTC stress {namespace.hex[:10]}"))
+            await session.flush()
+            session.add_all([
+                User(
+                    id=maker_id, company_id=company_id, name="Synthetic Payroll Maker",
+                    email=f"{maker_id.hex}@example.test", phone=f"{maker_id.int % 10**10:010d}",
+                    password_hash="synthetic-benchmark-account-not-for-login",
+                    role=UserRole.PAYROLL_ADMIN, is_active=True, is_verified=True, account_status="ACTIVE",
+                ),
+                User(
+                    id=checker_id, company_id=company_id, name="Synthetic Finance Checker",
+                    email=f"{checker_id.hex}@example.test", phone=f"{checker_id.int % 10**10:010d}",
+                    password_hash="synthetic-benchmark-account-not-for-login",
+                    role=UserRole.FINANCE_ADMIN, is_active=True, is_verified=True, account_status="ACTIVE",
+                ),
+            ])
             await session.flush()
             session.add(Employee(id=employee_id, company_id=company_id,
                 employee_id=f"AN{namespace.hex[:18]}",
@@ -422,16 +466,25 @@ async def main(args: argparse.Namespace) -> int:
                     start_date=date(2026, month, 1), end_date=date(2026, month, last), pay_date=date(2026, month, last),
                     period_month=month, period_year=2026, status="OPEN"))
                 await session.flush()
-                session.add(PayrollRun(id=run_id, company_id=company_id, period_id=period_id,
-                    run_number=f"CTC-{namespace.hex[:10]}-{month}", period_month=month, period_year=2026, status="VALIDATED"))
+                session.add(PayrollRun(
+                    id=run_id, company_id=company_id, period_id=period_id,
+                    run_number=f"CTC-{namespace.hex[:10]}-{month}", period_month=month, period_year=2026,
+                    status="VALIDATED", created_by=maker_id,
+                ))
                 await session.commit()
                 await PayrollRunService.execute_run_calculation(session, run_id, company_id=company_id)
                 posting = (await session.execute(select(PayrollRunEmployee).where(PayrollRunEmployee.run_id == run_id))).scalar_one()
                 assert posting.gross_earnings_paise == annual // 12 + int(month <= annual % 12)
                 actual.append({"month": month, "run_id": str(run_id), "gross_paise": posting.gross_earnings_paise})
-                await PayrollRunService.submit_for_approval(session, run_id, company_id=company_id)
-                await PayrollRunService.approve_run(session, run_id, company_id=company_id)
-                await PayrollRunService.finalize_run(session, run_id, company_id=company_id)
+                await PayrollRunService.submit_for_approval(
+                    session, run_id, user_id=maker_id, user_role="payroll_admin", company_id=company_id,
+                )
+                await PayrollRunService.approve_run(
+                    session, run_id, user_id=checker_id, user_role="finance_admin", company_id=company_id,
+                )
+                await PayrollRunService.finalize_run(
+                    session, run_id, user_id=checker_id, user_role="finance_admin", company_id=company_id,
+                )
             total = await session.scalar(select(func.sum(PayrollRunEmployee.gross_earnings_paise)).where(PayrollRunEmployee.employee_id == employee_id))
             total = int(total or 0)
             assert total == annual

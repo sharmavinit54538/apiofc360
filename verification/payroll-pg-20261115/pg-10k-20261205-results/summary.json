@@ -1,0 +1,28 @@
+{
+  "actual_engine": "PayrollRunService.execute_run_calculation",
+  "annual_ctc_cohort_failed": 1,
+  "annual_ctc_result": null,
+  "code_sha256": "a9c2c2760f8313c4553406df5e385aeffb1f9628e01688b1c699f292aa50870e",
+  "coverage": {},
+  "database": {
+    "driver": "postgresql+asyncpg",
+    "host": "127.0.0.1",
+    "name": "payroll_verify_fresh_20261205",
+    "port": 55441
+  },
+  "elapsed_seconds": 64.094,
+  "employee_evaluations_failed": 10000,
+  "evaluations_per_second": 156.021,
+  "limitations": [
+    "Automatic joining/exit proration is not implemented by this engine; explicit attendance overrides were tested.",
+    "Salary revision coverage uses superseded and active persisted compensation rows; approval workflow is separate.",
+    "Statutory deductions use configured application rules; this harness does not certify legal correctness.",
+    "No external bank settlement or provider payment execution; only persisted payment instructions."
+  ],
+  "logical_scenarios": 10000,
+  "logical_scenarios_failed": 10000,
+  "logical_scenarios_passed": 0,
+  "negative_rejections_and_recoveries": 100,
+  "repeats": 1,
+  "seed": 36020261114
+}

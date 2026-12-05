@@ -1,0 +1,11 @@
+[
+  "C:\\Users\\Dell\\OneDrive\\Desktop\\ofcb\\apiofc360\\.venv-payroll-verify\\Scripts\\python.exe",
+  "scripts\\payroll_engine_stress.py",
+  "--count",
+  "10000",
+  "--repeats",
+  "1",
+  "--concurrency",
+  "4",
+  "--output=verification/payroll-pg-20261115/pg-10k-20261205-results"
+]

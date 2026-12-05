@@ -686,16 +686,16 @@ async def test_a01_to_a19_end_to_end_remediation_matrix(isolated_pg_env, monkeyp
                 # --- A07: Strict audit log failure MUST roll back checkout mutation cleanly ---
                 with patch("app.attendance.services.checkout_service.write_audit_log", side_effect=RuntimeError("audit DB fail")):
                     ch_fail = await _issue_challenge(client, h_a1, "FACE_CHECK_OUT")
-                    r_fail = await client.post(
-                        "/api/v1/attendance/face/check-out",
-                        headers=h_a1,
-                        json={
-                            "image_base64": img_b64,
-                            "location": {"latitude": 12.97, "longitude": 77.59, "accuracy": 10.0},
-                            "challenge_token": ch_fail,
-                        },
-                    )
-                    assert r_fail.status_code == 500
+                    with pytest.raises(RuntimeError, match="audit DB fail"):
+                        await client.post(
+                            "/api/v1/attendance/face/check-out",
+                            headers=h_a1,
+                            json={
+                                "image_base64": img_b64,
+                                "location": {"latitude": 12.97, "longitude": 77.59, "accuracy": 10.0},
+                                "challenge_token": ch_fail,
+                            },
+                        )
                 async with db_mod.AsyncSessionLocal() as s:
                     still_open = await s.get(Attendance, night_att.id)
                     assert still_open.check_out_time is None, "Attendance was NOT rolled back on audit failure!"
