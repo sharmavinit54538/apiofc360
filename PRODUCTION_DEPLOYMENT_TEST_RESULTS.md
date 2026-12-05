@@ -6,7 +6,8 @@
 | Alembic current (configured local DB) | `20261205130000` (not upgraded) |
 | Alembic check | Failed: extensive non-table model/schema differences |
 | Read-only schema inspection (configured local DB) | Revision matches; 0 missing tables, 0 missing columns |
-| `pytest tests/test_alembic_single_head.py tests/test_migrations_match_models.py` | 4 passed, 1 skipped |
+| `pytest tests/test_schema_repair_migration.py tests/test_alembic_single_head.py tests/test_migrations_match_models.py` | 6 passed, 1 skipped |
+| Repair migration no-op dry run against configured local PostgreSQL | Passed inside a rolled-back transaction; no migration revision applied |
 | `python -m compileall -q app alembic scripts` | Passed |
 | YAML parsing | Passed |
 | `git diff --check` | Passed |
