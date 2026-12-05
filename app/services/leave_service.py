@@ -9,9 +9,10 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from sqlalchemy import and_, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import AppException, BadRequestException, NotFoundException
+from app.core.exceptions import AppException, BadRequestException, ConflictException, NotFoundException
 from app.models.employee import Employee
 from app.attendance.services.validation_service import (
     assert_attendance_period_editable, attendance_period_block_reason,
@@ -692,7 +693,18 @@ class LeaveService:
                 )
 
         if leave.status != "PENDING":
-            raise BadRequestException(message="Leave request is not in PENDING state.")
+            same_reviewer = leave.reviewed_by_id == reviewer_user_id or (
+                status == "APPROVED" and leave.approved_by_id == reviewer_user_id
+            )
+            same_rejection = status != "REJECTED" or (
+                (leave.rejection_reason or "").strip() == (rejection_reason or "").strip()
+            )
+            if leave.status == status and same_reviewer and same_rejection:
+                return leave
+            raise ConflictException(
+                message="Leave request has already been reviewed.",
+                code="INVALID_LEAVE_TRANSITION" if leave.status != status else "LEAVE_ALREADY_REVIEWED",
+            )
 
         # Check all affected payroll periods for retroactive approval
         await self.validate_payroll_periods_not_locked(
@@ -804,55 +816,93 @@ class LeaveService:
     async def _sync_attendance_for_approved_leave(self, leave: LeaveRequest) -> None:
         """Sync attendance records for approved leave."""
         from app.attendance.models.attendance import Attendance, AttendanceState
-        from app.models.employee import Employee
 
         current_date = leave.start_date
+        half_day_dates = {
+            value if isinstance(value, date) else date.fromisoformat(value)
+            for value in (leave.half_day_dates or [])
+        }
+        is_postgresql = getattr(getattr(getattr(self.session, "bind", None), "dialect", None), "name", None) == "postgresql"
         while current_date <= leave.end_date:
+            if not await is_working_day(
+                self.session, leave.employee.company_id, leave.employee_id, current_date, leave.leave_type
+            ):
+                current_date += timedelta(days=1)
+                continue
             # Check if attendance record exists
             existing_stmt = select(Attendance).where(
                 Attendance.employee_id == leave.employee_id,
+                Attendance.company_id == leave.employee.company_id,
                 Attendance.date == current_date,
-            )
+            ).with_for_update()
             existing_result = await self.session.execute(existing_stmt)
             existing = existing_result.scalars().first()
 
             is_half_day = False
-            if leave.duration_type in ("HALF_DAY", "FIRST_HALF", "SECOND_HALF"):
+            if leave.start_date == leave.end_date and leave.duration_type in ("HALF_DAY", "FIRST_HALF", "SECOND_HALF"):
                 is_half_day = True
-            elif leave.half_day_dates and current_date in leave.half_day_dates:
+            elif current_date in half_day_dates:
                 is_half_day = True
+
+            if leave.leave_type == "Unpaid Leave":
+                attendance_status = "LOP"
+            elif is_half_day:
+                attendance_status = "Half Day Leave"
+            else:
+                attendance_status = leave.leave_type
+
+            if not existing and is_postgresql:
+                synthetic_time = datetime.combine(current_date, datetime.min.time())
+                statement = (
+                    pg_insert(Attendance.__table__)
+                    .values(
+                        id=uuid.uuid4(), employee_id=leave.employee_id,
+                        company_id=leave.employee.company_id,
+                        leave_request_id=leave.id, date=current_date,
+                        check_in_time=synthetic_time, check_out_time=synthetic_time,
+                        working_hours=0.0, punch_type="LEAVE",
+                        status=attendance_status, attendance_state=AttendanceState.CORRECTED,
+                        notes=f"Leave approved: {leave.leave_type} ({leave.total_days} days)",
+                        verified=True, punch_verified_by="LEAVE_APPROVAL",
+                    )
+                    .on_conflict_do_nothing(constraint="uq_employee_date_attendance")
+                    .returning(Attendance.id)
+                )
+                inserted = (await self.session.execute(statement)).scalar_one_or_none()
+                if inserted is not None:
+                    current_date += timedelta(days=1)
+                    continue
+                existing = (await self.session.execute(existing_stmt)).scalars().first()
 
             if existing:
-                # Never replace an actual punch or an independently managed
-                # attendance state with a leave status.
-                if existing.punch_verified_by != "LEAVE_APPROVAL":
-                    raise BadRequestException(
-                        message=f"Attendance already exists for {current_date}; resolve the conflict before approving leave."
+                # A half-day leave can coexist with an actual punch; payroll reads
+                # the approved leave separately. Never replace the punch details.
+                if is_half_day and existing.punch_verified_by != "LEAVE_APPROVAL":
+                    current_date += timedelta(days=1)
+                    continue
+                if existing.punch_verified_by != "LEAVE_APPROVAL" or existing.leave_request_id != leave.id:
+                    raise ConflictException(
+                        message=f"Attendance already exists for {current_date}; resolve the conflict before approving leave.",
+                        code="ATTENDANCE_CONFLICT",
                     )
-                if leave.leave_type == "Unpaid Leave":
-                    existing.status = "LOP"
-                elif is_half_day:
-                    existing.status = "Half Day Leave"
-                else:
-                    existing.status = leave.leave_type
+                existing.status = attendance_status
                 existing.attendance_state = AttendanceState.CORRECTED
                 existing.notes = f"Leave approved: {leave.leave_type} ({leave.total_days} days)"
+                existing.check_out_time = existing.check_out_time or existing.check_in_time
+                existing.working_hours = 0.0
             else:
-                # Create new attendance record
-                emp = await self.session.get(Employee, leave.employee_id)
-                if leave.leave_type == "Unpaid Leave":
-                    status = "LOP"
-                elif is_half_day:
-                    status = "Half Day Leave"
-                else:
-                    status = leave.leave_type
-
+                # Non-PostgreSQL fallback used by lightweight local tests.
+                synthetic_time = datetime.combine(current_date, datetime.min.time())
                 attendance = Attendance(
                     employee_id=leave.employee_id,
-                    company_id=emp.company_id if emp else None,
+                    company_id=leave.employee.company_id,
+                    leave_request_id=leave.id,
                     date=current_date,
-                    check_in_time=datetime.combine(current_date, datetime.min.time()).replace(tzinfo=None),
-                    status=status,
+                    check_in_time=synthetic_time,
+                    check_out_time=synthetic_time,
+                    working_hours=0.0,
+                    punch_type="LEAVE",
+                    status=attendance_status,
                     attendance_state=AttendanceState.CORRECTED,
                     notes=f"Leave approved: {leave.leave_type} ({leave.total_days} days)",
                     verified=True,
@@ -951,12 +1001,14 @@ class LeaveService:
         while current_date <= leave.end_date:
             existing_stmt = select(Attendance).where(
                 Attendance.employee_id == leave.employee_id,
+                Attendance.company_id == leave.employee.company_id,
+                Attendance.leave_request_id == leave.id,
                 Attendance.date == current_date,
             )
             existing_result = await self.session.execute(existing_stmt)
             existing = existing_result.scalars().first()
 
-            if existing and existing.punch_verified_by == "LEAVE_APPROVAL":
+            if existing and existing.punch_verified_by == "LEAVE_APPROVAL" and existing.leave_request_id == leave.id:
                 await self.session.delete(existing)
 
             current_date += timedelta(days=1)

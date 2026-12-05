@@ -237,16 +237,18 @@ async def test_long_leave_type_review_migration_and_atomic_rollback(pg_session: 
     start = date.today() + timedelta(days=30)
     approval = LeaveRequest(
         id=uuid.uuid4(), employee_id=employee.id, leave_type=leave_type,
-        start_date=start, end_date=start, total_days=Decimal("1.0"),
+        start_date=start, end_date=start + timedelta(days=1), total_days=Decimal("2.0"),
         reason="Synthetic approval", status="PENDING",
     )
     rejection = LeaveRequest(
         id=uuid.uuid4(), employee_id=employee.id, leave_type=leave_type,
-        start_date=start + timedelta(days=2), end_date=start + timedelta(days=2),
+        start_date=start + timedelta(days=3), end_date=start + timedelta(days=3),
         total_days=Decimal("1.0"), reason="Synthetic rejection", status="PENDING",
     )
     pg_session.add_all([policy, approval, rejection])
     await pg_session.commit()
+    approval_id, rejection_id, employee_id = approval.id, rejection.id, employee.id
+    reviewer_id, company_id = reviewer.id, company.id
 
     # Recreate the old schema in a disposable cluster only.
     async with pg_session.bind.begin() as connection:
@@ -257,19 +259,19 @@ async def test_long_leave_type_review_migration_and_atomic_rollback(pg_session: 
 
     with pytest.raises(DBAPIError) as error:
         await LeaveService(pg_session).review_leave(
-            approval.id, "APPROVED", reviewer.id, "hr_admin", company.id,
+            approval_id, "APPROVED", reviewer_id, "hr_admin", company_id,
         )
     assert getattr(error.value.orig, "sqlstate", None) == "22001"
     await pg_session.rollback()
     row = (await pg_session.execute(text(
         "SELECT status FROM leave_requests WHERE id = :id"
-    ), {"id": approval.id})).scalar_one()
+    ), {"id": approval_id})).scalar_one()
     used = (await pg_session.execute(text(
         "SELECT used_days FROM employee_leave_policies WHERE employee_id = :id"
-    ), {"id": employee.id})).scalar_one()
+    ), {"id": employee_id})).scalar_one()
     attendance_count = (await pg_session.execute(text(
         "SELECT count(*) FROM attendances WHERE employee_id = :id"
-    ), {"id": employee.id})).scalar_one()
+    ), {"id": employee_id})).scalar_one()
     assert (row, used, attendance_count) == ("PENDING", Decimal("0.0"), 0)
     await pg_session.rollback()
 
@@ -280,28 +282,31 @@ async def test_long_leave_type_review_migration_and_atomic_rollback(pg_session: 
         await connection.run_sync(upgrade)
 
     reviewed = await LeaveService(pg_session).review_leave(
-        approval.id, "APPROVED", reviewer.id, "hr_admin", company.id,
+        approval_id, "APPROVED", reviewer_id, "hr_admin", company_id,
     )
     assert reviewed.status == "APPROVED"
     attendance_status = (await pg_session.execute(text(
         "SELECT status FROM attendances WHERE employee_id = :id AND date = :day"
-    ), {"id": employee.id, "day": start})).scalar_one()
+    ), {"id": employee_id, "day": start})).scalar_one()
     assert attendance_status == leave_type
     assert (await pg_session.execute(text(
         "SELECT used_days FROM employee_leave_policies WHERE employee_id = :id"
-    ), {"id": employee.id})).scalar_one() == Decimal("1.0")
-    with pytest.raises(BadRequestException):
-        await LeaveService(pg_session).review_leave(
-            approval.id, "APPROVED", reviewer.id, "hr_admin", company.id,
-        )
+    ), {"id": employee_id})).scalar_one() == Decimal("2.0")
+    repeated = await LeaveService(pg_session).review_leave(
+        approval_id, "APPROVED", reviewer_id, "hr_admin", company_id,
+    )
+    assert repeated.status == "APPROVED"
+    assert (await pg_session.execute(text(
+        "SELECT count(*) FROM attendances WHERE employee_id = :id AND leave_request_id = :leave_id"
+    ), {"id": employee_id, "leave_id": approval_id})).scalar_one() == 2
     rejected = await LeaveService(pg_session).review_leave(
-        rejection.id, "REJECTED", reviewer.id, "hr_admin", company.id,
+        rejection_id, "REJECTED", reviewer_id, "hr_admin", company_id,
         rejection_reason="Synthetic reason",
     )
     assert rejected.status == "REJECTED"
     assert (await pg_session.execute(text(
         "SELECT used_days FROM employee_leave_policies WHERE employee_id = :id"
-    ), {"id": employee.id})).scalar_one() == Decimal("1.0")
+    ), {"id": employee_id})).scalar_one() == Decimal("2.0")
 
 async def test_compliance_due_date_and_perf_index_migrations_preserve_data(pg_cluster_url):
     """Simulate drifted DB missing filing_frequency/metadata columns & indexes, run migrations, and verify row preservation."""
