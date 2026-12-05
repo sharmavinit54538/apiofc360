@@ -7,7 +7,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Optional, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class LeaveRequestBase(BaseModel):
@@ -29,8 +29,17 @@ class LeaveRequestCreate(LeaveRequestBase):
 
 
 class LeaveApprovalRequest(BaseModel):
-    status: str = Field(..., pattern="^(APPROVED|REJECTED)$")
+    status: Literal["APPROVED", "REJECTED"]
     rejection_reason: Optional[str] = None
+
+    @model_validator(mode="after")
+    def require_rejection_reason(self) -> "LeaveApprovalRequest":
+        if self.status == "REJECTED":
+            reason = (self.rejection_reason or "").strip()
+            if len(reason) < 3:
+                raise ValueError("rejection_reason must be at least 3 characters for rejection")
+            self.rejection_reason = reason
+        return self
 
 
 class LeaveRequestResponse(LeaveRequestBase):
