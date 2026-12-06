@@ -138,65 +138,35 @@ class ExitService:
             return True
         return any(bool(str(getattr(doc, a) or "").strip()) for a in file_attrs)
 
-    
-    async def _resolve_policy_notice_days(
-        self, employee
-    ) -> int | None:
-        """Resolve tenant-specific notice period policy."""
+    async def _resolve_policy_notice_days(self, employee) -> int | None:
+        """Read tenant-specific notice policy from the existing Company JSON settings.
 
+        Configuration contract: hr_settings["exit_policy"]["notice_period_days"].
+        Missing configuration is intentionally not treated as a 30-day policy.
+        """
         from app.models.company import Company
 
         if employee.company_id is None:
-            raise AppException(
-                message="Employee has no company policy context.",
-                status_code=status.HTTP_409_CONFLICT,
-            )
-
+            raise AppException(message="Employee has no company policy context.", status_code=409)
         result = await self.session.execute(
-            select(Company.hr_settings).where(
-                Company.id == employee.company_id
-            )
+            select(Company.hr_settings).where(Company.id == employee.company_id)
         )
-
         settings = result.scalar_one_or_none()
-
         if settings is None:
             return None
-
         if not isinstance(settings, dict):
-            raise AppException(
-                message="Invalid company HR settings.",
-                status_code=status.HTTP_409_CONFLICT,
-            )
-
+            raise AppException(message="Invalid company HR settings.", status_code=409)
         policy = settings.get("exit_policy")
-
         if policy is None:
             return None
-
         if not isinstance(policy, dict):
-            raise AppException(
-                message="Invalid company exit policy.",
-                status_code=status.HTTP_409_CONFLICT,
-            )
-
+            raise AppException(message="Invalid company exit policy.", status_code=409)
         days = policy.get("notice_period_days")
-
         if days is None:
             return None
-
-        if (
-            isinstance(days, bool)
-            or not isinstance(days, int)
-            or days < 0
-        ):
-            raise AppException(
-                message="Company notice period must be a non-negative integer.",
-                status_code=status.HTTP_409_CONFLICT,
-            )
-
+        if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+            raise AppException(message="Company notice period must be a non-negative integer.", status_code=409)
         return days
-
 
     def _validate_transition(self, current_status: str, new_status: str) -> None:
         """Validate status transition using centralized state machine."""
@@ -529,9 +499,7 @@ class ExitService:
                 raise ConflictException(message="Employee already has an active exit request pending or in progress.")
 
             # Resolve authoritative notice period without silently defaulting to 30 days
-            
             policy_notice_days = await self._resolve_policy_notice_days(employee)
-
 
             requested_notice_days = getattr(payload, "notice_period_days_required", None)
             if requested_notice_days is not None:
@@ -1341,6 +1309,8 @@ class ExitService:
             from app.services.fnf_calculation_service import FnfCalculationService
 
             fnf_calc = FnfCalculationService(self.session)
+            # A preview is provisional. Only the authoritative payroll FnF
+            # service may finalize after reconciliation; never settle from preview.
             return await fnf_calc.calculate_fnf_preview(exit_uuid)
         except AppException:
             raise
@@ -1827,18 +1797,12 @@ class ExitService:
             from app.models.manager import Manager
             from app.models.user import User
 
-            
+            # 2. Consistent lock hierarchy (Employee -> User -> EmployeeExit) to prevent deadlocks
             emp_res = await self.session.execute(
                 select(Employee)
-                .where(
-                    Employee.id == exit_stub.employee_id,
-                    Employee.company_id == exit_stub.company_id,
-                    Employee.is_deleted.is_(False),
-                )
-                .with_for_update()
-                .execution_options(populate_existing=True)
+                .where(Employee.id == exit_stub.employee_id, Employee.company_id == exit_stub.company_id, Employee.is_deleted.is_(False))
+                .with_for_update().execution_options(populate_existing=True)
             )
-
             employee = emp_res.scalar_one_or_none()
             if employee is None:
                 raise AppException(message="Employee profile not found for this tenant.", status_code=status.HTTP_404_NOT_FOUND)
@@ -1846,28 +1810,12 @@ class ExitService:
             employee_user_id = getattr(employee, "user_id", None)
             employee_company_id = employee.company_id
 
-            
             user_obj = None
-
             if employee_user_id is not None:
-                user_res = await self.session.execute(
-                    select(User)
-                    .where(User.id == employee_user_id)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-
+                user_res = await self.session.execute(select(User).where(User.id == employee_user_id).with_for_update().execution_options(populate_existing=True))
                 user_obj = user_res.scalar_one_or_none()
-
-                if (
-                    user_obj is None
-                    or user_obj.company_id != employee_company_id
-                ):
-                    raise AppException(
-                        message="Employee user identity or tenant mismatch.",
-                        status_code=status.HTTP_409_CONFLICT,
-                    )
-
+                if user_obj is None or user_obj.company_id != employee_company_id:
+                    raise AppException(message="Employee user identity or tenant mismatch.", status_code=409)
 
             # Expire unlocked stub before acquiring row lock on EmployeeExit so identity map cannot serve stale state
             try:
@@ -1914,7 +1862,8 @@ class ExitService:
             emp_deactivated_at = getattr(employee, "deactivated_at", None)
             user_is_active = bool(getattr(user_obj, "is_active", False)) if user_obj is not None else False
             user_account_status = str(getattr(user_obj, "account_status", "") or "").upper() if user_obj is not None else ""
-            
+
+            # Retain scalar identity and timestamp across transaction commits.
             employee_id = employee.id
             expected_deactivation_at = emp_deactivated_at
 
@@ -1995,12 +1944,10 @@ class ExitService:
                     )
                 )
 
-                               
-                # Record first completion of the current exit lifecycle
+                # Deactivate and archive employee profile (preserving any existing deactivated_at)
                 now_utc = datetime.now(timezone.utc)
                 preserved_deactivated_at = now_utc
                 expected_deactivation_at = preserved_deactivated_at
-
                 await self.session.execute(
                     sa_update(Employee)
                     .where(Employee.id == exit_obj.employee_id, Employee.company_id == exit_obj.company_id)
@@ -2024,28 +1971,23 @@ class ExitService:
 
                 await self.session.commit()
 
-            
             if employee_user_id:
+                # Lock fresh employee and user rows until external revocation completes.
+                # Reactivation paths that update these rows must wait for this transaction.
+                # Do not use expired ORM objects or a cached identity-map snapshot.
                 fresh_emp_res = await self.session.execute(
-                    select(Employee)
-                    .where(
+                    select(Employee).where(
                         Employee.id == employee_id,
                         Employee.company_id == employee_company_id,
                         Employee.is_deleted.is_(False),
-                    )
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
+                    ).with_for_update().execution_options(populate_existing=True)
                 )
                 fresh_emp = fresh_emp_res.scalar_one_or_none()
-
                 fresh_user_res = await self.session.execute(
-                    select(User)
-                    .where(User.id == employee_user_id)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
+                    select(User).where(User.id == employee_user_id)
+                    .with_for_update().execution_options(populate_existing=True)
                 )
                 fresh_user = fresh_user_res.scalar_one_or_none()
-
                 fresh_still_deactivated = (
                     fresh_emp is not None
                     and fresh_emp.user_id == employee_user_id
@@ -2059,40 +2001,24 @@ class ExitService:
                     and not fresh_user.is_active
                     and str(fresh_user.account_status or "").upper() == "DEACTIVATED"
                 )
-
                 if not fresh_still_deactivated:
                     raise AppException(
                         message="Employee lifecycle changed; skipped historical session revocation.",
                         status_code=status.HTTP_409_CONFLICT,
                     )
-
                 try:
-                    revoked = await redis_client.revoke_user_tokens(
-                        employee_user_id
-                    )
-
+                    revoked = await redis_client.revoke_user_tokens(employee_user_id)
                     if not revoked:
-                        raise RuntimeError(
-                            "Redis did not confirm token revocation"
-                        )
-
+                        raise RuntimeError("Redis did not confirm token revocation")
                     from app.middleware.auth import invalidate_auth_active_cache
-
-                    await invalidate_auth_active_cache(
-                        employee_user_id,
-                        employee_company_id,
-                    )
-
+                    await invalidate_auth_active_cache(employee_user_id, employee_company_id)
                 except Exception as exc:
-                    logger.exception(
-                        "complete_exit: token cache revocation failed",
-                        exc_info=exc,
-                    )
+                    logger.exception("complete_exit: token cache revocation failed", exc_info=exc)
                     raise AppException(
                         message="Account was deactivated, but session revocation could not be confirmed; retry the completion request.",
                         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     ) from exc
-
+                # Release row locks only after revocation and cache invalidation.
                 await self.session.commit()
 
             logger.info("complete_exit: success | deactivated user_id=%s", employee_user_id)

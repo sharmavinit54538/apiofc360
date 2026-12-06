@@ -201,7 +201,8 @@ class FullAndFinalService:
             raise HTTPException(status_code=409, detail="Incomplete financial source manifest.")
         if breakup["finalization_blockers"] or breakup["financial_sources"]:
             raise HTTPException(status_code=409, detail={
-                "message": "Financial source reconciliation is required; shared payroll consumption is not yet implemented.",
+                "message": "Financial source reconciliation is required; the initial source registry does not authorize FnF settlement.",
+                "code": "FNF_RECONCILIATION_REQUIRED",
                 "blockers": breakup.get("finalization_blockers", []),
             })
         if settlement.net_payable_paise <= 0:

@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
+    ForeignKeyConstraint,
     Boolean,
     Date,
     DateTime,
@@ -1291,3 +1293,90 @@ class PayrollValidationException(Base):
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+class PayrollFinancialSource(Base):
+    """Phase-one registry: exact, whole-row arrears and variable inputs only.
+
+    A source is immutable after registration; a conflicting version requires
+    reconciliation, not an update. Salary coverage and balance slices are not
+    implemented by this registry.
+    """
+    __tablename__ = "payroll_financial_sources"
+    __table_args__ = (
+        UniqueConstraint("company_id", "source_type", "source_id", name="uq_pfs_identity"),
+        UniqueConstraint("id", "company_id", "employee_id", "currency", "amount_paise", name="uq_pfs_scope_amount"),
+        CheckConstraint("source_type IN ('ARREAR','VARIABLE_INPUT')", name="pfs_type"),
+        CheckConstraint("currency = 'INR'", name="pfs_currency"),
+        CheckConstraint("amount_paise <> 0", name="pfs_nonzero"),
+        Index("ix_pfs_employee_period", "company_id", "employee_id", "payroll_period_id"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("companies.id", ondelete="RESTRICT"), nullable=False)
+    employee_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("employees.id", ondelete="RESTRICT"), nullable=False)
+    legal_entity_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("legal_entities.id", ondelete="RESTRICT"))
+    payroll_period_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("payroll_periods.id", ondelete="RESTRICT"), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    amount_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    source_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class PayrollFinancialReservation(Base):
+    """One whole source has at most one reserved/consumed owner.
+
+    CONSUMED means posted, not paid. Released rows remain as history. A
+    consumed row cannot be released by the phase-one service.
+    """
+    __tablename__ = "payroll_financial_reservations"
+    __table_args__ = (
+        ForeignKeyConstraint(["financial_source_id", "company_id", "employee_id", "currency", "reserved_amount_paise"],
+                             ["payroll_financial_sources.id", "payroll_financial_sources.company_id", "payroll_financial_sources.employee_id", "payroll_financial_sources.currency", "payroll_financial_sources.amount_paise"],
+                             name="fk_pfr_source_scope_amount", ondelete="RESTRICT"),
+        CheckConstraint("(owner_type = 'PAYROLL_RUN' AND payroll_run_id IS NOT NULL AND fnf_settlement_id IS NULL) OR (owner_type = 'FNF_SETTLEMENT' AND payroll_run_id IS NULL AND fnf_settlement_id IS NOT NULL)", name="pfr_owner"),
+        CheckConstraint("(status = 'RESERVED' AND consumed_amount_paise = 0 AND consumed_at IS NULL AND released_at IS NULL) OR (status = 'CONSUMED' AND consumed_amount_paise = reserved_amount_paise AND consumed_at IS NOT NULL AND released_at IS NULL) OR (status = 'RELEASED' AND consumed_amount_paise = 0 AND consumed_at IS NULL AND released_at IS NOT NULL AND release_reason IS NOT NULL)", name="pfr_state"),
+        UniqueConstraint("company_id", "idempotency_key", name="uq_pfr_idempotency"),
+        Index("uq_pfr_active_source", "financial_source_id", unique=True, postgresql_where=text("status IN ('RESERVED','CONSUMED')"), sqlite_where=text("status IN ('RESERVED','CONSUMED')")),
+        Index("ix_pfr_run", "company_id", "payroll_run_id"),
+        Index("ix_pfr_fnf", "company_id", "fnf_settlement_id"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    financial_source_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    company_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    employee_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    owner_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    payroll_run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("payroll_runs.id", ondelete="RESTRICT"))
+    fnf_settlement_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("full_and_final_settlements.id", ondelete="RESTRICT"))
+    reserved_amount_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    consumed_amount_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text("0"))
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    reserved_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    reserved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    release_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class PayrollFinancialReversal(Base):
+    """Reserved schema for future reversal accounting; no reversal writer yet."""
+    __tablename__ = "payroll_financial_reversals"
+    __table_args__ = (
+        UniqueConstraint("company_id", "idempotency_key", name="uq_pf_rev_idem"),
+        CheckConstraint("reversal_amount_paise <> 0", name="pf_rev_nonzero"),
+        CheckConstraint("requested_by <> approved_by", name="pf_rev_dual_actor"),
+        CheckConstraint("currency = 'INR'", name="pf_rev_currency"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("companies.id", ondelete="RESTRICT"), nullable=False)
+    reservation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("payroll_financial_reservations.id", ondelete="RESTRICT"), nullable=False)
+    reversal_amount_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    reversal_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    requested_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    approved_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

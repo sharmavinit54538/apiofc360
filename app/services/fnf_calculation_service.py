@@ -1137,6 +1137,21 @@ class FnfCalculationService:
         net_payable_paise = gross_earnings_paise - total_deductions_paise
         tenure_years = round((last_working_date - emp.joining_date).days / 365.25, 1) if emp.joining_date else 0.0
 
+        # Registry is phase one only. A missing reservation does not establish
+        # that a historical source is unpaid. Preview remains provisional.
+        from app.models.payroll_models import PayrollFinancialSource, PayrollFinancialReservation
+        registered = [("ARREAR" if entry["type"] == "arrear_ledger" else "VARIABLE_INPUT", uuid.UUID(entry["id"]))
+                      for entry in sources if entry["type"] in {"arrear_ledger", "variable_input"}]
+        if registered and await _table_available(self.db, "payroll_financial_sources") and await _table_available(self.db, "payroll_financial_reservations"):
+            registry_rows = (await self.db.execute(select(PayrollFinancialSource, PayrollFinancialReservation)
+                .join(PayrollFinancialReservation, PayrollFinancialReservation.financial_source_id == PayrollFinancialSource.id)
+                .where(PayrollFinancialSource.company_id == company_id, PayrollFinancialSource.employee_id == emp.id,
+                       PayrollFinancialSource.source_id.in_([row[1] for row in registered]),
+                       PayrollFinancialReservation.status.in_(("RESERVED", "CONSUMED"))))).all()
+            owned = {(src.source_type, src.source_id) for src, reservation in registry_rows}
+            if owned.intersection(registered):
+                blockers.add("FINANCIAL_SOURCE_ALREADY_OWNED")
+
         return {
             "exit_id": str(exit_id) if exit_id else None,
             "employee_id": str(emp.id),

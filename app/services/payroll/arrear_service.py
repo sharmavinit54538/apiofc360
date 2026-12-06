@@ -279,6 +279,11 @@ class ArrearService:
             raise HTTPException(status_code=404, detail="Arrear entry not found.")
         if row.status != "PENDING" or row.applied_run_id is not None or row.applied_at is not None:
             raise HTTPException(status_code=409, detail="Only unapplied pending arrears can be cancelled.")
+        from app.services.payroll.financial_reconciliation_service import FinancialReconciliationService
+        await FinancialReconciliationService.assert_source_unowned(
+            session, company_id=company_id, employee_id=row.employee_id,
+            source_type="ARREAR", source_id=row.id,
+        )
         row.status = "CANCELLED"
         row.calculation_json = {**(row.calculation_json or {}), "cancellation_reason": reason}
         await session.flush()

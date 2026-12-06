@@ -1081,6 +1081,8 @@ class PayrollRunService:
             )
         PayrollRunStateMachine.assert_transition(run.status, "REJECTED", context="reject payroll run")
 
+        from app.services.payroll.financial_reconciliation_service import FinancialReconciliationService
+        await FinancialReconciliationService.assert_run_reversal_not_required(session, run)
         old_status = run.status
         run.status = "REJECTED"
         run.rejected_by = user_id
@@ -1120,6 +1122,8 @@ class PayrollRunService:
         PayrollRunStateMachine.assert_mutable(run.status, is_locked=bool(run.is_locked))
         PayrollRunStateMachine.assert_transition(run.status, "CANCELLED", context="cancel payroll run")
 
+        from app.services.payroll.financial_reconciliation_service import FinancialReconciliationService
+        await FinancialReconciliationService.assert_run_reversal_not_required(session, run)
         old_status = run.status
         run.status = "CANCELLED"
         clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else "Payroll run cancelled"
@@ -1160,6 +1164,8 @@ class PayrollRunService:
             )
         PayrollRunStateMachine.assert_transition(run.status, "DRAFT", context="send back payroll run")
 
+        from app.services.payroll.financial_reconciliation_service import FinancialReconciliationService
+        await FinancialReconciliationService.assert_run_reversal_not_required(session, run)
         old_status = run.status
         run.status = "DRAFT"
         run.sent_back_by = user_id
@@ -1281,6 +1287,8 @@ class PayrollRunService:
     ) -> dict[str, str]:
         run = await cls._get_locked_run(session, run_id, company_id=company_id)
         PayrollRunStateMachine.assert_mutable(run.status, is_locked=bool(run.is_locked))
+        from app.services.payroll.financial_reconciliation_service import FinancialReconciliationService
+        await FinancialReconciliationService.assert_run_reversal_not_required(session, run)
         await session.delete(run)
         await session.commit()
         return {"message": f"Payroll run {run_id} deleted successfully."}
@@ -1914,6 +1922,8 @@ class PayrollRunService:
                 detail="Payroll run is currently processing; wait for completion before recalculating.",
             )
 
+        from app.services.payroll.financial_reconciliation_service import FinancialReconciliationService
+        await FinancialReconciliationService.assert_run_reversal_not_required(session, run)
         active_batches = (
             await session.scalar(
                 select(func.count(PaymentBatch.id)).where(
@@ -2459,10 +2469,7 @@ class PayrollRunService:
                     VariableInput.status == "APPROVED",
                     VariableInput.is_locked == False,  # noqa: E712
                 )
-                if run.company_id is not None:
-                    v_stmt = v_stmt.where(
-                        or_(VariableInput.company_id == run.company_id, VariableInput.company_id.is_(None))
-                    )
+                v_stmt = v_stmt.where(VariableInput.company_id == run.company_id).order_by(VariableInput.id).with_for_update().execution_options(populate_existing=True)
                 for vi in (await session.execute(v_stmt)).scalars().all():
                     approved_vars_by_emp.setdefault(vi.employee_id, []).append(vi)
 
@@ -2759,6 +2766,8 @@ class PayrollRunService:
             "PF_EMPLOYEE", "PF_EMPLOYER", "ESI_EMPLOYEE", "ESI_EMPLOYER",
         }
 
+        financial_entries = []
+        actually_consumed_arrears = []
         for emp in eligible_employees:
             elig = eligibility_map[emp.id]
             is_earnings_only = elig[3]
@@ -3010,6 +3019,8 @@ class PayrollRunService:
 
             # 3. Variable inputs (STRICTLY P-06: APPROVED only!) and pending arrears
             var_inputs = approved_vars_by_emp.get(emp.id, [])
+            if any(str(v.type).lower() not in earning_types | deduction_types for v in var_inputs):
+                raise HTTPException(status_code=409, detail="Unmapped approved variable input requires reconciliation.")
             for v in var_inputs:
                 if int(v.amount_paise or 0) < 0:
                     await cls.mark_processing_failed(
@@ -3610,14 +3621,20 @@ class PayrollRunService:
             total_deductions_paise += emp_deductions_paise
             total_net_paise += net_paise
             processed_count += 1
+            actually_consumed_arrears.extend(employee_arrears)
+            financial_entries.extend(("ARREAR", a.id, emp.id, a.amount_paise) for a in employee_arrears if a.amount_paise)
+            financial_entries.extend(("VARIABLE_INPUT", v.id, emp.id, v.amount_paise) for v in var_inputs if v.amount_paise)
 
         # Only arrears actually included in employee postings may be consumed.
         # Excluded employees / other legal entities keep their pending entries.
-        consumed_arrears = [
-            arrear for emp in eligible_employees
-            for arrear in arrears_by_employee.get(emp.id, [])
-        ]
-        ArrearService.mark_applied(consumed_arrears, run.id, target_period_id=run.period_id)
+        if financial_entries:
+            from app.services.payroll.financial_reconciliation_service import FinancialReconciliationService
+            await FinancialReconciliationService.consume_payroll_postings(
+                session, company_id=run.company_id, run_id=run.id,
+                actor_id=user_id or run.processed_by or run.created_by or run.run_by,
+                entries=financial_entries,
+            )
+        ArrearService.mark_applied(actually_consumed_arrears, run.id, target_period_id=run.period_id)
         run.total_employees = processed_count
         run.total_gross_paise = total_gross_paise
         run.total_deductions_paise = total_deductions_paise
