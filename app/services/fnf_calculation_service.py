@@ -17,6 +17,7 @@ from app.models.employee_leave_policy import EmployeeLeavePolicy
 from app.models.exit import AssetReturn, EmployeeExit, FnfSettlement
 from app.models.payroll import (
     AdvanceLoan,
+    AdvanceLoanInstallment,
     BonusAward,
     EmployeeInvestmentDeclaration,
     Payslip,
@@ -39,6 +40,11 @@ from app.services.payroll.attendance_integration_service import _table_available
 from app.services.payroll.compensation_service import CompensationService
 from app.services.payroll.money import as_decimal, paise_to_rupees, round_paise, rupees_to_paise
 from app.services.payroll.statutory_service import StatutoryService
+
+from app.services.payroll.fnf_remaining_source_evidence import (
+    BONUS_TYPES, REIMBURSEMENT_TYPES, LOAN_TYPES, exact_paise,
+    leave_evidence, loan_evidence, award_hold,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -356,14 +362,17 @@ class FnfCalculationService:
         blockers: set[str] = set()
         withheld_sources: list[dict[str, Any]] = []
 
-        def withhold_source(kind, row, reason):
-            withheld_sources.append({
-                "type": kind, "id": str(row.id), "amount_paise": row.amount_paise,
-                "reason": reason,
-                "payment_verified": False,
-            })
+        def withhold_source(kind, row, reason, *, amount_paise=None, evidence=None):
+            item = {
+                "type": kind, "id": str(row.id),
+                "amount_paise": row.amount_paise if amount_paise is None else amount_paise,
+                "reason": reason, "payment_verified": False,
+            }
+            if evidence is not None:
+                item["evidence"] = evidence
+            withheld_sources.append(item)
 
-        def record_source(kind, row, amount_paise, period=None):
+        def record_source(kind, row, amount_paise, period=None, *, evidence=None):
             sources.append({
                 "type": kind, "id": str(row.id),
                 "employee_id": str(emp.id), "company_id": str(company_id),
@@ -372,6 +381,8 @@ class FnfCalculationService:
                 "status": str(getattr(row, "status", "") or ""),
                 "updated_at": str(getattr(row, "updated_at", "") or ""),
             })
+            if evidence is not None:
+                sources[-1]["evidence"] = evidence
 
         if company_id is None:
             raise ValueError(
@@ -629,6 +640,8 @@ class FnfCalculationService:
             seen_leave_types = set()
 
             for balance in balances:
+                if balance.company_id != company_id:
+                    raise ValueError("Leave balance organization mismatch; reconcile the ledger before FnF.")
                 leave_key = (
                     balance.leave_type or ""
                 ).strip().upper()
@@ -656,14 +669,16 @@ class FnfCalculationService:
                 )
                 if balance.encashable is False or (balance.encashable is None and not inferred):
                     continue
-                days = balance.remaining_days
-                if balance.encashable_days is not None:
-                    days = min(days, Decimal(str(balance.encashable_days)))
+                evidence = leave_evidence(balance)
+                days = Decimal(evidence["candidate_days"])
+                if balance.encashable is None or balance.year is None:
+                    blockers.add("LEAVE_ENTITLEMENT_OR_YEAR_REQUIRES_REVIEW")
                 basis = (leave_basis or balance.encashment_base or "BASIC").upper()
                 divisor = leave_divisor or balance.encashment_divisor or 30
                 amount = self.compute_leave_encashment(days, basic_monthly, basis, gross_monthly, divisor)
                 if days > 0:
-                    record_source("leave_balance", balance, rupees_to_paise(amount), balance.year)
+                    record_source("leave_balance", balance, rupees_to_paise(amount), balance.year,
+                                  evidence=dict(evidence, basis=basis, divisor=divisor))
                     leave_breakup.append(
                         {"leave_type": leave_name, "days": days, "basis": basis, "divisor": divisor, "amount": amount}
                     )
@@ -714,6 +729,7 @@ class FnfCalculationService:
                 divisor = leave_divisor or policy.encashment_divisor or 30
                 amount = self.compute_leave_encashment(days, basic_monthly, basis, gross_monthly, divisor)
                 if days > 0:
+                    blockers.add("LEAVE_POLICY_IS_NOT_CONSUMPTION_LEDGER")
                     record_source("leave_policy", policy, rupees_to_paise(amount), fy_start)
                     leave_breakup.append(
                         {"leave_type": policy.leave_type, "days": days, "basis": basis, "divisor": divisor, "amount": amount}
@@ -761,6 +777,7 @@ class FnfCalculationService:
                     select(func.count(EmployeeAttendance.id)).where(
                         and_(
                             EmployeeAttendance.employee_id == emp.id,
+                            EmployeeAttendance.company_id == company_id,
                             EmployeeAttendance.date >= resig_ref,
                             EmployeeAttendance.date <= last_working_date,
                             EmployeeAttendance.attendance_state.in_(
@@ -818,15 +835,27 @@ class FnfCalculationService:
                     )
                 )
             ).scalars().all()
+            installments_by_loan = {}
+            history_available = await _table_available(self.db, "advance_loan_installments") if loans else True
+            if loans and history_available:
+                rows = (await self.db.execute(select(AdvanceLoanInstallment).where(
+                    AdvanceLoanInstallment.loan_id.in_([loan.id for loan in loans])
+                ))).scalars().all()
+                for installment in rows:
+                    installments_by_loan.setdefault(installment.loan_id, []).append(installment)
             for loan in loans:
-                bal_paise = rupees_to_paise(loan.outstanding_balance or 0)
-                if bal_paise < 0:
-                    raise ValueError("Negative outstanding loan balance.")
+                evidence = loan_evidence(loan, installments_by_loan.get(loan.id, []), history_available=history_available)
+                bal_paise = evidence["outstanding_paise"]
+                if evidence["issues"]:
+                    blockers.add("LOAN_HISTORY_REQUIRES_RECONCILIATION")
+                    withhold_source("advance_loan", loan, "LOAN_HISTORY_REQUIRES_RECONCILIATION",
+                                    amount_paise=bal_paise, evidence=evidence)
+                    continue
                 if not bal_paise:
                     continue
-                record_source("advance_loan", loan, bal_paise)
+                record_source("advance_loan", loan, bal_paise, evidence=evidence)
                 blockers.add("LOAN_CONSUMPTION_RECONCILIATION_REQUIRED")
-                if "ADVANCE" in str(getattr(loan, "loan_type", "") or "").upper():
+                if str(loan.loan_type).upper() == "ADVANCE":
                     advance_recovery_paise += bal_paise
                 else:
                     loan_recovery_paise += bal_paise
@@ -964,6 +993,20 @@ class FnfCalculationService:
                     ledger_arrear_recovery_paise += -amount
                 blockers.add("ARREAR_SHARED_RESERVATION_REQUIRED")
 
+        alias_types = set()
+        if await _table_available(self.db, "variable_inputs"):
+            alias_types = {str(value or "").lower() for value in (await self.db.execute(
+                select(VariableInput.type).where(
+                    VariableInput.employee_id == emp.id, VariableInput.company_id == company_id,
+                    VariableInput.amount_paise != 0,
+                    or_(VariableInput.is_locked.is_(True),
+                        VariableInput.status.notin_(("REJECTED", "CANCELLED", "DRAFT"))),
+                ).distinct()
+            )).scalars().all()}
+        direct_bonus_present = False
+        direct_reimbursement_present = False
+        direct_loan_present = bool(loan_recovery_paise or advance_recovery_paise or any(
+            x["type"] == "advance_loan" for x in withheld_sources))
         reimbursements_paise = 0
         if await _table_available(self.db, "reimbursement_claims"):
             reimb_rows = (
@@ -973,19 +1016,27 @@ class FnfCalculationService:
                         ReimbursementClaim.company_id == company_id,
                         ReimbursementClaim.deleted_at.is_(None),
                         ReimbursementClaim.claim_date <= last_working_date,
-                        ReimbursementClaim.status.in_(("APPROVED", "QUEUED")),
+                        ReimbursementClaim.status.in_(("APPROVED", "QUEUED", "PAYROLL_APPROVED", "PAID")),
                     )
                 )
             ).scalars().all()
+            direct_reimbursement_present = any(row.amount != 0 for row in reimb_rows)
             for row in reimb_rows:
-                if str(row.currency or "INR").upper() != "INR":
-                    raise ValueError("Non-INR reimbursement requires reconciliation.")
-                amount = rupees_to_paise(row.amount or 0)
-                if amount < 0:
-                    raise ValueError("Negative reimbursement amount.")
+                if row.status == "PAID":
+                    continue  # status is not bank proof; never treat a paid claim as a new entitlement
+                if str(row.currency or "").upper() != "INR":
+                    raise ValueError("Non-INR or unspecified reimbursement currency requires reconciliation.")
+                amount = exact_paise(row.amount, "reimbursement")
                 if amount:
+                    reason = award_hold(row, aliases_present=bool(alias_types & REIMBURSEMENT_TYPES), reimbursement=True)
+                    if reason:
+                        withhold_source("reimbursement_claim", row, reason, amount_paise=amount)
+                        blockers.add("REIMBURSEMENT_OWNERSHIP_REQUIRES_REVIEW")
+                        continue
                     reimbursements_paise += amount
-                    record_source("reimbursement_claim", row, amount, row.claim_date)
+                    record_source("reimbursement_claim", row, amount, row.claim_date,
+                                  evidence={"approved_by": str(row.approved_by), "approved_at": str(row.approved_at),
+                                            "payout_mode": str(row.payout_mode), "currency": str(row.currency)})
                     blockers.add("REIMBURSEMENT_SHARED_RESERVATION_REQUIRED")
 
         approved_bonus_award_paise = 0
@@ -995,17 +1046,25 @@ class FnfCalculationService:
                     select(BonusAward).where(
                         BonusAward.employee_id == emp.id,
                         BonusAward.company_id == company_id,
-                        BonusAward.status.in_(("APPROVED", "QUEUED")),
+                        BonusAward.status.in_(("APPROVED", "QUEUED", "PAID")),
                     )
                 )
             ).scalars().all()
+            direct_bonus_present = any(row.amount != 0 for row in award_rows)
             for row in award_rows:
-                amount = rupees_to_paise(row.amount or 0)
-                if amount < 0:
-                    raise ValueError("Negative bonus amount.")
+                if row.status == "PAID":
+                    continue
+                amount = exact_paise(row.amount, "bonus award")
                 if amount:
+                    reason = award_hold(row, aliases_present=bool(alias_types & BONUS_TYPES) or bool(attendance_row and attendance_row.one_time_bonus))
+                    if reason:
+                        withhold_source("bonus_award", row, reason, amount_paise=amount)
+                        blockers.add("BONUS_OWNERSHIP_REQUIRES_REVIEW")
+                        continue
                     approved_bonus_award_paise += amount
-                    record_source("bonus_award", row, amount, row.pay_cycle_id)
+                    record_source("bonus_award", row, amount, row.pay_cycle_id,
+                                  evidence={"approved_by": str(row.approved_by), "approved_at": str(row.approved_at),
+                                            "bonus_plan_id": str(row.bonus_plan_id) if row.bonus_plan_id else None})
                     blockers.add("BONUS_SHARED_RESERVATION_REQUIRED")
 
         var_bonus_paise = 0
@@ -1042,6 +1101,12 @@ class FnfCalculationService:
                 if vt not in {"bonus", "one_time_bonus", "statutory_bonus", "incentive", "commission", "overtime", "reimbursement", "asset_recovery", "deduction", "recovery", "advance_recovery", "loan_recovery", "fine"}:
                     blockers.add("UNMAPPED_VARIABLE_INPUT_REQUIRES_RECONCILIATION")
                     continue
+                if ((direct_bonus_present and vt in BONUS_TYPES)
+                        or (direct_reimbursement_present and vt in REIMBURSEMENT_TYPES)
+                        or (direct_loan_present and vt in LOAN_TYPES)):
+                    withhold_source("variable_input", v, "DERIVED_SOURCE_PROVENANCE_REQUIRED")
+                    blockers.add("DERIVED_SOURCE_PROVENANCE_REQUIRED")
+                    continue
                 record_source("variable_input", v, amt, v.period_id)
                 blockers.add("VARIABLE_INPUT_SHARED_RESERVATION_REQUIRED")
                 if vt in {"bonus", "one_time_bonus", "statutory_bonus"}:
@@ -1066,8 +1131,14 @@ class FnfCalculationService:
         reimbursements_paise += var_reimb_paise
 
         # Contractual annual bonus is not itself an approved payable award.
+        attendance_bonus_paise = rupees_to_paise(attendance_row.one_time_bonus if attendance_row else 0)
+        if direct_bonus_present and attendance_bonus_paise:
+            withhold_source("payroll_attendance_bonus", attendance_row, "DERIVED_SOURCE_PROVENANCE_REQUIRED",
+                            amount_paise=attendance_bonus_paise)
+            blockers.add("DERIVED_SOURCE_PROVENANCE_REQUIRED")
+            attendance_bonus_paise = 0
         bonus_paise = (
-            rupees_to_paise(attendance_row.one_time_bonus if attendance_row else 0)
+            attendance_bonus_paise
             + rupees_to_paise(variable_bonus or 0)
             + approved_bonus_award_paise
             + var_bonus_paise
@@ -1082,12 +1153,13 @@ class FnfCalculationService:
                 await self.db.execute(
                     select(AssetReturn).where(
                         AssetReturn.exit_id == exit_obj.id,
-                        AssetReturn.return_status.in_(("DAMAGED", "LOST", "MISSING")),
+                        or_(AssetReturn.return_status.is_(None), func.upper(AssetReturn.return_status) != "RETURNED"),
                     )
                 )
             ).scalars().all()
             for a_ret in bad_assets:
-                record_source("asset_return", a_ret, 0)
+                record_source("asset_return", a_ret, 0, evidence={"return_status": str(a_ret.return_status),
+                              "return_date": str(a_ret.return_date) if a_ret.return_date else None})
                 blockers.add("ASSET_RECOVERY_REQUIRES_AUTHORIZED_AMOUNT")
 
         other_deductions_paise = rupees_to_paise(other_deductions_override or 0) + var_other_ded_paise + ledger_arrear_recovery_paise
