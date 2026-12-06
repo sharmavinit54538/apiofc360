@@ -2,6 +2,11 @@ name: Deploy Dev Server
 
 on:
   workflow_dispatch:
+    inputs:
+      inspect_only:
+        description: Report missing tables and revisions without applying migrations
+        type: boolean
+        default: false
 
 concurrency:
   group: ofc360-compose-deploy
@@ -16,6 +21,7 @@ jobs:
     timeout-minutes: 90
     env:
       ENVIRONMENT: production
+      OFC360_API_IMAGE: ${{ inputs.inspect_only && format('apiofc360-app:inspect-{0}', github.run_id) || 'apiofc360-app:latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Load deployment environment
@@ -34,19 +40,34 @@ jobs:
           fi
           docker compose config --quiet
       - name: Preserve current healthy image
+        if: ${{ !inputs.inspect_only }}
         run: |
           set -euo pipefail
           previous_image="$(docker compose images -q api | head -n 1)"
           if [ -n "$previous_image" ]; then
             docker tag "$previous_image" "ofc360-app:rollback-${GITHUB_RUN_ID}"
           fi
-      - name: Build and validate image
+      - name: Build candidate image
+        run: docker compose build api
+      - name: Inspect candidate schema against deployment database
+        run: |
+          docker compose run --rm --no-deps --user appuser --entrypoint python api -c '
+          import asyncio, json
+          from app.core.readiness import inspect_schema_drift
+          from app.db.database import engine
+          print(json.dumps(asyncio.run(inspect_schema_drift(engine)), sort_keys=True))
+          '
+      - name: Validate migrations in isolated PostgreSQL
+        if: ${{ !inputs.inspect_only }}
         run: |
           set -euo pipefail
-          docker compose build api
-          docker compose run --rm --no-deps -e RUN_MIGRATIONS=false api python -m compileall -q app alembic scripts
-          docker compose run --rm --no-deps -e RUN_MIGRATIONS=false api python -m pytest -q tests/test_alembic_single_head.py tests/test_migrations_match_models.py
+          validation=(docker compose --env-file /dev/null -f compose.migration-test.yml -p "ofc360-check-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")
+          trap '"${validation[@]}" down' EXIT
+          "${validation[@]}" build check
+          "${validation[@]}" up -d --wait --wait-timeout 90 db
+          "${validation[@]}" run --rm --no-deps check
       - name: Deploy after protected backup
+        if: ${{ !inputs.inspect_only }}
         env:
           HEALTH_CHECK_MAX_ATTEMPTS: 30
           HEALTH_CHECK_INTERVAL_SECONDS: 5

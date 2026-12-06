@@ -74,7 +74,7 @@ services:
   # FastAPI Web Application
   api:
     build: .
-    image: apiofc360-app:latest
+    image: ${OFC360_API_IMAGE:-apiofc360-app:latest}
     container_name: ofc360_api
     restart: "on-failure:5"
     init: true

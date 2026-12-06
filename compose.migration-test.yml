@@ -1,0 +1,37 @@
+# Disposable release check. The PostgreSQL data directory exists only in RAM.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: migration_test
+      POSTGRES_USER: migration_test
+      POSTGRES_HOST_AUTH_METHOD: trust
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "migration_test", "-d", "migration_test"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  check:
+    build:
+      context: .
+      dockerfile: Dockerfile.migration-test
+    environment:
+      ENVIRONMENT: local
+      DATABASE_URL: postgresql+asyncpg://migration_test@db:5432/migration_test
+    volumes:
+      - ./tests:/app/tests:ro
+    user: appuser
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export SECRET_KEY="$$(python -c 'import secrets; print(secrets.token_hex(32))')"
+        python -m compileall -q app alembic scripts
+        alembic upgrade head
+        alembic upgrade head
+        python -c 'import asyncio; from app.db.database import engine; from app.core.readiness import check_schema; asyncio.run(check_schema(engine))'
+        python -m pytest -p no:cacheprovider -q tests/test_alembic_single_head.py tests/test_schema_repair_migration.py tests/test_migrations_match_models.py
+networks:
+  default:
+    internal: true

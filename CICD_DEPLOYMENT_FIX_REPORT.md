@@ -1,6 +1,6 @@
 # CI/CD deployment changes
 
-Modified `.github/workflows/deploy-dev.yml`, `scripts/deploy_compose.sh`, `docker-compose.yml`, `docker-entrypoint.sh`, `Dockerfile`, and `app/core/readiness.py`.
+Modified `.github/workflows/deploy-dev.yml`, `scripts/deploy_compose.sh`, `docker-compose.yml`, `docker-entrypoint.sh`, `Dockerfile`, and `app/core/readiness.py`; added repair revision `20261205140000` and safety tests.
 
 The workflow now requires manual dispatch, serializes runs, loads existing secrets, builds/tests the image, and preserves the prior API image **before** build. It supplies `ENVIRONMENT=production` to the Compose application services. The deployment script validates production settings and that the application targets the Compose `db` service; it refuses an external database until an approved snapshot path is implemented. It waits for PostgreSQL/Redis, creates a protected custom-format `pg_dump`, verifies the archive listing, runs the locked migration helper, checks schema/revision, then replaces API followed by workers and beat. Local liveness, local readiness and public readiness must each pass within configurable bounds.
 
