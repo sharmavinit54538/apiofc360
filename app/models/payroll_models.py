@@ -1295,17 +1295,16 @@ class PayrollValidationException(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
 class PayrollFinancialSource(Base):
-    """Phase-one registry: exact, whole-row arrears and variable inputs only.
+    """Registry of exact whole sources and exit-only remaining-source postings.
 
     A source is immutable after registration; a conflicting version requires
-    reconciliation, not an update. Salary coverage and balance slices are not
-    implemented by this registry.
+    reconciliation, not an update. Salary coverage and reusable partial balance slices remain unsupported.
     """
     __tablename__ = "payroll_financial_sources"
     __table_args__ = (
         UniqueConstraint("company_id", "source_type", "source_id", name="uq_pfs_identity"),
         UniqueConstraint("id", "company_id", "employee_id", "currency", "amount_paise", name="uq_pfs_scope_amount"),
-        CheckConstraint("source_type IN ('ARREAR','VARIABLE_INPUT')", name="pfs_type"),
+        CheckConstraint("source_type IN ('ARREAR','VARIABLE_INPUT','LEAVE_ENCASHMENT','LOAN_RECOVERY','BONUS_AWARD','REIMBURSEMENT_CLAIM')", name="pfs_type"),
         CheckConstraint("currency = 'INR'", name="pfs_currency"),
         CheckConstraint("amount_paise <> 0", name="pfs_nonzero"),
         Index("ix_pfs_employee_period", "company_id", "employee_id", "payroll_period_id"),

@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, ForeignKey, Index, Integer, Numeric, String, UniqueConstraint, text
+from sqlalchemy import CheckConstraint, Boolean, ForeignKey, Index, Integer, Numeric, String, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -27,6 +27,7 @@ class LeaveBalance(Base, TenantMixin, TimestampMixin):
     __table_args__ = (
         UniqueConstraint("employee_id", "leave_type", "year", name="uq_leave_balances_employee_type_year"),
         Index("ix_leave_balances_company_employee", "company_id", "employee_id"),
+        CheckConstraint("encashed_days >= 0", name="encashed_days_nonnegative"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -36,6 +37,7 @@ class LeaveBalance(Base, TenantMixin, TimestampMixin):
     allocated_days: Mapped[Decimal] = mapped_column(Numeric(8, 2), nullable=False, default=0, server_default=text("0"))
     used_days: Mapped[Decimal] = mapped_column(Numeric(8, 2), nullable=False, default=0, server_default=text("0"))
     carried_forward_days: Mapped[Decimal] = mapped_column(Numeric(8, 2), nullable=False, default=0, server_default=text("0"))
+    encashed_days: Mapped[Decimal] = mapped_column(Numeric(8, 2), nullable=False, default=0, server_default=text("0"))
     balance_days: Mapped[Decimal | None] = mapped_column(Numeric(8, 2), nullable=True)
     encashable: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     encashable_days: Mapped[Decimal | None] = mapped_column(Numeric(8, 2), nullable=True)
@@ -50,7 +52,7 @@ class LeaveBalance(Base, TenantMixin, TimestampMixin):
             return max(Decimal("0"), Decimal(str(self.balance_days)))
         return max(
             Decimal("0"), Decimal(str(self.allocated_days or 0))
-            + Decimal(str(self.carried_forward_days or 0)) - Decimal(str(self.used_days or 0))
+            + Decimal(str(self.carried_forward_days or 0)) - Decimal(str(self.used_days or 0)) - Decimal(str(self.encashed_days or 0))
         )
 
 

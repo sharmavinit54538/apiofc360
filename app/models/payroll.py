@@ -765,6 +765,7 @@ class AdvanceLoanInstallment(Base):
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     loan_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("advance_loans.id", ondelete="CASCADE"), nullable=False)
     pay_cycle_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("pay_cycles.id", ondelete="SET NULL"), nullable=True)
+    fnf_settlement_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("full_and_final_settlements.id", ondelete="RESTRICT"), nullable=True)
     period_month: Mapped[int] = mapped_column(Integer, nullable=False)
     period_year: Mapped[int] = mapped_column(Integer, nullable=False)
     emi_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)

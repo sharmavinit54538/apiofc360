@@ -34,15 +34,16 @@ def leave_evidence(balance):
     allocated = exact_decimal(balance.allocated_days, 'allocated_days')
     carried = exact_decimal(balance.carried_forward_days, 'carried_forward_days')
     used = exact_decimal(balance.used_days, 'used_days')
+    encashed = exact_decimal(getattr(balance, 'encashed_days', 0) or 0, 'encashed_days')
     remaining = (exact_decimal(balance.balance_days, 'balance_days')
-                 if balance.balance_days is not None else allocated + carried - used)
+                 if balance.balance_days is not None else allocated + carried - used - encashed)
     if remaining < 0:
         raise ValueError('Negative leave ledger balance requires reconciliation.')
     cap = (exact_decimal(balance.encashable_days, 'encashable_days')
            if balance.encashable_days is not None else None)
     eligible = remaining if cap is None else min(remaining, cap)
     return {'allocated_days': str(allocated), 'carried_forward_days': str(carried),
-            'used_days': str(used), 'remaining_days': str(remaining),
+            'used_days': str(used), 'encashed_days': str(encashed), 'remaining_days': str(remaining),
             'balance_days': None if balance.balance_days is None else str(balance.balance_days),
             'encashable_days': None if cap is None else str(cap),
             'candidate_days': str(eligible), 'explicit_encashable': balance.encashable,
