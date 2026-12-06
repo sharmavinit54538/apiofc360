@@ -135,6 +135,7 @@ class FullAndFinalService:
         cls,
         session: AsyncSession,
         *,
+        company_id: uuid.UUID,
         employee_id: uuid.UUID,
         last_working_date: date,
         resignation_date: Optional[date],
@@ -144,6 +145,14 @@ class FullAndFinalService:
     ) -> dict[str, Any]:
         from app.services.fnf_calculation_service import FnfCalculationService
 
+        if company_id is None:
+            raise HTTPException(status_code=403, detail="Organization context is required.")
+        scoped_employee = await session.scalar(select(Employee.id).where(
+            Employee.id == employee_id, Employee.company_id == company_id,
+            Employee.is_deleted.is_(False),
+        ))
+        if scoped_employee is None:
+            raise HTTPException(status_code=404, detail="Employee not found in this organization.")
         exit_obj = None
         if exit_id is not None:
             exit_obj = (await session.execute(select(EmployeeExit).join(
@@ -151,7 +160,8 @@ class FullAndFinalService:
             ).where(
                 EmployeeExit.id == exit_id,
                 EmployeeExit.employee_id == employee_id,
-                EmployeeExit.company_id == Employee.company_id,
+                EmployeeExit.company_id == company_id,
+                Employee.company_id == company_id,
                 EmployeeExit.is_deleted.is_(False), Employee.is_deleted.is_(False),
             ))).scalar_one_or_none()
             if exit_obj is None:
@@ -163,6 +173,10 @@ class FullAndFinalService:
                 required_notice_days=notice_required, served_notice_days=notice_served,
             )
             cls._validate_breakup(breakup)
+            if breakup.get("employee_id") != str(employee_id):
+                raise ValueError("Calculated settlement employee mismatch.")
+            if breakup.get("exit_id") != (str(exit_id) if exit_id else None):
+                raise ValueError("Calculated settlement exit mismatch.")
             return breakup
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -183,30 +197,71 @@ class FullAndFinalService:
 
     @staticmethod
     def _require_actor(user_id):
-        if user_id is None:
+        if not isinstance(user_id, uuid.UUID) or not user_id.int:
             raise HTTPException(status_code=403, detail="Authenticated financial actor required.")
 
     @classmethod
-    def _require_reconciled_breakup(cls, settlement):
+    def _validate_snapshot(cls, settlement):
+        """Validate current-format preview identity and exact totals, without authorizing payment."""
         breakup = settlement.settlement_breakup
-        if not isinstance(breakup, dict) or breakup.get("source_manifest_version") != 1:
+        if (not isinstance(breakup, dict)
+                or type(breakup.get("source_manifest_version")) is not int
+                or breakup["source_manifest_version"] != 1):
             raise HTTPException(status_code=409, detail="Recalculate the settlement using the current source manifest.")
         try:
             cls._validate_breakup(breakup)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        if any(getattr(settlement, field) != breakup[field] for field in ("gross_earnings_paise", "total_deductions_paise", "net_payable_paise")):
+        if (breakup.get("employee_id") != str(settlement.employee_id)
+                or breakup.get("exit_id") != (str(settlement.exit_id) if settlement.exit_id else None)
+                or breakup.get("last_working_date") != settlement.last_working_date.isoformat()):
+            raise HTTPException(status_code=409, detail="Settlement snapshot identity or exit date mismatch.")
+        if any(type(getattr(settlement, field)) is not int or getattr(settlement, field) != breakup[field]
+               for field in ("gross_earnings_paise", "total_deductions_paise", "net_payable_paise")):
             raise HTTPException(status_code=409, detail="Settlement totals differ from approved breakdown.")
-        if not isinstance(breakup.get("finalization_blockers"), list) or not isinstance(breakup.get("financial_sources"), list):
-            raise HTTPException(status_code=409, detail="Incomplete financial source manifest.")
-        if breakup["finalization_blockers"] or breakup["financial_sources"]:
+        for field in ("finalization_blockers", "financial_sources", "withheld_financial_sources"):
+            if not isinstance(breakup.get(field), list):
+                raise HTTPException(status_code=409, detail="Incomplete financial source manifest; recalculate settlement.")
+        if type(breakup.get("calculation_is_provisional")) is not bool:
+            raise HTTPException(status_code=409, detail="Missing financial calculation status; recalculate settlement.")
+        if any(not isinstance(code, str) or not code for code in breakup["finalization_blockers"]):
+            raise HTTPException(status_code=409, detail="Invalid reconciliation blocker manifest.")
+        return breakup
+
+    @classmethod
+    def _require_reconciled_breakup(cls, settlement):
+        breakup = cls._validate_snapshot(settlement)
+        # Phase one has no FnF posting adapter. Withheld amounts are NOT evidence
+        # of bank payment and cannot be silently treated as reconciled.
+        blockers = set(breakup["finalization_blockers"])
+        if breakup["withheld_financial_sources"]:
+            blockers.add("WITHHELD_FINANCIAL_SOURCES_REQUIRE_RECONCILIATION")
+        if breakup["financial_sources"]:
+            blockers.add("FNF_SOURCE_CONSUMPTION_NOT_IMPLEMENTED")
+        if breakup["calculation_is_provisional"]:
+            blockers.add("PROVISIONAL_FNF_CALCULATION")
+        if blockers:
             raise HTTPException(status_code=409, detail={
                 "message": "Financial source reconciliation is required; the initial source registry does not authorize FnF settlement.",
                 "code": "FNF_RECONCILIATION_REQUIRED",
-                "blockers": breakup.get("finalization_blockers", []),
+                "blockers": sorted(blockers),
             })
         if settlement.net_payable_paise <= 0:
             raise HTTPException(status_code=409, detail="Zero/negative settlement requires a separate authorized closure workflow.")
+
+    @classmethod
+    async def _assert_current_snapshot(cls, session, settlement):
+        cls._validate_snapshot(settlement)
+        fresh = await cls._compute_real_breakup(
+            session, company_id=settlement.company_id, employee_id=settlement.employee_id,
+            last_working_date=settlement.last_working_date,
+            resignation_date=settlement.resignation_date,
+            notice_required=settlement.notice_period_days_required,
+            notice_served=settlement.notice_period_days_served,
+            exit_id=settlement.exit_id,
+        )
+        if fresh != settlement.settlement_breakup:
+            raise HTTPException(status_code=409, detail="Financial inputs changed; reject if approved, recalculate and submit for review again.")
 
     @classmethod
     async def create_settlement(
@@ -288,6 +343,7 @@ class FullAndFinalService:
 
         breakup = await cls._compute_real_breakup(
             session,
+            company_id=target_company_id,
             employee_id=employee_id,
             last_working_date=exit_details.last_working_date,
             resignation_date=exit_details.resignation_date,
@@ -356,6 +412,7 @@ class FullAndFinalService:
 
         breakup = await cls._compute_real_breakup(
             session,
+            company_id=settlement.company_id,
             employee_id=settlement.employee_id,
             last_working_date=settlement.last_working_date,
             resignation_date=settlement.resignation_date,
@@ -369,6 +426,15 @@ class FullAndFinalService:
         settlement.settlement_breakup = breakup
         settlement.statement_path = None
         settlement.settlement_sheet_hash = None
+        # Prior approvals/reviews apply only to the old calculation. Audit log
+        # remains immutable; reset the current projection before resubmission.
+        settlement.reviewed_by = None
+        settlement.reviewed_at = None
+        settlement.approved_by = None
+        settlement.approved_at = None
+        settlement.rejected_by = None
+        settlement.rejected_at = None
+        settlement.rejection_reason = None
         settlement.status = "CALCULATED"
         if user_id is not None:
             settlement.processed_by = user_id
@@ -405,6 +471,7 @@ class FullAndFinalService:
         settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
         old_status = settlement.status
         FnFStateMachine.assert_transition(old_status, "UNDER_REVIEW", context="submit_for_review")
+        await cls._assert_current_snapshot(session, settlement)
 
         settlement.status = "UNDER_REVIEW"
         settlement.reviewed_by = user_id
@@ -456,6 +523,9 @@ class FullAndFinalService:
             action="APPROVE",
         )
 
+        # Approval of an unchanged provisional preview is a review decision,
+        # not permission to finalize or disburse money.
+        await cls._assert_current_snapshot(session, settlement)
         settlement.status = "APPROVED"
         settlement.approved_by = user_id
         settlement.approved_at = datetime.now(UTC)
@@ -505,16 +575,12 @@ class FullAndFinalService:
         )
 
         cls._require_reconciled_breakup(settlement)
-        fresh = await cls._compute_real_breakup(
-            session, employee_id=settlement.employee_id,
-            last_working_date=settlement.last_working_date,
-            resignation_date=settlement.resignation_date,
-            notice_required=settlement.notice_period_days_required,
-            notice_served=settlement.notice_period_days_served,
-            exit_id=settlement.exit_id,
-        )
-        if fresh != settlement.settlement_breakup:
-            raise HTTPException(status_code=409, detail="Financial inputs changed after approval; recalculate and reapprove.")
+        # Same transaction lock as regular payroll. Recompute after acquiring
+        # it, not before; do not release until settlement commit or rollback.
+        from app.services.payroll.salary_ownership_service import SalaryOwnershipService
+        await SalaryOwnershipService.acquire(session, company_id=settlement.company_id,
+            start=settlement.last_working_date, end=settlement.last_working_date)
+        await cls._assert_current_snapshot(session, settlement)
         settlement.status = "FINALIZED"
         settlement.finalized_by = user_id
         settlement.finalized_at = datetime.now(UTC)
@@ -869,9 +935,16 @@ class FullAndFinalService:
             return "Rs. 0.00"
 
         emp_name = f"{emp.first_name} {emp.last_name}".strip() if emp else "Employee"
+        try:
+            cls._require_reconciled_breakup(settlement)
+        except HTTPException:
+            statement_warning = "UNRECONCILED / REVIEW ONLY - NOT A PAYMENT AUTHORIZATION"
+        else:
+            statement_warning = "Settlement statement - not bank payment evidence"
         statement_text = (
             f"FULL & FINAL SETTLEMENT STATEMENT\n"
             f"===================================\n"
+            f"{statement_warning}\n"
             f"Settlement ID: {settlement.id}\n"
             f"Employee: {emp_name} ({emp.employee_id if emp else ''})\n"
             f"Resignation Date: {settlement.resignation_date}\n"
@@ -881,6 +954,7 @@ class FullAndFinalService:
             f"Shortfall: {settlement.shortfall_days} days\n"
             f"Approval Status: {settlement.status}\n"
             f"Provisional / reconciliation blockers: {br.get('finalization_blockers', ['UNVERIFIED_LEGACY_SNAPSHOT'])}\n"
+            f"Withheld financial sources: {len(br['withheld_financial_sources']) if isinstance(br.get('withheld_financial_sources'), list) else 'UNVERIFIED'}\n"
             f"Payment Status: {getattr(settlement, 'payment_status', 'PENDING')}\n"
             f"Payment Reference / UTR: {getattr(settlement, 'payment_utr', None) or getattr(settlement, 'payment_reference', None) or 'PENDING'}\n"
             f"-----------------------------------\n"

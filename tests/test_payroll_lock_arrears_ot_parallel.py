@@ -318,7 +318,10 @@ async def _seed_calculated_run(
     source_year = period_year - 1 if period_month == 1 else period_year
     source = _period(company.id, month=source_month, year=source_year, status="LOCKED")
     period = _period(company.id, month=period_month, year=period_year)
+    from payroll_migrated_db import seed_payroll_actor
+    actor_id = await seed_payroll_actor(db_session, company.id)
     run = PayrollRun(
+        created_by=actor_id, run_by=actor_id,
         id=uuid.uuid4(), company_id=company.id, period_id=period.id,
         run_number="PR-STEP3", period_month=period_month, period_year=period_year, status="VALIDATED",
     )
@@ -375,7 +378,10 @@ async def _seed_net_edge_run(
     comp.special_allowance_monthly_paise = 0
 
     period = _period(company.id)
+    from payroll_migrated_db import seed_payroll_actor
+    actor_id = await seed_payroll_actor(db_session, company.id)
     run = PayrollRun(
+        created_by=actor_id, run_by=actor_id,
         id=uuid.uuid4(), company_id=company.id, period_id=period.id,
         run_number=f"NEG-{uuid.uuid4().hex[:8]}", period_month=period.period_month,
         period_year=period.period_year, status="VALIDATED",

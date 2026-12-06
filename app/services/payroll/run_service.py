@@ -2368,6 +2368,18 @@ class PayrollRunService:
                 detail=f"Unsupported configured LOP basis '{lop_basis}'.",
             )
 
+        # Shared tenant/month lock must precede source-row claims and posting reads.
+        from app.services.payroll.salary_ownership_service import SalaryOwnershipService
+        labelled_month = date(run.period_year, run.period_month, 1)
+        try:
+            await SalaryOwnershipService.acquire(session, company_id=run.company_id,
+                start=period_start, end=period_end, labelled_month=labelled_month)
+        except HTTPException as exc:
+            if isinstance(exc.detail, dict) and exc.detail.get("code") == "SALARY_OWNERSHIP_BUSY":
+                await cls.mark_processing_failed(session, run_id, claim_token=token,
+                    error_code=exc.detail["code"], detail=exc.detail["message"])
+            raise
+
         # Fetch all non-deleted candidate employees (bank_accounts eagerly loaded so
         # downstream validation/disbursement never triggers async lazy-loads).
         emp_stmt = (
@@ -2501,6 +2513,18 @@ class PayrollRunService:
                 suspensions[emp.id] = elig[4]
 
         eligible_ids = [e.id for e in eligible_employees]
+        # Existing settled-exit routing may exclude salary already. Standalone
+        # or legacy finalized FnF must not bypass that ownership check.
+        try:
+            await SalaryOwnershipService.assert_no_finalized_fnf(session,
+                company_id=run.company_id,
+                employee_ids=[e.id for e in eligible_employees if not eligibility_map[e.id][3]],
+                start=period_start, end=period_end, labelled_month=labelled_month)
+        except HTTPException as exc:
+            if isinstance(exc.detail, dict) and exc.detail.get("code") == "SALARY_OWNERSHIP_FNF_CONFLICT":
+                await cls.mark_processing_failed(session, run_id, claim_token=token,
+                    error_code=exc.detail["code"], detail=exc.detail["message"])
+            raise
 
         # Bulk P-09 attendance, leave, holiday, regularization & OT integration
         att_bulk = await AttendanceIntegrationService.resolve_period_attendance_bulk(

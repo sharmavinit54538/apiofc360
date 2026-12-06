@@ -31,6 +31,8 @@ from app.models.payroll_models import (
     Compensation,
     PayrollPeriod,
     PayrollRunEmployee,
+    PayrollFinancialSource,
+    PayrollFinancialReservation,
     VariableInput,
 )
 from app.services.payroll.attendance_integration_service import _table_available
@@ -248,6 +250,70 @@ class FnfCalculationService:
         payout = (Decimal(str(surplus_days)) * per_day_salary).quantize(Decimal("0.01"))
         return recovery, payout
 
+    @staticmethod
+    def _classify_preview_ownership(source, reservation, business_row, employee):
+        """Classify a whole-source registry claim; never infer bank payment.
+
+        A conflicting claim is withheld too. This is preview evidence only,
+        not a reservation, a reversal, or authorization to settle.
+        """
+        expected_period = (business_row.target_period_id
+                           if source.source_type == "ARREAR" else business_row.period_id)
+        amount = business_row.amount_paise
+        if (source.company_id != employee.company_id or source.employee_id != employee.id
+                or source.legal_entity_id != employee.legal_entity_id
+                or source.currency != "INR" or source.amount_paise != amount
+                or (expected_period is not None and source.payroll_period_id != expected_period)
+                or reservation.company_id != employee.company_id
+                or reservation.employee_id != employee.id
+                or reservation.currency != "INR"
+                or reservation.reserved_amount_paise != amount
+                or reservation.status not in {"RESERVED", "CONSUMED"}
+                or (reservation.status == "CONSUMED" and reservation.consumed_amount_paise != amount)
+                or (reservation.status == "RESERVED" and reservation.consumed_amount_paise != 0)
+                or not ((reservation.owner_type == "PAYROLL_RUN" and reservation.payroll_run_id is not None
+                         and reservation.fnf_settlement_id is None)
+                        or (reservation.owner_type == "FNF_SETTLEMENT" and reservation.fnf_settlement_id is not None
+                            and reservation.payroll_run_id is None))):
+            return "REGISTRY_SCOPE_OR_AMOUNT_CONFLICT"
+        return "ALREADY_POSTED" if reservation.status == "CONSUMED" else "ALREADY_RESERVED"
+
+    async def _preview_source_holds(self, *, employee, source_type, business_rows):
+        """Read active claims before aggregating candidate amounts.
+
+        Missing claims do not prove historical ownership or eligibility. No
+        locks or writes: finalization must revalidate all sources transactionally.
+        Look up the canonical company/type/row identity, even if employee
+        attribution was corrupted; do not disclose another employee's data.
+        """
+        candidates = {row.id: row for row in business_rows if row.amount_paise}
+        if not candidates:
+            return {}, set()
+        if not (await _table_available(self.db, "payroll_financial_sources")
+                and await _table_available(self.db, "payroll_financial_reservations")):
+            return {}, {"FINANCIAL_REGISTRY_UNAVAILABLE"}
+        result = await self.db.execute(
+            select(PayrollFinancialSource, PayrollFinancialReservation)
+            .join(PayrollFinancialReservation,
+                  PayrollFinancialReservation.financial_source_id == PayrollFinancialSource.id)
+            .where(PayrollFinancialSource.company_id == employee.company_id,
+                   PayrollFinancialSource.source_type == source_type,
+                   PayrollFinancialSource.source_id.in_(list(candidates)),
+                   PayrollFinancialReservation.status.in_(("RESERVED", "CONSUMED")))
+        )
+        holds = {}
+        issues = set()
+        for source, reservation in result.all():
+            row = candidates[source.source_id]
+            reason = self._classify_preview_ownership(source, reservation, row, employee)
+            if row.id in holds:
+                reason = "REGISTRY_SCOPE_OR_AMOUNT_CONFLICT"
+            holds[row.id] = reason
+            issues.add("FINANCIAL_SOURCE_ALREADY_OWNED")
+            if reason == "REGISTRY_SCOPE_OR_AMOUNT_CONFLICT":
+                issues.add("FINANCIAL_SOURCE_REGISTRY_CONFLICT")
+        return holds, issues
+
     async def calculate_settlement_for_employee(
         self,
         *,
@@ -288,6 +354,14 @@ class FnfCalculationService:
         company_id = emp.company_id
         sources: list[dict[str, Any]] = []
         blockers: set[str] = set()
+        withheld_sources: list[dict[str, Any]] = []
+
+        def withhold_source(kind, row, reason):
+            withheld_sources.append({
+                "type": kind, "id": str(row.id), "amount_paise": row.amount_paise,
+                "reason": reason,
+                "payment_verified": False,
+            })
 
         def record_source(kind, row, amount_paise, period=None):
             sources.append({
@@ -777,17 +851,11 @@ class FnfCalculationService:
                 )
             ).all()
         )
-        regular_payroll_owns_exit_month = any(
-            (
-                str(ps.payment_status or "").upper() == "PAID"
-                or (
-                    pr is not None
-                    and str(pr.status or "").upper()
-                    in {"FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID"}
-                )
-            )
-            and (ps.payroll_run_id is None or pr is None or str(pr.status or "").upper() not in {"CANCELLED", "VOID", "REJECTED"})
-            for ps, pr in exit_month_slips
+        # A processed but unpaid run owns a possible salary liability too.
+        # Persisted cancelled/void postings are not proof of an audited reversal.
+        from app.services.payroll.salary_ownership_service import SalaryOwnershipService
+        regular_payroll_owns_exit_month = bool(exit_month_slips) or await SalaryOwnershipService.regular_posting_exists(
+            self.db, company_id=company_id, employee_id=emp.id, month=last_working_date,
         )
 
         already_paid_exit_month = any(
@@ -797,7 +865,7 @@ class FnfCalculationService:
         )
         # A regular payroll can own a salary liability without having paid it.
         # Keep preview amounts distinct; the unresolved liability must be reconciled before finalization.
-        if exit_month_slips:
+        if regular_payroll_owns_exit_month:
             blockers.add("EXIT_MONTH_PAYROLL_OWNERSHIP_REQUIRES_RECONCILIATION")
         # Unpaid finalized/processed prior-month runs strictly before exit month
         pending_salary_paise = 0
@@ -878,7 +946,14 @@ class FnfCalculationService:
                 )
             ).scalars().all()
 
+            holds, issues = await self._preview_source_holds(
+                employee=emp, source_type="ARREAR", business_rows=pending_arrears,
+            )
+            blockers.update(issues)
             for row in pending_arrears:
+                if row.id in holds:
+                    withhold_source("arrear_ledger", row, holds[row.id])
+                    continue
                 amount = int(row.amount_paise or 0)
                 if not amount:
                     continue
@@ -950,7 +1025,14 @@ class FnfCalculationService:
                     )
                 )
             ).scalars().all()
+            holds, issues = await self._preview_source_holds(
+                employee=emp, source_type="VARIABLE_INPUT", business_rows=vis,
+            )
+            blockers.update(issues)
             for v in vis:
+                if v.id in holds:
+                    withhold_source("variable_input", v, holds[v.id])
+                    continue
                 vt = str(v.type or "").lower()
                 amt = int(v.amount_paise or 0)
                 if amt <= 0:
@@ -1137,20 +1219,9 @@ class FnfCalculationService:
         net_payable_paise = gross_earnings_paise - total_deductions_paise
         tenure_years = round((last_working_date - emp.joining_date).days / 365.25, 1) if emp.joining_date else 0.0
 
-        # Registry is phase one only. A missing reservation does not establish
-        # that a historical source is unpaid. Preview remains provisional.
-        from app.models.payroll_models import PayrollFinancialSource, PayrollFinancialReservation
-        registered = [("ARREAR" if entry["type"] == "arrear_ledger" else "VARIABLE_INPUT", uuid.UUID(entry["id"]))
-                      for entry in sources if entry["type"] in {"arrear_ledger", "variable_input"}]
-        if registered and await _table_available(self.db, "payroll_financial_sources") and await _table_available(self.db, "payroll_financial_reservations"):
-            registry_rows = (await self.db.execute(select(PayrollFinancialSource, PayrollFinancialReservation)
-                .join(PayrollFinancialReservation, PayrollFinancialReservation.financial_source_id == PayrollFinancialSource.id)
-                .where(PayrollFinancialSource.company_id == company_id, PayrollFinancialSource.employee_id == emp.id,
-                       PayrollFinancialSource.source_id.in_([row[1] for row in registered]),
-                       PayrollFinancialReservation.status.in_(("RESERVED", "CONSUMED"))))).all()
-            owned = {(src.source_type, src.source_id) for src, reservation in registry_rows}
-            if owned.intersection(registered):
-                blockers.add("FINANCIAL_SOURCE_ALREADY_OWNED")
+        # Registry holds are already excluded from candidate totals above.
+        # The remaining preview is still provisional: historical ownership,
+        # salary coverage, tax and all other financial sources are unresolved.
 
         return {
             "exit_id": str(exit_id) if exit_id else None,
@@ -1225,6 +1296,7 @@ class FnfCalculationService:
             "regular_payroll_owns_exit_month": regular_payroll_owns_exit_month,
             "source_manifest_version": 1,
             "financial_sources": sorted(sources, key=lambda row: (row["type"], row["id"])),
+            "withheld_financial_sources": sorted(withheld_sources, key=lambda row: (row["type"], row["id"])),
             "finalization_blockers": sorted(blockers),
             "calculation_is_provisional": bool(blockers),
         }
