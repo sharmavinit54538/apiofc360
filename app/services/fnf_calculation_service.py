@@ -1264,7 +1264,7 @@ class FnfCalculationService:
             )
             tds_paise = tds_res["current_month_tds_paise"]
 
-        if taxable_salary_part_paise or gratuity_paise or leave_encashment_paise or notice_payout_paise:
+        if taxable_salary_part_paise or gratuity_paise or leave_encashment_paise or notice_payout_paise or reimbursements_paise:
             blockers.add("FINAL_STATUTORY_AND_PAYMENT_DATE_RECONCILIATION_REQUIRED")
 
         gross_earnings_paise = (

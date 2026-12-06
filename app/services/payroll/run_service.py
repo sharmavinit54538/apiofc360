@@ -56,6 +56,7 @@ from app.services.payroll.audit_service import PayrollAuditService
 from app.services.payroll.arrear_service import ArrearService
 from app.services.payroll.compensation_service import CompensationService
 from app.services.payroll.formula_evaluator import SafeFormulaEvaluator
+from app.services.payroll.bulk_membership import bulk_membership
 from app.services.payroll.money import (
     allocate_annual_paise, as_decimal, assert_payroll_reconciles,
     paise_to_rupees, round_paise, rupees_to_paise,
@@ -788,7 +789,7 @@ class PayrollRunService:
                 await session.execute(
                     select(PayrollPaymentTransaction).where(
                         PayrollPaymentTransaction.company_id == run.company_id,
-                        PayrollPaymentTransaction.transaction_reference.in_(used_refs),
+                        bulk_membership(session, PayrollPaymentTransaction.transaction_reference, used_refs),
                         PayrollPaymentTransaction.run_id != run.id,
                         PayrollPaymentTransaction.status.in_(("VERIFIED", "PAID")),
                     )
@@ -968,7 +969,7 @@ class PayrollRunService:
         if await _table_available(session, "arrear_ledgers"):
             arrear_stmt = select(ArrearLedger).where(
                 or_(ArrearLedger.applied_run_id == run.id,
-                    ArrearLedger.id.in_(list(expected_arrears))),
+                    bulk_membership(session, ArrearLedger.id, list(expected_arrears))),
             ).order_by(ArrearLedger.id).with_for_update().execution_options(populate_existing=True)
             arrear_rows = list((await session.execute(arrear_stmt)).scalars().all())
             if {row.id for row in arrear_rows} != set(expected_arrears):
@@ -988,7 +989,7 @@ class PayrollRunService:
         if run.period_id is None or not await _table_available(session, "variable_inputs"):
             conflict("Variable input source table or payroll period is unavailable.")
         var_stmt = select(VariableInput).where(
-            VariableInput.id.in_(list(expected_vars)),
+            bulk_membership(session, VariableInput.id, list(expected_vars)),
             VariableInput.company_id == run.company_id,
         ).order_by(VariableInput.id).with_for_update().execution_options(populate_existing=True)
         var_rows = list((await session.execute(var_stmt)).scalars().all())
@@ -1467,7 +1468,7 @@ class PayrollRunService:
         if emp_ids:
             for c in (await session.execute(
                 select(Compensation).where(
-                    Compensation.employee_id.in_(emp_ids),
+                    bulk_membership(session, Compensation.employee_id, emp_ids),
                     Compensation.status.in_(("ACTIVE", "SCHEDULED", "SUPERSEDED")),
                 )
             )).scalars().all():
@@ -1475,7 +1476,7 @@ class PayrollRunService:
 
             for s in (await session.execute(
                 select(SalaryStructure).where(
-                    SalaryStructure.employee_id.in_(emp_ids),
+                    bulk_membership(session, SalaryStructure.employee_id, emp_ids),
                     SalaryStructure.is_active == True,  # noqa: E712
                 ).order_by(desc(SalaryStructure.effective_from), desc(SalaryStructure.created_at))
             )).scalars().all():
@@ -1484,7 +1485,7 @@ class PayrollRunService:
             if await _table_available(session, "employee_exits"):
                 for ex in (await session.execute(
                     select(EmployeeExit).where(
-                        EmployeeExit.employee_id.in_(emp_ids),
+                        bulk_membership(session, EmployeeExit.employee_id, emp_ids),
                         EmployeeExit.is_deleted == False,  # noqa: E712
                     ).order_by(desc(EmployeeExit.created_at))
                 )).scalars().all():
@@ -1494,7 +1495,7 @@ class PayrollRunService:
             if await _table_available(session, "full_and_final_settlements"):
                 for fid in (await session.execute(
                     select(FullAndFinalSettlement.employee_id).where(
-                        FullAndFinalSettlement.employee_id.in_(emp_ids),
+                        bulk_membership(session, FullAndFinalSettlement.employee_id, emp_ids),
                         FullAndFinalSettlement.status.in_(("FINALIZED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID", "SETTLED")),
                     )
                 )).scalars().all():
@@ -1504,7 +1505,7 @@ class PayrollRunService:
                 select(Payslip.employee_id)
                 .join(PayrollRun, Payslip.payroll_run_id == PayrollRun.id)
                 .where(
-                    Payslip.employee_id.in_(emp_ids),
+                    bulk_membership(session, Payslip.employee_id, emp_ids),
                     Payslip.payroll_run_id != run.id,
                     Payslip.period_month == run.period_month,
                     Payslip.period_year == run.period_year,
@@ -1516,7 +1517,7 @@ class PayrollRunService:
 
             if run.period_id is not None and await _table_available(session, "variable_inputs"):
                 v_stmt = select(VariableInput).where(
-                    VariableInput.employee_id.in_(emp_ids),
+                    bulk_membership(session, VariableInput.employee_id, emp_ids),
                     VariableInput.period_id == run.period_id,
                 )
                 if run.company_id is not None:
@@ -1970,7 +1971,7 @@ class PayrollRunService:
             .all()
         )
         if run_emp_ids:
-            loan_stmt = select(AdvanceLoan).where(AdvanceLoan.employee_id.in_(run_emp_ids))
+            loan_stmt = select(AdvanceLoan).where(bulk_membership(session, AdvanceLoan.employee_id, run_emp_ids))
             if run.company_id is not None:
                 loan_stmt = loan_stmt.where(
                     or_(AdvanceLoan.company_id == run.company_id, AdvanceLoan.company_id.is_(None))
@@ -1988,6 +1989,10 @@ class PayrollRunService:
                     )
                 ).scalar_one_or_none()
                 if inst is not None:
+                    from app.services.payroll.legacy_balance_guard import assert_loan_unowned
+                    if inst.fnf_settlement_id is not None:
+                        raise HTTPException(status_code=409, detail="FnF installment requires authorized reversal.")
+                    await assert_loan_unowned(session, run.company_id, loan)
                     inst.status = "PENDING"
                     loan.outstanding_balance = as_decimal(loan.outstanding_balance) + as_decimal(inst.emi_amount)
                     loan.installments_paid = max(0, int(loan.installments_paid or 0) - 1)
@@ -2055,10 +2060,10 @@ class PayrollRunService:
             loans = list((await session.execute(loan_stmt)).scalars().all())
         current = (run.period_year, run.period_month)
         total_paise = 0
+        from app.services.payroll.legacy_balance_guard import assert_loan_unowned
         for loan in loans:
+            await assert_loan_unowned(session, run.company_id, loan)
             if current < (loan.start_from_year, loan.start_from_month):
-                continue
-            if int(loan.installments_paid or 0) >= int(loan.total_installments or 0):
                 continue
             if inst_by_loan_cached is not None:
                 installment = inst_by_loan_cached.get(loan.id)
@@ -2072,13 +2077,15 @@ class PayrollRunService:
                 )).scalar_one_or_none()
             if installment is not None and str(installment.status).upper() == "DEDUCTED":
                 continue
+            if installment is not None and (installment.fnf_settlement_id is not None or
+                    str(installment.status).upper() not in {"PENDING", "FAILED"}):
+                raise ValueError("Existing loan installment requires financial reconciliation")
             outstanding = as_decimal(loan.outstanding_balance)
-            amount = as_decimal(installment.emi_amount) if installment is not None else min(
-                as_decimal(loan.emi_amount), outstanding,
-            )
-            amount = min(amount, outstanding) if outstanding > 0 else Decimal("0")
-            if amount <= 0:
+            if outstanding == 0:
                 continue
+            from app.services.payroll.loan_schedule import installment_amount
+            amount = installment_amount(outstanding, loan.emi_amount, loan.installments_paid,
+                loan.total_installments, scheduled=installment.emi_amount if installment is not None else None)
             balance_after = max(Decimal("0"), outstanding - amount)
             if installment is None:
                 installment = AdvanceLoanInstallment(
@@ -2094,7 +2101,7 @@ class PayrollRunService:
             installment.status = "DEDUCTED"
             loan.outstanding_balance = balance_after
             loan.installments_paid = int(loan.installments_paid or 0) + 1
-            if balance_after <= 0 or loan.installments_paid >= int(loan.total_installments or 0):
+            if balance_after == 0:
                 loan.status = "CLOSED"
             total_paise += round_paise(amount * 100)
         return total_paise
@@ -2417,7 +2424,7 @@ class PayrollRunService:
 
         if all_emp_ids:
             comp_q = select(Compensation).where(
-                Compensation.employee_id.in_(all_emp_ids),
+                bulk_membership(session, Compensation.employee_id, all_emp_ids),
                 Compensation.status.in_(("ACTIVE", "SCHEDULED", "SUPERSEDED")),
             )
             if run.company_id is not None:
@@ -2430,7 +2437,7 @@ class PayrollRunService:
             sal_q = (
                 select(SalaryStructure)
                 .where(
-                    SalaryStructure.employee_id.in_(all_emp_ids),
+                    bulk_membership(session, SalaryStructure.employee_id, all_emp_ids),
                     SalaryStructure.is_active == True,  # noqa: E712
                 )
                 .order_by(desc(SalaryStructure.effective_from), desc(SalaryStructure.created_at))
@@ -2441,7 +2448,7 @@ class PayrollRunService:
             if await _table_available(session, "employee_exits"):
                 for ex in (await session.execute(
                     select(EmployeeExit).where(
-                        EmployeeExit.employee_id.in_(all_emp_ids),
+                        bulk_membership(session, EmployeeExit.employee_id, all_emp_ids),
                         EmployeeExit.is_deleted == False,  # noqa: E712
                     ).order_by(desc(EmployeeExit.created_at))
                 )).scalars().all():
@@ -2451,7 +2458,7 @@ class PayrollRunService:
             if await _table_available(session, "full_and_final_settlements"):
                 for fid in (await session.execute(
                     select(FullAndFinalSettlement.employee_id).where(
-                        FullAndFinalSettlement.employee_id.in_(all_emp_ids),
+                        bulk_membership(session, FullAndFinalSettlement.employee_id, all_emp_ids),
                         FullAndFinalSettlement.status.in_(
                             ("FINALIZED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID", "SETTLED")
                         ),
@@ -2463,7 +2470,7 @@ class PayrollRunService:
                 select(Payslip.employee_id)
                 .join(PayrollRun, Payslip.payroll_run_id == PayrollRun.id)
                 .where(
-                    Payslip.employee_id.in_(all_emp_ids),
+                    bulk_membership(session, Payslip.employee_id, all_emp_ids),
                     Payslip.payroll_run_id != run.id,
                     Payslip.period_month == run.period_month,
                     Payslip.period_year == run.period_year,
@@ -2476,7 +2483,7 @@ class PayrollRunService:
             if run.period_id is not None and await _table_available(session, "variable_inputs"):
                 # P-06: strictly APPROVED & unlocked inputs matching period and tenant.
                 v_stmt = select(VariableInput).where(
-                    VariableInput.employee_id.in_(all_emp_ids),
+                    bulk_membership(session, VariableInput.employee_id, all_emp_ids),
                     VariableInput.period_id == run.period_id,
                     VariableInput.status == "APPROVED",
                     VariableInput.is_locked == False,  # noqa: E712
@@ -2586,12 +2593,12 @@ class PayrollRunService:
 
             branch_ids = list({e.branch_id for e in eligible_employees if getattr(e, "branch_id", None)})
             if branch_ids and await _table_available(session, "branches"):
-                for br in (await session.execute(select(Branch).where(Branch.id.in_(branch_ids)))).scalars().all():
+                for br in (await session.execute(select(Branch).where(bulk_membership(session, Branch.id, branch_ids)))).scalars().all():
                     branches_by_id[br.id] = br
 
             entity_ids = list({e.legal_entity_id for e in eligible_employees if getattr(e, "legal_entity_id", None)})
             if entity_ids and await _table_available(session, "legal_entities"):
-                for le in (await session.execute(select(LegalEntity).where(LegalEntity.id.in_(entity_ids)))).scalars().all():
+                for le in (await session.execute(select(LegalEntity).where(bulk_membership(session, LegalEntity.id, entity_ids)))).scalars().all():
                     entities_by_id[le.id] = le
 
             if await _table_available(session, "state_statutory_rules"):
@@ -2622,7 +2629,7 @@ class PayrollRunService:
                 loan_q = (
                     select(AdvanceLoan)
                     .where(
-                        AdvanceLoan.employee_id.in_(eligible_ids),
+                        bulk_membership(session, AdvanceLoan.employee_id, eligible_ids),
                         AdvanceLoan.status == "ACTIVE",
                     )
                     .with_for_update()
@@ -2637,7 +2644,7 @@ class PayrollRunService:
                     loans_by_emp.setdefault(ln.employee_id, []).append(ln)
                 if loan_ids and await _table_available(session, "advance_loan_installments"):
                     inst_q = select(AdvanceLoanInstallment).where(
-                        AdvanceLoanInstallment.loan_id.in_(loan_ids),
+                        bulk_membership(session, AdvanceLoanInstallment.loan_id, loan_ids),
                         AdvanceLoanInstallment.period_month == run.period_month,
                         AdvanceLoanInstallment.period_year == run.period_year,
                     )
@@ -2648,7 +2655,7 @@ class PayrollRunService:
 
             if await _table_available(session, "employee_investment_declarations"):
                 decl_q = select(EmployeeInvestmentDeclaration).where(
-                    EmployeeInvestmentDeclaration.employee_id.in_(eligible_ids),
+                    bulk_membership(session, EmployeeInvestmentDeclaration.employee_id, eligible_ids),
                     EmployeeInvestmentDeclaration.financial_year == fy_label,
                 )
                 for d_row in (await session.execute(decl_q)).scalars().all():
@@ -2663,7 +2670,7 @@ class PayrollRunService:
                         func.count(Payslip.id),
                     )
                     .where(
-                        Payslip.employee_id.in_(eligible_ids),
+                        bulk_membership(session, Payslip.employee_id, eligible_ids),
                         Payslip.company_id == run.company_id,
                         Payslip.payment_date >= date(fy_start_year, 4, 1),
                         Payslip.payment_date < salary_payment_date,
@@ -2691,7 +2698,7 @@ class PayrollRunService:
                             func.count(EmployeeYTDSalary.id),
                         )
                         .where(
-                            EmployeeYTDSalary.employee_id.in_(eligible_ids),
+                            bulk_membership(session, EmployeeYTDSalary.employee_id, eligible_ids),
                             EmployeeYTDSalary.financial_year == fy_label,
                             ~payslip_for_import,
                         )
@@ -2722,7 +2729,7 @@ class PayrollRunService:
                     esi_slip_q = (
                         select(Payslip)
                         .where(
-                            Payslip.employee_id.in_(eligible_ids),
+                            bulk_membership(session, Payslip.employee_id, eligible_ids),
                             or_(*[and_(Payslip.period_month == m, Payslip.period_year == y) for m, y in esi_pairs]),
                         )
                         .order_by(Payslip.period_year, Payslip.period_month)
@@ -2735,27 +2742,30 @@ class PayrollRunService:
                             esi_first_payslip_by_emp[slip_row.employee_id] = slip_row
                             first_run_pairs.append((slip_row.payroll_run_id, slip_row.employee_id))
                     if first_run_pairs and await _table_available(session, "payroll_run_employees"):
-                        pre_ot_q = select(PayrollRunEmployee).where(
-                            or_(*[
-                                and_(
-                                    PayrollRunEmployee.run_id == rid,
-                                    PayrollRunEmployee.employee_id == eid,
-                                )
-                                for rid, eid in first_run_pairs
-                            ])
-                        )
-                        if run.company_id is not None:
-                            pre_ot_q = pre_ot_q.where(PayrollRunEmployee.company_id == run.company_id)
-                        for pre_row in (await session.execute(pre_ot_q)).scalars().all():
-                            br = getattr(pre_row, "earnings_breakup", None) or {}
-                            ot_val = (br.get("variable_components_paise") or {}).get("OVERTIME")
-                            if ot_val is not None:
-                                esi_overtime_by_key[(pre_row.run_id, pre_row.employee_id)] = int(ot_val)
+                        # Bound the paired OR expression as well as scalar ID lists.
+                        for offset in range(0, len(first_run_pairs), 250):
+                            pair_batch = first_run_pairs[offset:offset + 250]
+                            pre_ot_q = select(PayrollRunEmployee).where(
+                                or_(*[
+                                    and_(
+                                        PayrollRunEmployee.run_id == rid,
+                                        PayrollRunEmployee.employee_id == eid,
+                                    )
+                                    for rid, eid in pair_batch
+                                ])
+                            )
+                            if run.company_id is not None:
+                                pre_ot_q = pre_ot_q.where(PayrollRunEmployee.company_id == run.company_id)
+                            for pre_row in (await session.execute(pre_ot_q)).scalars().all():
+                                br = getattr(pre_row, "earnings_breakup", None) or {}
+                                ot_val = (br.get("variable_components_paise") or {}).get("OVERTIME")
+                                if ot_val is not None:
+                                    esi_overtime_by_key[(pre_row.run_id, pre_row.employee_id)] = int(ot_val)
 
             for r_emp_row in (await session.execute(
                 select(PayrollRunEmployee).where(
                     PayrollRunEmployee.run_id == run.id,
-                    PayrollRunEmployee.employee_id.in_(eligible_ids),
+                    bulk_membership(session, PayrollRunEmployee.employee_id, eligible_ids),
                 )
             )).scalars().all():
                 existing_run_emps_by_emp[r_emp_row.employee_id] = r_emp_row
@@ -2763,7 +2773,7 @@ class PayrollRunService:
             for ps_row in (await session.execute(
                 select(Payslip).where(
                     Payslip.payroll_run_id == run.id,
-                    Payslip.employee_id.in_(eligible_ids),
+                    bulk_membership(session, Payslip.employee_id, eligible_ids),
                 )
             )).scalars().all():
                 existing_payslips_by_emp[ps_row.employee_id] = ps_row

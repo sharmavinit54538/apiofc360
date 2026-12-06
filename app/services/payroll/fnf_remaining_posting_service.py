@@ -137,6 +137,18 @@ class FnfRemainingPostingService:
                 or period.status!='OPEN' or period.is_locked):
                 R.conflict('FNF_SOURCE_PERIOD_MISMATCH','Open scoped exit-month period required.')
             await P._history(session,owner,period)
+            # Legacy leave policy and imported leave balance are distinct ledgers.
+            # Never consume one while a pending request or independent policy
+            # could reserve the same entitlement. Both require reconciliation.
+            from app.models.leave import LeaveRequest
+            from app.models.employee_leave_policy import EmployeeLeavePolicy
+            if any(item.get('type') == 'leave_balance' for item in br['financial_sources'] if isinstance(item,dict)):
+                if await session.scalar(select(LeaveRequest.id).where(
+                    LeaveRequest.employee_id == emp.id, LeaveRequest.status == 'PENDING').limit(1)) is not None:
+                    R.conflict('FNF_PENDING_LEAVE','Pending leave requests require reconciliation.')
+                if await session.scalar(select(EmployeeLeavePolicy.id).where(
+                    EmployeeLeavePolicy.employee_id == emp.id).limit(1)) is not None:
+                    R.conflict('FNF_LEAVE_POLICY_RECONCILIATION','Independent policy balance requires reconciliation.')
             # No mixed source posting until a common finalization orchestrator exists.
             for model in (ArrearLedger,VariableInput,PayrollAttendanceInput):
                 if await session.scalar(select(model.id).where(model.company_id==company_id,
@@ -184,7 +196,12 @@ class FnfRemainingPostingService:
             reservations=[]
             for entry,row,changes,field in planned:
                 kind,row_id,amount,item=entry
-                snap={'manifest':item,'changes':{k:str(v) if v is not None else None for k,v in changes.items()},'component':field}
+                from app.services.payroll.financial_reversal_service import row_image
+                from app.services.payroll.review_reversal_values import canonical
+                before=row_image(row)
+                after=dict(before,**{k:canonical(v) for k,v in changes.items()})
+                snap={'manifest':item,'changes':{k:str(v) if v is not None else None for k,v in changes.items()},
+                      'component':field,'reversal_before':before,'reversal_after':after}
                 reservations.append(await P._reserve(session,owner,emp,period,(TYPES[kind][0],row_id,period.id,amount,item),snap,actor_id))
             await session.flush()
             yield owner

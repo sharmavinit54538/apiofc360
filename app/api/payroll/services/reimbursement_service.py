@@ -13,6 +13,7 @@ from sqlalchemy.orm import selectinload
 from app.models.payroll import ReimbursementClaim, PayrollAuditLog
 from app.models.employee import Employee
 from app.services.payroll.audit_service import PayrollAuditService
+from app.services.payroll.legacy_award_guard import require_tenant, assert_award_mutable
 
 logger = logging.getLogger(__name__)
 
@@ -285,13 +286,15 @@ class ReimbursementService:
         except ValueError:
             raise ValueError(f"Invalid claim_id format: '{claim_id}'")
 
-        stmt = select(ReimbursementClaim).where(ReimbursementClaim.id == uid)
-        if cid:
-            stmt = stmt.where(ReimbursementClaim.company_id == cid)
+        require_tenant(cid)
+        stmt = (select(ReimbursementClaim).where(ReimbursementClaim.id == uid, ReimbursementClaim.company_id == cid)
+                .with_for_update().execution_options(populate_existing=True))
 
         claim = (await self.db.execute(stmt)).scalar_one_or_none()
         if not claim:
             raise ValueError(f"Reimbursement claim '{claim_id}' not found.")
+
+        await assert_award_mutable(self.db, claim, cid, "REIMBURSEMENT_CLAIM")
 
         if claim.status in ["APPROVED", "PAYROLL_APPROVED", "PAID"]:
             return {
@@ -299,6 +302,9 @@ class ReimbursementService:
                 "status": claim.status,
                 "message": "Claim already approved.",
             }
+
+        if claim.pay_cycle_id or claim.paid_at or claim.payment_reference:
+            raise ValueError("Claim is assigned to payroll or has payment evidence; reconciliation required.")
 
         if claim.status == "REJECTED":
             raise ValueError("Cannot approve a rejected claim.")
@@ -344,13 +350,18 @@ class ReimbursementService:
         except ValueError:
             raise ValueError(f"Invalid claim_id format: '{claim_id}'")
 
-        stmt = select(ReimbursementClaim).where(ReimbursementClaim.id == uid)
-        if cid:
-            stmt = stmt.where(ReimbursementClaim.company_id == cid)
+        require_tenant(cid)
+        stmt = (select(ReimbursementClaim).where(ReimbursementClaim.id == uid, ReimbursementClaim.company_id == cid)
+                .with_for_update().execution_options(populate_existing=True))
 
         claim = (await self.db.execute(stmt)).scalar_one_or_none()
         if not claim:
             raise ValueError(f"Reimbursement claim '{claim_id}' not found.")
+
+        await assert_award_mutable(self.db, claim, cid, "REIMBURSEMENT_CLAIM")
+
+        if claim.pay_cycle_id or claim.paid_at or claim.payment_reference:
+            raise ValueError("Claim is assigned to payroll or has payment evidence; reconciliation required.")
 
         if claim.status == "PAID":
             raise ValueError("Cannot reject an already paid claim.")

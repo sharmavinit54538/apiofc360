@@ -18,6 +18,7 @@ from app.models.calendar.holiday import HolidayCalendar
 from app.models.core_modules import AttendanceRegularizationRequest, Holiday
 from app.models.leave import CompOffLedger, LeaveRequest
 from app.models.payroll import OvertimeEntry, PayrollAttendanceInput, StatutoryComplianceConfig
+from app.services.payroll.bulk_membership import bulk_membership
 from app.services.payroll.money import as_decimal, rupees_to_paise
 
 logger = logging.getLogger(__name__)
@@ -94,7 +95,7 @@ class AttendanceIntegrationService:
         att_inputs_by_emp: dict[uuid.UUID, PayrollAttendanceInput] = {}
         if await _table_available(session, "payroll_attendance_inputs"):
             stmt = select(PayrollAttendanceInput).where(
-                PayrollAttendanceInput.employee_id.in_(employee_ids),
+                bulk_membership(session, PayrollAttendanceInput.employee_id, employee_ids),
                 PayrollAttendanceInput.period_month == period_month,
                 PayrollAttendanceInput.period_year == period_year,
             )
@@ -126,7 +127,7 @@ class AttendanceIntegrationService:
                     )
                 )
                 .where(
-                    Attendance.employee_id.in_(employee_ids),
+                    bulk_membership(session, Attendance.employee_id, employee_ids),
                     Attendance.date >= period_start,
                     Attendance.date <= period_end,
                 )
@@ -140,7 +141,7 @@ class AttendanceIntegrationService:
         reg_by_emp: dict[uuid.UUID, set[date]] = {}
         if await _table_available(session, "attendance_regularization_requests"):
             stmt = select(AttendanceRegularizationRequest).where(
-                AttendanceRegularizationRequest.employee_id.in_(employee_ids),
+                bulk_membership(session, AttendanceRegularizationRequest.employee_id, employee_ids),
                 AttendanceRegularizationRequest.request_date >= period_start,
                 AttendanceRegularizationRequest.request_date <= period_end,
                 AttendanceRegularizationRequest.status == "APPROVED",
@@ -154,7 +155,7 @@ class AttendanceIntegrationService:
         leaves_by_emp: dict[uuid.UUID, list[LeaveRequest]] = {}
         if await _table_available(session, "leave_requests"):
             stmt = select(LeaveRequest).where(
-                LeaveRequest.employee_id.in_(employee_ids),
+                bulk_membership(session, LeaveRequest.employee_id, employee_ids),
                 LeaveRequest.status == "APPROVED",
                 LeaveRequest.start_date <= period_end,
                 LeaveRequest.end_date >= period_start,
@@ -191,7 +192,7 @@ class AttendanceIntegrationService:
         ot_hours_by_emp: dict[uuid.UUID, Decimal] = {}
         if await _table_available(session, "overtime_entries"):
             stmt = select(OvertimeEntry).where(
-                OvertimeEntry.employee_id.in_(employee_ids),
+                bulk_membership(session, OvertimeEntry.employee_id, employee_ids),
                 OvertimeEntry.period_month == period_month,
                 OvertimeEntry.period_year == period_year,
                 OvertimeEntry.status.in_(("APPROVED", "PUSHED")),
@@ -206,7 +207,7 @@ class AttendanceIntegrationService:
         comp_off_days_by_emp: dict[uuid.UUID, Decimal] = {}
         if await _table_available(session, "comp_off_ledgers"):
             stmt = select(CompOffLedger).where(
-                CompOffLedger.employee_id.in_(employee_ids),
+                bulk_membership(session, CompOffLedger.employee_id, employee_ids),
                 CompOffLedger.worked_date >= period_start,
                 CompOffLedger.worked_date <= period_end,
                 CompOffLedger.status.in_(("AVAILABLE", "AVAILED", "ENCASHED")),

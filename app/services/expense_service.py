@@ -14,6 +14,7 @@ from app.models.employee import Employee
 from app.models.payroll import PayrollAuditLog, ReimbursementClaim
 from app.schemas.expenses import ExpenseCreate, ExpenseFilters, ExpensePayment, ExpenseUpdate
 from app.services.expense_access import ExpenseActor
+from app.services.payroll.legacy_award_guard import assert_award_mutable
 
 
 class ExpenseService:
@@ -155,6 +156,7 @@ class ExpenseService:
     async def update(self, expense_id: UUID, payload: ExpenseUpdate) -> ReimbursementClaim:
         claim = await self.get(expense_id, lock=True)
         self._require_edit(claim)
+        await assert_award_mutable(self.db, claim, self.actor.company_id, "REIMBURSEMENT_CLAIM")
         if claim.status.upper() not in {"DRAFT", "CHANGES_REQUESTED"}:
             raise HTTPException(409, "Only draft claims or claims awaiting corrections can be edited.")
         changes = payload.model_dump(exclude_unset=True)
@@ -171,6 +173,7 @@ class ExpenseService:
     async def delete(self, expense_id: UUID) -> None:
         claim = await self.get(expense_id, lock=True)
         self._require_edit(claim)
+        await assert_award_mutable(self.db, claim, self.actor.company_id, "REIMBURSEMENT_CLAIM")
         if claim.status.upper() not in {"DRAFT", "CHANGES_REQUESTED", "REJECTED"}:
             raise HTTPException(409, "Only draft, changes-requested or rejected claims can be deleted.")
         claim.deleted_at = claim.updated_at = datetime.now(timezone.utc)
@@ -191,6 +194,7 @@ class ExpenseService:
                 raise HTTPException(403, "Explicit expenses:pay permission is required.")
         else:
             raise HTTPException(409, "Invalid expense status transition.")
+        await assert_award_mutable(self.db, claim, self.actor.company_id, "REIMBURSEMENT_CLAIM")
         before = claim.status.upper()
         if target not in self.transitions.get(before, set()):
             raise HTTPException(409, f"Cannot transition an expense from {before.lower()} to {target.lower()}.")

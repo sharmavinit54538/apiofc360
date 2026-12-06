@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional, List, Dict, Any
 
 from sqlalchemy import select, update, or_, and_, func
@@ -13,7 +13,9 @@ from sqlalchemy.orm import selectinload
 
 from app.models.payroll import AdvanceLoan, AdvanceLoanInstallment, PayrollAuditLog
 from app.models.employee import Employee
-from app.services.payroll.audit_service import PayrollAuditService
+from app.models.user import User
+from app.services.payroll.legacy_balance_guard import assert_loan_unowned
+from app.services.payroll.loan_schedule import exact_positive_money
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +29,37 @@ class AdvanceService:
         self.actor_id = actor_id
 
     def _resolve_cid(self, company_id: Optional[uuid.UUID] = None) -> Optional[uuid.UUID]:
-        return company_id or self.company_id
+        cid = company_id or self.company_id
+        if not isinstance(cid, uuid.UUID) or not cid.int or (self.company_id is not None and cid != self.company_id):
+            raise ValueError("Valid organization scope required.")
+        return cid
+
+    @staticmethod
+    def _tenant_filter(cid):
+        return and_(Employee.company_id == cid, Employee.is_deleted.is_(False),
+                    or_(AdvanceLoan.company_id == cid, AdvanceLoan.company_id.is_(None)))
+
+    async def _require_actor(self, cid, aid):
+        if not isinstance(aid, uuid.UUID) or not aid.int:
+            raise ValueError("Valid financial actor required.")
+        actor = await self.db.scalar(select(User.id).where(User.id == aid, User.company_id == cid,
+            User.is_active.is_(True), User.is_deleted.is_(False), User.account_status == "ACTIVE"))
+        if actor is None:
+            raise ValueError("Active organization actor not found.")
+
+    async def _locked_loan(self, uid, cid):
+        loan = await self.db.scalar(select(AdvanceLoan).join(Employee, Employee.id == AdvanceLoan.employee_id)
+            .where(AdvanceLoan.id == uid, self._tenant_filter(cid))
+            .with_for_update(of=AdvanceLoan).execution_options(populate_existing=True))
+        if loan is None:
+            raise ValueError("Loan not found.")
+        await assert_loan_unowned(self.db, cid, loan)
+        return loan
+
+    def _audit(self, *, cid, aid, loan, action, before, after, reason):
+        self.db.add(PayrollAuditLog(company_id=cid, actor_id=aid, entity_type="AdvanceLoan",
+            entity_id=loan.id, action=action, old_status=before, new_status=after,
+            reason=reason, extra_data={"principal_amount": str(loan.principal_amount)}))
 
     async def list_loans(
         self,
@@ -44,13 +76,7 @@ class AdvanceService:
             .order_by(AdvanceLoan.created_at.desc())
         )
 
-        if cid:
-            stmt = stmt.where(
-                or_(
-                    AdvanceLoan.company_id == cid,
-                    Employee.company_id == cid,
-                )
-            )
+        stmt = stmt.where(self._tenant_filter(cid))
 
         if employee_id:
             stmt = stmt.where(AdvanceLoan.employee_id == employee_id)
@@ -65,7 +91,7 @@ class AdvanceService:
         emp_ids = {l.employee_id for l in loans if l.employee_id}
         emp_map: dict[uuid.UUID, Employee] = {}
         if emp_ids:
-            emp_stmt = select(Employee).where(Employee.id.in_(emp_ids))
+            emp_stmt = select(Employee).where(Employee.id.in_(emp_ids), Employee.company_id == cid)
             emp_result = await self.db.execute(emp_stmt)
             for emp in emp_result.scalars().all():
                 emp_map[emp.id] = emp
@@ -112,7 +138,7 @@ class AdvanceService:
                     im = ((start_m - 1 + i) % 12) + 1
                     iy = start_y + ((start_m - 1 + i) // 12)
                     paid_count = l.installments_paid or 0
-                    inst_status = "PAID" if i < paid_count else "PENDING"
+                    inst_status = "UNVERIFIED" if i < paid_count else "PENDING"
                     installments.append({
                         "installmentNumber": i + 1,
                         "dueDate": f"{iy:04d}-{im:02d}-01",
@@ -145,7 +171,7 @@ class AdvanceService:
                 "endRecoveryDate": end_date_str,
                 "nextRecoveryDate": start_date_str,
                 "approvalStatus": status,
-                "paymentStatus": "DISBURSED" if status in ("APPROVED", "ACTIVE") else "UNPAID",
+                "paymentStatus": "UNVERIFIED" if status in ("APPROVED", "ACTIVE", "CLOSED") else "UNPAID",
                 "recoveryStatus": "RECOVERING" if (bal > 0 and status in ("APPROVED", "ACTIVE")) else ("CLOSED" if bal <= 0 else "NOT_STARTED"),
                 "installments": installments,
                 "createdOn": l.created_at.strftime("%Y-%m-%d") if l.created_at else None,
@@ -159,6 +185,7 @@ class AdvanceService:
         """Create a real advance/loan in DB for the specified employee."""
         cid = self._resolve_cid(company_id)
         aid = actor_id or self.actor_id
+        await self._require_actor(cid, aid)
 
         # 1. Require valid employee_id
         emp_id_raw = data.get("employee_id") or data.get("employeeId")
@@ -183,33 +210,32 @@ class AdvanceService:
         if not emp:
             raise ValueError(f"Employee '{emp_uuid}' not found in current company.")
 
-        # 3. Validate positive principal amount
-        amt_raw = data.get("requestedAmount") or data.get("amount") or data.get("principal_amount")
-        if amt_raw is None:
-            raise ValueError("Requested loan amount is required.")
-
-        try:
-            amt = Decimal(str(amt_raw))
-            if amt <= Decimal(0):
-                raise ValueError("Loan amount must be greater than zero.")
-        except Exception as e:
-            raise ValueError(f"Invalid loan amount: {amt_raw}") from e
-
-        # 4. Total installments & EMI calculation
-        total_installments = int(data.get("totalInstallments") or data.get("total_installments") or 10)
-        if total_installments <= 0:
-            raise ValueError("Total installments must be at least 1.")
-
-        emi = amt / Decimal(str(total_installments))
-
-        # 5. Start month and year from data or current date
+        # Preserve exact money and reject an invalid schedule before writing.
+        amt_raw = next((data[k] for k in ("requestedAmount", "amount", "principal_amount") if k in data), None)
+        amt = exact_positive_money(amt_raw, "Loan principal")
+        def integer(keys, default, low, high):
+            raw = next((data[k] for k in keys if k in data), default)
+            if isinstance(raw, bool) or not str(raw).isdigit():
+                raise ValueError("Invalid loan schedule integer")
+            value = int(raw)
+            if not low <= value <= high:
+                raise ValueError("Loan schedule outside supported range")
+            return value
+        total_installments = integer(("totalInstallments", "total_installments"), 10, 1, 1200)
+        emi = (amt / total_installments).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if emi <= 0:
+            raise ValueError("Loan EMI rounds to zero.")
         now = datetime.now(timezone.utc)
-        start_month = int(data.get("start_from_month") or data.get("startMonth") or ((now.month % 12) + 1))
-        start_year = int(data.get("start_from_year") or data.get("startYear") or (now.year + (1 if now.month == 12 else 0)))
+        start_month = integer(("start_from_month", "startMonth", "start_month"), now.month % 12 + 1, 1, 12)
+        start_year = integer(("start_from_year", "startYear", "start_year"), now.year + int(now.month == 12), 1900, 9998)
+        if start_year + (start_month - 1 + total_installments - 1) // 12 > 9999:
+            raise ValueError("Loan schedule exceeds supported dates.")
 
         loan_id = uuid.uuid4()
         reason = data.get("reason", "Salary Advance Request")
-        loan_type = data.get("loan_type") or data.get("advanceType") or "ADVANCE"
+        loan_type = str(data.get("loan_type") or data.get("advanceType") or "ADVANCE").upper()
+        if loan_type not in {"ADVANCE", "LOAN"} or not isinstance(reason, str) or len(reason) > 500:
+            raise ValueError("Invalid loan type or reason.")
 
         new_loan = AdvanceLoan(
             id=loan_id,
@@ -228,20 +254,8 @@ class AdvanceService:
             created_by=aid,
         )
         self.db.add(new_loan)
-        await self.db.commit()
-
-        # Audit log
-        await PayrollAuditService.log_event(
-            session=self.db,
-            entity_type="AdvanceLoan",
-            entity_id=new_loan.id,
-            action="CREATE_ADVANCE_LOAN",
-            company_id=cid or emp.company_id,
-            actor_id=aid,
-            after_status="PENDING_MANAGER",
-            reason=f"Requested {loan_type} of ₹{amt:.2f} across {total_installments} EMIs: {reason}",
-            extra_data={"principal_amount": float(amt), "employee_id": str(emp.id)},
-        )
+        self._audit(cid=cid, aid=aid, loan=new_loan, action="CREATE_ADVANCE_LOAN",
+            before=None, after="PENDING_MANAGER", reason=reason)
         await self.db.commit()
 
         return {
@@ -266,14 +280,8 @@ class AdvanceService:
         except (ValueError, TypeError):
             raise ValueError(f"Invalid loan ID: {loan_id}")
 
-        stmt = select(AdvanceLoan).where(AdvanceLoan.id == uid)
-        if cid:
-            stmt = stmt.where(AdvanceLoan.company_id == cid)
-
-        res = await self.db.execute(stmt)
-        loan = res.scalars().first()
-        if not loan:
-            raise ValueError(f"Loan '{loan_id}' not found.")
+        await self._require_actor(cid, aid)
+        loan = await self._locked_loan(uid, cid)
 
         if (loan.status or "").upper() != "PENDING_MANAGER":
             raise ValueError(f"Cannot approve loan in status '{loan.status}'. Only PENDING_MANAGER loans can be approved.")
@@ -282,19 +290,8 @@ class AdvanceService:
         loan.status = "APPROVED"
         loan.approved_by = aid
         loan.updated_at = now
-        await self.db.commit()
-
-        await PayrollAuditService.log_event(
-            session=self.db,
-            entity_type="AdvanceLoan",
-            entity_id=loan.id,
-            action="APPROVE_ADVANCE_LOAN",
-            company_id=cid,
-            actor_id=aid,
-            before_status="PENDING_MANAGER",
-            after_status="APPROVED",
-            reason=f"Approved loan of ₹{loan.principal_amount:.2f}",
-        )
+        self._audit(cid=cid, aid=aid, loan=loan, action="APPROVE_ADVANCE_LOAN",
+            before="PENDING_MANAGER", after="APPROVED", reason="Loan approved; disbursement not verified")
         await self.db.commit()
 
         return {
@@ -315,34 +312,19 @@ class AdvanceService:
         except (ValueError, TypeError):
             raise ValueError(f"Invalid loan ID: {loan_id}")
 
-        stmt = select(AdvanceLoan).where(AdvanceLoan.id == uid)
-        if cid:
-            stmt = stmt.where(AdvanceLoan.company_id == cid)
-
-        res = await self.db.execute(stmt)
-        loan = res.scalars().first()
-        if not loan:
-            raise ValueError(f"Loan '{loan_id}' not found.")
+        await self._require_actor(cid, aid)
+        loan = await self._locked_loan(uid, cid)
 
         if (loan.status or "").upper() != "PENDING_MANAGER":
             raise ValueError(f"Cannot reject loan in status '{loan.status}'. Only PENDING_MANAGER loans can be rejected.")
 
+        if not isinstance(reason, str) or len(reason) > 500:
+            raise ValueError("Invalid rejection reason.")
         now = datetime.now(timezone.utc)
         loan.status = "REJECTED"
         loan.updated_at = now
-        await self.db.commit()
-
-        await PayrollAuditService.log_event(
-            session=self.db,
-            entity_type="AdvanceLoan",
-            entity_id=loan.id,
-            action="REJECT_ADVANCE_LOAN",
-            company_id=cid,
-            actor_id=aid,
-            before_status="PENDING_MANAGER",
-            after_status="REJECTED",
-            reason=reason,
-        )
+        self._audit(cid=cid, aid=aid, loan=loan, action="REJECT_ADVANCE_LOAN",
+            before="PENDING_MANAGER", after="REJECTED", reason=reason)
         await self.db.commit()
 
         return {

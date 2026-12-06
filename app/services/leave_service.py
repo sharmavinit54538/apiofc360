@@ -483,6 +483,9 @@ class LeaveService:
         # Payroll cut-off applies to new leave applications - check ALL affected periods
         await self.validate_payroll_periods_not_locked(company_id, data.start_date, data.end_date, role)
 
+        from app.services.payroll.legacy_balance_guard import assert_leave_unowned
+        await assert_leave_unowned(self.session, company_id, employee_id)
+
         # Check for active or pending overlapping leaves
         has_overlap = await self.repo.check_leave_overlap(employee_id, data.start_date, data.end_date)
         if has_overlap:
@@ -719,6 +722,8 @@ class LeaveService:
         retroactive = attendance_period_block_reason(period) is not None
 
         if status == "APPROVED":
+            from app.services.payroll.legacy_balance_guard import assert_leave_unowned
+            await assert_leave_unowned(self.session, reviewer_company_id, leave.employee_id)
             leave.approved_by_id = reviewer_user_id
             leave.rejection_reason = None
             leave.reviewed_by_id = reviewer_user_id
@@ -960,6 +965,8 @@ class LeaveService:
             if leave.start_date <= today:
                 raise BadRequestException(message="Cannot cancel an approved leave that has already started or passed.")
 
+            from app.services.payroll.legacy_balance_guard import assert_leave_unowned
+            await assert_leave_unowned(self.session, caller_company_id, leave.employee_id)
             leave.status = "CANCELLED"
             # Refund used_days
             policy = await self.repo.get_employee_leave_policy_by_type_for_date(

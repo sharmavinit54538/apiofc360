@@ -511,6 +511,8 @@ class PayrollService:
 
     async def _process_pay_cycle(self, cycle: PayCycle) -> PayCycle:
         """Process full salary computation for a PayCycle - OPTIMIZED with batch loading."""
+        from app.services.payroll.legacy_award_guard import require_tenant
+        require_tenant(cycle.company_id)
         config_stmt = select(StatutoryComplianceConfig).where(
             StatutoryComplianceConfig.is_active == True  # noqa: E712
         )
@@ -600,16 +602,24 @@ class PayrollService:
         overtime_entries_map = await self.repo.batch_get_overtime_entries_for_period(
             employee_ids, cycle.period_month, cycle.period_year
         )
-        bonus_awards_map = await self.repo.batch_get_bonus_awards_for_cycle(
-            employee_ids, cycle.id
-        )
-        reimbursement_claims_map = await self.repo.batch_get_reimbursement_claims_for_cycle(
-            employee_ids, cycle.id
-        )
+        from app.services.payroll.legacy_award_guard import guarded_cycle_award_totals
+        bonus_awards_map = await guarded_cycle_award_totals(self.db, company_id=cycle.company_id,
+            cycle_id=cycle.id, employee_ids=employee_ids, model=BonusAward, kind='BONUS_AWARD')
+        reimbursement_claims_map = await guarded_cycle_award_totals(self.db, company_id=cycle.company_id,
+            cycle_id=cycle.id, employee_ids=employee_ids, model=ReimbursementClaim, kind='REIMBURSEMENT_CLAIM')
         voluntary_deductions_map = await self.repo.batch_get_voluntary_deductions(
             employee_ids, cycle.id
         )
-        active_loans_map = await self.repo.batch_get_active_loans(employee_ids)
+        # Lock the same business rows as FnF and V2, refresh stale ORM state,
+        # and reject registered whole-loan ownership before legacy deductions.
+        from app.services.payroll.legacy_balance_guard import assert_loan_unowned
+        active_loans_map = {}
+        active_loans = (await self.db.scalars(select(AdvanceLoan).where(
+            AdvanceLoan.employee_id.in_(employee_ids), AdvanceLoan.status == "ACTIVE"
+        ).order_by(AdvanceLoan.id).with_for_update().execution_options(populate_existing=True))).all()
+        for loan in active_loans:
+            await assert_loan_unowned(self.db, cycle.company_id, loan)
+            active_loans_map.setdefault(loan.employee_id, []).append(loan)
         investment_declarations_map = await self.repo.batch_get_investment_declarations(
             employee_ids, financial_year
         )
@@ -715,8 +725,12 @@ class PayrollService:
             loans = active_loans_map.get(emp.id, [])
             loan_emi_total = Decimal("0.00")
             for loan in loans:
-                if loan.outstanding_balance > 0 and loan.installments_paid < loan.total_installments:
-                    emi = min(loan.emi_amount, loan.outstanding_balance)
+                if (cycle.period_year, cycle.period_month) < (loan.start_from_year, loan.start_from_month):
+                    continue
+                if loan.outstanding_balance != 0:
+                    from app.services.payroll.loan_schedule import installment_amount
+                    emi = installment_amount(loan.outstanding_balance, loan.emi_amount,
+                        loan.installments_paid, loan.total_installments)
                     loan_emi_total += emi
                     inst = AdvanceLoanInstallment(
                         id=uuid.uuid4(),
@@ -923,13 +937,13 @@ class PayrollService:
         return created
 
     async def approve_bonus_award(
-        self, award_id: uuid.UUID, actor_id: Optional[uuid.UUID], actor_role: Optional[str], reason: Optional[str]
+        self, award_id: uuid.UUID, actor_id: Optional[uuid.UUID], actor_role: Optional[str], reason: Optional[str], *, company_id: Optional[uuid.UUID] = None
     ) -> BonusAward:
         if actor_role not in ("org_owner", "hr_admin", "payroll_admin", "finance_admin", "executive", "admin"):
             raise BadRequestException("Only authorized organization payroll approvers can approve bonus awards.")
-        award = await self.repo.get_bonus_award(award_id)
-        if not award:
-            raise NotFoundException(f"Bonus award {award_id} not found.")
+        from app.services.payroll.legacy_award_guard import lock_legacy_award
+        award = await lock_legacy_award(self.db, model=BonusAward, row_id=award_id,
+            company_id=company_id, actor_id=actor_id, actor_role=actor_role, kind='BONUS_AWARD')
         if award.status != "PENDING":
             raise BadRequestException(f"Award is already in '{award.status}' status.")
         old_status = award.status
@@ -938,25 +952,27 @@ class PayrollService:
         award.approved_at = datetime.now(timezone.utc)
         await self.repo.log_action(
             entity_type="BonusAward", action="APPROVED", actor_id=actor_id,
-            actor_role=actor_role, entity_id=award_id, old_status=old_status,
+            actor_role=actor_role, company_id=company_id, entity_id=award_id, old_status=old_status,
             new_status="APPROVED", reason=reason,
         )
         return await self._commit_refresh(award)
 
     async def reject_bonus_award(
-        self, award_id: uuid.UUID, actor_id: Optional[uuid.UUID], actor_role: Optional[str], reason: Optional[str]
+        self, award_id: uuid.UUID, actor_id: Optional[uuid.UUID], actor_role: Optional[str], reason: Optional[str], *, company_id: Optional[uuid.UUID] = None
     ) -> BonusAward:
         if actor_role not in ("org_owner", "hr_admin", "payroll_admin", "finance_admin", "executive", "admin"):
             raise BadRequestException("Only authorized organization payroll approvers can reject bonus awards.")
-        award = await self.repo.get_bonus_award(award_id)
-        if not award:
-            raise NotFoundException(f"Bonus award {award_id} not found.")
+        from app.services.payroll.legacy_award_guard import lock_legacy_award
+        award = await lock_legacy_award(self.db, model=BonusAward, row_id=award_id,
+            company_id=company_id, actor_id=actor_id, actor_role=actor_role, kind='BONUS_AWARD')
+        if award.status not in {"PENDING", "APPROVED"}:
+            raise BadRequestException("Source cannot be rejected in its current state.")
         old_status = award.status
         award.status = "REJECTED"
         award.rejection_reason = reason
         await self.repo.log_action(
             entity_type="BonusAward", action="REJECTED", actor_id=actor_id,
-            actor_role=actor_role, entity_id=award_id, old_status=old_status,
+            actor_role=actor_role, company_id=company_id, entity_id=award_id, old_status=old_status,
             new_status="REJECTED", reason=reason,
         )
         return await self._commit_refresh(award)
@@ -1050,13 +1066,13 @@ class PayrollService:
         return await self._commit_refresh(await self.repo.create_reimbursement(claim))
 
     async def approve_reimbursement(
-        self, claim_id: uuid.UUID, actor_id: Optional[uuid.UUID], actor_role: Optional[str], reason: Optional[str]
+        self, claim_id: uuid.UUID, actor_id: Optional[uuid.UUID], actor_role: Optional[str], reason: Optional[str], *, company_id: Optional[uuid.UUID] = None
     ) -> ReimbursementClaim:
         if actor_role not in ("org_owner", "hr_admin", "payroll_admin", "finance_admin", "executive", "admin"):
             raise BadRequestException("Only authorized organization approvers can approve reimbursements.")
-        claim = await self.repo.get_reimbursement(claim_id)
-        if not claim:
-            raise NotFoundException(f"Reimbursement claim {claim_id} not found.")
+        from app.services.payroll.legacy_award_guard import lock_legacy_award
+        claim = await lock_legacy_award(self.db, model=ReimbursementClaim, row_id=claim_id,
+            company_id=company_id, actor_id=actor_id, actor_role=actor_role, kind='REIMBURSEMENT_CLAIM')
         if claim.status != "SUBMITTED":
             raise BadRequestException(f"Claim is already in '{claim.status}' status.")
         claim.status = "APPROVED"
@@ -1064,24 +1080,27 @@ class PayrollService:
         claim.approved_at = datetime.now(timezone.utc)
         await self.repo.log_action(
             entity_type="ReimbursementClaim", action="APPROVED", actor_id=actor_id,
-            actor_role=actor_role, entity_id=claim_id, old_status="SUBMITTED",
+            actor_role=actor_role, company_id=company_id, entity_id=claim_id, old_status="SUBMITTED",
             new_status="APPROVED", reason=reason,
         )
         return await self._commit_refresh(claim)
 
     async def reject_reimbursement(
-        self, claim_id: uuid.UUID, actor_id: Optional[uuid.UUID], actor_role: Optional[str], reason: Optional[str]
+        self, claim_id: uuid.UUID, actor_id: Optional[uuid.UUID], actor_role: Optional[str], reason: Optional[str], *, company_id: Optional[uuid.UUID] = None
     ) -> ReimbursementClaim:
         if actor_role not in ("org_owner", "hr_admin", "payroll_admin", "finance_admin", "executive", "admin"):
             raise BadRequestException("Only authorized organization approvers can reject reimbursements.")
-        claim = await self.repo.get_reimbursement(claim_id)
-        if not claim:
-            raise NotFoundException(f"Reimbursement claim {claim_id} not found.")
+        from app.services.payroll.legacy_award_guard import lock_legacy_award
+        claim = await lock_legacy_award(self.db, model=ReimbursementClaim, row_id=claim_id,
+            company_id=company_id, actor_id=actor_id, actor_role=actor_role, kind='REIMBURSEMENT_CLAIM')
+        if claim.status not in {"SUBMITTED", "APPROVED"}:
+            raise BadRequestException("Source cannot be rejected in its current state.")
+        old_status = claim.status
         claim.status = "REJECTED"
         claim.rejection_reason = reason
         await self.repo.log_action(
             entity_type="ReimbursementClaim", action="REJECTED", actor_id=actor_id,
-            actor_role=actor_role, entity_id=claim_id, old_status="SUBMITTED",
+            actor_role=actor_role, company_id=company_id, entity_id=claim_id, old_status=old_status,
             new_status="REJECTED", reason=reason,
         )
         return await self._commit_refresh(claim)

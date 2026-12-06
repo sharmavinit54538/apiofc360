@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 from app.models.payroll import BonusPlan, BonusAward, PayrollAuditLog
 from app.models.employee import Employee
 from app.services.payroll.audit_service import PayrollAuditService
+from app.services.payroll.legacy_award_guard import require_tenant, assert_award_mutable
 
 logger = logging.getLogger(__name__)
 
@@ -275,14 +276,19 @@ class BonusService:
         except (ValueError, TypeError):
             raise ValueError(f"Invalid bonus ID: {bonus_id}")
 
-        stmt = select(BonusAward).where(BonusAward.id == uid)
-        if cid:
-            stmt = stmt.where(BonusAward.company_id == cid)
+        require_tenant(cid)
+        stmt = (select(BonusAward).where(BonusAward.id == uid, BonusAward.company_id == cid)
+                .with_for_update().execution_options(populate_existing=True))
 
         res = await self.db.execute(stmt)
         award = res.scalars().first()
         if not award:
             raise ValueError(f"Bonus award '{bonus_id}' not found.")
+
+        await assert_award_mutable(self.db, award, cid, "BONUS_AWARD")
+
+        if award.pay_cycle_id:
+            raise ValueError("Bonus is assigned to payroll; reconciliation required.")
 
         if (award.status or "").upper() != "PENDING":
             raise ValueError(f"Cannot approve bonus with status '{award.status}'. Only PENDING awards can be approved.")
@@ -325,14 +331,19 @@ class BonusService:
         except (ValueError, TypeError):
             raise ValueError(f"Invalid bonus ID: {bonus_id}")
 
-        stmt = select(BonusAward).where(BonusAward.id == uid)
-        if cid:
-            stmt = stmt.where(BonusAward.company_id == cid)
+        require_tenant(cid)
+        stmt = (select(BonusAward).where(BonusAward.id == uid, BonusAward.company_id == cid)
+                .with_for_update().execution_options(populate_existing=True))
 
         res = await self.db.execute(stmt)
         award = res.scalars().first()
         if not award:
             raise ValueError(f"Bonus award '{bonus_id}' not found.")
+
+        await assert_award_mutable(self.db, award, cid, "BONUS_AWARD")
+
+        if award.pay_cycle_id:
+            raise ValueError("Bonus is assigned to payroll; reconciliation required.")
 
         if (award.status or "").upper() != "PENDING":
             raise ValueError(f"Cannot reject bonus with status '{award.status}'. Only PENDING awards can be rejected.")
