@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Any, Optional
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, Field
 
@@ -32,6 +33,7 @@ from app.schemas.payroll_v2.statutory import (
     StatutorySimulationRequest,
 )
 from app.services.payroll.statutory_service import StatutoryService
+from app.services.payroll.statutory_returns_service import StatutoryReturnsService
 from app.services.compliance_monitor_service import ComplianceMonitorService
 from app.workers.payroll_tasks import dispatch_statutory_report
 
@@ -782,3 +784,205 @@ async def download_statutory_report_v2(
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="{res["file_name"]}"'},
     )
+
+
+@router.get("/statutory/returns/pt", summary="Generate state/municipality PT return (draft export only)")
+async def export_pt_state_return(
+    period_id: uuid.UUID = Query(...),
+    state: Optional[str] = Query(None),
+    format: str = Query("json", description="json or csv"),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    res = await StatutoryReturnsService.generate_pt_state_return(
+        db, period_id=period_id, company_id=_required_company(claims), state_filter=state, generated_by=_uid(claims),
+    )
+    if format.lower() == "csv":
+        return Response(content=res["content"], media_type="text/csv; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="{res["filename"]}"'
+        })
+    res.pop("content", None)
+    return _ok(res, "PT return exported (draft only; manual portal submission required)")
+
+
+@router.get("/statutory/returns/lwf", summary="Generate state-wise LWF return (draft export only)")
+async def export_lwf_state_return(
+    period_id: uuid.UUID = Query(...),
+    format: str = Query("json", description="json or csv"),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    res = await StatutoryReturnsService.generate_lwf_state_return(
+        db, period_id=period_id, company_id=_required_company(claims),
+    )
+    if format.lower() == "csv":
+        return Response(content=res["content"], media_type="text/csv; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="{res["filename"]}"'
+        })
+    res.pop("content", None)
+    return _ok(res, "LWF return exported (draft only; manual portal submission required)")
+
+
+@router.get("/statutory/returns/tds-quarterly", summary="Generate FY-aware Form 24Q (<=FY25-26) or Form 138 (>=FY26-27)")
+async def export_tds_quarterly_return(
+    period_id: uuid.UUID = Query(...),
+    quarter: Optional[int] = Query(None),
+    financial_year: Optional[str] = Query(None),
+    format: str = Query("json", description="json or csv"),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    res = await StatutoryReturnsService.generate_tds_quarterly_return(
+        db, period_id=period_id, company_id=_required_company(claims),
+        quarter=quarter, financial_year=financial_year, generated_by=_uid(claims),
+    )
+    if format.lower() == "csv":
+        return Response(content=res["content"], media_type="text/csv; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="{res["filename"]}"'
+        })
+    res.pop("content", None)
+    res.pop("csv_text", None)
+    return _ok(res, "TDS quarterly return generated (draft export only)")
+
+
+@router.get("/statutory/returns/gratuity", summary="Export Gratuity statutory notice/payment register")
+async def export_gratuity_return(
+    format: str = Query("json", description="json or csv"),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
+    res = await StatutoryReturnsService.generate_gratuity_return_pack(db, company_id=_required_company(claims))
+    if format.lower() == "csv":
+        return Response(content=res["content"], media_type="text/csv; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="{res["filename"]}"'
+        })
+    res.pop("content", None)
+    return _ok(res, "Gratuity statutory register exported")
+
+
+@router.post("/statutory/form11/{employee_id}", summary="Record or verify employee EPFO Form 11 declaration")
+async def upsert_employee_form11(
+    employee_id: uuid.UUID,
+    payload: dict[str, Any] = Body(...),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    from app.models.statutory_pf_profiles import EmployeeForm11Declaration
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_PROCESS)
+    cid = _required_company(claims)
+    row = (await db.execute(select(EmployeeForm11Declaration).where(
+        EmployeeForm11Declaration.company_id == cid,
+        EmployeeForm11Declaration.employee_id == employee_id,
+    ))).scalar_one_or_none()
+    if row is None:
+        row = EmployeeForm11Declaration(company_id=cid, employee_id=employee_id)
+        db.add(row)
+    for field in (
+        "previous_epf_member", "previous_eps_member", "previous_uan",
+        "scheme_certificate_no", "ppo_number", "joining_wages_paise",
+        "is_first_time_employment", "excluded_employee_status",
+        "is_international_worker", "country_of_origin", "evidence_ref",
+        "verification_status", "remarks",
+    ):
+        if field in payload:
+            setattr(row, field, payload[field])
+    for dfield in ("declaration_date", "previous_exit_date", "joining_date"):
+        if dfield in payload and payload[dfield]:
+            setattr(row, dfield, date.fromisoformat(str(payload[dfield])) if isinstance(payload[dfield], str) else payload[dfield])
+    if str(row.verification_status).upper() == "VERIFIED":
+        row.verified_by = _uid(claims)
+        row.verified_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(row)
+    return _ok({"id": str(row.id), "employee_id": str(employee_id), "verification_status": row.verification_status}, "Form 11 declaration saved")
+
+
+@router.post("/statutory/international-worker/{employee_id}", summary="Record or review International Worker & SSA Certificate of Coverage")
+async def upsert_international_worker_profile(
+    employee_id: uuid.UUID,
+    payload: dict[str, Any] = Body(...),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    from app.models.statutory_pf_profiles import EmployeeInternationalWorkerProfile
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_PROCESS)
+    cid = _required_company(claims)
+    row = (await db.execute(select(EmployeeInternationalWorkerProfile).where(
+        EmployeeInternationalWorkerProfile.company_id == cid,
+        EmployeeInternationalWorkerProfile.employee_id == employee_id,
+    ))).scalar_one_or_none()
+    if row is None:
+        row = EmployeeInternationalWorkerProfile(
+            company_id=cid,
+            employee_id=employee_id,
+            nationality=str(payload.get("nationality") or "UNKNOWN"),
+            passport_country=str(payload.get("passport_country") or payload.get("nationality") or "UNKNOWN"),
+        )
+        db.add(row)
+    for field in (
+        "nationality", "passport_country", "ssa_country_code",
+        "has_certificate_of_coverage", "coc_number", "coc_issuing_country",
+        "exemption_scope", "legal_review_status", "legal_notes",
+    ):
+        if field in payload:
+            setattr(row, field, payload[field])
+    for dfield in ("passport_expiry_date", "coc_valid_from", "coc_valid_to"):
+        if dfield in payload and payload[dfield]:
+            setattr(row, dfield, date.fromisoformat(str(payload[dfield])) if isinstance(payload[dfield], str) else payload[dfield])
+    if str(row.legal_review_status).upper() == "APPROVED":
+        row.reviewed_by = _uid(claims)
+        row.reviewed_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(row)
+    return _ok({"id": str(row.id), "employee_id": str(employee_id), "legal_review_status": row.legal_review_status}, "International worker profile saved")
+
+
+@router.post("/statutory/higher-pension/{employee_id}", summary="Record/approve/reject PF higher wage or EPS joint option authorization")
+async def upsert_higher_wage_authorization(
+    employee_id: uuid.UUID,
+    payload: dict[str, Any] = Body(...),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    from app.models.statutory_pf_profiles import PfHigherWageAuthorization
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_PROCESS)
+    cid = _required_company(claims)
+    auth_type = str(payload.get("authorization_type") or "EPF_AND_EPS").upper()
+    eff_from = date.fromisoformat(str(payload["effective_from"])) if isinstance(payload.get("effective_from"), str) else (payload.get("effective_from") or date.today())
+    existing = (await db.execute(select(PfHigherWageAuthorization).where(
+        PfHigherWageAuthorization.company_id == cid,
+        PfHigherWageAuthorization.employee_id == employee_id,
+        PfHigherWageAuthorization.authorization_type == auth_type,
+        PfHigherWageAuthorization.effective_from == eff_from,
+    ))).scalar_one_or_none()
+    if existing is not None and not payload.get("update_existing"):
+        raise HTTPException(status_code=409, detail="Duplicate higher-wage authorization for this employee, type, and effective date.")
+    row = existing or PfHigherWageAuthorization(
+        company_id=cid, employee_id=employee_id, authorization_type=auth_type, effective_from=eff_from,
+    )
+    if existing is None:
+        db.add(row)
+    for field in (
+        "employee_consent_ref", "employer_auth_ref", "epfo_joint_option_ref",
+        "epfo_approval_status", "is_pre_2014_continuous_member",
+        "additional_eps_1_16_pct_applicable", "rejection_reason",
+    ):
+        if field in payload:
+            setattr(row, field, payload[field])
+    if payload.get("effective_to"):
+        row.effective_to = date.fromisoformat(str(payload["effective_to"])) if isinstance(payload["effective_to"], str) else payload["effective_to"]
+    now = datetime.now(timezone.utc)
+    if row.employee_consent_ref and row.employee_consented_at is None:
+        row.employee_consented_at = now
+    if row.employer_auth_ref and row.employer_authorized_at is None:
+        row.employer_authorized_by = _uid(claims)
+        row.employer_authorized_at = now
+    if str(row.epfo_approval_status).upper() == "EPFO_APPROVED" and row.epfo_approved_at is None:
+        row.epfo_approved_at = now
+    await db.commit()
+    await db.refresh(row)
+    return _ok({"id": str(row.id), "epfo_approval_status": row.epfo_approval_status}, "Higher wage/pension authorization saved")

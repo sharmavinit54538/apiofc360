@@ -84,8 +84,10 @@ class ApprovalSuggestionItem(BaseModel):
     start_date: str
     end_date: str
     total_days: float
-    recommendation: str = Field(..., description="APPROVE | REJECT | DISCUSS | MANUAL_REVIEW")
+    recommendation: str = Field(..., description="RECOMMEND_APPROVAL | RECOMMEND_REJECTION | MANUAL_REVIEW_REQUIRED | ANALYSIS_UNAVAILABLE")
     confidence_score: Optional[float] = Field(None, ge=0.0, le=100.0)
+    analysis_source: str = Field("DETERMINISTIC_ONLY", description="AI | DETERMINISTIC_ONLY")
+    final_approval_required: bool = True
     reason: str
     leave_balance_remaining: Optional[float] = None
     team_availability_pct: Optional[float] = None

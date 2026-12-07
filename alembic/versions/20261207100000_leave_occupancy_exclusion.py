@@ -52,7 +52,7 @@ def upgrade() -> None:
         ALTER TABLE leave_requests ADD CONSTRAINT ex_leave_requests_active_occupancy
         EXCLUDE USING gist (
             employee_id WITH =,
-            ofc_leave_occupancy(start_date, end_date, duration_type) WITH &&
+            (ofc_leave_occupancy(start_date, end_date, duration_type)) WITH &&
         ) WHERE (status IN ('PENDING', 'APPROVED'))
     """)
 

@@ -66,7 +66,7 @@ def calculate_gratuity_interest_and_deadline(
     """Compute Sec 7(3)/(3A) 30-day statutory payment deadline and 10% simple interest."""
     if payable_from_date is None or gratuity_paise <= 0:
         return {
-            'payment_due_date': payable_from_date + timedelta(days=30) if payable_from_date else None,
+            'payment_due_date': (payable_from_date + timedelta(days=30)).isoformat() if payable_from_date else None,
             'overdue_days': 0,
             'interest_due_paise': 0,
             'interest_rate_pct': float(interest_rate_pct),
@@ -75,7 +75,7 @@ def calculate_gratuity_interest_and_deadline(
     as_of = actual_payment_date
     if as_of is None or as_of <= due or employee_fault_delay:
         return {
-            'payment_due_date': due,
+            'payment_due_date': due.isoformat(),
             'overdue_days': 0,
             'interest_due_paise': 0,
             'interest_rate_pct': float(interest_rate_pct),
@@ -84,7 +84,7 @@ def calculate_gratuity_interest_and_deadline(
     interest_dec = Decimal(gratuity_paise) * (as_decimal_pct := (interest_rate_pct / Decimal('100'))) * Decimal(overdue) / Decimal('365')
     interest_paise = min(gratuity_paise, int(interest_dec.quantize(Decimal('1'), rounding=ROUND_HALF_UP)))
     return {
-        'payment_due_date': due,
+        'payment_due_date': due.isoformat(),
         'overdue_days': overdue,
         'interest_due_paise': interest_paise,
         'interest_rate_pct': float(interest_rate_pct),

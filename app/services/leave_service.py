@@ -499,13 +499,8 @@ class LeaveService:
         from app.services.payroll.legacy_balance_guard import assert_leave_unowned
         await assert_leave_unowned(self.session, company_id, employee_id)
 
-        # Serialize applications for an employee, including different leave types.
-        # This lock precedes the overlap and pending-reservation reads.
-        await self.session.execute(
-            select(Employee.id).where(
-                Employee.id == employee_id, Employee.company_id == company_id
-            ).with_for_update()
-        )
+        # assert_leave_unowned holds the employee row lock above. All
+        # application writers using this service serialize here, across types.
         if idempotency_key is not None:
             existing_id = await self.session.scalar(
                 select(LeaveRequest.id).where(
@@ -566,7 +561,8 @@ class LeaveService:
             await self.session.flush()
         except IntegrityError as exc:
             await self.session.rollback()
-            if getattr(getattr(exc.orig, "diag", None), "constraint_name", None) == "ex_leave_requests_active_occupancy":
+            constraint_name = getattr(getattr(exc.orig, "diag", None), "constraint_name", None) or getattr(exc.orig, "constraint_name", None)
+            if constraint_name == "ex_leave_requests_active_occupancy":
                 raise ConflictException(message="Leave dates overlap an active request.", code="LEAVE_DATE_OVERLAP") from None
             raise
 

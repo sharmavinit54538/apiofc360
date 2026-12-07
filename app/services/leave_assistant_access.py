@@ -24,7 +24,6 @@ COMPANY_LEAVE_ROLES: Set[str] = {
     "company_admin",
     "admin",
     "hr_manager",
-    "executive",
 }
 MANAGER_LEAVE_ROLES: Set[str] = {"manager"}
 SELF_LEAVE_ROLES: Set[str] = {"employee", "intern"}

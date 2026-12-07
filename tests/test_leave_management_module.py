@@ -564,10 +564,11 @@ async def test_overlap_with_multiple_rows_does_not_raise():
     )
     assert has_overlap is True
 
-    # Check query generated has LIMIT 1
+    # The overlap check examines every potentially intersecting row so it can
+    # distinguish first and second half day occupancy.
     called_stmt = mock_session.execute.call_args[0][0]
     stmt_str = str(called_stmt)
-    assert "LIMIT" in stmt_str or "limit" in stmt_str.lower()
+    assert "start_date" in stmt_str and "end_date" in stmt_str
 
 
 # ==============================================================================

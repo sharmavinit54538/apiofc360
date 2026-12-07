@@ -2139,6 +2139,17 @@ class EmployeeService:
                     mgr.user_id = active_user_id
                 self.session.add(mgr)
 
+            # Auto-assign leave policies based on company rules
+            try:
+                from app.services.leave_policy_assignment_service import auto_assign_leave_policies_on_activation
+                await auto_assign_leave_policies_on_activation(self.session, employee)
+            except Exception as policy_exc:
+                logger.warning(
+                    "activate_employee: leave policy auto-assignment failed | employee_id=%s | exc=%s",
+                    employee.id, str(policy_exc),
+                )
+                # Don't fail the activation if policy assignment fails
+
             await self.session.commit()
             logger.info("activate_employee: success | employee_id=%s | user_id=%s", employee.id, employee.user_id)
 
@@ -2179,6 +2190,18 @@ class EmployeeService:
                     status_code=status.HTTP_400_BAD_REQUEST,
                 )
             await self.repo.update_status(employee_uuid, "ACTIVE")
+            
+            # Auto-assign leave policies based on company rules
+            try:
+                from app.services.leave_policy_assignment_service import auto_assign_leave_policies_on_activation
+                await auto_assign_leave_policies_on_activation(self.session, employee)
+            except Exception as policy_exc:
+                logger.warning(
+                    "approve_employee: leave policy auto-assignment failed | employee_id=%s | exc=%s",
+                    employee_uuid, str(policy_exc),
+                )
+                # Don't fail the approval if policy assignment fails
+            
             await self.session.commit()
             try:
                 await self.email_service.send_employee_welcome_email(

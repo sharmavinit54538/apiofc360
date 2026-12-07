@@ -364,6 +364,15 @@ class AILeaveRepository:
         cid = self._require_company_id(company_id)
         ref_date = target_date or date.today()
         ref_year = ref_date.year
+        employee_exists = await self.session.scalar(
+            select(Employee.id).where(
+                Employee.id == employee_id,
+                Employee.company_id == cid,
+                Employee.is_deleted.is_(False),
+            )
+        )
+        if employee_exists is None:
+            return [], 0.0
 
         emp_pols = (
             await self.session.execute(
@@ -482,25 +491,8 @@ class AILeaveRepository:
                 "_policy_overrides": {},
             }
 
-        if company_policies:
-            for cp in company_policies:
-                ltype = normalize_leave_type(cp.get("leave_type") or cp.get("name") or "")
-                if not ltype or ltype in by_type:
-                    continue
-                alloc = float(cp.get("days_allowed") or 0.0)
-                pend = pending_map.get(ltype, 0.0)
-                rem = max(0.0, alloc - pend)
-                by_type[ltype] = {
-                    "leave_type": ltype,
-                    "allocated_days": round(alloc, 1),
-                    "carried_forward_days": 0.0,
-                    "used_days": 0.0,
-                    "pending_days": round(pend, 1),
-                    "remaining_days": round(rem, 1),
-                    "carry_forward": False,
-                    "configured_in_db": True,
-                    "_policy_overrides": {},
-                }
+        # A company policy describes a possible entitlement, not an employee
+        # allocation. Never present it as an available personal balance.
 
         return list(by_type.values()), round(comp_off_days, 1)
 
@@ -881,7 +873,7 @@ class AILeaveRepository:
         department_id: Optional[uuid.UUID] = None,
         holidays: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
-        """Fetch real pending leave requests with batch-computed balances, team overlap, and transparent recommendations."""
+        """Fetch pending requests with deterministic facts, not fabricated AI recommendations."""
         cid = self._require_company_id(company_id)
         if self._empty_scope(allowed_employee_ids):
             return []
@@ -900,7 +892,6 @@ class AILeaveRepository:
                     LeaveRequest.start_date,
                     LeaveRequest.end_date,
                     LeaveRequest.total_days,
-                    LeaveRequest.reason,
                     Employee.first_name,
                     Employee.last_name,
                     Employee.department,
@@ -951,7 +942,7 @@ class AILeaveRepository:
                     Employee.department,
                     func.count(Employee.id),
                 )
-                .where(and_(Employee.company_id == cid, Employee.is_deleted == False, Employee.status.ilike("ACTIVE")))  # noqa: E712
+                .where(and_(*emp_filters))
                 .group_by(Employee.department)
             )
         ).fetchall()
@@ -975,8 +966,7 @@ class AILeaveRepository:
                 .join(Employee, LeaveRequest.employee_id == Employee.id)
                 .where(
                     and_(
-                        Employee.company_id == cid,
-                        Employee.is_deleted == False,  # noqa: E712
+                        *emp_filters,
                         func.upper(LeaveRequest.status).in_(("APPROVED", "PENDING")),
                         LeaveRequest.start_date <= max_e,
                         LeaveRequest.end_date >= min_s,
@@ -1005,8 +995,7 @@ class AILeaveRepository:
                 rem_days = round(max(0.0, float(ep.total_days or 0) - float(ep.used_days or 0)), 1)
             elif lb is not None:
                 rem_days = round(float(lb.remaining_days), 1)
-            elif cp is not None:
-                rem_days = round(float(cp.get("days_allowed") or 0), 1)
+            # A company template does not establish an employee allocation.
 
             dept_tot = dept_headcount.get(dept_name, 0)
             overlapping_colleagues = {
@@ -1043,26 +1032,18 @@ class AILeaveRepository:
 
             reasons: List[str] = []
             if rem_days is None:
-                rec = "MANUAL_REVIEW"
-                conf = 60.0
                 reasons.append("No configured leave balance record found for this leave type.")
             elif rem_days < req_days and not rules["settings"]["allow_negative_balance"]:
-                rec = "REJECT"
-                conf = 92.0
                 reasons.append(f"Insufficient balance ({rem_days:.1f} days remaining for {req_days:.1f} requested days).")
-            elif overlapping_colleagues or mgr_away or absent_pct > max_absent_pct:
-                rec = "DISCUSS"
-                conf = 78.0
+            else:
                 if overlapping_colleagues:
                     reasons.append(f"{len(overlapping_colleagues)} colleague(s) in {dept_name} overlap these dates.")
                 if mgr_away:
                     reasons.append("Reporting manager is also scheduled on leave during this period.")
                 if absent_pct > max_absent_pct:
                     reasons.append(f"Department absence ({absent_pct:.1f}%) exceeds policy limit ({max_absent_pct:.0f}%).")
-            else:
-                rec = "APPROVE"
-                conf = 94.0
-                reasons.append(f"Sufficient balance ({rem_days:.1f} days available) and no team coverage conflicts.")
+                if not reasons:
+                    reasons.append("No balance or team coverage conflict was identified by the available checks.")
 
             if holiday_hits:
                 reasons.append(f"Overlaps {len(holiday_hits)} company holiday(s).")
@@ -1076,9 +1057,10 @@ class AILeaveRepository:
                 "start_date": r.start_date.isoformat(),
                 "end_date": r.end_date.isoformat(),
                 "total_days": req_days,
-                "recommendation": rec,
-                "confidence_score": conf,
-                "reason": " ".join(reasons),
+                "recommendation": "MANUAL_REVIEW_REQUIRED",
+                "confidence_score": None,
+                "analysis_source": "DETERMINISTIC_ONLY",
+                "reason": "Deterministic checks only; no AI recommendation was generated. " + " ".join(reasons),
                 "leave_balance_remaining": rem_days,
                 "team_availability_pct": team_avail_pct,
             })

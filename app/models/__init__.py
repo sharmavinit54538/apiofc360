@@ -20,6 +20,7 @@ from app.models.subscription_plan import SubscriptionPlan
 from app.models.payment import PaymentTransaction, PaymentStatus
 from app.models.user_mfa import UserMFA
 from app.models.onboarding import CompanySettings, Designation, LeavePolicy, OnboardingProgress
+from app.models.leave_policy_assignment import LeavePolicyAssignmentRule, EmployeeLeavePolicyAssignment
 from app.models.settings_models import (
     EmployeeSettings,
     LeaveSettings,
@@ -622,6 +623,8 @@ __all__ = [
     "CompanySettings",
     "Designation",
     "LeavePolicy",
+    "LeavePolicyAssignmentRule",
+    "EmployeeLeavePolicyAssignment",
     "Shift",
     "OnboardingProgress",
     "AIConversation",

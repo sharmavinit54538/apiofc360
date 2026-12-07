@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -266,6 +267,13 @@ class AILeaveService:
         ctx: LeaveAssistantContext,
     ) -> LeaveRequestDetailResponse:
         """Fetch single Leave Request strictly enforcing company_id and RBAC hierarchy scope."""
+        conditions = [
+            LeaveRequest.id == leave_request_id,
+            Employee.company_id == ctx.company_id,
+            Employee.is_deleted.is_(False),
+        ]
+        if ctx.allowed_employee_ids is not None:
+            conditions.append(LeaveRequest.employee_id.in_(ctx.allowed_employee_ids))
         row = (
             await self.session.execute(
                 select(
@@ -286,23 +294,15 @@ class AILeaveService:
                 )
                 .select_from(LeaveRequest)
                 .join(Employee, LeaveRequest.employee_id == Employee.id)
-                .where(
-                    and_(
-                        LeaveRequest.id == leave_request_id,
-                        Employee.company_id == ctx.company_id,
-                        Employee.is_deleted == False,  # noqa: E712
-                    )
-                )
+                .where(and_(*conditions))
             )
         ).first()
         if not row:
-            raise NotFoundException(message=f"Leave Request '{leave_request_id}' not found.")
+            raise NotFoundException(message="Leave request not found.")
 
-        if ctx.allowed_employee_ids is not None and row.employee_id not in ctx.allowed_employee_ids:
-            raise AppException(
-                message="Access denied: You are not authorized to view this employee's leave request.",
-                status_code=403,
-            )
+        # A manager may assess dates and coverage but has no implicit right to
+        # confidential medical or personal reasons.
+        show_reason = ctx.scope != "team" or row.employee_id == ctx.employee_id
 
         return LeaveRequestDetailResponse(
             id=row.id,
@@ -313,9 +313,9 @@ class AILeaveService:
             start_date=row.start_date.strftime("%Y-%m-%d"),
             end_date=row.end_date.strftime("%Y-%m-%d"),
             total_days=float(row.total_days or 0),
-            reason=row.reason,
+            reason=row.reason if show_reason else "Restricted to HR and the employee.",
             status=row.status,
-            rejection_reason=row.rejection_reason,
+            rejection_reason=row.rejection_reason if show_reason else None,
             created_at=row.created_at.strftime("%Y-%m-%d %H:%M:%S") if row.created_at else "",
         )
 
@@ -338,12 +338,32 @@ class AILeaveService:
         norm_type = normalize_leave_type(detail.leave_type)
         bal = next((b for b in balances if b["leave_type"] == norm_type), None)
         rem_days = float(bal["remaining_days"]) if bal else None
+        if rem_days is not None and detail.status == "PENDING":
+            # The balance reader includes this request in pending reservations.
+            rem_days += detail.total_days
 
         team_avail = await self.repo.get_team_availability(
             ctx.company_id,
             allowed_employee_ids=ctx.allowed_employee_ids,
         )
         avail_pct = team_avail.get("availability_percentage")
+        if bal is None:
+            return ApprovalSuggestionItem(
+                leave_request_id=detail.id,
+                employee_id=detail.employee_id,
+                employee_name=detail.employee_name,
+                department=detail.department,
+                leave_type=norm_type,
+                start_date=detail.start_date,
+                end_date=detail.end_date,
+                total_days=detail.total_days,
+                recommendation="MANUAL_REVIEW_REQUIRED",
+                confidence_score=None,
+                analysis_source="DETERMINISTIC_ONLY",
+                reason="No employee leave allocation is configured for this leave type.",
+                leave_balance_remaining=None,
+                team_availability_pct=avail_pct,
+            )
 
         prompt = (
             "Evaluate this HRMS leave application using strictly the verified numbers below. "
@@ -354,41 +374,45 @@ class AILeaveService:
             f"Remaining Balance: {rem_days if rem_days is not None else 'Not configured'}\n"
             f"Current Team Availability: {f'{avail_pct}%' if avail_pct is not None else 'No data'}\n"
             f"Reason: {_sanitize_prompt_text(detail.reason)}\n\n"
-            'Return ONLY valid JSON: {"recommendation": "APPROVE|REJECT|DISCUSS|MANUAL_REVIEW", '
+            'Return ONLY valid JSON: {"recommendation": "RECOMMEND_APPROVAL|RECOMMEND_REJECTION|MANUAL_REVIEW_REQUIRED", '
             '"confidence_score": <0-100>, "reason": "<concise explanation>"}'
         )
 
-        llm = get_llm_client()
         try:
+            llm = get_llm_client()
             res_text = await asyncio.wait_for(
                 llm.complete(prompt=prompt, json_mode=True, temperature=0.1),
                 timeout=12.0,
             )
         except (LLMUnavailableError, ProviderRequestError, asyncio.TimeoutError) as exc:
-            logger.error("LLM leave analysis failed cleanly: %s", exc)
-            raise LLMUnavailableError(reason=str(exc), provider="llm") from exc
+            logger.warning("LLM leave analysis unavailable: %s", type(exc).__name__)
+            raise LLMUnavailableError(reason="AI analysis provider unavailable.", provider="llm") from exc
         except Exception as exc:
-            logger.error("Unexpected LLM failure in analyze_leave_request: %s", exc)
+            logger.error("Unexpected LLM failure in analyze_leave_request: %s", type(exc).__name__)
             raise LLMUnavailableError(reason="AI analysis provider unavailable.", provider="llm") from exc
 
         parsed = ResponseParser.extract_json_object(res_text or "")
-        if not parsed or not parsed.get("recommendation"):
+        if not isinstance(parsed, dict):
             raise LLMUnavailableError(reason="AI provider returned malformed analysis.", provider="llm")
 
-        rec = str(parsed.get("recommendation", "MANUAL_REVIEW")).upper()
-        if rec not in {"APPROVE", "REJECT", "DISCUSS", "MANUAL_REVIEW"}:
-            rec = "MANUAL_REVIEW"
+        rec = parsed.get("recommendation")
+        reason = parsed.get("reason")
+        score = parsed.get("confidence_score")
+        if (
+            rec not in {"RECOMMEND_APPROVAL", "RECOMMEND_REJECTION", "MANUAL_REVIEW_REQUIRED"}
+            or not isinstance(reason, str) or not reason.strip() or len(reason) > 500
+            or isinstance(score, bool) or not isinstance(score, (int, float))
+            or not math.isfinite(score) or not 0 <= score <= 100
+        ):
+            raise LLMUnavailableError(reason="AI provider returned an invalid analysis schema.", provider="llm")
 
-        # Policy safety guardrail: AI cannot recommend APPROVE when real remaining balance is insufficient
+        source = "AI"
+        # Deterministic policy validation overrides an unsafe AI response.
         if rem_days is not None and rem_days < detail.total_days and not rules["settings"]["allow_negative_balance"]:
-            if rec == "APPROVE":
-                rec = "REJECT"
-
-        try:
-            conf_raw = float(parsed.get("confidence_score", 80.0))
-            conf = max(0.0, min(100.0, conf_raw))
-        except (TypeError, ValueError):
-            conf = 75.0
+            rec = "MANUAL_REVIEW_REQUIRED"
+            reason = "Available leave balance is below the requested duration; human policy review required."
+            score = None
+            source = "DETERMINISTIC_ONLY"
 
         return ApprovalSuggestionItem(
             leave_request_id=detail.id,
@@ -400,8 +424,9 @@ class AILeaveService:
             end_date=detail.end_date,
             total_days=detail.total_days,
             recommendation=rec,
-            confidence_score=conf,
-            reason=str(parsed.get("reason") or "Evaluated against balance and schedule."),
+            confidence_score=score,
+            analysis_source=source,
+            reason=reason.strip(),
             leave_balance_remaining=rem_days,
             team_availability_pct=avail_pct,
         )

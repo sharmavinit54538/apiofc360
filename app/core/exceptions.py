@@ -446,6 +446,11 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
 def _classify_integrity_error(exc: IntegrityError) -> tuple[int, str, str]:
     """Map SQLAlchemy IntegrityError to a sanitized conflict response."""
     orig = getattr(exc, "orig", None)
+    constraint_name = getattr(getattr(orig, "diag", None), "constraint_name", None) or getattr(orig, "constraint_name", None)
+    if constraint_name == "ex_leave_requests_active_occupancy":
+        return (status.HTTP_409_CONFLICT, "LEAVE_DATE_OVERLAP", "Leave dates overlap an active request.")
+    if constraint_name == "uq_leave_requests_employee_idempotency":
+        return (status.HTTP_409_CONFLICT, "DUPLICATE_LEAVE_REQUEST", "This leave request was already submitted.")
     sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
     orig_name = type(orig).__name__.lower() if orig is not None else ""
     msg = str(orig or exc).lower()

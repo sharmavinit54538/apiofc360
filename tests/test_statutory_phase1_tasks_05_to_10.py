@@ -56,7 +56,7 @@ def test_task05_gratuity_240_190_days_seasonal_forfeiture_interest_and_tax():
 
     # Sec 7(3A) 30-day due date + 10% p.a. simple interest
     dl = calculate_gratuity_interest_and_deadline(18_000_000, date(2026, 1, 1), actual_payment_date=date(2026, 5, 1))
-    assert dl["payment_due_date"] == date(2026, 1, 31)
+    assert dl["payment_due_date"] == "2026-01-31"
     assert dl["overdue_days"] == 90
     assert dl["interest_due_paise"] == 443_836
 
