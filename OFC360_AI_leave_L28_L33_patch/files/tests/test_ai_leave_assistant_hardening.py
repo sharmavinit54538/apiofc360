@@ -426,6 +426,12 @@ async def test_rbac_auth_and_self_scoping(pg_ctx) -> None:
         assert (
             await client.get(f"/api/v1/ai/leave/request/{lr_sales.id}", headers=_auth_headers(mgr_user))
         ).status_code == 404
+        scoped_detail = await client.get(
+            f"/api/v1/ai/leave/request/{lr_emp2.id}", headers=_auth_headers(mgr_user)
+        )
+        assert scoped_detail.status_code == 200
+        assert scoped_detail.json()["data"]["reason"] == "Restricted to HR and the employee."
+        assert "Dental surgery" not in json.dumps(scoped_detail.json())
 
         # 5. HR Admin -> company-wide scope including Engineering & Sales
         r_hr = await client.get("/api/v1/ai/leave-assistant", headers=_auth_headers(hr_user))
@@ -965,3 +971,9 @@ async def test_forecast_trends_and_fractional_capacity_from_postgres(pg_ctx) -> 
         )).json()["data"]
         assert trends["data"][0]["leave_count"] == 2
         assert trends["data"][0]["days_sum"] == 1.5
+        filtered = (await client.get(
+            "/api/v1/ai/leave/trends", headers=headers,
+            params={"start_date": today.isoformat(), "end_date": today.isoformat(),
+                    "employee_id": str(employees[2].id), "leave_status": "APPROVED"},
+        )).json()["data"]
+        assert filtered["data"] == []

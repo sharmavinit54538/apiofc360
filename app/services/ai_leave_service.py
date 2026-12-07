@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance.services.validation_service import attendance_period_block_reason
@@ -307,6 +307,18 @@ class AILeaveService:
         ]
         if ctx.allowed_employee_ids is not None:
             conditions.append(LeaveRequest.employee_id.in_(ctx.allowed_employee_ids))
+        if ctx.scope == "team":
+            reason_column = case(
+                (LeaveRequest.employee_id == ctx.employee_id, LeaveRequest.reason),
+                else_=literal("Restricted to HR and the employee."),
+            ).label("reason")
+            rejection_column = case(
+                (LeaveRequest.employee_id == ctx.employee_id, LeaveRequest.rejection_reason),
+                else_=literal(None),
+            ).label("rejection_reason")
+        else:
+            reason_column = LeaveRequest.reason
+            rejection_column = LeaveRequest.rejection_reason
         row = (
             await self.session.execute(
                 select(
@@ -316,9 +328,9 @@ class AILeaveService:
                     LeaveRequest.start_date,
                     LeaveRequest.end_date,
                     LeaveRequest.total_days,
-                    LeaveRequest.reason,
+                    reason_column,
                     LeaveRequest.status,
-                    LeaveRequest.rejection_reason,
+                    rejection_column,
                     LeaveRequest.created_at,
                     Employee.company_id,
                     Employee.first_name,
@@ -333,10 +345,6 @@ class AILeaveService:
         if not row:
             raise NotFoundException(message="Leave request not found.")
 
-        # A manager may assess dates and coverage but has no implicit right to
-        # confidential medical or personal reasons.
-        show_reason = ctx.scope != "team" or row.employee_id == ctx.employee_id
-
         return LeaveRequestDetailResponse(
             id=row.id,
             employee_id=row.employee_id,
@@ -346,9 +354,9 @@ class AILeaveService:
             start_date=row.start_date.strftime("%Y-%m-%d"),
             end_date=row.end_date.strftime("%Y-%m-%d"),
             total_days=float(row.total_days or 0),
-            reason=row.reason if show_reason else "Restricted to HR and the employee.",
+            reason=row.reason,
             status=row.status,
-            rejection_reason=row.rejection_reason if show_reason else None,
+            rejection_reason=row.rejection_reason,
             created_at=row.created_at.strftime("%Y-%m-%d %H:%M:%S") if row.created_at else "",
         )
 

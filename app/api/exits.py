@@ -585,9 +585,9 @@ async def submit_exit_interview(
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitInterviewResponse]:
     """Submit details of conducting exit interview. Admin and HR only with tenant validation."""
-    _, company_id, _ = _tenant_context(claims, roles={"hr_admin"})
+    actor_id, company_id, _ = _tenant_context(claims, roles={"hr_admin"})
     await _tenant_exit(service, id, company_id)
-    res = await service.submit_exit_interview(id, payload)
+    res = await service.submit_exit_interview(id, payload, actor_user_id=actor_id)
     return APIResponse[ExitInterviewResponse](
         success=True,
         message="Exit interview submitted successfully.",

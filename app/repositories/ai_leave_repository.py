@@ -1390,6 +1390,7 @@ class AILeaveRepository:
         empty = {
             "period": period, "group_by": group_by, "has_data": False, "data": [],
             "status": "INSUFFICIENT_DATA", "historical_request_count": 0,
+            "data_coverage": {"historical_requests": 0, "years_with_history": 0},
             "last_updated": datetime.now(timezone.utc).isoformat(),
         }
         if self._empty_scope(allowed_employee_ids):
@@ -1500,6 +1501,8 @@ class AILeaveRepository:
                 "confirmed_employee_absences": len(confirmed_ids),
                 "pending_requests": len(pending_ids),
                 "predicted_additional_absences": round(float(predicted), 1) if predicted is not None else None,
+                "confirmed_leave_days": round(float(confirmed_days), 1),
+                "department_breakdown": {name: round(float(days), 1) for name, days in dept_days.items()},
                 "conflicts_count": 0,
                 "peak_risk_level": "NO_DATA" if not confirmed_ids and predicted is None else "LOW",
                 "affected_department": top_dept,
@@ -1511,6 +1514,11 @@ class AILeaveRepository:
             "data": points,
             "status": "FORECAST_AVAILABLE" if qualified else ("OBSERVED_ONLY" if upcoming_rows else "INSUFFICIENT_DATA"),
             "historical_request_count": hist_count,
+            "data_coverage": {
+                "historical_requests": hist_count,
+                "months_with_history": len(hist_rows),
+                "years_with_history": max((int(row[2] or 0) for row in hist_rows), default=0),
+            },
             "prediction_uncertainty": "Historical monthly mean; uncalibrated" if qualified else None,
             "methodology": "Confirmed approved leave and separate pending requests; historical monthly mean only with at least 12 requests across multiple years.",
             "last_updated": datetime.now(timezone.utc).isoformat(),
@@ -1541,7 +1549,7 @@ class AILeaveRepository:
             raise BadRequestException(message="End date must follow start date.")
         if self._empty_scope(allowed_employee_ids):
             return (
-                {"period": "Monthly", "has_data": False, "data": []},
+                {"period": group_by.title(), "has_data": False, "data": []},
                 {
                     "overall_availability_rate": None,
                     "peak_months": [],

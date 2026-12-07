@@ -1350,11 +1350,18 @@ class ExitService:
     # Exit Interview & FNF
     # ------------------------------------------------------------------
 
-    async def submit_exit_interview(self, exit_uuid: uuid.UUID, payload: ExitInterviewCreate) -> ExitInterviewResponse:
+    async def submit_exit_interview(
+        self,
+        exit_uuid: uuid.UUID,
+        payload: ExitInterviewCreate,
+        actor_user_id: uuid.UUID | None = None,
+    ) -> ExitInterviewResponse:
         try:
             exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
             if not exit_obj:
                 raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
+            if actor_user_id is not None:
+                await self._verify_hr_actor_tenant(exit_obj, actor_user_id, require_actor=True)
 
             if is_terminal(str(exit_obj.status or "").upper()):
                 raise AppException(message=f"Cannot submit exit interview for exit in terminal status '{exit_obj.status}'.", status_code=status.HTTP_409_CONFLICT)

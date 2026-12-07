@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.core.exceptions import AppException
-from app.schemas.exit import ClearanceUpdate, KTCreate, NoticePeriodAdjustmentRequest
+from app.schemas.exit import ClearanceUpdate, ExitInterviewCreate, KTCreate, NoticePeriodAdjustmentRequest
 from app.services.exit_service import ExitService
 
 
@@ -175,3 +175,32 @@ async def test_e08_finance_cannot_approve_it_clearance():
     with pytest.raises(AppException) as exc:
         await service.update_clearance(exit_obj.id, payload, actor_user_id=fin_emp.user_id, actor_role="finance_admin")
     assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_aud05_exit_interview_rejects_self_and_cross_tenant_interviewer():
+    company_a = uuid.uuid4()
+    company_b = uuid.uuid4()
+    emp_a = _make_employee(company_a)
+    hr_b = _make_employee(company_b)
+    exit_obj = _make_exit(company_a, emp_a.id, status="CLEARANCE_PENDING")
+
+    payload = ExitInterviewCreate(
+        interview_date=date.today(),
+        interviewer_name="HR Lead",
+        reason_for_leaving="Career growth",
+        feedback_for_management="Good",
+        would_rejoin=True,
+    )
+
+    # Self-interview rejected
+    service_self = _make_service(exit_obj, actor_employee=emp_a)
+    with pytest.raises(AppException) as exc1:
+        await service_self.submit_exit_interview(exit_obj.id, payload, actor_user_id=emp_a.user_id)
+    assert exc1.value.status_code == 403
+
+    # Cross-tenant interviewer rejected
+    service_cross = _make_service(exit_obj, actor_employee=hr_b)
+    with pytest.raises(AppException) as exc2:
+        await service_cross.submit_exit_interview(exit_obj.id, payload, actor_user_id=hr_b.user_id)
+    assert exc2.value.status_code == 403

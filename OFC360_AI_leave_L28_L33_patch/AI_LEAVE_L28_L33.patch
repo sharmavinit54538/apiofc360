@@ -42,7 +42,7 @@ index 21eb7eb..5559683 100644
      return APIResponse[LeaveForecastResult](
          success=True,
 diff --git a/app/api/v1/ai_leave.py b/app/api/v1/ai_leave.py
-index 61c0cd4..6aa93d5 100644
+index 61c0cd4..414117e 100644
 --- a/app/api/v1/ai_leave.py
 +++ b/app/api/v1/ai_leave.py
 @@ -175,9 +175,12 @@ async def get_leave_dashboard(
@@ -69,7 +69,31 @@ index 61c0cd4..6aa93d5 100644
          allowed_employee_ids=ctx.allowed_employee_ids,
      )
      return APIResponse[LeaveForecastResponse](
-@@ -312,11 +318,23 @@ async def get_leave_trends(
+@@ -240,7 +246,7 @@ async def get_approval_suggestions(
+     )
+     return APIResponse[LeaveApprovalSuggestionsResponse](
+         success=True,
+-        message="Leave approval suggestions fetched successfully.",
++        message="Pending leave review facts retrieved.",
+         data=data,
+         errors=None,
+     )
+@@ -286,12 +292,14 @@ async def get_team_availability(
+     ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
+     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
+     department_id: Optional[uuid.UUID] = Query(None),
++    target_date: Optional[date] = Query(None),
+ ) -> APIResponse[TeamAvailabilityResponse]:
+     """Retrieve real team, department, and shift availability metrics."""
+     require_leave_manager_or_admin(ctx)
+     data = await service.get_team_availability(
+         company_id=ctx.company_id,
+         department_id=department_id,
++        target_date=target_date,
+         allowed_employee_ids=ctx.allowed_employee_ids,
+     )
+     return APIResponse[TeamAvailabilityResponse](
+@@ -312,11 +320,27 @@ async def get_leave_trends(
      ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
      service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
      department_id: Optional[uuid.UUID] = Query(None),
@@ -79,6 +103,8 @@ index 61c0cd4..6aa93d5 100644
 +    leave_type: Optional[str] = Query(None),
 +    leave_status: str = Query("APPROVED"),
 +    group_by: str = Query("monthly"),
++    location: Optional[str] = Query(None),
++    reporting_manager_id: Optional[uuid.UUID] = Query(None),
  ) -> APIResponse[LeaveTrendsResponse]:
      """Retrieve historical leave volume trends across months from PostgreSQL."""
      data = await service.get_trends(
@@ -90,10 +116,12 @@ index 61c0cd4..6aa93d5 100644
 +        leave_type=leave_type,
 +        leave_status=leave_status,
 +        group_by=group_by,
++        location=location,
++        reporting_manager_id=reporting_manager_id,
          allowed_employee_ids=ctx.allowed_employee_ids,
      )
      return APIResponse[LeaveTrendsResponse](
-@@ -337,11 +355,21 @@ async def get_leave_analytics(
+@@ -337,11 +361,25 @@ async def get_leave_analytics(
      ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
      service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
      department_id: Optional[uuid.UUID] = Query(None),
@@ -102,6 +130,8 @@ index 61c0cd4..6aa93d5 100644
 +    employee_id: Optional[uuid.UUID] = Query(None),
 +    leave_type: Optional[str] = Query(None),
 +    leave_status: str = Query("APPROVED"),
++    location: Optional[str] = Query(None),
++    reporting_manager_id: Optional[uuid.UUID] = Query(None),
  ) -> APIResponse[LeaveAnalyticsResponse]:
      """Retrieve real leave performance analytics, availability rate, and peak months."""
      data = await service.get_analytics(
@@ -112,10 +142,23 @@ index 61c0cd4..6aa93d5 100644
 +        employee_id=employee_id,
 +        leave_type=leave_type,
 +        leave_status=leave_status,
++        location=location,
++        reporting_manager_id=reporting_manager_id,
          allowed_employee_ids=ctx.allowed_employee_ids,
      )
      return APIResponse[LeaveAnalyticsResponse](
-@@ -411,6 +439,9 @@ async def forecast_leave_demand(
+@@ -389,7 +427,9 @@ async def analyze_leave_request(
+     data = await service.analyze_leave_request(leave_request_id=payload.leave_request_id, ctx=ctx)
+     return APIResponse[ApprovalSuggestionItem](
+         success=True,
+-        message="Leave request analysis completed successfully.",
++        message=("AI analysis unavailable; human review required."
++                 if data.recommendation == "ANALYSIS_UNAVAILABLE"
++                 else "Leave request analysis completed successfully."),
+         data=data,
+         errors=None,
+     )
+@@ -411,6 +451,9 @@ async def forecast_leave_demand(
          company_id=ctx.company_id,
          department_id=payload.department_id,
          weeks_ahead=payload.weeks_ahead,
@@ -125,8 +168,17 @@ index 61c0cd4..6aa93d5 100644
          allowed_employee_ids=ctx.allowed_employee_ids,
      )
      return APIResponse[LeaveForecastResponse](
+@@ -441,7 +484,7 @@ async def generate_approval_suggestions(
+     )
+     return APIResponse[LeaveApprovalSuggestionsResponse](
+         success=True,
+-        message="Approval suggestions generated successfully.",
++        message="Pending leave review facts retrieved.",
+         data=data,
+         errors=None,
+     )
 diff --git a/app/repositories/ai_leave_repository.py b/app/repositories/ai_leave_repository.py
-index 52ba27a..d2ee123 100644
+index 52ba27a..8b34362 100644
 --- a/app/repositories/ai_leave_repository.py
 +++ b/app/repositories/ai_leave_repository.py
 @@ -11,6 +11,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -221,7 +273,7 @@ index 52ba27a..d2ee123 100644
              "leave_conflicts_count": len(conflicts),
              "team_availability_percentage": avail_pct,
              "average_approval_time_hours": avg_approval_hrs,
-@@ -686,6 +681,11 @@ class AILeaveRepository:
+@@ -686,6 +681,13 @@ class AILeaveRepository:
          *,
          allowed_employee_ids: Optional[Sequence[uuid.UUID]] = None,
          department_id: Optional[uuid.UUID] = None,
@@ -230,13 +282,20 @@ index 52ba27a..d2ee123 100644
 +        employee_id: Optional[uuid.UUID] = None,
 +        leave_type: Optional[str] = None,
 +        leave_status: str = "APPROVED",
++        location: Optional[str] = None,
++        reporting_manager_id: Optional[uuid.UUID] = None,
      ) -> List[Dict[str, Any]]:
          """Compute actual leave distribution from LeaveRequest rows; returns [] if none exist."""
          cid = self._require_company_id(company_id)
-@@ -700,6 +700,15 @@ class AILeaveRepository:
+@@ -700,6 +702,20 @@ class AILeaveRepository:
              filters.append(Employee.id.in_(list(allowed_employee_ids)))
          if department_id is not None:
              filters.append(Employee.department_id == department_id)
++        if location is not None:
++            filters.append(Employee.work_location == location)
++        if reporting_manager_id is not None:
++            filters.append(or_(Employee.reporting_manager_id == reporting_manager_id,
++                               Employee.manager_id == reporting_manager_id))
 +        if employee_id is not None:
 +            filters.append(Employee.id == employee_id)
 +        if leave_type is not None:
@@ -249,7 +308,23 @@ index 52ba27a..d2ee123 100644
  
          rows = (
              await self.session.execute(
-@@ -766,7 +775,8 @@ class AILeaveRepository:
+@@ -746,6 +762,7 @@ class AILeaveRepository:
+         *,
+         allowed_employee_ids: Optional[Sequence[uuid.UUID]] = None,
+         department_id: Optional[uuid.UUID] = None,
++        target_date: Optional[date] = None,
+     ) -> Dict[str, Any]:
+         """Compute real department and shift availability from active employees and approved leaves today."""
+         cid = self._require_company_id(company_id)
+@@ -755,6 +772,7 @@ class AILeaveRepository:
+                 "available_count": 0,
+                 "on_leave_count": 0,
+                 "availability_percentage": None,
++                "target_date": target_date or date.today(),
+                 "department_breakdown": [],
+                 "shift_breakdown": [],
+             }
+@@ -766,7 +784,8 @@ class AILeaveRepository:
          )
          emp_rows = (
              await self.session.execute(
@@ -259,10 +334,16 @@ index 52ba27a..d2ee123 100644
              )
          ).fetchall()
  
-@@ -782,37 +792,20 @@ class AILeaveRepository:
+@@ -777,42 +796,28 @@ class AILeaveRepository:
+                 "available_count": 0,
+                 "on_leave_count": 0,
+                 "availability_percentage": None,
++                "target_date": target_date or date.today(),
+                 "department_breakdown": [],
+                 "shift_breakdown": [],
              }
  
-         today = date.today()
+-        today = date.today()
 -        on_leave_ids = set(
 -            (
 -                await self.session.execute(
@@ -283,6 +364,9 @@ index 52ba27a..d2ee123 100644
 -            .all()
 -        )
 -
++        today = target_date or date.today()
++        if abs((today - date.today()).days) > 366:
++            raise BadRequestException(message="Availability date must be within one year of today.")
          # Also map active effective-dated shift assignments where Employee.shift is null
          emp_ids = [r.id for r in emp_rows]
          shift_map: Dict[uuid.UUID, str] = {}
@@ -301,7 +385,7 @@ index 52ba27a..d2ee123 100644
                          EmployeeShiftAssignment.employee_id.in_(emp_ids),
                          EmployeeShiftAssignment.effective_from <= today,
                          or_(
-@@ -824,15 +817,116 @@ class AILeaveRepository:
+@@ -824,15 +829,116 @@ class AILeaveRepository:
                  .order_by(EmployeeShiftAssignment.effective_from.desc())
              )
          ).fetchall()
@@ -341,7 +425,7 @@ index 52ba27a..d2ee123 100644
 +            select(Attendance.employee_id, Attendance.status, Attendance.punch_verified_by)
 +            .where(Attendance.company_id == cid, Attendance.date == today,
 +                   Attendance.employee_id.in_(emp_ids))
-+        )).fetchall()
++        )).fetchall() if today <= date.today() else []
 +        actual_present_ids = {r.employee_id for r in attendance_rows
 +                              if str(r.status).lower() == "present" and r.punch_verified_by != "LEAVE_APPROVAL"}
 +
@@ -421,7 +505,7 @@ index 52ba27a..d2ee123 100644
              dbkt = dept_stats.setdefault(dname, [0, 0])
              dbkt[0] += 1
              dbkt[1] += is_away
-@@ -862,13 +956,40 @@ class AILeaveRepository:
+@@ -862,13 +968,41 @@ class AILeaveRepository:
              for sname, (tot, away) in sorted(shift_stats.items(), key=lambda x: x[1][0], reverse=True)
          ]
  
@@ -443,6 +527,7 @@ index 52ba27a..d2ee123 100644
 +        avail_count = len(scheduled_ids) - sum(value == Decimal("1") for value in approved_fraction.values())
          return {
              "total_employees": total_emp,
++            "target_date": today,
              "available_count": avail_count,
              "on_leave_count": on_leave_count,
 -            "availability_percentage": round((avail_count / total_emp) * 100.0, 1),
@@ -465,7 +550,7 @@ index 52ba27a..d2ee123 100644
              "department_breakdown": dept_breakdown,
              "shift_breakdown": shift_breakdown,
          }
-@@ -881,7 +1002,7 @@ class AILeaveRepository:
+@@ -881,7 +1015,7 @@ class AILeaveRepository:
          department_id: Optional[uuid.UUID] = None,
          holidays: Optional[List[Dict[str, Any]]] = None,
      ) -> List[Dict[str, Any]]:
@@ -474,7 +559,7 @@ index 52ba27a..d2ee123 100644
          cid = self._require_company_id(company_id)
          if self._empty_scope(allowed_employee_ids):
              return []
-@@ -900,7 +1021,6 @@ class AILeaveRepository:
+@@ -900,7 +1034,6 @@ class AILeaveRepository:
                      LeaveRequest.start_date,
                      LeaveRequest.end_date,
                      LeaveRequest.total_days,
@@ -482,7 +567,22 @@ index 52ba27a..d2ee123 100644
                      Employee.first_name,
                      Employee.last_name,
                      Employee.department,
-@@ -951,7 +1071,7 @@ class AILeaveRepository:
+@@ -943,6 +1076,14 @@ class AILeaveRepository:
+         lb_map: Dict[Tuple[uuid.UUID, str], LeaveBalance] = {}
+         for lb in lb_rows:
+             lb_map[(lb.employee_id, normalize_leave_type(lb.leave_type))] = lb
++        reservation_rows = (await self.session.execute(
++            select(LeaveRequest.employee_id, LeaveRequest.leave_type,
++                   func.coalesce(func.sum(LeaveRequest.total_days), Decimal("0")))
++            .where(LeaveRequest.employee_id.in_(emp_ids), LeaveRequest.status == "PENDING")
++            .group_by(LeaveRequest.employee_id, LeaveRequest.leave_type)
++        )).fetchall()
++        reservations = {(eid, normalize_leave_type(kind)): Decimal(str(days or 0))
++                        for eid, kind, days in reservation_rows}
+ 
+         # Fetch company-wide active leave dates & department headcount for real availability math
+         dept_counts_rows = (
+@@ -951,7 +1092,7 @@ class AILeaveRepository:
                      Employee.department,
                      func.count(Employee.id),
                  )
@@ -491,7 +591,7 @@ index 52ba27a..d2ee123 100644
                  .group_by(Employee.department)
              )
          ).fetchall()
-@@ -975,8 +1095,7 @@ class AILeaveRepository:
+@@ -975,8 +1116,7 @@ class AILeaveRepository:
                  .join(Employee, LeaveRequest.employee_id == Employee.id)
                  .where(
                      and_(
@@ -501,17 +601,27 @@ index 52ba27a..d2ee123 100644
                          func.upper(LeaveRequest.status).in_(("APPROVED", "PENDING")),
                          LeaveRequest.start_date <= max_e,
                          LeaveRequest.end_date >= min_s,
-@@ -1005,8 +1124,7 @@ class AILeaveRepository:
-                 rem_days = round(max(0.0, float(ep.total_days or 0) - float(ep.used_days or 0)), 1)
+@@ -1002,11 +1142,15 @@ class AILeaveRepository:
+ 
+             rem_days: Optional[float] = None
+             if ep is not None:
+-                rem_days = round(max(0.0, float(ep.total_days or 0) - float(ep.used_days or 0)), 1)
++                rem_days = round(max(0.0, float(Decimal(str(ep.total_days or 0))
++                                              - Decimal(str(ep.used_days or 0))
++                                              - reservations.get((r.employee_id, norm_type), Decimal("0"))
++                                              + Decimal(str(r.total_days or 0)))), 1)
              elif lb is not None:
-                 rem_days = round(float(lb.remaining_days), 1)
+-                rem_days = round(float(lb.remaining_days), 1)
 -            elif cp is not None:
 -                rem_days = round(float(cp.get("days_allowed") or 0), 1)
++                rem_days = round(max(0.0, float(Decimal(str(lb.remaining_days))
++                                              - reservations.get((r.employee_id, norm_type), Decimal("0"))
++                                              + Decimal(str(r.total_days or 0)))), 1)
 +            # A company template does not establish an employee allocation.
  
              dept_tot = dept_headcount.get(dept_name, 0)
              overlapping_colleagues = {
-@@ -1043,26 +1161,18 @@ class AILeaveRepository:
+@@ -1043,26 +1187,18 @@ class AILeaveRepository:
  
              reasons: List[str] = []
              if rem_days is None:
@@ -541,7 +651,7 @@ index 52ba27a..d2ee123 100644
  
              if holiday_hits:
                  reasons.append(f"Overlaps {len(holiday_hits)} company holiday(s).")
-@@ -1076,9 +1186,10 @@ class AILeaveRepository:
+@@ -1076,9 +1212,10 @@ class AILeaveRepository:
                  "start_date": r.start_date.isoformat(),
                  "end_date": r.end_date.isoformat(),
                  "total_days": req_days,
@@ -555,7 +665,7 @@ index 52ba27a..d2ee123 100644
                  "leave_balance_remaining": rem_days,
                  "team_availability_pct": team_avail_pct,
              })
-@@ -1236,14 +1347,27 @@ class AILeaveRepository:
+@@ -1236,14 +1373,28 @@ class AILeaveRepository:
          department_id: Optional[uuid.UUID] = None,
          group_by: str = "weekly",
          weeks_ahead: int = 12,
@@ -581,6 +691,7 @@ index 52ba27a..d2ee123 100644
 +        empty = {
 +            "period": period, "group_by": group_by, "has_data": False, "data": [],
 +            "status": "INSUFFICIENT_DATA", "historical_request_count": 0,
++            "data_coverage": {"historical_requests": 0, "years_with_history": 0},
 +            "last_updated": datetime.now(timezone.utc).isoformat(),
 +        }
 +        if self._empty_scope(allowed_employee_ids):
@@ -588,7 +699,7 @@ index 52ba27a..d2ee123 100644
          emp_filters = self._emp_filters(
              cid,
              allowed_employee_ids=allowed_employee_ids,
-@@ -1254,10 +1378,12 @@ class AILeaveRepository:
+@@ -1254,10 +1405,12 @@ class AILeaveRepository:
          upcoming_rows = (
              await self.session.execute(
                  select(
@@ -601,7 +712,7 @@ index 52ba27a..d2ee123 100644
                      Employee.department,
                  )
                  .select_from(LeaveRequest)
-@@ -1267,7 +1393,7 @@ class AILeaveRepository:
+@@ -1267,7 +1420,7 @@ class AILeaveRepository:
                          *emp_filters,
                          func.upper(LeaveRequest.status).in_(("APPROVED", "PENDING")),
                          LeaveRequest.start_date <= horizon_end,
@@ -610,7 +721,7 @@ index 52ba27a..d2ee123 100644
                      )
                  )
              )
-@@ -1280,6 +1406,7 @@ class AILeaveRepository:
+@@ -1280,6 +1433,7 @@ class AILeaveRepository:
                      extract("month", LeaveRequest.start_date),
                      func.coalesce(func.sum(LeaveRequest.total_days), Decimal("0.0")),
                      func.count(func.distinct(extract("year", LeaveRequest.start_date))),
@@ -618,7 +729,7 @@ index 52ba27a..d2ee123 100644
                  )
                  .select_from(LeaveRequest)
                  .join(Employee, LeaveRequest.employee_id == Employee.id)
-@@ -1288,55 +1415,79 @@ class AILeaveRepository:
+@@ -1288,55 +1442,86 @@ class AILeaveRepository:
                          *emp_filters,
                          func.upper(LeaveRequest.status) == "APPROVED",
                          LeaveRequest.start_date < today,
@@ -711,6 +822,8 @@ index 52ba27a..d2ee123 100644
 +                "confirmed_employee_absences": len(confirmed_ids),
 +                "pending_requests": len(pending_ids),
 +                "predicted_additional_absences": round(float(predicted), 1) if predicted is not None else None,
++                "confirmed_leave_days": round(float(confirmed_days), 1),
++                "department_breakdown": {name: round(float(days), 1) for name, days in dept_days.items()},
 +                "conflicts_count": 0,
 +                "peak_risk_level": "NO_DATA" if not confirmed_ids and predicted is None else "LOW",
                  "affected_department": top_dept,
@@ -725,13 +838,18 @@ index 52ba27a..d2ee123 100644
              "data": points,
 +            "status": "FORECAST_AVAILABLE" if qualified else ("OBSERVED_ONLY" if upcoming_rows else "INSUFFICIENT_DATA"),
 +            "historical_request_count": hist_count,
++            "data_coverage": {
++                "historical_requests": hist_count,
++                "months_with_history": len(hist_rows),
++                "years_with_history": max((int(row[2] or 0) for row in hist_rows), default=0),
++            },
 +            "prediction_uncertainty": "Historical monthly mean; uncalibrated" if qualified else None,
 +            "methodology": "Confirmed approved leave and separate pending requests; historical monthly mean only with at least 12 requests across multiple years.",
 +            "last_updated": datetime.now(timezone.utc).isoformat(),
          }
  
      async def get_trends_and_analytics(
-@@ -1345,9 +1496,21 @@ class AILeaveRepository:
+@@ -1345,12 +1530,26 @@ class AILeaveRepository:
          *,
          allowed_employee_ids: Optional[Sequence[uuid.UUID]] = None,
          department_id: Optional[uuid.UUID] = None,
@@ -741,6 +859,8 @@ index 52ba27a..d2ee123 100644
 +        leave_type: Optional[str] = None,
 +        leave_status: str = "APPROVED",
 +        group_by: str = "monthly",
++        location: Optional[str] = None,
++        reporting_manager_id: Optional[uuid.UUID] = None,
      ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
 -        """Compute real monthly leave trends, peak months, average duration, and availability rate."""
 +        """Aggregate actual leave duration within tenant and caller scope."""
@@ -753,13 +873,22 @@ index 52ba27a..d2ee123 100644
 +            raise BadRequestException(message="End date must follow start date.")
          if self._empty_scope(allowed_employee_ids):
              return (
-                 {"period": "Monthly", "has_data": False, "data": []},
-@@ -1368,39 +1531,46 @@ class AILeaveRepository:
+-                {"period": "Monthly", "has_data": False, "data": []},
++                {"period": group_by.title(), "has_data": False, "data": []},
+                 {
+                     "overall_availability_rate": None,
+                     "peak_months": [],
+@@ -1368,39 +1567,51 @@ class AILeaveRepository:
              filters.append(Employee.id.in_(list(allowed_employee_ids)))
          if department_id is not None:
              filters.append(Employee.department_id == department_id)
 -
 -        since = date.today() - timedelta(days=365)
++        if location is not None:
++            filters.append(Employee.work_location == location)
++        if reporting_manager_id is not None:
++            filters.append(or_(Employee.reporting_manager_id == reporting_manager_id,
++                               Employee.manager_id == reporting_manager_id))
 +        if employee_id is not None:
 +            filters.append(Employee.id == employee_id)
 +        if leave_type is not None:
@@ -815,7 +944,7 @@ index 52ba27a..d2ee123 100644
          peak_months = [m for m, _ in sorted(month_totals.items(), key=lambda x: x[1], reverse=True)[:3]]
  
          summary_row = (
-@@ -1422,7 +1592,7 @@ class AILeaveRepository:
+@@ -1422,7 +1633,7 @@ class AILeaveRepository:
                  )
                  .select_from(LeaveRequest)
                  .join(Employee, LeaveRequest.employee_id == Employee.id)
@@ -824,7 +953,7 @@ index 52ba27a..d2ee123 100644
              )
          ).first()
  
-@@ -1433,11 +1603,13 @@ class AILeaveRepository:
+@@ -1433,11 +1644,14 @@ class AILeaveRepository:
              cid, allowed_employee_ids=allowed_employee_ids, department_id=department_id
          )
          dist = await self.get_leave_distribution(
@@ -832,6 +961,7 @@ index 52ba27a..d2ee123 100644
 +            cid, allowed_employee_ids=allowed_employee_ids, department_id=department_id,
 +            start_date=since, end_date=until, employee_id=employee_id,
 +            leave_type=leave_type, leave_status=leave_status,
++            location=location, reporting_manager_id=reporting_manager_id,
          )
  
          trends_payload = {
@@ -934,10 +1064,10 @@ index bd812b9..564a450 100644
 +    res = await srv.get_leave_history(user_id=ctx.user_id, company_id=ctx.company_id, page=page, limit=limit)
      return _ok(res)
 diff --git a/app/schemas/ai_leave.py b/app/schemas/ai_leave.py
-index aebc0a7..9d7fc2d 100644
+index aebc0a7..da3e23a 100644
 --- a/app/schemas/ai_leave.py
 +++ b/app/schemas/ai_leave.py
-@@ -37,6 +37,10 @@ class ForecastItem(BaseModel):
+@@ -37,6 +37,14 @@ class ForecastItem(BaseModel):
      conflicts_count: int = 0
      peak_risk_level: str = Field("LOW", description="HIGH | MEDIUM | LOW | NO_DATA")
      affected_department: Optional[str] = None
@@ -945,22 +1075,27 @@ index aebc0a7..9d7fc2d 100644
 +    confirmed_employee_absences: int = 0
 +    pending_requests: int = 0
 +    predicted_additional_absences: Optional[float] = None
++    confirmed_leave_days: float = 0.0
++    department_breakdown: dict[str, float] = Field(default_factory=dict)
++    expected_available_workforce: Optional[float] = None
++    potential_staffing_shortage: Optional[bool] = None
  
      model_config = ConfigDict(from_attributes=True)
  
-@@ -48,6 +52,11 @@ class LeaveForecastResponse(BaseModel):
+@@ -48,6 +56,12 @@ class LeaveForecastResponse(BaseModel):
      group_by: str = "weekly"
      has_data: bool = False
      data: list[ForecastItem] = Field(default_factory=list)
 +    status: str = "INSUFFICIENT_DATA"
 +    methodology: str = "Observed approved and pending requests; historical prediction requires sufficient prior data."
 +    historical_request_count: int = 0
++    data_coverage: dict[str, Any] = Field(default_factory=dict)
 +    prediction_uncertainty: Optional[str] = None
 +    last_updated: Optional[str] = None
  
      model_config = ConfigDict(from_attributes=True)
  
-@@ -84,8 +93,10 @@ class ApprovalSuggestionItem(BaseModel):
+@@ -84,8 +98,10 @@ class ApprovalSuggestionItem(BaseModel):
      start_date: str
      end_date: str
      total_days: float
@@ -972,7 +1107,13 @@ index aebc0a7..9d7fc2d 100644
      reason: str
      leave_balance_remaining: Optional[float] = None
      team_availability_pct: Optional[float] = None
-@@ -136,6 +147,21 @@ class TeamAvailabilityResponse(BaseModel):
+@@ -131,11 +147,27 @@ class TeamAvailabilityResponse(BaseModel):
+     """Team Availability Analysis metrics."""
+ 
+     total_employees: int = 0
++    target_date: Optional[date] = None
+     available_count: int = 0
+     on_leave_count: int = 0
      availability_percentage: Optional[float] = None
      department_breakdown: list[dict[str, Any]] = Field(default_factory=list)
      shift_breakdown: list[dict[str, Any]] = Field(default_factory=list)
@@ -994,7 +1135,7 @@ index aebc0a7..9d7fc2d 100644
  
      model_config = ConfigDict(from_attributes=True)
  
-@@ -390,6 +416,9 @@ class ForecastLeaveRequestPayload(BaseModel):
+@@ -390,6 +422,9 @@ class ForecastLeaveRequestPayload(BaseModel):
  
      department_id: Optional[uuid.UUID] = None
      weeks_ahead: int = Field(12, ge=1, le=52)
@@ -1005,10 +1146,10 @@ index aebc0a7..9d7fc2d 100644
  
  class GenerateSuggestionsPayload(BaseModel):
 diff --git a/app/services/ai_leave_service.py b/app/services/ai_leave_service.py
-index 65811a1..7393ead 100644
+index 65811a1..3c2cb79 100644
 --- a/app/services/ai_leave_service.py
 +++ b/app/services/ai_leave_service.py
-@@ -4,6 +4,7 @@ from __future__ import annotations
+@@ -4,13 +4,14 @@ from __future__ import annotations
  
  import asyncio
  import logging
@@ -1016,6 +1157,14 @@ index 65811a1..7393ead 100644
  import re
  import uuid
  from datetime import date, datetime, timedelta, timezone
+ from decimal import Decimal
+ from typing import Any, Dict, List, Optional
+ 
+-from sqlalchemy import and_, func, or_, select
++from sqlalchemy import and_, case, func, literal, or_, select
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from app.attendance.services.validation_service import attendance_period_block_reason
 @@ -124,6 +125,9 @@ class AILeaveService:
          *,
          department_id: Optional[uuid.UUID] = None,
@@ -1044,7 +1193,23 @@ index 65811a1..7393ead 100644
  
      async def get_distribution(
          self,
-@@ -229,6 +231,12 @@ class AILeaveService:
+@@ -213,6 +215,7 @@ class AILeaveService:
+         *,
+         department_id: Optional[uuid.UUID] = None,
+         allowed_employee_ids: Optional[List[uuid.UUID]] = None,
++        target_date: Optional[date] = None,
+     ) -> TeamAvailabilityResponse:
+         if company_id is None:
+             raise AppException(message="Company context required.", status_code=403)
+@@ -220,6 +223,7 @@ class AILeaveService:
+             company_id=company_id,
+             allowed_employee_ids=allowed_employee_ids,
+             department_id=department_id,
++            target_date=target_date,
+         )
+         return TeamAvailabilityResponse(**data)
+ 
+@@ -229,6 +233,14 @@ class AILeaveService:
          *,
          department_id: Optional[uuid.UUID] = None,
          allowed_employee_ids: Optional[List[uuid.UUID]] = None,
@@ -1054,10 +1219,12 @@ index 65811a1..7393ead 100644
 +        leave_type: Optional[str] = None,
 +        leave_status: str = "APPROVED",
 +        group_by: str = "monthly",
++        location: Optional[str] = None,
++        reporting_manager_id: Optional[uuid.UUID] = None,
      ) -> LeaveTrendsResponse:
          if company_id is None:
              raise AppException(message="Company context required.", status_code=403)
-@@ -236,6 +244,12 @@ class AILeaveService:
+@@ -236,6 +248,14 @@ class AILeaveService:
              company_id=company_id,
              allowed_employee_ids=allowed_employee_ids,
              department_id=department_id,
@@ -1067,10 +1234,12 @@ index 65811a1..7393ead 100644
 +            leave_type=leave_type,
 +            leave_status=leave_status,
 +            group_by=group_by,
++            location=location,
++            reporting_manager_id=reporting_manager_id,
          )
          return LeaveTrendsResponse(
              period=trends_raw["period"],
-@@ -249,6 +263,11 @@ class AILeaveService:
+@@ -249,6 +269,13 @@ class AILeaveService:
          *,
          department_id: Optional[uuid.UUID] = None,
          allowed_employee_ids: Optional[List[uuid.UUID]] = None,
@@ -1079,10 +1248,12 @@ index 65811a1..7393ead 100644
 +        employee_id: Optional[uuid.UUID] = None,
 +        leave_type: Optional[str] = None,
 +        leave_status: str = "APPROVED",
++        location: Optional[str] = None,
++        reporting_manager_id: Optional[uuid.UUID] = None,
      ) -> LeaveAnalyticsResponse:
          if company_id is None:
              raise AppException(message="Company context required.", status_code=403)
-@@ -256,6 +275,11 @@ class AILeaveService:
+@@ -256,6 +283,13 @@ class AILeaveService:
              company_id=company_id,
              allowed_employee_ids=allowed_employee_ids,
              department_id=department_id,
@@ -1091,10 +1262,12 @@ index 65811a1..7393ead 100644
 +            employee_id=employee_id,
 +            leave_type=leave_type,
 +            leave_status=leave_status,
++            location=location,
++            reporting_manager_id=reporting_manager_id,
          )
          return LeaveAnalyticsResponse(**analytics_raw)
  
-@@ -266,6 +290,13 @@ class AILeaveService:
+@@ -266,6 +300,25 @@ class AILeaveService:
          ctx: LeaveAssistantContext,
      ) -> LeaveRequestDetailResponse:
          """Fetch single Leave Request strictly enforcing company_id and RBAC hierarchy scope."""
@@ -1105,10 +1278,34 @@ index 65811a1..7393ead 100644
 +        ]
 +        if ctx.allowed_employee_ids is not None:
 +            conditions.append(LeaveRequest.employee_id.in_(ctx.allowed_employee_ids))
++        if ctx.scope == "team":
++            reason_column = case(
++                (LeaveRequest.employee_id == ctx.employee_id, LeaveRequest.reason),
++                else_=literal("Restricted to HR and the employee."),
++            ).label("reason")
++            rejection_column = case(
++                (LeaveRequest.employee_id == ctx.employee_id, LeaveRequest.rejection_reason),
++                else_=literal(None),
++            ).label("rejection_reason")
++        else:
++            reason_column = LeaveRequest.reason
++            rejection_column = LeaveRequest.rejection_reason
          row = (
              await self.session.execute(
                  select(
-@@ -286,23 +317,15 @@ class AILeaveService:
+@@ -275,9 +328,9 @@ class AILeaveService:
+                     LeaveRequest.start_date,
+                     LeaveRequest.end_date,
+                     LeaveRequest.total_days,
+-                    LeaveRequest.reason,
++                    reason_column,
+                     LeaveRequest.status,
+-                    LeaveRequest.rejection_reason,
++                    rejection_column,
+                     LeaveRequest.created_at,
+                     Employee.company_id,
+                     Employee.first_name,
+@@ -286,23 +339,11 @@ class AILeaveService:
                  )
                  .select_from(LeaveRequest)
                  .join(Employee, LeaveRequest.employee_id == Employee.id)
@@ -1124,32 +1321,17 @@ index 65811a1..7393ead 100644
          ).first()
          if not row:
 -            raise NotFoundException(message=f"Leave Request '{leave_request_id}' not found.")
-+            raise NotFoundException(message="Leave request not found.")
- 
+-
 -        if ctx.allowed_employee_ids is not None and row.employee_id not in ctx.allowed_employee_ids:
 -            raise AppException(
 -                message="Access denied: You are not authorized to view this employee's leave request.",
 -                status_code=403,
 -            )
-+        # A manager may assess dates and coverage but has no implicit right to
-+        # confidential medical or personal reasons.
-+        show_reason = ctx.scope != "team" or row.employee_id == ctx.employee_id
++            raise NotFoundException(message="Leave request not found.")
  
          return LeaveRequestDetailResponse(
              id=row.id,
-@@ -313,9 +336,9 @@ class AILeaveService:
-             start_date=row.start_date.strftime("%Y-%m-%d"),
-             end_date=row.end_date.strftime("%Y-%m-%d"),
-             total_days=float(row.total_days or 0),
--            reason=row.reason,
-+            reason=row.reason if show_reason else "Restricted to HR and the employee.",
-             status=row.status,
--            rejection_reason=row.rejection_reason,
-+            rejection_reason=row.rejection_reason if show_reason else None,
-             created_at=row.created_at.strftime("%Y-%m-%d %H:%M:%S") if row.created_at else "",
-         )
- 
-@@ -327,6 +350,8 @@ class AILeaveService:
+@@ -327,6 +368,8 @@ class AILeaveService:
      ) -> ApprovalSuggestionItem:
          """Analyze a single leave request using real DB context + configured LLM (raises 503 if LLM fails)."""
          detail = await self.get_leave_request_detail(leave_request_id, ctx=ctx)
@@ -1158,7 +1340,7 @@ index 65811a1..7393ead 100644
  
          rules = await self.repo.get_company_leave_rules(ctx.company_id)
          balances, _ = await self.repo.get_employee_balances_read_only(
-@@ -337,13 +362,45 @@ class AILeaveService:
+@@ -337,13 +380,45 @@ class AILeaveService:
          )
          norm_type = normalize_leave_type(detail.leave_type)
          bal = next((b for b in balances if b["leave_type"] == norm_type), None)
@@ -1205,7 +1387,7 @@ index 65811a1..7393ead 100644
  
          prompt = (
              "Evaluate this HRMS leave application using strictly the verified numbers below. "
-@@ -354,41 +411,47 @@ class AILeaveService:
+@@ -354,41 +429,47 @@ class AILeaveService:
              f"Remaining Balance: {rem_days if rem_days is not None else 'Not configured'}\n"
              f"Current Team Availability: {f'{avail_pct}%' if avail_pct is not None else 'No data'}\n"
              f"Reason: {_sanitize_prompt_text(detail.reason)}\n\n"
@@ -1275,7 +1457,7 @@ index 65811a1..7393ead 100644
  
          return ApprovalSuggestionItem(
              leave_request_id=detail.id,
-@@ -400,8 +463,9 @@ class AILeaveService:
+@@ -400,8 +481,9 @@ class AILeaveService:
              end_date=detail.end_date,
              total_days=detail.total_days,
              recommendation=rec,
@@ -1287,7 +1469,7 @@ index 65811a1..7393ead 100644
              leave_balance_remaining=rem_days,
              team_availability_pct=avail_pct,
          )
-@@ -501,9 +565,9 @@ class AILeaveService:
+@@ -501,9 +583,9 @@ class AILeaveService:
                  LeaveAssistantKPIItem(
                      key="approval_suggestions",
                      label="Approval Suggestions",
@@ -1300,7 +1482,7 @@ index 65811a1..7393ead 100644
                      icon="CheckCircle2",
                      available=True,
                  ),
-@@ -602,7 +666,7 @@ class AILeaveService:
+@@ -602,7 +684,7 @@ class AILeaveService:
              "pendingRequests": kpis_raw["pending_leave_requests"],
              "approvedRequests": kpis_raw["approved_requests"],
              "rejectedRequests": kpis_raw["rejected_requests"],
@@ -1322,7 +1504,7 @@ index a9aca7f..d11254d 100644
  MANAGER_LEAVE_ROLES: Set[str] = {"manager"}
  SELF_LEAVE_ROLES: Set[str] = {"employee", "intern"}
 diff --git a/tests/test_ai_leave_assistant_hardening.py b/tests/test_ai_leave_assistant_hardening.py
-index ff434ea..45cb012 100644
+index ff434ea..19d3f75 100644
 --- a/tests/test_ai_leave_assistant_hardening.py
 +++ b/tests/test_ai_leave_assistant_hardening.py
 @@ -397,7 +397,7 @@ async def test_rbac_auth_and_self_scoping(pg_ctx) -> None:
@@ -1334,16 +1516,22 @@ index ff434ea..45cb012 100644
          assert (
              await client.get(f"/api/v1/ai/leave/request/{lr_emp1.id}", headers=_auth_headers(emp1_user))
          ).status_code == 200
-@@ -425,7 +425,7 @@ async def test_rbac_auth_and_self_scoping(pg_ctx) -> None:
+@@ -425,7 +425,13 @@ async def test_rbac_auth_and_self_scoping(pg_ctx) -> None:
          assert "Vikram" not in json.dumps(mgr_payload)
          assert (
              await client.get(f"/api/v1/ai/leave/request/{lr_sales.id}", headers=_auth_headers(mgr_user))
 -        ).status_code == 403
 +        ).status_code == 404
++        scoped_detail = await client.get(
++            f"/api/v1/ai/leave/request/{lr_emp2.id}", headers=_auth_headers(mgr_user)
++        )
++        assert scoped_detail.status_code == 200
++        assert scoped_detail.json()["data"]["reason"] == "Restricted to HR and the employee."
++        assert "Dental surgery" not in json.dumps(scoped_detail.json())
  
          # 5. HR Admin -> company-wide scope including Engineering & Sales
          r_hr = await client.get("/api/v1/ai/leave-assistant", headers=_auth_headers(hr_user))
-@@ -781,7 +781,7 @@ async def test_ai_chat_analyze_persistence_guardrails_and_503_failure(pg_ctx, mo
+@@ -781,7 +787,7 @@ async def test_ai_chat_analyze_persistence_guardrails_and_503_failure(pg_ctx, mo
              "app.services.ai_leave_service.get_llm_client",
              lambda: _StubLLMClient(
                  chat_resp="Based on your R&D Annual Leave balance, you have 1.0 EARNED days remaining.",
@@ -1352,7 +1540,7 @@ index ff434ea..45cb012 100644
              ),
          )
          r_chat = await client.post(
-@@ -814,16 +814,18 @@ async def test_ai_chat_analyze_persistence_guardrails_and_503_failure(pg_ctx, mo
+@@ -814,16 +820,18 @@ async def test_ai_chat_analyze_persistence_guardrails_and_503_failure(pg_ctx, mo
              ).scalars().all()
              assert len(rows) == 1
  
@@ -1374,7 +1562,7 @@ index ff434ea..45cb012 100644
          monkeypatch.setattr(
              "app.services.ai_leave_service.get_llm_client",
              lambda: _StubLLMClient(raise_exc=LLMUnavailableError(reason="Ollama offline", provider="ollama")),
-@@ -840,7 +842,21 @@ async def test_ai_chat_analyze_persistence_guardrails_and_503_failure(pg_ctx, mo
+@@ -840,7 +848,21 @@ async def test_ai_chat_analyze_persistence_guardrails_and_503_failure(pg_ctx, mo
              json={"leave_request_id": str(lr.id)},
              headers=_auth_headers(hr_user),
          )
@@ -1397,7 +1585,7 @@ index ff434ea..45cb012 100644
  
          # Empty LLM string -> also clean 503 (not fake success)
          monkeypatch.setattr(
-@@ -890,3 +906,62 @@ async def test_ai_chat_analyze_persistence_guardrails_and_503_failure(pg_ctx, mo
+@@ -890,3 +912,68 @@ async def test_ai_chat_analyze_persistence_guardrails_and_503_failure(pg_ctx, mo
              co_hols = await agent.get_upcoming_holidays(co.id)
              assert [h["name"] for h in co_hols] == ["Quantum Symposium"]
              assert await agent.get_upcoming_holidays(None) == []
@@ -1460,3 +1648,9 @@ index ff434ea..45cb012 100644
 +        )).json()["data"]
 +        assert trends["data"][0]["leave_count"] == 2
 +        assert trends["data"][0]["days_sum"] == 1.5
++        filtered = (await client.get(
++            "/api/v1/ai/leave/trends", headers=headers,
++            params={"start_date": today.isoformat(), "end_date": today.isoformat(),
++                    "employee_id": str(employees[2].id), "leave_status": "APPROVED"},
++        )).json()["data"]
++        assert filtered["data"] == []

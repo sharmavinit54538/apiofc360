@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance.services.validation_service import attendance_period_block_reason
@@ -215,6 +215,7 @@ class AILeaveService:
         *,
         department_id: Optional[uuid.UUID] = None,
         allowed_employee_ids: Optional[List[uuid.UUID]] = None,
+        target_date: Optional[date] = None,
     ) -> TeamAvailabilityResponse:
         if company_id is None:
             raise AppException(message="Company context required.", status_code=403)
@@ -222,6 +223,7 @@ class AILeaveService:
             company_id=company_id,
             allowed_employee_ids=allowed_employee_ids,
             department_id=department_id,
+            target_date=target_date,
         )
         return TeamAvailabilityResponse(**data)
 
@@ -237,6 +239,8 @@ class AILeaveService:
         leave_type: Optional[str] = None,
         leave_status: str = "APPROVED",
         group_by: str = "monthly",
+        location: Optional[str] = None,
+        reporting_manager_id: Optional[uuid.UUID] = None,
     ) -> LeaveTrendsResponse:
         if company_id is None:
             raise AppException(message="Company context required.", status_code=403)
@@ -250,6 +254,8 @@ class AILeaveService:
             leave_type=leave_type,
             leave_status=leave_status,
             group_by=group_by,
+            location=location,
+            reporting_manager_id=reporting_manager_id,
         )
         return LeaveTrendsResponse(
             period=trends_raw["period"],
@@ -268,6 +274,8 @@ class AILeaveService:
         employee_id: Optional[uuid.UUID] = None,
         leave_type: Optional[str] = None,
         leave_status: str = "APPROVED",
+        location: Optional[str] = None,
+        reporting_manager_id: Optional[uuid.UUID] = None,
     ) -> LeaveAnalyticsResponse:
         if company_id is None:
             raise AppException(message="Company context required.", status_code=403)
@@ -280,6 +288,8 @@ class AILeaveService:
             employee_id=employee_id,
             leave_type=leave_type,
             leave_status=leave_status,
+            location=location,
+            reporting_manager_id=reporting_manager_id,
         )
         return LeaveAnalyticsResponse(**analytics_raw)
 
@@ -297,6 +307,18 @@ class AILeaveService:
         ]
         if ctx.allowed_employee_ids is not None:
             conditions.append(LeaveRequest.employee_id.in_(ctx.allowed_employee_ids))
+        if ctx.scope == "team":
+            reason_column = case(
+                (LeaveRequest.employee_id == ctx.employee_id, LeaveRequest.reason),
+                else_=literal("Restricted to HR and the employee."),
+            ).label("reason")
+            rejection_column = case(
+                (LeaveRequest.employee_id == ctx.employee_id, LeaveRequest.rejection_reason),
+                else_=literal(None),
+            ).label("rejection_reason")
+        else:
+            reason_column = LeaveRequest.reason
+            rejection_column = LeaveRequest.rejection_reason
         row = (
             await self.session.execute(
                 select(
@@ -306,9 +328,9 @@ class AILeaveService:
                     LeaveRequest.start_date,
                     LeaveRequest.end_date,
                     LeaveRequest.total_days,
-                    LeaveRequest.reason,
+                    reason_column,
                     LeaveRequest.status,
-                    LeaveRequest.rejection_reason,
+                    rejection_column,
                     LeaveRequest.created_at,
                     Employee.company_id,
                     Employee.first_name,
@@ -323,10 +345,6 @@ class AILeaveService:
         if not row:
             raise NotFoundException(message="Leave request not found.")
 
-        # A manager may assess dates and coverage but has no implicit right to
-        # confidential medical or personal reasons.
-        show_reason = ctx.scope != "team" or row.employee_id == ctx.employee_id
-
         return LeaveRequestDetailResponse(
             id=row.id,
             employee_id=row.employee_id,
@@ -336,9 +354,9 @@ class AILeaveService:
             start_date=row.start_date.strftime("%Y-%m-%d"),
             end_date=row.end_date.strftime("%Y-%m-%d"),
             total_days=float(row.total_days or 0),
-            reason=row.reason if show_reason else "Restricted to HR and the employee.",
+            reason=row.reason,
             status=row.status,
-            rejection_reason=row.rejection_reason if show_reason else None,
+            rejection_reason=row.rejection_reason,
             created_at=row.created_at.strftime("%Y-%m-%d %H:%M:%S") if row.created_at else "",
         )
 

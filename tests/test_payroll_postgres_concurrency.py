@@ -63,7 +63,7 @@ async def _seed_run(session_factory):
             employee_id=f"PGEMP-{employee_id.hex[:12]}", first_name="Test",
             last_name="Employee", personal_email=f"{employee_id.hex}@example.test",
             phone="9876543210", department="Payroll Test", designation="Test",
-            joining_date=date(2024, 1, 1), status="ACTIVE", is_deleted=False,
+            gender="MALE", joining_date=date(2024, 1, 1), status="ACTIVE", is_deleted=False,
         )
         compensation = Compensation(
             id=uuid.uuid4(), company_id=company_id, employee_id=employee_id,

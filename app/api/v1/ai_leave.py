@@ -246,7 +246,7 @@ async def get_approval_suggestions(
     )
     return APIResponse[LeaveApprovalSuggestionsResponse](
         success=True,
-        message="Leave approval suggestions fetched successfully.",
+        message="Pending leave review facts retrieved.",
         data=data,
         errors=None,
     )
@@ -427,7 +427,9 @@ async def analyze_leave_request(
     data = await service.analyze_leave_request(leave_request_id=payload.leave_request_id, ctx=ctx)
     return APIResponse[ApprovalSuggestionItem](
         success=True,
-        message="Leave request analysis completed successfully.",
+        message=("AI analysis unavailable; human review required."
+                 if data.recommendation == "ANALYSIS_UNAVAILABLE"
+                 else "Leave request analysis completed successfully."),
         data=data,
         errors=None,
     )
@@ -482,7 +484,7 @@ async def generate_approval_suggestions(
     )
     return APIResponse[LeaveApprovalSuggestionsResponse](
         success=True,
-        message="Approval suggestions generated successfully.",
+        message="Pending leave review facts retrieved.",
         data=data,
         errors=None,
     )

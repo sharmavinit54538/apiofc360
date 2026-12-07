@@ -151,6 +151,42 @@ class PayrollCycleService:
         return cycle
 
     @classmethod
+    async def _assert_no_immutable_runs(
+        cls,
+        session: AsyncSession,
+        cycle_id: uuid.UUID,
+        *,
+        detail: str,
+    ) -> None:
+        from app.models.payroll import PayrollRun, Payslip
+
+        immutable_run = (
+            await session.execute(
+                select(PayrollRun.id)
+                .where(
+                    PayrollRun.period_id == cycle_id,
+                    (
+                        PayrollRun.is_locked.is_(True)
+                        | PayrollRun.status.in_(
+                            ("APPROVED", "FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID")
+                        )
+                    ),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        paid_slip = (
+            await session.execute(
+                select(Payslip.id)
+                .join(PayrollRun, PayrollRun.id == Payslip.payroll_run_id)
+                .where(PayrollRun.period_id == cycle_id, Payslip.payment_status == "PAID")
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if immutable_run is not None or paid_slip is not None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+    @classmethod
     async def reopen_cycle(
         cls,
         session: AsyncSession,
@@ -168,6 +204,12 @@ class PayrollCycleService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Period in '{cycle.status}' state cannot be reopened.",
             )
+
+        await cls._assert_no_immutable_runs(
+            session,
+            cycle_id,
+            detail="Cannot reopen payroll period with approved, finalized, locked, or paid payroll runs.",
+        )
 
         old_status = cycle.status
         cycle.status = "OPEN"
@@ -286,6 +328,16 @@ class PayrollCycleService:
         cycle = await cls.get_cycle(session, cycle_id, company_id=company_id)
         if cycle.attendance_locked_at is None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Attendance is not locked for this period.")
+        if cycle.is_locked or cycle.status in ("LOCKED", "CLOSED"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Cannot unlock attendance while payroll period is '{cycle.status}'.",
+            )
+        await cls._assert_no_immutable_runs(
+            session,
+            cycle_id,
+            detail="Cannot unlock attendance for a period with approved, finalized, locked, or paid payroll runs.",
+        )
         cycle.attendance_locked_at = None
         cycle.attendance_locked_by = None
         cycle.unlock_reason = reason.strip()

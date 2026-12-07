@@ -41,6 +41,10 @@ class ForecastItem(BaseModel):
     confirmed_employee_absences: int = 0
     pending_requests: int = 0
     predicted_additional_absences: Optional[float] = None
+    confirmed_leave_days: float = 0.0
+    department_breakdown: dict[str, float] = Field(default_factory=dict)
+    expected_available_workforce: Optional[float] = None
+    potential_staffing_shortage: Optional[bool] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -55,6 +59,7 @@ class LeaveForecastResponse(BaseModel):
     status: str = "INSUFFICIENT_DATA"
     methodology: str = "Observed approved and pending requests; historical prediction requires sufficient prior data."
     historical_request_count: int = 0
+    data_coverage: dict[str, Any] = Field(default_factory=dict)
     prediction_uncertainty: Optional[str] = None
     last_updated: Optional[str] = None
 
@@ -142,6 +147,7 @@ class TeamAvailabilityResponse(BaseModel):
     """Team Availability Analysis metrics."""
 
     total_employees: int = 0
+    target_date: Optional[date] = None
     available_count: int = 0
     on_leave_count: int = 0
     availability_percentage: Optional[float] = None

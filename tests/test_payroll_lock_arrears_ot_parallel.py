@@ -62,7 +62,7 @@ TEST_TABLES = (
     "shift_allowance_policies", "comp_off_ledgers", "arrear_ledgers",
     "parallel_payroll_comparison_reports", "statutory_compliance_configs",
     "employee_investment_declarations", "employee_ytd_salaries", "pay_components",
-    "payroll_audit_logs",
+    "full_and_final_settlements", "payroll_audit_logs",
 )
 
 
@@ -100,7 +100,7 @@ def _employee(company_id: uuid.UUID, code: str = "EMP-001") -> Employee:
         id=uuid.uuid4(), company_id=company_id, employee_id=code,
         first_name="Asha", last_name="Sharma", personal_email=f"{code}-{uuid.uuid4().hex[:5]}@example.com",
         phone="9876543210", department="Engineering", designation="Engineer",
-        joining_date=date(2024, 1, 10), pan_number="ABCDE1234F",
+        gender="FEMALE", joining_date=date(2024, 1, 10), pan_number="ABCDE1234F",
     )
 
 
@@ -391,7 +391,7 @@ async def _seed_net_edge_run(
         pf_enabled=statutory_enabled, esi_enabled=statutory_enabled,
         employee_pf_rate=Decimal("0.12"), employer_pf_rate=Decimal("0.12"),
         employee_esi_rate=Decimal("0.0075"), employer_esi_rate=Decimal("0.0325"),
-        pt_state="MAHARASHTRA", pt_slabs=[], default_tax_regime="NEW",
+        pt_state="UP", pt_slabs=[], default_tax_regime="NEW",
         lop_basis="CALENDAR_DAYS", effective_from=date(2020, 1, 1),
     )
     db_session.add_all([period, run, config])

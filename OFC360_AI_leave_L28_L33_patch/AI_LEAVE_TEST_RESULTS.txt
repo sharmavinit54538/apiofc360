@@ -20,6 +20,18 @@ Combined regression:
   do not model a concurrently added leave-policy assignment path and whose
   attendance fixture omits leave.employee. These tests were not weakened.
 
+Additional Leave Management regression:
+  python -m pytest tests/test_leave_management_module.py -q
+  9 passed, 6 failed, 0 skipped. The failing mocks do not model the newly
+  introduced leave-policy assignment/financial ownership paths. No AI Leave
+  code was changed to make these unrelated mocks pass.
+
+Final targeted PostgreSQL checks after schema and SQL redaction changes:
+  python -m pytest tests/test_ai_leave_assistant_hardening.py::test_forecast_trends_and_fractional_capacity_from_postgres -q
+  1 passed.
+  python -m pytest tests/test_ai_leave_assistant_hardening.py::test_rbac_auth_and_self_scoping -q
+  1 passed.
+
 No large-organization performance benchmark was run. No production DB was used.
 
 Installer verification:

@@ -9,12 +9,12 @@
     {
       "path": "app/api/v1/ai_leave.py",
       "source_sha256": "029c6667a89102e7901ce2c1c68c56de3577902d22d70c58b558d2c22780952f",
-      "target_sha256": "a3a3d55bb16c3cfcc1d9aee34027f765034b80cd1430e41aa14b264fe8a23fd0"
+      "target_sha256": "23378fa00e06e179d0ff7ed96ea07ee4443e012cfd214fc8a5dc1c4eff8155ad"
     },
     {
       "path": "app/repositories/ai_leave_repository.py",
       "source_sha256": "a6e58f98943770b0e969076c069508c84ef948a340e439d32a04f44204847570",
-      "target_sha256": "f8742ab81719e2cf9534811e501e472ef220090846aa9125f8fce314ee002f36"
+      "target_sha256": "66aff1d086ac29fe6f3eb23e48f6142f9eb2980928c40d07729de48e7207184a"
     },
     {
       "path": "app/routers/leave_assistant.py",
@@ -24,12 +24,12 @@
     {
       "path": "app/schemas/ai_leave.py",
       "source_sha256": "53425528de00a2e32340645d0ef58fde7cb9dca57e0cadd7e3f83a63a87890bf",
-      "target_sha256": "cea7379a4f394a8998da0d19c145872971cba0e7939e12259742183a307f1fea"
+      "target_sha256": "436db96f86803143fc1cc89b74dca40d5165b976a741c6df1263aa79e4903518"
     },
     {
       "path": "app/services/ai_leave_service.py",
       "source_sha256": "01fb1dd204dddc7e4bf1ea1ec8a23ed9a124e5ce7510564f7263b74d136ded0e",
-      "target_sha256": "2192789c77f8e403828d104d6064df8419f6c3f91b1bd2895ee958b5cf154069"
+      "target_sha256": "31dd63090356ed87a574796df615901cd5225d771bde41b3e3da12e27f600301"
     },
     {
       "path": "app/services/leave_assistant_access.py",
@@ -39,7 +39,7 @@
     {
       "path": "tests/test_ai_leave_assistant_hardening.py",
       "source_sha256": "964cfaee47300208ee6a8ddda35a4ead2edf05318f33de4bbce86c0814764654",
-      "target_sha256": "9014aac77e38e5e175a16b7636cc716d72f01ad6b67ea8094a02520f1512670d"
+      "target_sha256": "af1c8945f64c47e06c9f01fa8df3ac1d37ab28532f181cde5f9869f921d5e7d9"
     }
   ]
 }
