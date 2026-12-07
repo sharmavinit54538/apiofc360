@@ -27,12 +27,14 @@ from app.db.database import get_db_session
 from app.schemas.payroll_v2.statutory import (
     ChallanRecordRequest,
     EmployeePfUpdateRequest,
+    ExternalCaSignoffDecisionRequest,
     StatutoryCaSignoffRequest,
     StatutoryConfigRequest,
     StatutoryReportRequest,
     StatutorySimulationRequest,
 )
 from app.services.payroll.statutory_service import StatutoryService
+from app.services.payroll.statutory_ca_signoff_service import StatutoryCaSignoffService
 from app.services.payroll.statutory_returns_service import StatutoryReturnsService
 from app.services.compliance_monitor_service import ComplianceMonitorService
 from app.workers.payroll_tasks import dispatch_statutory_report
@@ -155,6 +157,71 @@ async def ca_signoff_statutory_config(
         actor_role=_role(claims),
     )
     return _ok(result, "CA / payroll-expert validation sign-off recorded successfully")
+
+
+@router.post(
+    "/statutory/ca-signoff/external",
+    summary="Record independent external CA / legal compliance review decision",
+)
+async def record_external_ca_signoff(
+    payload: ExternalCaSignoffDecisionRequest,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    """Persist immutable external CA/legal attestation with official references and rule hash."""
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    try:
+        r_date = date.fromisoformat(payload.review_date)
+        e_date = date.fromisoformat(payload.expiry_date) if payload.expiry_date else None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="review_date / expiry_date must be YYYY-MM-DD.") from exc
+    res = await StatutoryCaSignoffService.record_decision(
+        db,
+        company_id=c_uuid,
+        decision=payload.decision,
+        reviewer_name=payload.reviewer_name,
+        reviewer_qualification=payload.reviewer_qualification,
+        reviewer_membership_no=payload.reviewer_membership_no,
+        reviewer_organization=payload.reviewer_organization,
+        reviewer_email=payload.reviewer_email,
+        review_date=r_date,
+        expiry_date=e_date,
+        jurisdictions=payload.jurisdictions,
+        scopes=payload.scopes,
+        official_references=payload.official_references,
+        certificate_ref=payload.certificate_ref,
+        evidence_ref=payload.evidence_ref,
+        formula_version=payload.formula_version,
+        scope_limitations=payload.scope_limitations,
+        comments=payload.comments,
+        submitted_by=_uid(claims),
+        submitted_by_role=_role(claims),
+    )
+    return _ok(res, f"Independent CA/legal {res['status'].lower()} recorded successfully")
+
+
+@router.get("/statutory/ca-signoff/status", summary="Check tenant CA / legal statutory compliance release gate")
+async def get_ca_signoff_gate_status(
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_REPORTS)
+    c_uuid = _require_tenant_id(claims)
+    gate = await StatutoryCaSignoffService.get_gate_status(db, company_id=c_uuid)
+    return _ok(gate, "CA statutory compliance gate status retrieved")
+
+
+@router.get("/statutory/ca-signoff/history", summary="List immutable CA / legal compliance sign-off audit history")
+async def list_ca_signoff_history(
+    limit: int = Query(50, ge=1, le=200),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SETTINGS_MANAGE, PAYROLL_REPORTS)
+    c_uuid = _require_tenant_id(claims)
+    rows = await StatutoryCaSignoffService.list_history(db, company_id=c_uuid, limit=limit)
+    return _ok(rows, "CA statutory compliance review history retrieved")
 
 
 # 3. POST /api/v2/payroll/statutory/simulate

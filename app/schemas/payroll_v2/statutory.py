@@ -107,6 +107,27 @@ class StatutoryCaSignoffRequest(PayrollBaseModel):
         return cleaned
 
 
+class ExternalCaSignoffDecisionRequest(PayrollBaseModel):
+    """Independent CA / legal reviewer compliance decision (Task 07)."""
+
+    decision: str = Field(..., description="APPROVED or REJECTED")
+    reviewer_name: str = Field(..., alias="reviewerName", min_length=3, max_length=150)
+    reviewer_qualification: str = Field(..., alias="reviewerQualification", min_length=2, max_length=100)
+    reviewer_membership_no: str = Field(..., alias="reviewerMembershipNo", min_length=3, max_length=80)
+    reviewer_organization: str = Field(..., alias="reviewerOrganization", min_length=3, max_length=200)
+    reviewer_email: Optional[str] = Field(None, alias="reviewerEmail", max_length=200)
+    review_date: str = Field(..., alias="reviewDate", description="ISO YYYY-MM-DD")
+    expiry_date: Optional[str] = Field(None, alias="expiryDate", description="ISO YYYY-MM-DD")
+    jurisdictions: List[str] = Field(..., min_length=1)
+    scopes: Optional[List[str]] = None
+    official_references: List[str] = Field(..., alias="officialReferences", min_length=1)
+    certificate_ref: str = Field(..., alias="certificateRef", min_length=3, max_length=120)
+    evidence_ref: str = Field(..., alias="evidenceRef", min_length=3, max_length=500)
+    formula_version: Optional[str] = Field(None, alias="formulaVersion", max_length=50)
+    scope_limitations: Optional[str] = Field(None, alias="scopeLimitations", max_length=1000)
+    comments: Optional[str] = Field(None, max_length=1000)
+
+
 class StatutorySimulationRequest(PayrollBaseModel):
     basic_monthly_paise: int = Field(2500000, alias="basicMonthlyPaise")
     hra_monthly_paise: int = Field(1000000, alias="hraMonthlyPaise")

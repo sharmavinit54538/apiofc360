@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 from fastapi import APIRouter, Body, Query, Depends
 from sqlalchemy import select, func, desc
@@ -353,29 +354,32 @@ async def get_salary_processing_analytics(
     )
     payslips = (await db.execute(stmt)).scalars().all()
 
-    dept_map: dict[str, float] = {}
-    total_ctc = 0.0
-    net_pays: list[float] = []
+    dept_map: dict[str, Decimal] = {}
+    total_ctc = Decimal("0")
+    net_pays: list[Decimal] = []
 
     for p in payslips:
         d = p.employee.department if p.employee and p.employee.department else "General"
-        dept_map[d] = dept_map.get(d, 0.0) + float(p.gross_earnings)
-        net_pays.append(float(p.net_pay))
-        total_ctc += float(p.gross_earnings)
+        gross_dec = Decimal(str(p.gross_earnings or 0))
+        net_dec = Decimal(str(p.net_pay or 0))
+        dept_map[d] = dept_map.get(d, Decimal("0")) + gross_dec
+        net_pays.append(net_dec)
+        total_ctc += gross_dec
 
-    avg_salary = round(sum(net_pays) / len(net_pays), 2) if net_pays else 0.0
+    q2 = Decimal("0.01")
+    avg_salary = float((sum(net_pays, Decimal("0")) / Decimal(len(net_pays))).quantize(q2, rounding=ROUND_HALF_UP)) if net_pays else 0.0
     sorted_net = sorted(net_pays)
-    median_salary = sorted_net[len(sorted_net) // 2] if sorted_net else 0.0
+    median_salary = float(sorted_net[len(sorted_net) // 2].quantize(q2, rounding=ROUND_HALF_UP)) if sorted_net else 0.0
 
-    dept_dist = [{"department": k, "cost": round(v, 2)} for k, v in dept_map.items()]
+    dept_dist = [{"department": k, "cost": float(v.quantize(q2, rounding=ROUND_HALF_UP))} for k, v in dept_map.items()]
 
     data = {
         "cost_trend": dept_dist,
         "department_distribution": dept_dist,
         "month_over_month_change": 0.0,
         "avg_salary": avg_salary,
-        "median_salary": round(median_salary, 2),
-        "total_ctc": round(total_ctc, 2),
+        "median_salary": median_salary,
+        "total_ctc": float(total_ctc.quantize(q2, rounding=ROUND_HALF_UP)),
     }
     return success_response(data, "Analytics retrieved.")
 

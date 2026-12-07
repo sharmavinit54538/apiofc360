@@ -250,63 +250,75 @@ async def test_long_leave_type_review_migration_and_atomic_rollback(pg_session: 
     approval_id, rejection_id, employee_id = approval.id, rejection.id, employee.id
     reviewer_id, company_id = reviewer.id, company.id
 
-    # Recreate the old schema in a disposable cluster only.
-    async with pg_session.bind.begin() as connection:
-        def downgrade(sync_connection):
-            with Operations.context(MigrationContext.configure(sync_connection)):
-                migration.downgrade()
-        await connection.run_sync(downgrade)
+    try:
+        # Recreate the old schema in a disposable cluster only.
+        async with pg_session.bind.begin() as connection:
+            def downgrade(sync_connection):
+                with Operations.context(MigrationContext.configure(sync_connection)):
+                    migration.downgrade()
+            await connection.run_sync(downgrade)
 
-    with pytest.raises(DBAPIError) as error:
-        await LeaveService(pg_session).review_leave(
+        with pytest.raises(DBAPIError) as error:
+            await LeaveService(pg_session).review_leave(
+                approval_id, "APPROVED", reviewer_id, "hr_admin", company_id,
+            )
+        assert getattr(error.value.orig, "sqlstate", None) == "22001"
+        await pg_session.rollback()
+        row = (await pg_session.execute(text(
+            "SELECT status FROM leave_requests WHERE id = :id"
+        ), {"id": approval_id})).scalar_one()
+        used = (await pg_session.execute(text(
+            "SELECT used_days FROM employee_leave_policies WHERE employee_id = :id"
+        ), {"id": employee_id})).scalar_one()
+        attendance_count = (await pg_session.execute(text(
+            "SELECT count(*) FROM attendances WHERE employee_id = :id"
+        ), {"id": employee_id})).scalar_one()
+        assert (row, used, attendance_count) == ("PENDING", Decimal("0.0"), 0)
+        await pg_session.rollback()
+
+        async with pg_session.bind.begin() as connection:
+            def upgrade(sync_connection):
+                with Operations.context(MigrationContext.configure(sync_connection)):
+                    migration.upgrade()
+            await connection.run_sync(upgrade)
+
+        reviewed = await LeaveService(pg_session).review_leave(
             approval_id, "APPROVED", reviewer_id, "hr_admin", company_id,
         )
-    assert getattr(error.value.orig, "sqlstate", None) == "22001"
-    await pg_session.rollback()
-    row = (await pg_session.execute(text(
-        "SELECT status FROM leave_requests WHERE id = :id"
-    ), {"id": approval_id})).scalar_one()
-    used = (await pg_session.execute(text(
-        "SELECT used_days FROM employee_leave_policies WHERE employee_id = :id"
-    ), {"id": employee_id})).scalar_one()
-    attendance_count = (await pg_session.execute(text(
-        "SELECT count(*) FROM attendances WHERE employee_id = :id"
-    ), {"id": employee_id})).scalar_one()
-    assert (row, used, attendance_count) == ("PENDING", Decimal("0.0"), 0)
-    await pg_session.rollback()
-
-    async with pg_session.bind.begin() as connection:
-        def upgrade(sync_connection):
-            with Operations.context(MigrationContext.configure(sync_connection)):
-                migration.upgrade()
-        await connection.run_sync(upgrade)
-
-    reviewed = await LeaveService(pg_session).review_leave(
-        approval_id, "APPROVED", reviewer_id, "hr_admin", company_id,
-    )
-    assert reviewed.status == "APPROVED"
-    attendance_status = (await pg_session.execute(text(
-        "SELECT status FROM attendances WHERE employee_id = :id AND date = :day"
-    ), {"id": employee_id, "day": start})).scalar_one()
-    assert attendance_status == leave_type
-    assert (await pg_session.execute(text(
-        "SELECT used_days FROM employee_leave_policies WHERE employee_id = :id"
-    ), {"id": employee_id})).scalar_one() == Decimal("2.0")
-    repeated = await LeaveService(pg_session).review_leave(
-        approval_id, "APPROVED", reviewer_id, "hr_admin", company_id,
-    )
-    assert repeated.status == "APPROVED"
-    assert (await pg_session.execute(text(
-        "SELECT count(*) FROM attendances WHERE employee_id = :id AND leave_request_id = :leave_id"
-    ), {"id": employee_id, "leave_id": approval_id})).scalar_one() == 2
-    rejected = await LeaveService(pg_session).review_leave(
-        rejection_id, "REJECTED", reviewer_id, "hr_admin", company_id,
-        rejection_reason="Synthetic reason",
-    )
-    assert rejected.status == "REJECTED"
-    assert (await pg_session.execute(text(
-        "SELECT used_days FROM employee_leave_policies WHERE employee_id = :id"
-    ), {"id": employee_id})).scalar_one() == Decimal("2.0")
+        assert reviewed.status == "APPROVED"
+        attendance_status = (await pg_session.execute(text(
+            "SELECT status FROM attendances WHERE employee_id = :id AND date = :day"
+        ), {"id": employee_id, "day": start})).scalar_one()
+        assert attendance_status == leave_type
+        assert (await pg_session.execute(text(
+            "SELECT used_days FROM employee_leave_policies WHERE employee_id = :id"
+        ), {"id": employee_id})).scalar_one() == Decimal("2.0")
+        repeated = await LeaveService(pg_session).review_leave(
+            approval_id, "APPROVED", reviewer_id, "hr_admin", company_id,
+        )
+        assert repeated.status == "APPROVED"
+        assert (await pg_session.execute(text(
+            "SELECT count(*) FROM attendances WHERE employee_id = :id AND leave_request_id = :leave_id"
+        ), {"id": employee_id, "leave_id": approval_id})).scalar_one() == 2
+        rejected = await LeaveService(pg_session).review_leave(
+            rejection_id, "REJECTED", reviewer_id, "hr_admin", company_id,
+            rejection_reason="Synthetic reason",
+        )
+        assert rejected.status == "REJECTED"
+        assert (await pg_session.execute(text(
+            "SELECT used_days FROM employee_leave_policies WHERE employee_id = :id"
+        ), {"id": employee_id})).scalar_one() == Decimal("2.0")
+    finally:
+        await pg_session.rollback()
+        async with pg_session.bind.begin() as connection:
+            def ensure_upgraded(sync_connection):
+                with Operations.context(MigrationContext.configure(sync_connection)):
+                    migration.upgrade()
+            await connection.run_sync(ensure_upgraded)
+            await connection.execute(
+                text("DELETE FROM attendances WHERE employee_id = :id"),
+                {"id": employee_id},
+            )
 
 async def test_compliance_due_date_and_perf_index_migrations_preserve_data(pg_cluster_url):
     """Simulate drifted DB missing filing_frequency/metadata columns & indexes, run migrations, and verify row preservation."""

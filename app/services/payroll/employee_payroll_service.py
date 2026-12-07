@@ -16,13 +16,14 @@ from app.models.employee_bank_account import EmployeeBankAccount
 from app.models.payroll import EmployeeInvestmentDeclaration, Payslip, StatutoryComplianceConfig
 from app.models.payroll_models import Compensation
 from app.services.payroll.audit_service import PayrollAuditService
+from app.services.payroll.money import as_decimal, paise_to_rupees, rupees_to_paise
 from app.services.payroll.payslip_service import PayslipService
 
 logger = logging.getLogger(__name__)
 
 
 def _format_inr(paise: int) -> str:
-    rupees = paise / 100.0
+    rupees = paise_to_rupees(paise)
     return f"₹{rupees:,.2f}"
 
 
@@ -73,7 +74,7 @@ class EmployeePayrollService:
                 "gross_earnings": float(p.gross_earnings or 0),
                 "total_deductions": float(p.total_deductions or 0),
                 "net_pay": float(p.net_pay or 0),
-                "net_pay_paise": int(round(float(p.net_pay or 0) * 100)),
+                "net_pay_paise": rupees_to_paise(p.net_pay or 0),
                 "status": p.payment_status or "PENDING",
                 "pdf_path": p.pdf_path,
             }
@@ -84,9 +85,9 @@ class EmployeePayrollService:
 
         latest_payslip_obj = None
         if latest_ps:
-            gross_p = int(round(float(latest_ps.gross_earnings or 0) * 100))
-            ded_p = int(round(float(latest_ps.total_deductions or 0) * 100))
-            net_p = int(round(float(latest_ps.net_pay or 0) * 100))
+            gross_p = rupees_to_paise(latest_ps.gross_earnings or 0)
+            ded_p = rupees_to_paise(latest_ps.total_deductions or 0)
+            net_p = rupees_to_paise(latest_ps.net_pay or 0)
             latest_payslip_obj = {
                 "runId": str(latest_ps.payroll_run_id),
                 "periodName": f"{latest_ps.period_month:02d}/{latest_ps.period_year}",
@@ -133,16 +134,17 @@ class EmployeePayrollService:
         ).upper()
         declared_ex_paise = 0
         if decl:
-            declared_ex_paise = int(round((
-                float(decl.section_80c or 0)
-                + float(decl.section_80d or 0)
-                + float(decl.section_80ccd1b_nps or 0)
-                + float(decl.home_loan_interest_24b or 0)
-                + float(decl.section_80g or 0)
-                + float(decl.hra_claimed or 0)
-                + float(decl.lta_claimed or 0)
-                + float(decl.other_deductions or 0)
-            ) * 100))
+            total_decl = (
+                as_decimal(decl.section_80c or 0)
+                + as_decimal(decl.section_80d or 0)
+                + as_decimal(decl.section_80ccd1b_nps or 0)
+                + as_decimal(decl.home_loan_interest_24b or 0)
+                + as_decimal(decl.section_80g or 0)
+                + as_decimal(decl.hra_claimed or 0)
+                + as_decimal(decl.lta_claimed or 0)
+                + as_decimal(decl.other_deductions or 0)
+            )
+            declared_ex_paise = rupees_to_paise(total_decl)
 
         bank_acc = (
             await session.execute(

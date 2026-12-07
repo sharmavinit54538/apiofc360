@@ -23,165 +23,69 @@ from app.services.payroll.lwf_catalog import LWF_CATALOG
 CONSTITUTIONAL_PT_ANNUAL_CAP_PAISE = 250_000  # Rs 2,500 per Article 276(2)
 
 
+_TN_REVISION_DATE = date(2024, 10, 1)
+_TN_LEGACY_SLABS = (
+    (0, 2_100_000, 0),
+    (2_100_100, 3_000_000, 13_500),
+    (3_000_100, 4_500_000, 31_500),
+    (4_500_100, 6_000_000, 69_000),
+    (6_000_100, 7_500_000, 102_500),
+    (7_500_100, None, 125_000),
+)
+_TN_REVISED_SLABS = (
+    (0, 2_100_000, 0),
+    (2_100_100, 3_000_000, 18_000),
+    (3_000_100, 4_500_000, 42_500),
+    (4_500_100, 6_000_000, 93_000),
+    (6_000_100, 7_500_000, 102_500),
+    (7_500_100, None, 125_000),
+)
+
+
+def _tn_corp(
+    name: str,
+    district: str,
+    aliases: tuple[str, ...],
+    *,
+    return_form: str = "TN ULB Rule 277 Form 14",
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "district": district,
+        "aliases": aliases,
+        "revision_date": _TN_REVISION_DATE,
+        "legacy_slabs": _TN_LEGACY_SLABS,
+        "revised_slabs": _TN_REVISED_SLABS,
+        "return_form": return_form,
+    }
+
+
 TN_MUNICIPALITIES: dict[str, dict[str, Any]] = {
-    "GCC": {
-        "name": "Greater Chennai Corporation",
-        "district": "Chennai",
-        "aliases": ("CHENNAI", "GCC", "GREATER CHENNAI CORPORATION", "MADRAS"),
-        "revision_date": date(2024, 10, 1),
-        "legacy_slabs": (
-            (0, 2_100_000, 0),
-            (2_100_100, 3_000_000, 13_500),
-            (3_000_100, 4_500_000, 31_500),
-            (4_500_100, 6_000_000, 69_000),
-            (6_000_100, 7_500_000, 102_500),
-            (7_500_100, None, 125_000),
-        ),
-        "revised_slabs": (
-            (0, 2_100_000, 0),
-            (2_100_100, 3_000_000, 18_000),
-            (3_000_100, 4_500_000, 42_500),
-            (4_500_100, 6_000_000, 93_000),
-            (6_000_100, 7_500_000, 102_500),
-            (7_500_100, None, 125_000),
-        ),
-        "return_form": "Form 14 / Form 15 (GCC PT)",
-    },
-    "COIMBATORE": {
-        "name": "Coimbatore City Municipal Corporation",
-        "district": "Coimbatore",
-        "aliases": ("COIMBATORE", "CCMC", "COIMBATORE CORPORATION"),
-        "revision_date": date(2024, 10, 1),
-        "legacy_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 13_500), (3_000_100, 4_500_000, 31_500),
-            (4_500_100, 6_000_000, 69_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "revised_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 18_000), (3_000_100, 4_500_000, 42_500),
-            (4_500_100, 6_000_000, 93_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "return_form": "TN ULB Rule 277 Form 14",
-    },
-    "MADURAI": {
-        "name": "Madurai City Municipal Corporation",
-        "district": "Madurai",
-        "aliases": ("MADURAI", "MADURAI CORPORATION"),
-        "revision_date": date(2024, 10, 1),
-        "legacy_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 13_500), (3_000_100, 4_500_000, 31_500),
-            (4_500_100, 6_000_000, 69_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "revised_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 18_000), (3_000_100, 4_500_000, 42_500),
-            (4_500_100, 6_000_000, 93_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "return_form": "TN ULB Rule 277 Form 14",
-    },
-    "TRICHY": {
-        "name": "Tiruchirappalli City Municipal Corporation",
-        "district": "Tiruchirappalli",
-        "aliases": ("TRICHY", "TIRUCHIRAPPALLI", "TRICHY CORPORATION"),
-        "revision_date": date(2024, 10, 1),
-        "legacy_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 13_500), (3_000_100, 4_500_000, 31_500),
-            (4_500_100, 6_000_000, 69_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "revised_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 18_000), (3_000_100, 4_500_000, 42_500),
-            (4_500_100, 6_000_000, 93_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "return_form": "TN ULB Rule 277 Form 14",
-    },
-    "SALEM": {
-        "name": "Salem City Municipal Corporation",
-        "district": "Salem",
-        "aliases": ("SALEM",),
-        "revision_date": date(2024, 10, 1),
-        "legacy_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 13_500), (3_000_100, 4_500_000, 31_500),
-            (4_500_100, 6_000_000, 69_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "revised_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 18_000), (3_000_100, 4_500_000, 42_500),
-            (4_500_100, 6_000_000, 93_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "return_form": "TN ULB Rule 277 Form 14",
-    },
-    "HOSUR": {
-        "name": "Hosur City Municipal Corporation",
-        "district": "Krishnagiri",
-        "aliases": ("HOSUR",),
-        "revision_date": date(2024, 10, 1),
-        "legacy_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 13_500), (3_000_100, 4_500_000, 31_500),
-            (4_500_100, 6_000_000, 69_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "revised_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 18_000), (3_000_100, 4_500_000, 42_500),
-            (4_500_100, 6_000_000, 93_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "return_form": "TN ULB Rule 277 Form 14",
-    },
-    "TIRUPPUR": {
-        "name": "Tiruppur City Municipal Corporation",
-        "district": "Tiruppur",
-        "aliases": ("TIRUPPUR", "TIRUPUR"),
-        "revision_date": date(2024, 10, 1),
-        "legacy_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 13_500), (3_000_100, 4_500_000, 31_500),
-            (4_500_100, 6_000_000, 69_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "revised_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 18_000), (3_000_100, 4_500_000, 42_500),
-            (4_500_100, 6_000_000, 93_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "return_form": "TN ULB Rule 277 Form 14",
-    },
-    "ERODE": {
-        "name": "Erode City Municipal Corporation",
-        "district": "Erode",
-        "aliases": ("ERODE",),
-        "revision_date": date(2024, 10, 1),
-        "legacy_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 13_500), (3_000_100, 4_500_000, 31_500),
-            (4_500_100, 6_000_000, 69_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "revised_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 18_000), (3_000_100, 4_500_000, 42_500),
-            (4_500_100, 6_000_000, 93_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "return_form": "TN ULB Rule 277 Form 14",
-    },
-    "TAMBARAM": {
-        "name": "Tambaram City Municipal Corporation",
-        "district": "Chengalpattu",
-        "aliases": ("TAMBARAM",),
-        "revision_date": date(2024, 10, 1),
-        "legacy_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 13_500), (3_000_100, 4_500_000, 31_500),
-            (4_500_100, 6_000_000, 69_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "revised_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 18_000), (3_000_100, 4_500_000, 42_500),
-            (4_500_100, 6_000_000, 93_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "return_form": "TN ULB Rule 277 Form 14",
-    },
-    "AVADI": {
-        "name": "Avadi City Municipal Corporation",
-        "district": "Thiruvallur",
-        "aliases": ("AVADI",),
-        "revision_date": date(2024, 10, 1),
-        "legacy_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 13_500), (3_000_100, 4_500_000, 31_500),
-            (4_500_100, 6_000_000, 69_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "revised_slabs": (
-            (0, 2_100_000, 0), (2_100_100, 3_000_000, 18_000), (3_000_100, 4_500_000, 42_500),
-            (4_500_100, 6_000_000, 93_000), (6_000_100, 7_500_000, 102_500), (7_500_100, None, 125_000),
-        ),
-        "return_form": "TN ULB Rule 277 Form 14",
-    },
+    "GCC": _tn_corp("Greater Chennai Corporation", "Chennai", ("CHENNAI", "GCC", "GREATER CHENNAI CORPORATION", "MADRAS"), return_form="Form 14 / Form 15 (GCC PT)"),
+    "COIMBATORE": _tn_corp("Coimbatore City Municipal Corporation", "Coimbatore", ("COIMBATORE", "CCMC", "COIMBATORE CORPORATION")),
+    "MADURAI": _tn_corp("Madurai City Municipal Corporation", "Madurai", ("MADURAI", "MADURAI CORPORATION")),
+    "TRICHY": _tn_corp("Tiruchirappalli City Municipal Corporation", "Tiruchirappalli", ("TRICHY", "TIRUCHIRAPPALLI", "TRICHY CORPORATION")),
+    "SALEM": _tn_corp("Salem City Municipal Corporation", "Salem", ("SALEM", "SALEM CORPORATION")),
+    "TIRUNELVELI": _tn_corp("Tirunelveli City Municipal Corporation", "Tirunelveli", ("TIRUNELVELI", "NELLAI")),
+    "VELLORE": _tn_corp("Vellore City Municipal Corporation", "Vellore", ("VELLORE",)),
+    "THOOTHUKUDI": _tn_corp("Thoothukudi City Municipal Corporation", "Thoothukudi", ("THOOTHUKUDI", "TUTICORIN")),
+    "TIRUPPUR": _tn_corp("Tiruppur City Municipal Corporation", "Tiruppur", ("TIRUPPUR", "TIRUPUR")),
+    "ERODE": _tn_corp("Erode City Municipal Corporation", "Erode", ("ERODE",)),
+    "DINDIGUL": _tn_corp("Dindigul City Municipal Corporation", "Dindigul", ("DINDIGUL",)),
+    "THANJAVUR": _tn_corp("Thanjavur City Municipal Corporation", "Thanjavur", ("THANJAVUR", "TANJORE")),
+    "HOSUR": _tn_corp("Hosur City Municipal Corporation", "Krishnagiri", ("HOSUR",)),
+    "NAGERCOIL": _tn_corp("Nagercoil City Municipal Corporation", "Kanyakumari", ("NAGERCOIL", "NAGERKOIL")),
+    "AVADI": _tn_corp("Avadi City Municipal Corporation", "Thiruvallur", ("AVADI",)),
+    "TAMBARAM": _tn_corp("Tambaram City Municipal Corporation", "Chengalpattu", ("TAMBARAM",)),
+    "SIVAKASI": _tn_corp("Sivakasi City Municipal Corporation", "Virudhunagar", ("SIVAKASI",)),
+    "KARUR": _tn_corp("Karur City Municipal Corporation", "Karur", ("KARUR",)),
+    "KANCHEEPURAM": _tn_corp("Kancheepuram City Municipal Corporation", "Kancheepuram", ("KANCHEEPURAM", "KANCHIPURAM")),
+    "CUDDALORE": _tn_corp("Cuddalore City Municipal Corporation", "Cuddalore", ("CUDDALORE",)),
+    "KUMBAKONAM": _tn_corp("Kumbakonam City Municipal Corporation", "Thanjavur", ("KUMBAKONAM",)),
+    "TIRUVANNAMALAI": _tn_corp("Tiruvannamalai City Municipal Corporation", "Tiruvannamalai", ("TIRUVANNAMALAI", "THIRUVANNAMALAI")),
+    "PUDUKKOTTAI": _tn_corp("Pudukkottai City Municipal Corporation", "Pudukkottai", ("PUDUKKOTTAI",)),
+    "NAMAKKAL": _tn_corp("Namakkal City Municipal Corporation", "Namakkal", ("NAMAKKAL",)),
+    "KARAIKUDI": _tn_corp("Karaikudi City Municipal Corporation", "Sivagangai", ("KARAIKUDI",)),
 }
 
 

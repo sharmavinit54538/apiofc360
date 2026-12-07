@@ -384,6 +384,7 @@ from app.models.payroll_models import (
     ParallelPayrollComparisonReport,
     PayrollPaymentTransaction,
     PayrollValidationException,
+    PayoutWebhookEvent,
 )
 from app.models.data_migration import DataMigrationBatch, DataMigrationRecord
 from app.models.leave_balance import LeaveBalance
@@ -397,6 +398,7 @@ from app.models.payroll_compliance import (
     ComplianceHistory,
     PayrollComplianceAuditLog,
     ComplianceAuditLog,
+    StatutoryComplianceSignoff,
 )
 
 # Timesheet module models
@@ -784,6 +786,7 @@ __all__ += [
     "OrgTwinSimulation", "WorkforcePlan", "MarketplaceIntegration",
     "TenantIntegration", "IntegrationConnection", "IntegrationSyncLog",
     "PayrollPaymentTransaction", "PayrollValidationException",
+    "PayoutWebhookEvent", "StatutoryComplianceSignoff",
 ]
 
 from app.models.automation_jobs import NotificationAutomationRule, AutomationExecution

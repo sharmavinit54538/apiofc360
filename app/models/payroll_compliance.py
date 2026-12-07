@@ -276,3 +276,55 @@ class PayrollComplianceAuditLog(Base):
 # Backwards compatibility alias
 ComplianceAuditLog = PayrollComplianceAuditLog
 
+
+class StatutoryComplianceSignoff(Base):
+    """Immutable append-only CA / legal statutory sign-off and rule-version attestation log (Task 07)."""
+
+    __tablename__ = "statutory_compliance_signoffs"
+    __table_args__ = (
+        Index("ix_scs_company_status", "company_id", "status"),
+        Index("ix_scs_company_snapshot", "company_id", "rule_snapshot_hash"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False
+    )
+    config_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("statutory_compliance_configs.id", ondelete="SET NULL"), nullable=True
+    )
+    status: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="APPROVED", server_default=text("'APPROVED'")
+    )  # APPROVED | REJECTED | EXPIRED | REVOKED | INVALIDATED_BY_RULE_CHANGE
+    is_external_reviewer: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+
+    reviewer_name: Mapped[str] = mapped_column(String(150), nullable=False)
+    reviewer_qualification: Mapped[str] = mapped_column(String(100), nullable=False)
+    reviewer_membership_no: Mapped[str] = mapped_column(String(80), nullable=False)
+    reviewer_organization: Mapped[str] = mapped_column(String(200), nullable=False)
+    reviewer_email: Mapped[str | None] = mapped_column(String(200), nullable=True)
+
+    review_date: Mapped[date] = mapped_column(Date, nullable=False)
+    expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+
+    jurisdictions: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    scopes: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    rule_versions: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    rule_snapshot_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    official_references: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+
+    certificate_ref: Mapped[str] = mapped_column(String(120), nullable=False)
+    evidence_ref: Mapped[str] = mapped_column(String(500), nullable=False)
+    formula_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    scope_limitations: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    comments: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+
+    submitted_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    submitted_by_role: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    superseded_by_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    invalidation_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+

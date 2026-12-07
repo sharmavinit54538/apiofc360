@@ -89,8 +89,14 @@ async def check_schema(engine):
 
 
 async def readiness(engine):
-    checks = {"database": False, "schema": False, "redis": False}
-    drift_summary = {"schema_drift": True, "missing_tables": 0, "missing_columns": 0}
+    checks = {"database": False, "schema": False, "redis": False, "celery_broker": False}
+    drift_summary = {
+        "schema_drift": True,
+        "missing_tables": 0,
+        "missing_columns": 0,
+        "database_revisions": [],
+        "expected_revisions": sorted(expected_revisions()),
+    }
     try:
         drift_summary = await asyncio.wait_for(inspect_schema_drift(engine), timeout=5)
         checks["database"] = True
@@ -107,11 +113,22 @@ async def readiness(engine):
             checks["redis"] = bool(await asyncio.wait_for(redis_client._redis.ping(), timeout=2))
     except Exception:
         pass
+    if settings.USE_CELERY:
+        try:
+            from app.workers.celery_app import check_celery_broker_connectivity
+            broker_res = await asyncio.to_thread(check_celery_broker_connectivity, 1.5)
+            checks["celery_broker"] = bool(broker_res.get("broker_reachable"))
+        except Exception:
+            checks["celery_broker"] = False
     required = [checks["database"], checks["schema"]]
     if settings.is_production or settings.USE_CELERY:
         required.append(checks["redis"])
+    if settings.USE_CELERY:
+        required.append(checks["celery_broker"])
     return {
         "ready": all(required),
         **checks,
         "schema_drift": drift_summary["schema_drift"],
+        "database_revisions": drift_summary.get("database_revisions", []),
+        "expected_revisions": drift_summary.get("expected_revisions", []),
     }

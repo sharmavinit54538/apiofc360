@@ -36,6 +36,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.company import Branch
 from app.models.employee import Employee
 from app.models.payroll import EmployeeInvestmentDeclaration, PayrollRun, Payslip, StatutoryComplianceConfig
 from app.models.payroll_compliance import (
@@ -221,6 +222,16 @@ class StatutoryService:
                 setattr(cfg, field, value)
         await session.commit()
         await session.refresh(cfg)
+        if cfg.company_id is not None:
+            from app.services.payroll.statutory_ca_signoff_service import StatutoryCaSignoffService
+            await StatutoryCaSignoffService.invalidate_on_rule_change(
+                session,
+                company_id=cfg.company_id,
+                changed_scopes=list(cls.CA_VALIDATION_SCOPE_FIELDS.keys()),
+                reason="StatutoryComplianceConfig updated; prior CA sign-off requires re-review",
+            )
+            await session.commit()
+            await session.refresh(cfg)
         return cfg
 
     #: ``needs_ca_validation_*`` scope name -> config attribute.
@@ -1014,6 +1025,14 @@ class StatutoryService:
                 ))
                 created += 1
         if created:
+            if company_id is not None:
+                from app.services.payroll.statutory_ca_signoff_service import StatutoryCaSignoffService
+                await StatutoryCaSignoffService.invalidate_on_rule_change(
+                    session,
+                    company_id=company_id,
+                    changed_scopes=["pt_slabs", "lwf"],
+                    reason="State statutory rules seeded",
+                )
             await session.commit()
         return created
 
@@ -1060,6 +1079,15 @@ class StatutoryService:
                 setattr(rule, field, value)
         await session.commit()
         await session.refresh(rule)
+        if company_id is not None:
+            from app.services.payroll.statutory_ca_signoff_service import StatutoryCaSignoffService
+            await StatutoryCaSignoffService.invalidate_on_rule_change(
+                session,
+                company_id=company_id,
+                changed_scopes=["pt_slabs", "lwf"],
+                reason=f"State statutory rule upserted for {code}",
+            )
+            await session.commit()
         return rule
 
 
@@ -1481,6 +1509,15 @@ class StatutoryService:
             setattr(rule, field, value)
         await session.commit()
         await session.refresh(rule)
+        if company_id is not None:
+            from app.services.payroll.statutory_ca_signoff_service import StatutoryCaSignoffService
+            await StatutoryCaSignoffService.invalidate_on_rule_change(
+                session,
+                company_id=company_id,
+                changed_scopes=["tds_slabs"],
+                reason=f"FY tax rule upserted for {financial_year} {regime_code}",
+            )
+            await session.commit()
         return rule
 
 
@@ -2720,10 +2757,11 @@ class StatutoryService:
         return period, (await session.execute(rows_stmt)).all()
 
     @staticmethod
-    def _employee_state(employee: Employee, config: Any = None) -> str:
+    def _employee_state(employee: Employee, config: Any = None, branch: Any = None) -> str:
         return (
             getattr(employee, "state_code", None)
             or getattr(employee, "branch_state", None)
+            or (getattr(branch, "state_code", None) if branch is not None else None)
             or getattr(employee, "branch", None)
             or getattr(employee, "work_location", None)
             or getattr(config, "pt_state", None)
@@ -2974,21 +3012,49 @@ class StatutoryService:
         """Return employee/employer LWF liabilities grouped by branch state."""
         period, rows = await cls._period_rows(session, period_id, company_id)
         config = await cls.get_config(session, company_id=company_id or period.company_id)
+        branch_ids = {
+            getattr(emp, "branch_id", None)
+            for _, emp in rows
+            if getattr(emp, "branch_id", None) is not None
+        }
+        branches_by_id: dict[uuid.UUID, Branch] = {}
+        if branch_ids:
+            br_rows = (
+                await session.execute(select(Branch).where(Branch.id.in_(branch_ids)))
+            ).scalars().all()
+            branches_by_id = {br.id: br for br in br_rows}
+
         items = []
         grouped: dict[str, dict[str, Any]] = {}
         for ps, emp in rows:
-            state = cls._employee_state(emp, config)
+            branch_obj = (
+                branches_by_id.get(emp.branch_id)
+                if getattr(emp, "branch_id", None) is not None
+                else None
+            )
+            state = cls._employee_state(emp, config, branch=branch_obj)
             rule = await cls.get_state_statutory_rule(session, state, company_id or period.company_id, period.start_date)
-            branch = getattr(emp, "branch", None)
             result = cls.calculate_lwf(
                 int(as_decimal(ps.gross_earnings or 0) * 100),
                 state,
                 period.period_month,
                 rule=rule,
                 effective_date=period.start_date,
-                establishment_type=getattr(branch, "establishment_type", None) or getattr(emp, "establishment_type", None),
-                establishment_employee_count=getattr(branch, "establishment_employee_count", None) or len(rows),
-                sub_territory=getattr(branch, "sub_territory", None),
+                establishment_type=(
+                    getattr(branch_obj, "establishment_type", None)
+                    if branch_obj is not None
+                    else None
+                ) or getattr(emp, "establishment_type", None),
+                establishment_employee_count=(
+                    getattr(branch_obj, "establishment_employee_count", None)
+                    if branch_obj is not None
+                    else None
+                ) or len(rows),
+                sub_territory=(
+                    getattr(branch_obj, "sub_territory", None)
+                    if branch_obj is not None
+                    else None
+                ),
                 employee_category=getattr(emp, "employee_lwf_category", None),
                 is_apprentice=bool(getattr(emp, "is_apprentice", False)),
                 is_part_time=bool(getattr(emp, "is_part_time", False)),

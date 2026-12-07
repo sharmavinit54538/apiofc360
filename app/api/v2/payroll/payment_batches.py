@@ -6,6 +6,7 @@ import uuid
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi import Header
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
@@ -42,6 +43,9 @@ from app.schemas.payroll_v2.payment_batches import (
 from app.schemas.payroll_v2.runs import HeldEmployeeItem
 from app.services.payroll.idempotency_service import require_idempotency_key
 from app.services.payroll.payment_batch_service import PaymentBatchService
+from app.services.payroll.payout_provider_adapter import BankFilePayoutAdapter, RazorpayXPayoutAdapter
+
+webhook_router = APIRouter(tags=["Payroll v2 - Payment Webhooks"])
 
 
 async def _payment_batch_scope(
@@ -103,6 +107,30 @@ async def get_eligible_payroll_runs(
     c_uuid = _require_tenant_id(claims)
     runs = await PaymentBatchService.get_eligible_runs(db, c_uuid)
     return _ok(runs, "Eligible payroll runs retrieved successfully")
+
+
+@router.get("/payment-batches/capabilities", summary="Get salary disbursement provider capabilities")
+async def get_payout_provider_capabilities(claims: Claims = None):
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_PAYMENT_INITIATE, PAYROLL_PAYMENT_RECONCILE)
+    _require_tenant_id(claims)
+    adapters = [BankFilePayoutAdapter().capability(), RazorpayXPayoutAdapter().capability()]
+    return _ok(
+        [
+            {
+                "provider_code": c.provider_code,
+                "mode": c.mode,
+                "enabled": c.enabled,
+                "supports_account_validation": c.supports_account_validation,
+                "supports_status_poll": c.supports_status_poll,
+                "supports_signed_webhooks": c.supports_signed_webhooks,
+                "requires_external_credentials": c.requires_external_credentials,
+                "credential_configured": c.credential_configured,
+                "missing_requirements": list(c.missing_requirements),
+            }
+            for c in adapters
+        ],
+        "Payout provider capabilities retrieved",
+    )
 
 
 @router.get("/payment-modes", summary="Get supported company bank payment modes")
@@ -801,3 +829,58 @@ async def export_payment_batch_reconciliation_report(
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@router.post("/payment-batches/{batchId}/dispatch-psp", summary="Dispatch approved payment batch via configured PSP API")
+async def dispatch_batch_via_psp(
+    batchId: uuid.UUID,
+    provider_code: str = Query("RAZORPAYX"),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
+    c_uuid = _require_tenant_id(claims)
+    result = await PaymentBatchService.dispatch_via_provider(
+        db,
+        batchId,
+        provider_code=provider_code,
+        company_id=c_uuid,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+    )
+    return _ok(result, "Payment batch dispatched via PSP")
+
+
+@router.post("/payment-batches/{batchId}/sync-psp-status", summary="Poll PSP status for PROCESSING/UNKNOWN batch items")
+async def sync_batch_psp_status(
+    batchId: uuid.UUID,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE)
+    c_uuid = _require_tenant_id(claims)
+    result = await PaymentBatchService.sync_provider_payout_statuses(
+        db,
+        batchId,
+        company_id=c_uuid,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+    )
+    return _ok(result, "PSP payout status sync complete")
+
+
+@webhook_router.post("/payment-batches/webhooks/{provider}", summary="Receive HMAC-signed salary payout provider webhook")
+async def receive_payout_provider_webhook(
+    provider: str,
+    request: Request,
+    x_razorpay_signature: Optional[str] = Header(None, alias="X-Razorpay-Signature"),
+    db: AsyncSession = Depends(get_db_session),
+):
+    raw_body = await request.body()
+    result = await PaymentBatchService.process_provider_webhook(
+        db,
+        provider_code=provider,
+        raw_body=raw_body,
+        signature=x_razorpay_signature,
+    )
+    return _ok(result, "Webhook event handled")

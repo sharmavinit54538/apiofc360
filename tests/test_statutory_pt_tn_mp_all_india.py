@@ -211,3 +211,84 @@ async def test_mp_annual_and_tn_municipality_run_service_end_to_end(pt_db: Async
     val_sep = await PayrollRunService.validate_run(pt_db, run_sep.id, company_id=company.id)
     assert val_sep["has_blocking_errors"] is True
     assert any(i["code"] == "STATUTORY_PT_COMPLIANCE_BLOCKED" for i in val_sep["issues"])
+
+
+def test_tamil_nadu_25_municipal_corporations_and_unverified_local_body_guard():
+    from app.services.payroll.pt_catalog import TN_MUNICIPALITIES, evaluate_tn_municipality_pt, resolve_tn_municipality
+
+    assert len(TN_MUNICIPALITIES) == 25
+    for corp in (
+        "GCC", "COIMBATORE", "MADURAI", "TRICHY", "SALEM", "TIRUNELVELI", "VELLORE",
+        "THOOTHUKUDI", "TIRUPPUR", "ERODE", "DINDIGUL", "THANJAVUR", "HOSUR",
+        "NAGERCOIL", "AVADI", "TAMBARAM", "SIVAKASI", "KARUR", "KANCHEEPURAM",
+        "CUDDALORE", "KUMBAKONAM", "TIRUVANNAMALAI", "PUDUKKOTTAI", "NAMAKKAL", "KARAIKUDI",
+    ):
+        assert resolve_tn_municipality(corp) is not None
+        out = evaluate_tn_municipality_pt(
+            municipality=corp,
+            half_yearly_income_paise=4_800_000,
+            month=8,
+            on_date=date(2026, 8, 1),
+        )
+        assert out["pt_paise"] == 93_000
+
+    with pytest.raises(ValueError, match="Tamil Nadu PT requires reviewed municipality"):
+        evaluate_tn_municipality_pt(
+            municipality="UNVERIFIED_TOWN_PANCHAYAT",
+            half_yearly_income_paise=4_800_000,
+            month=8,
+            on_date=date(2026, 8, 1),
+        )
+
+
+@pytest.mark.asyncio
+async def test_lwf_establishment_level_floor_and_thresholds_integration(pt_db):
+    company = Company(id=uuid.uuid4(), name="EstLwfCo")
+    entity = LegalEntity(id=uuid.uuid4(), company_id=company.id, name="EstLwf India", code="EST-LWF", state_code="MP")
+    br_mp = Branch(
+        id=uuid.uuid4(), company_id=company.id, legal_entity_id=entity.id,
+        code="MP-BPL", name="Bhopal Est", state_code="MP", city="Bhopal",
+        establishment_type="COMMERCIAL", establishment_employee_count=12,
+    )
+    cfg = StatutoryComplianceConfig(
+        company_id=company.id, pt_state="MADHYA PRADESH", is_active=True,
+        effective_from=date(2025, 1, 1), require_attendance_for_payroll=False,
+    )
+    pt_db.add_all([company, entity, br_mp, cfg])
+    await pt_db.flush()
+
+    period = PayrollPeriod(
+        id=uuid.uuid4(), company_id=company.id, name="Dec 2026 MP LWF",
+        start_date=date(2026, 12, 1), end_date=date(2026, 12, 31),
+        pay_date=date(2026, 12, 31), period_month=12, period_year=2026, status="OPEN",
+    )
+    pt_db.add(period)
+    run = PayrollRun(
+        id=uuid.uuid4(), company_id=company.id, period_id=period.id,
+        run_number=f"LWF-{uuid.uuid4().hex[:6]}", period_month=12, period_year=2026, status="PROCESSED",
+    )
+    pt_db.add(run)
+    await pt_db.flush()
+
+    for idx in range(3):
+        emp = Employee(
+            id=uuid.uuid4(), company_id=company.id, legal_entity_id=entity.id, branch_id=br_mp.id,
+            employee_id=f"MP-LWF-{idx}", first_name="MP", last_name=f"Emp{idx}",
+            personal_email=f"mplwf{idx}_{uuid.uuid4().hex[:4]}@ex.com", phone="9000000001",
+            department="Ops", designation="Exec", gender="MALE",
+            joining_date=date(2024, 1, 1), status="ACTIVE", is_active=True,
+        )
+        pt_db.add(emp)
+        await pt_db.flush()
+        pt_db.add(Payslip(
+            id=uuid.uuid4(), company_id=company.id, payroll_run_id=run.id, employee_id=emp.id,
+            payslip_number=f"PSLWF-{idx}-{uuid.uuid4().hex[:4]}", period_month=12, period_year=2026,
+            total_days_in_month=31, paid_days=31, gross_earnings=25000, net_pay=24000,
+        ))
+    await pt_db.commit()
+
+    lwf_sum = await S.get_lwf_summary(pt_db, period.id, company_id=company.id)
+    assert lwf_sum["employee_lwf_paise"] == 3_000  # 3 employees x Rs 10
+    # MP employer establishment minimum floor of Rs 2,500 applies across establishment (3 x Rs 50 = Rs 150 -> floored to Rs 2,500)
+    assert lwf_sum["employer_lwf_paise"] == 250_000
+    assert lwf_sum["states"][0]["employer_floor_topup_paise"] == 235_000

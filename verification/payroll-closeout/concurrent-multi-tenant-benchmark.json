@@ -1,0 +1,18 @@
+{
+  "concurrent_tenants": 8,
+  "employees_per_tenant": 250,
+  "total_employees": 2000,
+  "wall_seconds": 3.45,
+  "aggregate_employees_per_second": 579.762,
+  "latency_ms": {
+    "min": 3261.83,
+    "p50": 3421.99,
+    "p95": 3442.46,
+    "p99": 3442.46,
+    "max": 3442.46
+  },
+  "rss_start_mb": 422.82,
+  "rss_peak_mb": 568.36,
+  "peak_active_pg_connections": 9,
+  "all_tenants_exact_paise_verified": true
+}

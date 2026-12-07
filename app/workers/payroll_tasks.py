@@ -79,12 +79,26 @@ def _is_permanent_task_error(exc: Exception) -> bool:
 
 
 def _is_transient_task_error(exc: Exception) -> bool:
-    """Return True for transient network/DB/timeout errors suitable for Celery retry."""
+    """Return True for transient network/DB/broker/timeout errors suitable for Celery retry."""
     if isinstance(exc, _TRANSIENT_TASK_EXCEPTIONS):
         return True
     try:
-        from sqlalchemy.exc import OperationalError, TimeoutError as SATimeoutError
-        if isinstance(exc, (OperationalError, SATimeoutError)):
+        from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError, TimeoutError as SATimeoutError
+        if isinstance(exc, (OperationalError, SATimeoutError, InterfaceError)):
+            return True
+        if isinstance(exc, DBAPIError) and getattr(exc, "connection_invalidated", False):
+            return True
+    except Exception:
+        pass
+    try:
+        from redis.exceptions import RedisError
+        if isinstance(exc, RedisError):
+            return True
+    except Exception:
+        pass
+    try:
+        from kombu.exceptions import OperationalError as KombuOperationalError
+        if isinstance(exc, KombuOperationalError):
             return True
     except Exception:
         pass

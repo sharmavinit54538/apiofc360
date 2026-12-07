@@ -32,6 +32,7 @@ from app.models.payroll_models import (
     PayrollPaymentTransaction,
     PayrollPeriod,
     PayrollRunEmployee,
+    PayoutWebhookEvent,
 )
 from app.models.user import User
 from app.schemas.payroll_v2.payment_batches import UpdatedBankDetails
@@ -40,6 +41,7 @@ from app.services.payroll.attendance_integration_service import _table_available
 from app.services.payroll.audit_service import PayrollAuditService
 from app.services.payroll.money import as_decimal, paise_to_rupees, round_paise
 from app.services.payroll.bank_feed_values import bank_feed_amount_paise, missing_feed_items
+from app.services.payroll.payout_provider_adapter import PayoutProviderAdapter, get_payout_adapter
 from app.services.payroll.state_machine import PayrollRunStateMachine
 
 logger = logging.getLogger(__name__)
@@ -261,8 +263,9 @@ class PaymentBatchService:
             "held_count": len(held_items),
             "paid_count": sum(1 for i in payable_items if (i.status or "").upper() in {"SUCCESS", "PAID"}),
             "failed_count": sum(1 for i in payable_items if (i.status or "").upper() == "FAILED"),
+            "unknown_count": sum(1 for i in payable_items if (i.status or "").upper() == "UNKNOWN"),
             "pending_count": sum(
-                1 for i in payable_items if (i.status or "").upper() in {"PENDING", "RELEASED", "PROCESSING", "RETRIED"}
+                1 for i in payable_items if (i.status or "").upper() in {"PENDING", "RELEASED", "PROCESSING", "RETRIED", "UNKNOWN"}
             ),
             "gross_amount_paise": gross_paise,
             "held_amount_paise": held_paise,
@@ -2821,6 +2824,29 @@ class PaymentBatchService:
                 item.error_message = (row.get("error_message") or row.get("errorMessage") or "Bank transfer failed")[:500]
                 item.reconciliation_status = "UNRECONCILED"
                 failed_updated += 1
+            elif raw_st == "UNKNOWN":
+                if cur_st in {"PAID", "SUCCESS"}:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Paid item '{item.id}' cannot transition back to UNKNOWN.",
+                    )
+                item.status = "UNKNOWN"
+                item.transaction_ref = tx_ref or item.transaction_ref
+                item.payment_reference = tx_ref or item.payment_reference
+                item.failure_code = row.get("failure_code") or row.get("failureCode") or "UNKNOWN_OUTCOME"
+                item.error_message = (row.get("error_message") or row.get("errorMessage") or row.get("reason") or "Payout status UNKNOWN; reconcile before retry")[:500]
+                item.reconciliation_status = "PENDING"
+            elif raw_st == "REVERSED":
+                if cur_st not in {"PAID", "SUCCESS", "PROCESSING", "UNKNOWN"}:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Item '{item.id}' in status '{cur_st}' cannot be marked REVERSED.",
+                    )
+                item.status = "FAILED"
+                item.failure_code = row.get("failure_code") or "BANK_REVERSAL"
+                item.error_message = (row.get("reason") or row.get("error_message") or "Payout reversed by bank/PSP")[:500]
+                item.reconciliation_status = "UNRECONCILED"
+                failed_updated += 1
             else:
                 raise HTTPException(status_code=400, detail=f"Unsupported item outcome status: {raw_st}")
 
@@ -3203,6 +3229,14 @@ class PaymentBatchService:
         item = (await session.execute(stmt)).scalar_one_or_none()
         if not item:
             raise HTTPException(status_code=404, detail="Batch item not found.")
+        if (item.status or "").upper() == "UNKNOWN":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "PAYOUT_STATUS_UNKNOWN_RECONCILE_FIRST",
+                    "message": "Payout status is UNKNOWN; reconcile with bank/provider before retrying.",
+                },
+            )
         if item.status not in {"FAILED", "RETRIED"} or item.repayout_batch_id is not None:
             raise HTTPException(status_code=409, detail="Only an unreplaced failed payout may be retried.")
         if updated_bank_details:
@@ -3253,6 +3287,20 @@ class PaymentBatchService:
     ) -> PaymentBatch:
         """Create a linked DRAFT re-payout batch for all eligible failed/retried items in a batch."""
         batch = await cls.get_batch(session, batch_id, lock=True, company_id=company_id)
+        unknown_stmt = select(PaymentBatchItem).where(
+            PaymentBatchItem.batch_id == batch.id,
+            PaymentBatchItem.status == "UNKNOWN",
+        )
+        if item_ids:
+            unknown_stmt = unknown_stmt.where(PaymentBatchItem.id.in_(item_ids))
+        if (await session.execute(unknown_stmt.limit(1))).scalar_one_or_none() is not None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "PAYOUT_STATUS_UNKNOWN_RECONCILE_FIRST",
+                    "message": "One or more payout items have status UNKNOWN; reconcile before issuing a re-payout batch.",
+                },
+            )
         item_stmt = select(PaymentBatchItem).where(
             PaymentBatchItem.batch_id == batch.id,
             PaymentBatchItem.status.in_(("FAILED", "RETRIED")),
@@ -4145,3 +4193,303 @@ class PaymentBatchService:
 
         filename = f"{batch.batch_number}_Reconciliation_Report.csv"
         return output.getvalue().encode("utf-8"), filename
+
+    @classmethod
+    async def dispatch_via_provider(
+        cls,
+        session: AsyncSession,
+        batch_id: uuid.UUID,
+        *,
+        provider_code: str = "RAZORPAYX",
+        company_id: Optional[uuid.UUID] = None,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+        adapter: Optional[PayoutProviderAdapter] = None,
+    ) -> dict[str, Any]:
+        """Initiate API salary disbursements for an APPROVED batch through a configured PSP adapter."""
+        batch = await cls.get_batch(session, batch_id, lock=True, company_id=company_id)
+        if not batch.approved_by or not batch.approved_at or batch.status not in {"APPROVED", "FILE_GENERATED"}:
+            raise HTTPException(
+                status_code=409,
+                detail="Payment batch must be APPROVED before initiating PSP payouts.",
+            )
+        resolved_adapter = adapter or get_payout_adapter(provider_code)
+        cap = resolved_adapter.capability()
+        if cap.mode == "BANK_FILE":
+            raise HTTPException(status_code=409, detail="Use bank-file export workflow for BANK_FILE mode.")
+        if not cap.enabled:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "PAYOUT_PROVIDER_NOT_CONFIGURED",
+                    "provider": cap.provider_code,
+                    "missing_requirements": list(cap.missing_requirements),
+                },
+            )
+
+        unknown_existing = [it for it in batch.items if (it.status or "").upper() == "UNKNOWN"]
+        if unknown_existing:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "PAYOUT_STATUS_UNKNOWN_RECONCILE_FIRST",
+                    "message": "Batch contains UNKNOWN payout items; reconcile provider status first.",
+                },
+            )
+
+        batch.provider_code = cap.provider_code
+        batch.status = "PROCESSING"
+        if user_id is not None:
+            batch.submitted_by = batch.submitted_by or user_id
+        batch.submitted_at = batch.submitted_at or datetime.now(timezone.utc)
+
+        eligible_items = [it for it in batch.items if (it.status or "").upper() in {"PENDING", "RELEASED", "RETRIED"}]
+        if not eligible_items:
+            raise HTTPException(status_code=409, detail="No pending payable items available to dispatch.")
+
+        dispatched_results: list[dict[str, Any]] = []
+        unknown_items = 0
+        for item in eligible_items:
+            idem = f"ofc360:{batch.id}:{item.id}:{item.retry_count}"
+            res = await resolved_adapter.initiate_payout(
+                company_id=str(batch.company_id),
+                batch_id=str(batch.id),
+                item_id=str(item.id),
+                employee_id=str(item.employee_id),
+                account_holder_name=item.account_holder_name or "Employee",
+                account_number=item.account_number or "",
+                ifsc_code=item.ifsc_code or "",
+                amount_paise=int(item.amount_paise),
+                payment_mode=batch.payment_mode,
+                idempotency_key=idem,
+                narration=f"SAL {batch.batch_number}",
+            )
+            item.provider_code = cap.provider_code
+            if res.get("provider_payout_id"):
+                item.provider_payout_id = str(res["provider_payout_id"])
+            outcome = str(res.get("status") or "UNKNOWN").upper()
+            if outcome in {"PAID", "FAILED", "UNKNOWN"}:
+                row_payload: dict[str, Any] = {
+                    "item_id": str(item.id),
+                    "status": outcome,
+                    "amount_paise": int(item.amount_paise),
+                    "transaction_ref": res.get("provider_payout_id") or idem[:36],
+                    "failure_code": res.get("failure_code"),
+                    "reason": res.get("reason"),
+                }
+                if res.get("utr_number"):
+                    row_payload["utr_number"] = res["utr_number"]
+                if outcome == "PAID" and not row_payload.get("utr_number"):
+                    row_payload["status"] = "PROCESSING"
+                    item.status = "PROCESSING"
+                else:
+                    dispatched_results.append(row_payload)
+                if outcome == "UNKNOWN":
+                    unknown_items += 1
+            else:
+                item.status = "PROCESSING"
+                item.transaction_ref = res.get("provider_payout_id") or idem[:36]
+
+        await session.commit()
+        if dispatched_results:
+            await cls.record_payment_results(
+                session=session,
+                batch_id=batch.id,
+                results=dispatched_results,
+                allow_partial=True,
+                user_id=user_id,
+                user_role=user_role,
+                company_id=company_id,
+                audit_action="PSP_DISPATCH_OUTCOME",
+            )
+        await session.refresh(batch)
+        return {
+            "batch_id": str(batch.id),
+            "provider": cap.provider_code,
+            "status": batch.status,
+            "dispatched_count": len(eligible_items),
+            "unknown_count": unknown_items,
+        }
+
+    @classmethod
+    async def sync_provider_payout_statuses(
+        cls,
+        session: AsyncSession,
+        batch_id: uuid.UUID,
+        *,
+        company_id: Optional[uuid.UUID] = None,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+        adapter: Optional[PayoutProviderAdapter] = None,
+    ) -> dict[str, Any]:
+        """Poll provider API for PROCESSING/UNKNOWN batch items and update settlement state safely."""
+        batch = await cls.get_batch(session, batch_id, lock=True, company_id=company_id)
+        provider_code = batch.provider_code or (adapter.provider_code if adapter else "RAZORPAYX")
+        resolved_adapter = adapter or get_payout_adapter(provider_code)
+        targets = [
+            it for it in batch.items
+            if (it.status or "").upper() in {"PROCESSING", "UNKNOWN"} and it.provider_payout_id
+        ]
+        if not targets:
+            return {"batch_id": str(batch.id), "synced_count": 0, "status": batch.status}
+
+        rows_to_record: list[dict[str, Any]] = []
+        for it in targets:
+            polled = await resolved_adapter.fetch_payout_status(provider_payout_id=str(it.provider_payout_id))
+            st = str(polled.get("status") or "UNKNOWN").upper()
+            if st in {"PAID", "FAILED", "REVERSED", "UNKNOWN"}:
+                if st == "PAID" and not polled.get("utr_number"):
+                    st = "UNKNOWN"
+                payload: dict[str, Any] = {
+                    "item_id": str(it.id),
+                    "status": st,
+                    "amount_paise": int(it.amount_paise),
+                    "transaction_ref": polled.get("provider_payout_id"),
+                    "failure_code": polled.get("failure_code"),
+                    "reason": polled.get("reason"),
+                }
+                if polled.get("utr_number"):
+                    payload["utr_number"] = polled["utr_number"]
+                rows_to_record.append(payload)
+        if rows_to_record:
+            return await cls.record_payment_results(
+                session=session,
+                batch_id=batch.id,
+                results=rows_to_record,
+                allow_partial=True,
+                user_id=user_id,
+                user_role=user_role,
+                company_id=company_id,
+                audit_action="PSP_STATUS_SYNC",
+            )
+        return {"batch_id": str(batch.id), "synced_count": len(targets), "status": batch.status}
+
+    @classmethod
+    async def process_provider_webhook(
+        cls,
+        session: AsyncSession,
+        *,
+        provider_code: str,
+        raw_body: bytes,
+        signature: Optional[str],
+        adapter: Optional[PayoutProviderAdapter] = None,
+    ) -> dict[str, Any]:
+        """Verify signed payout webhook, enforce replay protection, and settle matched batch item."""
+        resolved_adapter = adapter or get_payout_adapter(provider_code)
+        if not resolved_adapter.verify_webhook_signature(raw_body=raw_body, signature=signature):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"code": "INVALID_WEBHOOK_SIGNATURE", "message": "Invalid or missing payout webhook signature."},
+            )
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Malformed webhook JSON payload.") from exc
+
+        parsed = resolved_adapter.parse_webhook_event(payload)
+        event_id = str(parsed["event_id"])
+        prov = str(parsed["provider"]).upper()
+        payload_hash = hashlib.sha256(raw_body).hexdigest()
+
+        existing_evt = (
+            await session.execute(
+                select(PayoutWebhookEvent).where(
+                    PayoutWebhookEvent.provider == prov,
+                    PayoutWebhookEvent.event_id == event_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_evt is not None:
+            return {
+                "duplicate": True,
+                "event_id": event_id,
+                "status": existing_evt.status,
+                "batch_id": str(existing_evt.batch_id) if existing_evt.batch_id else None,
+            }
+
+        item = None
+        if parsed.get("provider_payout_id"):
+            item = (
+                await session.execute(
+                    select(PaymentBatchItem).where(PaymentBatchItem.provider_payout_id == str(parsed["provider_payout_id"]))
+                )
+            ).scalar_one_or_none()
+        if item is None and parsed.get("reference_id"):
+            try:
+                ref_uuid = uuid.UUID(str(parsed["reference_id"]))
+                item = await session.get(PaymentBatchItem, ref_uuid)
+            except ValueError:
+                item = None
+
+        if item is None:
+            evt = PayoutWebhookEvent(
+                id=uuid.uuid4(),
+                provider=prov,
+                event_id=event_id,
+                event_type=str(parsed.get("event_type") or "unknown"),
+                provider_payout_id=parsed.get("provider_payout_id"),
+                utr_number=parsed.get("utr_number"),
+                amount_paise=parsed.get("amount_paise"),
+                signature_valid=True,
+                payload_sha256=payload_hash,
+                status="IGNORED_UNMATCHED",
+                processing_note="No matching payment batch item located.",
+            )
+            session.add(evt)
+            await session.commit()
+            return {"duplicate": False, "event_id": event_id, "status": "IGNORED_UNMATCHED"}
+
+        if parsed.get("company_id") and item.company_id and str(item.company_id) != str(parsed["company_id"]):
+            raise HTTPException(status_code=403, detail="Cross-tenant webhook payout mismatch.")
+        if parsed.get("amount_paise") is not None and int(parsed["amount_paise"]) != int(item.amount_paise):
+            raise HTTPException(status_code=400, detail="Webhook payout amount_paise does not match item.")
+
+        evt = PayoutWebhookEvent(
+            id=uuid.uuid4(),
+            provider=prov,
+            event_id=event_id,
+            event_type=str(parsed.get("event_type") or "unknown"),
+            company_id=item.company_id,
+            batch_id=item.batch_id,
+            item_id=item.id,
+            provider_payout_id=parsed.get("provider_payout_id"),
+            utr_number=parsed.get("utr_number"),
+            amount_paise=parsed.get("amount_paise"),
+            signature_valid=True,
+            payload_sha256=payload_hash,
+            status="PROCESSED",
+            processing_note=f"Matched item {item.id} transition -> {parsed.get('status')}",
+        )
+        session.add(evt)
+        await session.flush()
+
+        target_status = str(parsed.get("status") or "UNKNOWN").upper()
+        if target_status in {"PAID", "FAILED", "REVERSED", "UNKNOWN"}:
+            row_data: dict[str, Any] = {
+                "item_id": str(item.id),
+                "status": target_status,
+                "amount_paise": int(item.amount_paise),
+                "transaction_ref": parsed.get("provider_payout_id"),
+                "failure_code": parsed.get("failure_code"),
+                "reason": parsed.get("reason"),
+            }
+            if parsed.get("utr_number"):
+                row_data["utr_number"] = parsed["utr_number"]
+            await cls.record_payment_results(
+                session=session,
+                batch_id=item.batch_id,
+                results=[row_data],
+                allow_partial=True,
+                company_id=item.company_id,
+                audit_action="PSP_WEBHOOK_SETTLEMENT",
+            )
+        else:
+            await session.commit()
+
+        return {
+            "duplicate": False,
+            "event_id": event_id,
+            "status": target_status,
+            "batch_id": str(item.batch_id),
+            "item_id": str(item.id),
+        }

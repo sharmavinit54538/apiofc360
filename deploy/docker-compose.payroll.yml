@@ -1,0 +1,169 @@
+# Production-compatible Linux container topology for OFC360 Payroll (Task 01 & Task 05).
+# Provides PostgreSQL with native btree_gist support, authenticated AOF Redis,
+# FastAPI backend, Celery Beat, and two Celery prefork worker instances.
+# Usage (from repository root):
+#   docker compose -f deploy/docker-compose.payroll.yml up -d
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ofc360}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting}
+      POSTGRES_DB: ${POSTGRES_DB:-ofc360_payroll}
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - pgdata_payroll:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ofc360} -d ${POSTGRES_DB:-ofc360_payroll}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - sh
+      - -c
+      - exec redis-server --requirepass "${REDIS_PASSWORD:?Set REDIS_PASSWORD}" --appendonly yes --appendfsync everysec
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redisdata_payroll:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: ..
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ofc360}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ofc360_payroll}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD}@redis:6379/2
+      USE_CELERY: "true"
+      FIELD_ENCRYPTION_KEY: ${FIELD_ENCRYPTION_KEY:?Set 64-hex FIELD_ENCRYPTION_KEY}
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY}
+      CELERY_TASK_SOFT_TIME_LIMIT: "300"
+      CELERY_TASK_TIME_LIMIT: "600"
+    ports:
+      - "127.0.0.1:8000:8000"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live').read()\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  celery-worker-payroll-1:
+    build:
+      context: ..
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ofc360}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ofc360_payroll}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD}@redis:6379/2
+      USE_CELERY: "true"
+      FIELD_ENCRYPTION_KEY: ${FIELD_ENCRYPTION_KEY:?Set 64-hex FIELD_ENCRYPTION_KEY}
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY}
+    command:
+      - celery
+      - -A
+      - app.workers.celery_app:celery_app
+      - worker
+      - --pool=prefork
+      - --concurrency=4
+      - -n
+      - payroll1@%h
+      - -Q
+      - payroll,default,notifications
+      - --loglevel=INFO
+    stop_grace_period: 60s
+
+  celery-worker-payroll-2:
+    build:
+      context: ..
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ofc360}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ofc360_payroll}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD}@redis:6379/2
+      USE_CELERY: "true"
+      FIELD_ENCRYPTION_KEY: ${FIELD_ENCRYPTION_KEY:?Set 64-hex FIELD_ENCRYPTION_KEY}
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY}
+    command:
+      - celery
+      - -A
+      - app.workers.celery_app:celery_app
+      - worker
+      - --pool=prefork
+      - --concurrency=4
+      - -n
+      - payroll2@%h
+      - -Q
+      - payroll,default,notifications
+      - --loglevel=INFO
+    stop_grace_period: 60s
+
+  celery-beat:
+    build:
+      context: ..
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ofc360}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ofc360_payroll}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD}@redis:6379/2
+      USE_CELERY: "true"
+      FIELD_ENCRYPTION_KEY: ${FIELD_ENCRYPTION_KEY:?Set 64-hex FIELD_ENCRYPTION_KEY}
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY}
+    command:
+      - celery
+      - -A
+      - app.workers.celery_app:celery_app
+      - beat
+      - --pidfile=
+      - --loglevel=INFO
+
+volumes:
+  pgdata_payroll:
+  redisdata_payroll:

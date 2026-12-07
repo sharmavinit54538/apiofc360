@@ -591,6 +591,7 @@ class PaymentBatch(Base):
     retry_of_batch_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("payment_batches.id", ondelete="SET NULL"), nullable=True
     )
+    provider_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -680,6 +681,8 @@ class PaymentBatchItem(Base):
     retry_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
+    provider_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    provider_payout_id: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -1379,3 +1382,35 @@ class PayrollFinancialReversal(Base):
     requested_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     approved_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class PayoutWebhookEvent(Base):
+    """Durable deduplication and audit ledger for signed salary-payout PSP webhooks."""
+
+    __tablename__ = "payout_webhook_events"
+    __table_args__ = (
+        UniqueConstraint("provider", "event_id", name="uq_payout_webhook_provider_event"),
+        Index("ix_payout_webhook_company_batch", "company_id", "batch_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    provider: Mapped[str] = mapped_column(String(40), nullable=False)
+    event_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    company_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=True
+    )
+    batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payment_batches.id", ondelete="SET NULL"), nullable=True
+    )
+    item_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payment_batch_items.id", ondelete="SET NULL"), nullable=True
+    )
+    provider_payout_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    utr_number: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    amount_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    signature_valid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="PROCESSED", server_default=text("'PROCESSED'"))
+    processing_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

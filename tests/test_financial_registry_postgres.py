@@ -23,7 +23,7 @@ async def registry_session():
     assert url.database == 'payroll_verify_f0d28ca51a70'
     async with migrated_session() as session:
         assert await session.scalar(text('SELECT current_database()')) == url.database
-        assert await session.scalar(text('SELECT version_num FROM alembic_version')) in {'20261206110000', '20261206120000', '20261206130000', '20261207100000', '20261207100001'}
+        assert await session.scalar(text('SELECT version_num FROM alembic_version')) in {'20261206110000', '20261206120000', '20261206130000', '20261207100000', '20261207100001', '20261207100002'}
         yield session
 
 
