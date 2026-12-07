@@ -185,6 +185,8 @@ async def forecast_leave(
         group_by="weekly",
         department_id=dept_id,
         weeks_ahead=weeks_span,
+        start_date=s_dt,
+        end_date=e_dt,
         allowed_employee_ids=ctx.allowed_employee_ids,
     )
 
@@ -199,19 +201,7 @@ async def forecast_leave(
     ]
 
     total_days = round(sum(p.expectedLeaveDays for p in forecast_points), 1)
-    if not forecast_points:
-        impact = "NO_DATA"
-    elif total_days >= 40:
-        impact = "HIGH"
-    elif total_days >= 15:
-        impact = "MODERATE"
-    else:
-        impact = "LOW"
-
-    high_weeks = [p.periodLabel for p in forecast_points if p.riskLevel in ("HIGH", "MEDIUM")]
-    recs: list[str] = []
-    if high_weeks:
-        recs.append(f"Prepare shift/sprint backup coverage during elevated demand periods: {', '.join(high_weeks[:3])}.")
+    impact = "UNASSESSED" if raw_forecast.has_data else "NO_DATA"
 
     data = LeaveForecastResult(
         startDate=payload.startDate,
@@ -220,7 +210,7 @@ async def forecast_leave(
         totalExpectedDays=total_days,
         projectedImpactLevel=impact,
         forecast=forecast_points,
-        coverageRecommendations=recs,
+        coverageRecommendations=[],
     )
     return APIResponse[LeaveForecastResult](
         success=True,

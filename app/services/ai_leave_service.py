@@ -125,6 +125,9 @@ class AILeaveService:
         *,
         department_id: Optional[uuid.UUID] = None,
         weeks_ahead: int = 12,
+        days_ahead: Optional[int] = None,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
         allowed_employee_ids: Optional[List[uuid.UUID]] = None,
     ) -> LeaveForecastResponse:
         if company_id is None:
@@ -135,13 +138,11 @@ class AILeaveService:
             department_id=department_id,
             group_by=group_by,
             weeks_ahead=weeks_ahead,
+            days_ahead=days_ahead,
+            start_date=start_date,
+            end_date=end_date,
         )
-        return LeaveForecastResponse(
-            period=raw["period"],
-            group_by=raw["group_by"],
-            has_data=bool(raw["has_data"]),
-            data=[ForecastItem(**pt) for pt in raw["data"]],
-        )
+        return LeaveForecastResponse(**raw)
 
     async def get_distribution(
         self,
@@ -230,6 +231,12 @@ class AILeaveService:
         *,
         department_id: Optional[uuid.UUID] = None,
         allowed_employee_ids: Optional[List[uuid.UUID]] = None,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        employee_id: Optional[uuid.UUID] = None,
+        leave_type: Optional[str] = None,
+        leave_status: str = "APPROVED",
+        group_by: str = "monthly",
     ) -> LeaveTrendsResponse:
         if company_id is None:
             raise AppException(message="Company context required.", status_code=403)
@@ -237,6 +244,12 @@ class AILeaveService:
             company_id=company_id,
             allowed_employee_ids=allowed_employee_ids,
             department_id=department_id,
+            start_date=start_date,
+            end_date=end_date,
+            employee_id=employee_id,
+            leave_type=leave_type,
+            leave_status=leave_status,
+            group_by=group_by,
         )
         return LeaveTrendsResponse(
             period=trends_raw["period"],
@@ -250,6 +263,11 @@ class AILeaveService:
         *,
         department_id: Optional[uuid.UUID] = None,
         allowed_employee_ids: Optional[List[uuid.UUID]] = None,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        employee_id: Optional[uuid.UUID] = None,
+        leave_type: Optional[str] = None,
+        leave_status: str = "APPROVED",
     ) -> LeaveAnalyticsResponse:
         if company_id is None:
             raise AppException(message="Company context required.", status_code=403)
@@ -257,6 +275,11 @@ class AILeaveService:
             company_id=company_id,
             allowed_employee_ids=allowed_employee_ids,
             department_id=department_id,
+            start_date=start_date,
+            end_date=end_date,
+            employee_id=employee_id,
+            leave_type=leave_type,
+            leave_status=leave_status,
         )
         return LeaveAnalyticsResponse(**analytics_raw)
 
@@ -526,9 +549,9 @@ class AILeaveService:
                 LeaveAssistantKPIItem(
                     key="approval_suggestions",
                     label="Approval Suggestions",
-                    score=len(pending_suggestions),
-                    value=len(pending_suggestions),
-                    hint="Rule-grounded recommendations ready",
+                    score=0,
+                    value=0,
+                    hint="No AI recommendation is generated for the pending queue",
                     icon="CheckCircle2",
                     available=True,
                 ),
@@ -627,7 +650,7 @@ class AILeaveService:
             "pendingRequests": kpis_raw["pending_leave_requests"],
             "approvedRequests": kpis_raw["approved_requests"],
             "rejectedRequests": kpis_raw["rejected_requests"],
-            "approvalSuggestions": len(pending_suggestions),
+            "approvalSuggestions": 0,
             "conflictsDetected": len(conflicts) if ctx.can_view_team else 0,
             "teamAvailability": f"{avail_pct:.1f}%" if (ctx.can_view_team and avail_pct is not None) else None,
             "averageApprovalTimeHours": kpis_raw["average_approval_time_hours"],

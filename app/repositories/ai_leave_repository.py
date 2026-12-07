@@ -11,6 +11,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from sqlalchemy import and_, case, extract, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from app.core.exceptions import BadRequestException
 
 from app.models.calendar.holiday import HolidayCalendar
 from app.models.core_modules import AIInteraction, Holiday
@@ -645,10 +646,10 @@ class AILeaveRepository:
         avg_leave_days = _safe_round(row[5] if row else None, 1)
         avg_approval_hrs = _safe_round(row[6] if row else None, 1)
 
-        avail_pct: Optional[float] = None
-        if total_employees > 0:
-            avail_cnt = max(0, total_employees - today_on_leave)
-            avail_pct = round((avail_cnt / total_employees) * 100.0, 1)
+        availability = await self.get_team_availability(
+            cid, allowed_employee_ids=allowed_employee_ids, department_id=department_id
+        )
+        avail_pct = availability["availability_percentage"]
 
         # Compute real conflict count from actual overlapping requests
         conflicts = await self.get_leave_conflicts(
@@ -664,7 +665,7 @@ class AILeaveRepository:
             "pending_leave_requests": pending_cnt,
             "approved_requests": approved_cnt,
             "rejected_requests": rejected_cnt,
-            "approval_suggestions_count": pending_cnt,
+            "approval_suggestions_count": 0,
             "leave_conflicts_count": len(conflicts),
             "team_availability_percentage": avail_pct,
             "average_approval_time_hours": avg_approval_hrs,
@@ -758,7 +759,8 @@ class AILeaveRepository:
         )
         emp_rows = (
             await self.session.execute(
-                select(Employee.id, Employee.department, Employee.shift).where(and_(*emp_filters))
+                select(Employee.id, Employee.department, Employee.shift,
+                       Employee.joining_date, Employee.deactivated_at, Employee.branch_id).where(and_(*emp_filters))
             )
         ).fetchall()
 
@@ -799,12 +801,15 @@ class AILeaveRepository:
         shift_map: Dict[uuid.UUID, str] = {}
         assign_rows = (
             await self.session.execute(
-                select(EmployeeShiftAssignment.employee_id, Shift.name)
+                select(EmployeeShiftAssignment.employee_id, Shift.name, Shift.working_days)
                 .select_from(EmployeeShiftAssignment)
                 .join(Shift, EmployeeShiftAssignment.shift_id == Shift.id)
                 .where(
                     and_(
                         EmployeeShiftAssignment.company_id == cid,
+                        Shift.company_id == cid,
+                        Shift.is_active.is_(True),
+                        Shift.deleted_at.is_(None),
                         EmployeeShiftAssignment.employee_id.in_(emp_ids),
                         EmployeeShiftAssignment.effective_from <= today,
                         or_(
@@ -816,13 +821,114 @@ class AILeaveRepository:
                 .order_by(EmployeeShiftAssignment.effective_from.desc())
             )
         ).fetchall()
-        for eid, sname in assign_rows:
+        schedule_map: Dict[uuid.UUID, List[str]] = {}
+        for eid, sname, working_days in assign_rows:
             if eid not in shift_map and sname:
                 shift_map[eid] = str(sname).strip()
+                schedule_map[eid] = _normalize_working_days(working_days)
+
+        named_shift_rows = (await self.session.execute(
+            select(Shift.name, Shift.working_days).where(
+                Shift.company_id == cid, Shift.is_active.is_(True), Shift.deleted_at.is_(None)
+            )
+        )).fetchall()
+        named_schedules = {str(name).strip().lower(): _normalize_working_days(days)
+                           for name, days in named_shift_rows}
+        company_days = (await self.get_company_leave_rules(cid))["settings"]["working_days"]
+        holiday_rows = (await self.session.execute(
+            select(HolidayCalendar.branch_id, HolidayCalendar.department,
+                   HolidayCalendar.branch, HolidayCalendar.country, HolidayCalendar.state)
+            .where(HolidayCalendar.company_id == cid,
+                   HolidayCalendar.holiday_date == today,
+                   HolidayCalendar.is_archived.is_(False))
+        )).fetchall()
+        leave_rows = (await self.session.execute(
+            select(LeaveRequest.employee_id, LeaveRequest.status,
+                   LeaveRequest.duration_type, LeaveRequest.half_day_dates)
+            .join(Employee, LeaveRequest.employee_id == Employee.id)
+            .where(and_(*emp_filters,
+                        LeaveRequest.status.in_(("APPROVED", "PENDING")),
+                        LeaveRequest.start_date <= today,
+                        LeaveRequest.end_date >= today))
+        )).fetchall()
+        from app.attendance.models.attendance import Attendance
+        attendance_rows = (await self.session.execute(
+            select(Attendance.employee_id, Attendance.status, Attendance.punch_verified_by)
+            .where(Attendance.company_id == cid, Attendance.date == today,
+                   Attendance.employee_id.in_(emp_ids))
+        )).fetchall()
+        actual_present_ids = {r.employee_id for r in attendance_rows
+                              if str(r.status).lower() == "present" and r.punch_verified_by != "LEAVE_APPROVAL"}
+
+        def is_holiday(branch_id: uuid.UUID | None, department: str | None) -> bool:
+            for h in holiday_rows:
+                if h.branch or h.country or h.state:
+                    continue  # No reliable employee geography mapping here.
+                if h.branch_id is not None and h.branch_id != branch_id:
+                    continue
+                if h.department is not None and str(h.department).lower() != str(department or "").lower():
+                    continue
+                return True
+            return False
+
+        scheduled_ids: set[uuid.UUID] = set()
+        holiday_count = weekly_off_count = unknown_schedule = 0
+        shift_for: Dict[uuid.UUID, str] = {}
+        dept_for: Dict[uuid.UUID, str] = {}
+        for eid, dept, emp_shift, joined, deactivated, branch_id in emp_rows:
+            if joined and joined > today or deactivated and deactivated.date() <= today:
+                continue
+            dname = str(dept or "General").strip() or "General"
+            dept_for[eid] = dname
+            sname = (str(emp_shift).strip() if emp_shift else "") or shift_map.get(eid, "")
+            shift_for[eid] = sname
+            days = schedule_map.get(eid) or named_schedules.get(sname.lower()) or company_days
+            if not days:
+                unknown_schedule += 1
+                continue
+            if today.strftime("%A") not in days:
+                weekly_off_count += 1
+                continue
+            if is_holiday(branch_id, dept):
+                holiday_count += 1
+                continue
+            scheduled_ids.add(eid)
+
+        approved_fraction: Dict[uuid.UUID, Decimal] = {}
+        pending_fraction: Dict[uuid.UUID, Decimal] = {}
+        full_count = half_count = pending_count = 0
+        for r in leave_rows:
+            if r.employee_id not in scheduled_ids:
+                continue
+            halves = {str(d) for d in (r.half_day_dates or [])}
+            fraction = Decimal("0.5") if r.duration_type in ("HALF_DAY", "FIRST_HALF", "SECOND_HALF") or today.isoformat() in halves else Decimal("1")
+            target = approved_fraction if r.status == "APPROVED" else pending_fraction
+            target[r.employee_id] = min(Decimal("1"), target.get(r.employee_id, Decimal("0")) + fraction)
+            if r.status == "APPROVED":
+                if fraction == Decimal("1"):
+                    full_count += 1
+                else:
+                    half_count += 1
+            else:
+                pending_count += 1
+
+        capacity = Decimal(len(scheduled_ids))
+        approved_impact = sum(approved_fraction.values(), Decimal("0"))
+        pending_impact = sum((min(Decimal("1") - approved_fraction.get(eid, Decimal("0")), value)
+                              for eid, value in pending_fraction.items()), Decimal("0"))
+        available = capacity - approved_impact
+        projected = available - pending_impact
+        dept_capacity: Dict[str, list[Decimal]] = {}
+        shift_capacity: Dict[str, list[Decimal]] = {}
+        for eid in scheduled_ids:
+            for bucket, key in ((dept_capacity, dept_for[eid]), (shift_capacity, shift_for[eid])):
+                vals = bucket.setdefault(key or "Unassigned", [Decimal("0"), Decimal("0")])
+                vals[0] += 1
+                vals[1] += approved_fraction.get(eid, Decimal("0"))
 
         dept_stats: Dict[str, List[int]] = {}
         shift_stats: Dict[str, List[int]] = {}
-        for eid, dept, emp_shift in emp_rows:
+        for eid, dept, emp_shift, *_ in emp_rows:
             dname = (str(dept).strip() if dept else "") or "General"
             is_away = 1 if eid in on_leave_ids else 0
             dbkt = dept_stats.setdefault(dname, [0, 0])
@@ -854,13 +960,40 @@ class AILeaveRepository:
             for sname, (tot, away) in sorted(shift_stats.items(), key=lambda x: x[1][0], reverse=True)
         ]
 
-        on_leave_count = len(on_leave_ids)
-        avail_count = max(0, total_emp - on_leave_count)
+        for item in dept_breakdown:
+            scheduled, away = dept_capacity.get(item["department"], [Decimal("0"), Decimal("0")])
+            item["scheduled_capacity"] = float(scheduled)
+            item["approved_leave_impact"] = float(away)
+            item["on_leave"] = sum(1 for eid in approved_fraction if dept_for.get(eid) == item["department"])
+            item["available_pct"] = round(float((scheduled - away) / scheduled * 100), 1) if scheduled else None
+        for item in shift_breakdown:
+            scheduled, away = shift_capacity.get(item["shift"], [Decimal("0"), Decimal("0")])
+            item["scheduled_capacity"] = float(scheduled)
+            item["approved_leave_impact"] = float(away)
+            item["on_leave"] = sum(1 for eid in approved_fraction if (shift_for.get(eid) or "Unassigned") == item["shift"])
+            item["available_pct"] = round(float((scheduled - away) / scheduled * 100), 1) if scheduled else None
+        on_leave_count = len(approved_fraction)
+        avail_count = len(scheduled_ids) - sum(value == Decimal("1") for value in approved_fraction.values())
         return {
             "total_employees": total_emp,
             "available_count": avail_count,
             "on_leave_count": on_leave_count,
-            "availability_percentage": round((avail_count / total_emp) * 100.0, 1),
+            "availability_percentage": round(float(available / capacity * 100), 1) if capacity else None,
+            "projected_availability_percentage": round(float(projected / capacity * 100), 1) if capacity else None,
+            "status": "AVAILABLE" if capacity else "NOT_APPLICABLE",
+            "scheduled_employees": len(scheduled_ids),
+            "scheduled_capacity": float(capacity),
+            "available_capacity": float(available),
+            "approved_full_day_leave": full_count,
+            "approved_half_day_leave": half_count,
+            "pending_leave": pending_count,
+            "pending_capacity_impact": float(pending_impact),
+            "weekly_offs": weekly_off_count,
+            "holidays": holiday_count,
+            "unknown_schedule": unknown_schedule,
+            "actual_present": len(actual_present_ids & scheduled_ids),
+            "unknown_attendance": len(scheduled_ids - set(approved_fraction) - actual_present_ids),
+            "calculated_at": datetime.now(timezone.utc).isoformat(),
             "department_breakdown": dept_breakdown,
             "shift_breakdown": shift_breakdown,
         }
@@ -1218,14 +1351,27 @@ class AILeaveRepository:
         department_id: Optional[uuid.UUID] = None,
         group_by: str = "weekly",
         weeks_ahead: int = 12,
+        days_ahead: Optional[int] = None,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
     ) -> Dict[str, Any]:
-        """Forecast upcoming leave volume from actual scheduled requests and historical monthly averages."""
+        """Separate confirmed leave, pending demand and qualified historical estimates."""
         cid = self._require_company_id(company_id)
-        if self._empty_scope(allowed_employee_ids):
-            return {"period": f"Next {weeks_ahead} Weeks", "group_by": group_by, "has_data": False, "data": []}
-
         today = date.today()
-        horizon_end = today + timedelta(days=weeks_ahead * 7 - 1)
+        horizon_start = start_date or today
+        horizon_end = end_date or horizon_start + timedelta(days=(days_ahead or weeks_ahead * 7) - 1)
+        if horizon_start < today or horizon_end < horizon_start or (horizon_end - horizon_start).days > 365:
+            raise BadRequestException(message="Forecast range must be a future interval of at most 366 days.")
+        if group_by not in ("daily", "weekly", "monthly"):
+            raise BadRequestException(message="group_by must be daily, weekly, or monthly.")
+        period = f"{horizon_start.isoformat()} to {horizon_end.isoformat()}"
+        empty = {
+            "period": period, "group_by": group_by, "has_data": False, "data": [],
+            "status": "INSUFFICIENT_DATA", "historical_request_count": 0,
+            "last_updated": datetime.now(timezone.utc).isoformat(),
+        }
+        if self._empty_scope(allowed_employee_ids):
+            return empty
         emp_filters = self._emp_filters(
             cid,
             allowed_employee_ids=allowed_employee_ids,
@@ -1236,10 +1382,12 @@ class AILeaveRepository:
         upcoming_rows = (
             await self.session.execute(
                 select(
+                    LeaveRequest.id,
                     LeaveRequest.start_date,
                     LeaveRequest.end_date,
                     LeaveRequest.total_days,
                     LeaveRequest.status,
+                    LeaveRequest.employee_id,
                     Employee.department,
                 )
                 .select_from(LeaveRequest)
@@ -1249,7 +1397,7 @@ class AILeaveRepository:
                         *emp_filters,
                         func.upper(LeaveRequest.status).in_(("APPROVED", "PENDING")),
                         LeaveRequest.start_date <= horizon_end,
-                        LeaveRequest.end_date >= today,
+                        LeaveRequest.end_date >= horizon_start,
                     )
                 )
             )
@@ -1262,6 +1410,7 @@ class AILeaveRepository:
                     extract("month", LeaveRequest.start_date),
                     func.coalesce(func.sum(LeaveRequest.total_days), Decimal("0.0")),
                     func.count(func.distinct(extract("year", LeaveRequest.start_date))),
+                    func.count(LeaveRequest.id),
                 )
                 .select_from(LeaveRequest)
                 .join(Employee, LeaveRequest.employee_id == Employee.id)
@@ -1270,55 +1419,78 @@ class AILeaveRepository:
                         *emp_filters,
                         func.upper(LeaveRequest.status) == "APPROVED",
                         LeaveRequest.start_date < today,
+                        LeaveRequest.start_date >= today - timedelta(days=730),
                     )
                 )
                 .group_by(extract("month", LeaveRequest.start_date))
             )
         ).fetchall()
-        hist_month_weekly_avg: Dict[int, float] = {}
-        for m_raw, sum_days, yr_cnt in hist_rows:
-            if m_raw:
-                yrs = max(1, int(yr_cnt or 1))
-                hist_month_weekly_avg[int(m_raw)] = (float(sum_days or 0.0) / yrs) / 4.33
+        hist_count = sum(int(row[3] or 0) for row in hist_rows)
+        qualified = hist_count >= 12 and sum(1 for row in hist_rows if int(row[2] or 0) >= 2) >= 3
+        hist_daily_avg: Dict[int, Decimal] = {}
+        if qualified:
+            for month, days, years, _ in hist_rows:
+                hist_daily_avg[int(month)] = Decimal(str(days or 0)) / Decimal(int(years)) / Decimal("30.44")
 
-        if not upcoming_rows and not hist_month_weekly_avg:
-            return {"period": f"Next {weeks_ahead} Weeks", "group_by": group_by, "has_data": False, "data": []}
-
+        buckets: List[Tuple[date, date]] = []
+        cursor = horizon_start
+        while cursor <= horizon_end:
+            if group_by == "daily":
+                bucket_end = cursor
+            elif group_by == "monthly":
+                next_month = date(cursor.year + (cursor.month == 12), cursor.month % 12 + 1, 1)
+                bucket_end = min(horizon_end, next_month - timedelta(days=1))
+            else:
+                bucket_end = min(horizon_end, cursor + timedelta(days=6))
+            buckets.append((cursor, bucket_end))
+            cursor = bucket_end + timedelta(days=1)
         points: List[Dict[str, Any]] = []
-        for idx in range(weeks_ahead):
-            w_start = today + timedelta(days=idx * 7)
-            w_end = w_start + timedelta(days=6)
-            label = f"W{idx + 1} ({w_start.strftime('%b %d')})"
-
-            sched_days = 0.0
-            req_cnt = 0
-            dept_days: Dict[str, float] = {}
+        for idx, (w_start, w_end) in enumerate(buckets):
+            label = w_start.isoformat() if group_by == "daily" else f"{w_start.isoformat()} to {w_end.isoformat()}"
+            confirmed_days = Decimal("0")
+            confirmed_ids: set[uuid.UUID] = set()
+            pending_ids: set[uuid.UUID] = set()
+            dept_days: Dict[str, Decimal] = {}
             for r in upcoming_rows:
                 if _dates_overlap(w_start, w_end, r.start_date, r.end_date):
-                    ov_days = float((min(w_end, r.end_date) - max(w_start, r.start_date)).days + 1)
-                    sched_days += ov_days
-                    req_cnt += 1
-                    dname = (str(r.department or "General").strip() or "General")
-                    dept_days[dname] = dept_days.get(dname, 0.0) + ov_days
-
-            expected = sched_days if sched_days > 0 else round(hist_month_weekly_avg.get(w_start.month, 0.0), 1)
+                    span = Decimal((r.end_date - r.start_date).days + 1)
+                    overlap = Decimal((min(w_end, r.end_date) - max(w_start, r.start_date)).days + 1)
+                    days = Decimal(str(r.total_days or 0)) * overlap / span
+                    if r.status.upper() == "APPROVED":
+                        confirmed_days += days
+                        confirmed_ids.add(r.employee_id)
+                        dname = (str(r.department or "General").strip() or "General")
+                        dept_days[dname] = dept_days.get(dname, Decimal("0")) + days
+                    else:
+                        pending_ids.add(r.id)
+            predicted = None
+            if qualified:
+                predicted = sum((hist_daily_avg.get((w_start + timedelta(days=n)).month, Decimal("0"))
+                                 for n in range((w_end - w_start).days + 1)), Decimal("0"))
+            expected = confirmed_days + (predicted or Decimal("0"))
             top_dept = max(dept_days.items(), key=lambda x: x[1])[0] if dept_days else None
-            risk = "HIGH" if expected >= 10 else ("MEDIUM" if expected >= 4 else "LOW")
-
             points.append({
                 "period_label": label,
-                "expected_leave_days": round(expected, 1),
-                "scheduled_requests": req_cnt,
-                "conflicts_count": max(0, req_cnt - 1) if req_cnt > 1 and top_dept else 0,
-                "peak_risk_level": risk if (req_cnt > 0 or expected > 0) else "NO_DATA",
+                "forecast_date": w_start,
+                "expected_leave_days": round(float(expected), 1),
+                "scheduled_requests": len(confirmed_ids),
+                "confirmed_employee_absences": len(confirmed_ids),
+                "pending_requests": len(pending_ids),
+                "predicted_additional_absences": round(float(predicted), 1) if predicted is not None else None,
+                "conflicts_count": 0,
+                "peak_risk_level": "NO_DATA" if not confirmed_ids and predicted is None else "LOW",
                 "affected_department": top_dept,
             })
-
         return {
-            "period": f"Next {weeks_ahead} Weeks",
+            "period": period,
             "group_by": group_by,
-            "has_data": True,
+            "has_data": bool(upcoming_rows) or qualified,
             "data": points,
+            "status": "FORECAST_AVAILABLE" if qualified else "INSUFFICIENT_DATA",
+            "historical_request_count": hist_count,
+            "prediction_uncertainty": "Historical monthly mean; uncalibrated" if qualified else None,
+            "methodology": "Confirmed approved leave and separate pending requests; historical monthly mean only with at least 12 requests across multiple years.",
+            "last_updated": datetime.now(timezone.utc).isoformat(),
         }
 
     async def get_trends_and_analytics(
@@ -1327,9 +1499,21 @@ class AILeaveRepository:
         *,
         allowed_employee_ids: Optional[Sequence[uuid.UUID]] = None,
         department_id: Optional[uuid.UUID] = None,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        employee_id: Optional[uuid.UUID] = None,
+        leave_type: Optional[str] = None,
+        leave_status: str = "APPROVED",
+        group_by: str = "monthly",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Compute real monthly leave trends, peak months, average duration, and availability rate."""
+        """Aggregate actual leave duration within tenant and caller scope."""
         cid = self._require_company_id(company_id)
+        if group_by not in ("daily", "weekly", "monthly", "quarterly", "yearly"):
+            raise BadRequestException(message="Invalid trend grouping.")
+        if leave_status not in ("APPROVED", "PENDING", "REJECTED", "CANCELLED"):
+            raise BadRequestException(message="Invalid leave status filter.")
+        if start_date and end_date and end_date < start_date:
+            raise BadRequestException(message="End date must follow start date.")
         if self._empty_scope(allowed_employee_ids):
             return (
                 {"period": "Monthly", "has_data": False, "data": []},
@@ -1350,39 +1534,46 @@ class AILeaveRepository:
             filters.append(Employee.id.in_(list(allowed_employee_ids)))
         if department_id is not None:
             filters.append(Employee.department_id == department_id)
+        if employee_id is not None:
+            filters.append(Employee.id == employee_id)
+        if leave_type is not None:
+            filters.append(LeaveRequest.leave_type == leave_type)
+        filters.append(LeaveRequest.status == leave_status)
 
-        since = date.today() - timedelta(days=365)
+        since = start_date or date.today() - timedelta(days=365)
+        until = end_date or date.today()
+        bucket = func.date_trunc({"daily": "day", "weekly": "week", "monthly": "month",
+                                  "quarterly": "quarter", "yearly": "year"}[group_by], LeaveRequest.start_date)
         ym_rows = (
             await self.session.execute(
                 select(
-                    extract("year", LeaveRequest.start_date).label("y"),
-                    extract("month", LeaveRequest.start_date).label("m"),
+                    bucket.label("bucket"),
                     func.count(LeaveRequest.id),
                     func.coalesce(func.sum(LeaveRequest.total_days), Decimal("0.0")),
                 )
                 .select_from(LeaveRequest)
                 .join(Employee, LeaveRequest.employee_id == Employee.id)
-                .where(and_(*filters, LeaveRequest.start_date >= since))
-                .group_by(extract("year", LeaveRequest.start_date), extract("month", LeaveRequest.start_date))
-                .order_by(extract("year", LeaveRequest.start_date).asc(), extract("month", LeaveRequest.start_date).asc())
+                .where(and_(*filters, LeaveRequest.start_date >= since, LeaveRequest.start_date <= until))
+                .group_by(bucket)
+                .order_by(bucket.asc())
             )
         ).fetchall()
 
         trend_items = [
             {
-                "label": date(int(r.y), int(r.m), 1).strftime("%b %Y"),
-                "leave_count": int(r[2] or 0),
-                "days_sum": round(float(r[3] or 0.0), 1),
+                "label": r.bucket.date().isoformat() if isinstance(r.bucket, datetime) else str(r.bucket),
+                "leave_count": int(r[1] or 0),
+                "days_sum": round(float(r[2] or 0.0), 1),
             }
             for r in ym_rows
-            if r.y and r.m
+            if r.bucket
         ]
 
         month_totals: Dict[str, float] = {}
         for r in ym_rows:
-            if r.m:
-                m_name = date(2026, int(r.m), 1).strftime("%B")
-                month_totals[m_name] = month_totals.get(m_name, 0.0) + float(r[3] or 0.0)
+            if r.bucket:
+                m_name = r.bucket.strftime("%B")
+                month_totals[m_name] = month_totals.get(m_name, 0.0) + float(r[2] or 0.0)
         peak_months = [m for m, _ in sorted(month_totals.items(), key=lambda x: x[1], reverse=True)[:3]]
 
         summary_row = (
@@ -1404,7 +1595,7 @@ class AILeaveRepository:
                 )
                 .select_from(LeaveRequest)
                 .join(Employee, LeaveRequest.employee_id == Employee.id)
-                .where(and_(*filters))
+                .where(and_(*filters, LeaveRequest.start_date >= since, LeaveRequest.start_date <= until))
             )
         ).first()
 
@@ -1419,7 +1610,7 @@ class AILeaveRepository:
         )
 
         trends_payload = {
-            "period": "Monthly",
+            "period": group_by.title(),
             "has_data": len(trend_items) > 0,
             "data": trend_items,
         }

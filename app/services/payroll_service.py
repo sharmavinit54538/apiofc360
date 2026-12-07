@@ -30,6 +30,7 @@ from app.core.exceptions import (
 # Models
 from app.models.employee import Employee
 from app.models.employee_bank_account import EmployeeBankAccount
+from app.models.payroll_compliance import FinancialYearTaxRule
 from app.models.payroll import (
     AdvanceLoan,
     AdvanceLoanInstallment,
@@ -53,8 +54,17 @@ from app.models.payroll import (
 )
 from app.repositories.payroll_repository import PayrollRepository
 from app.services.payroll.attendance_integration_service import _table_available
+from app.services.payroll.bulk_membership import bulk_membership
+from app.services.payroll.pf_eligibility_service import load_pf_profiles_bulk
+from app.services.payroll.run_statutory_context import (
+    evaluate_pt_and_lwf_with_context,
+    half_year_pairs_for_period,
+    load_branches_entities_and_rules,
+    load_half_year_totals_by_employee,
+    resolve_state_and_branch_for_employee,
+)
 from app.services.payroll.state_machine import PayCycleStateMachine
-from app.api.payroll.permissions import enforce_maker_checker
+from app.services.payroll.statutory_service import StatutoryService
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +148,8 @@ class PayrollService:
             )
 
         if new_status in {"APPROVED", "FINALIZED"}:
+            from app.api.payroll.permissions import enforce_maker_checker
+
             await enforce_maker_checker(
                 self.db,
                 entity_type="PayCycle",
@@ -290,13 +302,11 @@ class PayrollService:
         declaration: Optional[EmployeeInvestmentDeclaration],
         period_month: int,
         arrears: Decimal = Decimal("0.00"),
+        *,
+        financial_year: Optional[str] = None,
     ) -> Decimal:
-        """Compute monthly TDS according to Indian Income Tax rules (New vs Old Regime).
-
-        Calculates annualized projected taxable income, applies FY standard deduction,
-        computes slab liability including 87A rebate and 4% cess, and divides by remaining FY months.
-        """
-        regime = (sal_struct.tax_regime or config.default_tax_regime or "NEW").upper()
+        """Delegate TDS calculation to the authoritative StatutoryService engine."""
+        regime = "OLD" if str(sal_struct.tax_regime or config.default_tax_regime or "NEW").upper().startswith("OLD") else "NEW"
 
         other_monthly = Decimal("0.00")
         if sal_struct.other_allowances and isinstance(sal_struct.other_allowances, dict):
@@ -311,167 +321,58 @@ class PayrollService:
         conveyance_annual = sal_struct.conveyance_monthly * Decimal("12.0")
         special_annual = sal_struct.special_allowance_monthly * Decimal("12.0")
         other_annual = other_monthly * Decimal("12.0")
-        bonus_annual = sal_struct.annual_bonus
+        bonus_annual = sal_struct.annual_bonus or Decimal("0.00")
 
         projected_annual_gross = (
             basic_annual + hra_annual + conveyance_annual + special_annual + other_annual + bonus_annual + arrears
         )
-
         month_index_in_fy = (period_month - 4) % 12 + 1
-        remaining_months = Decimal(str(max(1, 12 - month_index_in_fy + 1)))
+        remaining_months = max(1, 12 - month_index_in_fy + 1)
 
-        if regime == "NEW":
-            # New Tax Regime (Section 115BAC)
-            # Standard Deduction: ₹75,000
-            standard_deduction = Decimal("75000.00")
-            taxable_income = max(Decimal("0.00"), projected_annual_gross - standard_deduction)
+        def _paise(val: Decimal) -> int:
+            return int((Decimal(str(val or 0)) * Decimal("100")).quantize(Decimal("1")))
 
-            # Section 87A rebate: Taxable income <= ₹7,00,000 gets full rebate (₹0 tax)
-            if taxable_income <= Decimal("700000.00"):
-                return Decimal("0.00")
-
-            # New Regime Slabs:
-            # 0 to 3,00,000: Nil
-            # 3,00,001 to 7,00,000: 5% (₹20,000)
-            # 7,00,001 to 10,00,000: 10% (₹30,000)
-            # 10,00,001 to 12,00,000: 15% (₹30,000)
-            # 12,00,001 to 15,00,000: 20% (₹60,000)
-            # Above 15,00,000: 30%
-            tax = Decimal("0.00")
-            if taxable_income > Decimal("1500000.00"):
-                tax += (taxable_income - Decimal("1500000.00")) * Decimal("0.30")
-                tax += Decimal("140000.00")  # 20k + 30k + 30k + 60k
-            elif taxable_income > Decimal("1200000.00"):
-                tax += (taxable_income - Decimal("1200000.00")) * Decimal("0.20")
-                tax += Decimal("80000.00")   # 20k + 30k + 30k
-            elif taxable_income > Decimal("1000000.00"):
-                tax += (taxable_income - Decimal("1000000.00")) * Decimal("0.15")
-                tax += Decimal("50000.00")   # 20k + 30k
-            elif taxable_income > Decimal("700000.00"):
-                tax += (taxable_income - Decimal("700000.00")) * Decimal("0.10")
-                tax += Decimal("20000.00")   # 20k
-            elif taxable_income > Decimal("300000.00"):
-                tax += (taxable_income - Decimal("300000.00")) * Decimal("0.05")
-
-            tax_with_cess = tax * Decimal("1.04")
-            monthly_tds = (tax_with_cess / remaining_months).quantize(Decimal("0.01"))
-            return max(Decimal("0.00"), monthly_tds)
-
-        else:
-            # Old Tax Regime
-            # Standard Deduction: ₹50,000
-            standard_deduction = Decimal("50000.00")
-
-            # HRA Exemption: Least of 3 conditions
-            hra_exemption = Decimal("0.00")
-            rent_paid_monthly = sal_struct.rent_paid_monthly or Decimal("0.00")
-            if rent_paid_monthly > 0:
-                rent_annual = rent_paid_monthly * Decimal("12.0")
-                cond1 = hra_annual
-                cond2 = max(Decimal("0.00"), rent_annual - (basic_annual * Decimal("0.10")))
-                metro_rate = Decimal("0.50") if sal_struct.is_metro_city else Decimal("0.40")
-                cond3 = basic_annual * metro_rate
-                hra_exemption = min(cond1, cond2, cond3)
-
-            # Section 80 Deductions
-            sec_80c = min(Decimal("150000.00"), declaration.section_80c) if declaration else Decimal("0.00")
-            sec_80d = min(Decimal("50000.00"), declaration.section_80d) if declaration else Decimal("0.00")
-            sec_80ccd = min(Decimal("50000.00"), declaration.section_80ccd1b_nps) if declaration else Decimal("0.00")
-            sec_24b = min(Decimal("200000.00"), declaration.home_loan_interest_24b) if declaration else Decimal("0.00")
-            sec_80g = declaration.section_80g if declaration else Decimal("0.00")
-            other_ded = declaration.other_deductions if declaration else Decimal("0.00")
-
-            total_exemptions = (
-                standard_deduction + hra_exemption + sec_80c + sec_80d + sec_80ccd + sec_24b + sec_80g + other_ded
-            )
-            taxable_income = max(Decimal("0.00"), projected_annual_gross - total_exemptions)
-
-            # Section 87A rebate for Old Regime: Taxable income <= ₹5,00,000 gets full rebate (₹0 tax)
-            if taxable_income <= Decimal("500000.00"):
-                return Decimal("0.00")
-
-            # Old Regime Slabs:
-            # 0 to 2,50,000: Nil
-            # 2,50,001 to 5,00,000: 5% (₹12,500)
-            # 5,00,001 to 10,00,000: 20% (₹1,00,000)
-            # Above 10,00,000: 30%
-            tax = Decimal("0.00")
-            if taxable_income > Decimal("1000000.00"):
-                tax += (taxable_income - Decimal("1000000.00")) * Decimal("0.30")
-                tax += Decimal("112500.00")  # 12.5k + 100k
-            elif taxable_income > Decimal("500000.00"):
-                tax += (taxable_income - Decimal("500000.00")) * Decimal("0.20")
-                tax += Decimal("12500.00")
-            elif taxable_income > Decimal("250000.00"):
-                tax += (taxable_income - Decimal("250000.00")) * Decimal("0.05")
-
-            tax_with_cess = tax * Decimal("1.04")
-            monthly_tds = (tax_with_cess / remaining_months).quantize(Decimal("0.01"))
-            return max(Decimal("0.00"), monthly_tds)
+        decl_dict = {
+            "section_80c": declaration.section_80c if declaration else Decimal("0.00"),
+            "section_80d": declaration.section_80d if declaration else Decimal("0.00"),
+            "section_80ccd1b_nps": declaration.section_80ccd1b_nps if declaration else Decimal("0.00"),
+            "home_loan_interest_24b": declaration.home_loan_interest_24b if declaration else Decimal("0.00"),
+            "section_80g": declaration.section_80g if declaration else Decimal("0.00"),
+            "other_deductions": declaration.other_deductions if declaration else Decimal("0.00"),
+        }
+        res = StatutoryService.calculate_tds(
+            annual_gross_paise=_paise(projected_annual_gross),
+            tax_regime=regime,
+            declarations=decl_dict,
+            remaining_months=remaining_months,
+            financial_year=financial_year or "2026-2027",
+            current_month=period_month,
+            basic_annual_paise=_paise(basic_annual),
+            hra_annual_paise=_paise(hra_annual),
+            rent_paid_annual_paise=_paise((sal_struct.rent_paid_monthly or Decimal("0.00")) * Decimal("12.0")),
+            metro=bool(getattr(sal_struct, "is_metro_city", False)),
+            residency_status=getattr(emp, "residency_status", "RESIDENT") or "RESIDENT",
+            date_of_birth=getattr(emp, "date_of_birth", None),
+        )
+        return (Decimal(int(res["monthly_tds_paise"])) / Decimal("100")).quantize(Decimal("0.01"))
 
     @staticmethod
-    def _compute_pt(gross_earnings: Decimal, state: Optional[str], month: int) -> Decimal:
-        """Compute Professional Tax (PT) based on state slab table."""
-        st = (state or "TELANGANA").upper().strip()
-
-        if st in ("TELANGANA", "ANDHRA PRADESH", "TS", "AP"):
-            if gross_earnings > Decimal("20000.00"):
-                return Decimal("200.00")
-            elif gross_earnings > Decimal("15000.00"):
-                return Decimal("150.00")
-            return Decimal("0.00")
-
-        elif st in ("MAHARASHTRA", "MH"):
-            if gross_earnings > Decimal("10000.00"):
-                # February has ₹300 PT in Maharashtra
-                return Decimal("300.00") if month == 2 else Decimal("200.00")
-            elif gross_earnings > Decimal("7500.00"):
-                return Decimal("175.00")
-            return Decimal("0.00")
-
-        elif st in ("KARNATAKA", "KA"):
-            if gross_earnings >= Decimal("15000.00"):
-                return Decimal("200.00")
-            return Decimal("0.00")
-
-        elif st in ("WEST BENGAL", "WB"):
-            if gross_earnings > Decimal("40000.00"):
-                return Decimal("200.00")
-            elif gross_earnings > Decimal("25000.00"):
-                return Decimal("150.00")
-            elif gross_earnings > Decimal("15000.00"):
-                return Decimal("130.00")
-            elif gross_earnings > Decimal("10000.00"):
-                return Decimal("110.00")
-            return Decimal("0.00")
-
-        elif st in ("TAMIL NADU", "TN"):
-            if gross_earnings > Decimal("75000.00"):
-                return Decimal("1095.00")
-            elif gross_earnings > Decimal("60000.00"):
-                return Decimal("760.00")
-            elif gross_earnings > Decimal("45000.00"):
-                return Decimal("510.00")
-            elif gross_earnings > Decimal("30000.00"):
-                return Decimal("235.00")
-            elif gross_earnings > Decimal("21000.00"):
-                return Decimal("100.00")
-            return Decimal("0.00")
-
-        elif st in ("GUJARAT", "GJ"):
-            if gross_earnings > Decimal("12000.00"):
-                return Decimal("200.00")
-            return Decimal("0.00")
-
-        elif st in ("MADHYA PRADESH", "MP"):
-            if gross_earnings > Decimal("18750.00"):
-                return Decimal("212.00") if month == 3 else Decimal("208.00")
-            return Decimal("0.00")
-
-        else:
-            # Stubbed with ₹0 PT for unlisted state; logged visibly
-            logger.info("PT for state '%s' defaulted to ₹0.00 (slab table not configured).", st)
-            return Decimal("0.00")
+    def _compute_pt(
+        gross_earnings: Decimal,
+        state: Optional[str],
+        month: int,
+        *,
+        effective_date: Optional[date] = None,
+    ) -> Decimal:
+        """Delegate PT calculation to StatutoryService.calculate_pt."""
+        gross_paise = int((Decimal(str(gross_earnings or 0)) * Decimal("100")).quantize(Decimal("1")))
+        res = StatutoryService.calculate_pt(
+            gross_monthly_paise=gross_paise,
+            state=state or "TELANGANA",
+            month=month,
+            effective_date=effective_date or date.today(),
+        )
+        return (Decimal(int(res["pt_paise"])) / Decimal("100")).quantize(Decimal("0.01"))
 
     async def initialize_payroll_run(
         self,
@@ -599,7 +500,10 @@ class PayrollService:
 
         # BATCH LOAD all required data upfront
         total_days = calendar.monthrange(cycle.period_year, cycle.period_month)[1]
-        financial_year = f"{cycle.period_year}-{cycle.period_year + 1}"
+        fy_start_yr = cycle.period_year if cycle.period_month >= 4 else cycle.period_year - 1
+        financial_year = f"{fy_start_yr}-{fy_start_yr + 1}"
+        month_index_in_fy = (cycle.period_month - 4) % 12 + 1
+        remaining_fy_months = max(1, 12 - month_index_in_fy + 1)
 
         salary_structures_map = await self.repo.batch_get_salary_structures(employee_ids)
         attendance_inputs_map = await self.repo.batch_get_payroll_attendance_inputs(
@@ -630,6 +534,66 @@ class PayrollService:
             employee_ids, financial_year
         )
         bank_accounts_map = await self.repo.batch_get_primary_bank_accounts(employee_ids)
+
+        branches_by_id, entities_by_id, state_rules_by_code, transfers_by_emp = (
+            await load_branches_entities_and_rules(
+                self.db,
+                company_id=cycle.company_id,
+                employees=employees,
+                period_start=p_start,
+                period_end=p_end,
+                table_available_fn=_table_available,
+            )
+        )
+        form11_map, iw_map, hw_map = await load_pf_profiles_bulk(
+            self.db,
+            company_id=cycle.company_id,
+            employee_ids=employee_ids,
+            table_available_fn=_table_available,
+        )
+        half_year_totals_map = await load_half_year_totals_by_employee(
+            self.db,
+            company_id=cycle.company_id,
+            employee_ids=employee_ids,
+            period_month=cycle.period_month,
+            period_year=cycle.period_year,
+            fy_label=financial_year,
+            table_available_fn=_table_available,
+        )
+        fy_tax_rules_by_regime: dict[str, FinancialYearTaxRule] = {}
+        if await _table_available(self.db, "financial_year_tax_rules"):
+            for regime_code in ("NEW", "OLD"):
+                rule_row = await StatutoryService.get_financial_year_tax_rule(
+                    self.db, financial_year, regime_code, company_id=cycle.company_id
+                )
+                if rule_row is not None:
+                    fy_tax_rules_by_regime[regime_code] = rule_row
+
+        fy_prior_map: dict[uuid.UUID, tuple[int, int, int]] = {}
+        fy_all_months = [(mm, fy_start_yr if mm >= 4 else fy_start_yr + 1) for mm in (4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3)]
+        elapsed_fy = fy_all_months[: month_index_in_fy - 1]
+        if elapsed_fy and employee_ids:
+            from sqlalchemy import and_, or_
+            fy_stmt = (
+                select(
+                    Payslip.employee_id,
+                    func.coalesce(func.sum(Payslip.gross_earnings), 0),
+                    func.coalesce(func.sum(Payslip.professional_tax), 0),
+                    func.coalesce(func.sum(Payslip.tds), 0),
+                )
+                .where(
+                    bulk_membership(self.db, Payslip.employee_id, employee_ids),
+                    Payslip.company_id == cycle.company_id,
+                    or_(*[and_(Payslip.period_month == mm, Payslip.period_year == yy) for mm, yy in elapsed_fy]),
+                )
+                .group_by(Payslip.employee_id)
+            )
+            for eid, gr, pt_sum, tds_sum in (await self.db.execute(fy_stmt)).all():
+                fy_prior_map[eid] = (
+                    int((Decimal(str(gr or 0)) * Decimal("100")).quantize(Decimal("1"))),
+                    int((Decimal(str(pt_sum or 0)) * Decimal("100")).quantize(Decimal("1"))),
+                    int((Decimal(str(tds_sum or 0)) * Decimal("100")).quantize(Decimal("1"))),
+                )
 
         total_employees = 0
         total_gross = Decimal("0.00")
@@ -696,33 +660,152 @@ class PayrollService:
                 basic + hra + conveyance + special_allowance + other_allowances_total + arrears + total_bonus + ot_amount + queued_reimb
             )
 
-            # Statutory deductions: PF
+            def _to_paise(val: Any) -> int:
+                return int((Decimal(str(val or 0)) * Decimal("100")).quantize(Decimal("1")))
+
+            def _from_paise(val_paise: int) -> Decimal:
+                return (Decimal(int(val_paise or 0)) / Decimal("100")).quantize(Decimal("0.01"))
+
+            basic_paise = _to_paise(basic)
+            gross_paise = _to_paise(gross_earnings)
+            base_monthly_gross = (
+                sal_struct.basic_monthly + sal_struct.hra_monthly +
+                sal_struct.conveyance_monthly + sal_struct.special_allowance_monthly + other_allowances_monthly
+            )
+            base_monthly_gross_paise = _to_paise(base_monthly_gross)
+            dob = getattr(emp, "date_of_birth", None)
+            emp_age = (
+                p_end.year - dob.year - (1 if (p_end.month, p_end.day) < (dob.month, dob.day) else 0)
+                if isinstance(dob, date) else None
+            )
+
+            # Statutory deductions: PF (authoritative StatutoryService + Form 11 / IW / S.O. 5109(E) rules)
             employee_pf = Decimal("0.00")
             employer_pf = Decimal("0.00")
             if config.pf_enabled:
-                pf_wage = basic if config.pf_on_full_basic else min(basic, config.pf_wage_ceiling)
-                employee_pf = (pf_wage * config.employee_pf_rate).quantize(Decimal("0.01"))
-                employer_pf = (pf_wage * config.employer_pf_rate).quantize(Decimal("0.01"))
+                try:
+                    pf_res = StatutoryService.calculate_pf(
+                        basic_paise=basic_paise,
+                        da_paise=0,
+                        config=config,
+                        is_pf_eligible=bool(getattr(emp, "is_pf_eligible", True)),
+                        is_international_worker=bool(
+                            getattr(emp, "is_international_worker", False) or iw_map.get(emp.id) is not None
+                        ),
+                        age=emp_age,
+                        pf_membership_active=bool(getattr(emp, "pf_membership_active", True)),
+                        eps_membership_active=getattr(emp, "eps_membership_active", None),
+                        pf_higher_wage_opted=bool(getattr(emp, "pf_higher_wage_opted", False)),
+                        eps_higher_wage_opted=bool(getattr(emp, "eps_higher_wage_opted", False)),
+                        uan_number=getattr(emp, "uan_number", None),
+                        as_of_date=p_end,
+                        period_start_date=p_start,
+                        period_end_date=p_end,
+                        form11=form11_map.get(emp.id),
+                        iw_profile=iw_map.get(emp.id),
+                        higher_wage_authorizations=hw_map.get(emp.id),
+                        joining_date=getattr(emp, "joining_date", None),
+                        require_form11_validation=True,
+                        require_iw_clearance=True,
+                        require_higher_pension_approval=True,
+                    )
+                except ValueError as exc:
+                    raise ValidationException(
+                        message=f"EPF compliance review required for employee {emp.employee_id}: {exc}"
+                    )
+                if pf_res.get("requires_compliance_review") or pf_res.get("blocking_codes"):
+                    codes = ", ".join(pf_res.get("blocking_codes") or ["PF_COMPLIANCE_REVIEW_REQUIRED"])
+                    raise ValidationException(
+                        message=f"EPF compliance review required for employee {emp.employee_id}: {codes}"
+                    )
+                employee_pf = _from_paise(pf_res["employee_pf_paise"])
+                employer_pf = _from_paise(pf_res["total_employer_pf_paise"])
 
-            # Statutory deductions: ESI (Continuous contribution period eligibility: Apr-Sep / Oct-Mar)
+            # Statutory deductions: ESI (authoritative Rule 51 next-rupee rounding & PwD ceiling)
             employee_esi = Decimal("0.00")
             employer_esi = Decimal("0.00")
             if config.esi_enabled:
-                base_monthly_gross = (
-                    sal_struct.basic_monthly + sal_struct.hra_monthly +
-                    sal_struct.conveyance_monthly + sal_struct.special_allowance_monthly + other_allowances_monthly
+                esi_res = StatutoryService.calculate_esi(
+                    gross_monthly_paise=gross_paise,
+                    config=config,
+                    coverage_wage_paise=base_monthly_gross_paise,
+                    is_pwd=bool(getattr(emp, "is_pwd", False)),
+                    as_of_date=p_end,
+                    contribution_period_start=p_start,
                 )
-                if base_monthly_gross <= config.esi_wage_ceiling or gross_earnings <= config.esi_wage_ceiling:
-                    employee_esi = (gross_earnings * config.employee_esi_rate).quantize(Decimal("0.01"))
-                    employer_esi = (gross_earnings * config.employer_esi_rate).quantize(Decimal("0.01"))
+                employee_esi = _from_paise(esi_res["employee_esi_paise"])
+                employer_esi = _from_paise(esi_res["employer_esi_paise"])
 
-            # Professional Tax (State lookup)
-            pt_state = config.pt_state or getattr(emp, "work_location", None) or "TELANGANA"
-            professional_tax = self._compute_pt(gross_earnings, pt_state, cycle.period_month)
+            # PT & LWF (state/municipality/transfer/annual-projection aware, fail-closed on missing metadata)
+            regime = "OLD" if str(sal_struct.tax_regime or config.default_tax_regime or "NEW").upper().startswith("OLD") else "NEW"
+            emp_state, emp_branch = resolve_state_and_branch_for_employee(
+                emp=emp,
+                branches_by_id=branches_by_id,
+                entities_by_id=entities_by_id,
+                transfers_by_emp=transfers_by_emp,
+                config=config,
+            )
+            state_rule = state_rules_by_code.get(emp_state)
+            prior_hy_gross, prior_hy_pt, _cnt = half_year_totals_map.get(emp.id, (0, 0, 0))
+            _, _, rem_hy = half_year_pairs_for_period(cycle.period_month, cycle.period_year)
+            fy_prior_gross_paise, fy_prior_pt_paise, fy_prior_tds_paise = fy_prior_map.get(emp.id, (0, 0, 0))
+            annual_salary_est_paise = (
+                fy_prior_gross_paise
+                + gross_paise
+                + max(0, remaining_fy_months - 1) * base_monthly_gross_paise
+                + _to_paise(sal_struct.annual_bonus or Decimal("0.00"))
+            )
+            hy_income_est_paise = prior_hy_gross + gross_paise + max(0, rem_hy - 1) * base_monthly_gross_paise
+            try:
+                pt_res, lwf_res = evaluate_pt_and_lwf_with_context(
+                    emp=emp,
+                    branch=emp_branch,
+                    emp_state=emp_state,
+                    state_rule=state_rule,
+                    gross_paise=gross_paise,
+                    period_month=cycle.period_month,
+                    period_start=p_start,
+                    annual_salary_paise=annual_salary_est_paise,
+                    half_yearly_income_paise=hy_income_est_paise,
+                    ytd_pt_paise=fy_prior_pt_paise,
+                    half_year_pt_paid_paise=prior_hy_pt,
+                    is_exit_month=False,
+                    regime=regime,
+                )
+            except ValueError as exc:
+                raise ValidationException(
+                    message=f"Statutory PT/LWF validation blocked for employee {emp.employee_id} ({emp_state}): {exc}"
+                )
+            professional_tax = _from_paise(pt_res["pt_paise"])
+            employee_lwf = _from_paise(lwf_res.get("employee_lwf_paise", 0))
 
-            # TDS (Annualized Tax calculation with slabs & rebate)
+            # TDS (authoritative FY/Tax Year slabs, residency, age category, marginal relief)
             decl = investment_declarations_map.get(emp.id)
-            tds = self._compute_tds(emp, sal_struct, config, decl, cycle.period_month, arrears)
+            decl_dict = {
+                "section_80c": decl.section_80c if decl else Decimal("0.00"),
+                "section_80d": decl.section_80d if decl else Decimal("0.00"),
+                "section_80ccd1b_nps": decl.section_80ccd1b_nps if decl else Decimal("0.00"),
+                "home_loan_interest_24b": decl.home_loan_interest_24b if decl else Decimal("0.00"),
+                "section_80g": decl.section_80g if decl else Decimal("0.00"),
+                "other_deductions": decl.other_deductions if decl else Decimal("0.00"),
+            }
+            tds_res = StatutoryService.calculate_tds(
+                annual_gross_paise=annual_salary_est_paise,
+                tax_regime=regime,
+                declarations=decl_dict,
+                remaining_months=remaining_fy_months,
+                financial_year=financial_year,
+                tax_rule=fy_tax_rules_by_regime.get(regime),
+                ytd_tds_paise=fy_prior_tds_paise,
+                current_month=cycle.period_month,
+                basic_annual_paise=_to_paise(sal_struct.basic_monthly * Decimal("12.0")),
+                hra_annual_paise=_to_paise(sal_struct.hra_monthly * Decimal("12.0")),
+                rent_paid_annual_paise=_to_paise((sal_struct.rent_paid_monthly or Decimal("0.00")) * Decimal("12.0")),
+                metro=bool(getattr(sal_struct, "is_metro_city", False)),
+                residency_status=getattr(emp, "residency_status", "RESIDENT") or "RESIDENT",
+                date_of_birth=dob,
+            )
+            tds = _from_paise(tds_res["monthly_tds_paise"])
 
             # Voluntary deductions
             vol_deductions = voluntary_deductions_map.get(emp.id, Decimal("0.00"))
@@ -754,7 +837,7 @@ class PayrollService:
                     if loan.outstanding_balance <= 0:
                         loan.status = "CLOSED"
 
-            total_ded = employee_pf + employee_esi + professional_tax + tds + vol_deductions + loan_emi_total
+            total_ded = employee_pf + employee_esi + professional_tax + tds + vol_deductions + loan_emi_total + employee_lwf
             net_pay = gross_earnings - total_ded
             if net_pay < 0:
                 raise ValidationException(message="Negative net salary requires reconciliation before posting.")
@@ -789,7 +872,7 @@ class PayrollService:
                 employer_esi=employer_esi,
                 professional_tax=professional_tax,
                 tds=tds,
-                other_deductions=vol_deductions + loan_emi_total,
+                other_deductions=vol_deductions + loan_emi_total + employee_lwf,
                 total_deductions=total_ded,
                 net_pay=net_pay,
                 net_pay_words=f"{net_pay} Only",

@@ -175,9 +175,12 @@ async def get_leave_dashboard(
 async def get_leave_forecast(
     ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
-    group_by: str = Query("weekly", description="weekly | monthly | department | team"),
+    group_by: str = Query("weekly", description="daily | weekly | monthly"),
     department_id: Optional[uuid.UUID] = Query(None),
     weeks_ahead: int = Query(12, ge=1, le=52),
+    days_ahead: Optional[int] = Query(None, ge=1, le=90),
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
 ) -> APIResponse[LeaveForecastResponse]:
     """Retrieve expected leave demand forecast over upcoming weeks based on scheduled leaves and history."""
     data = await service.get_forecast(
@@ -185,6 +188,9 @@ async def get_leave_forecast(
         group_by=group_by,
         department_id=department_id,
         weeks_ahead=weeks_ahead,
+        days_ahead=days_ahead,
+        start_date=start_date,
+        end_date=end_date,
         allowed_employee_ids=ctx.allowed_employee_ids,
     )
     return APIResponse[LeaveForecastResponse](
@@ -312,11 +318,23 @@ async def get_leave_trends(
     ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
     department_id: Optional[uuid.UUID] = Query(None),
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    employee_id: Optional[uuid.UUID] = Query(None),
+    leave_type: Optional[str] = Query(None),
+    leave_status: str = Query("APPROVED"),
+    group_by: str = Query("monthly"),
 ) -> APIResponse[LeaveTrendsResponse]:
     """Retrieve historical leave volume trends across months from PostgreSQL."""
     data = await service.get_trends(
         company_id=ctx.company_id,
         department_id=department_id,
+        start_date=start_date,
+        end_date=end_date,
+        employee_id=employee_id,
+        leave_type=leave_type,
+        leave_status=leave_status,
+        group_by=group_by,
         allowed_employee_ids=ctx.allowed_employee_ids,
     )
     return APIResponse[LeaveTrendsResponse](
@@ -337,11 +355,21 @@ async def get_leave_analytics(
     ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
     department_id: Optional[uuid.UUID] = Query(None),
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    employee_id: Optional[uuid.UUID] = Query(None),
+    leave_type: Optional[str] = Query(None),
+    leave_status: str = Query("APPROVED"),
 ) -> APIResponse[LeaveAnalyticsResponse]:
     """Retrieve real leave performance analytics, availability rate, and peak months."""
     data = await service.get_analytics(
         company_id=ctx.company_id,
         department_id=department_id,
+        start_date=start_date,
+        end_date=end_date,
+        employee_id=employee_id,
+        leave_type=leave_type,
+        leave_status=leave_status,
         allowed_employee_ids=ctx.allowed_employee_ids,
     )
     return APIResponse[LeaveAnalyticsResponse](
@@ -411,6 +439,9 @@ async def forecast_leave_demand(
         company_id=ctx.company_id,
         department_id=payload.department_id,
         weeks_ahead=payload.weeks_ahead,
+        days_ahead=payload.days_ahead,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
         allowed_employee_ids=ctx.allowed_employee_ids,
     )
     return APIResponse[LeaveForecastResponse](

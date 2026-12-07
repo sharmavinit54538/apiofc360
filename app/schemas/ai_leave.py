@@ -37,6 +37,10 @@ class ForecastItem(BaseModel):
     conflicts_count: int = 0
     peak_risk_level: str = Field("LOW", description="HIGH | MEDIUM | LOW | NO_DATA")
     affected_department: Optional[str] = None
+    forecast_date: Optional[date] = None
+    confirmed_employee_absences: int = 0
+    pending_requests: int = 0
+    predicted_additional_absences: Optional[float] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -48,6 +52,11 @@ class LeaveForecastResponse(BaseModel):
     group_by: str = "weekly"
     has_data: bool = False
     data: list[ForecastItem] = Field(default_factory=list)
+    status: str = "INSUFFICIENT_DATA"
+    methodology: str = "Observed approved and pending requests; historical prediction requires sufficient prior data."
+    historical_request_count: int = 0
+    prediction_uncertainty: Optional[str] = None
+    last_updated: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -138,6 +147,21 @@ class TeamAvailabilityResponse(BaseModel):
     availability_percentage: Optional[float] = None
     department_breakdown: list[dict[str, Any]] = Field(default_factory=list)
     shift_breakdown: list[dict[str, Any]] = Field(default_factory=list)
+    status: str = "NOT_APPLICABLE"
+    scheduled_employees: int = 0
+    scheduled_capacity: float = 0.0
+    available_capacity: float = 0.0
+    approved_full_day_leave: int = 0
+    approved_half_day_leave: int = 0
+    pending_leave: int = 0
+    pending_capacity_impact: float = 0.0
+    projected_availability_percentage: Optional[float] = None
+    weekly_offs: int = 0
+    holidays: int = 0
+    unknown_schedule: int = 0
+    actual_present: int = 0
+    unknown_attendance: int = 0
+    calculated_at: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -392,6 +416,9 @@ class ForecastLeaveRequestPayload(BaseModel):
 
     department_id: Optional[uuid.UUID] = None
     weeks_ahead: int = Field(12, ge=1, le=52)
+    days_ahead: Optional[int] = Field(None, ge=1, le=90)
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
 
 
 class GenerateSuggestionsPayload(BaseModel):
