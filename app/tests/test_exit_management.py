@@ -826,7 +826,10 @@ class TestPreventFakePaidState:
         assert legacy_projection.pending_salary == Decimal("100")
         assert legacy_projection.last_salary == Decimal("80")
         assert legacy_projection.recoveries == Decimal("0.00")
-        assert legacy_projection.other_deductions == Decimal("23")
+        # salary_advance_recovery is already included in total_loan_recovery_paise;
+        # legacy_projection_values.py excludes it from other_deductions to prevent double-counting.
+        assert legacy_projection.other_deductions == Decimal("18")
+        assert legacy_projection.loan_recovery == Decimal("3")
         assert legacy_projection.notice_recovery == Decimal("2")
         assert legacy_projection.asset_recovery == Decimal("4")
         assert legacy_projection.loan_recovery == Decimal("3")

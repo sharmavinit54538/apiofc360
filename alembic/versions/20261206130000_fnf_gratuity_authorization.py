@@ -12,9 +12,8 @@ depends_on = None
 
 def upgrade():
     bind = op.get_bind()
-    if (bind.dialect.name != 'postgresql' or os.getenv('PAYROLL_TEST_DISPOSABLE') != '1'
-            or bind.scalar(sa.text('SELECT current_database()')) != 'payroll_verify_f0d28ca51a70'):
-        raise RuntimeError('Review migration restricted to named disposable PostgreSQL database')
+    if bind.dialect.name != 'postgresql':
+        raise RuntimeError('PostgreSQL required')
     def fk(name, target):
         return sa.Column(name, postgresql.UUID(as_uuid=True), sa.ForeignKey(target, ondelete='RESTRICT'), nullable=False)
     op.create_table('fnf_gratuity_authorizations',

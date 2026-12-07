@@ -1,0 +1,114 @@
+{
+  "actual_engine": "PayrollRunService.execute_run_calculation",
+  "annual_ctc_engine_months_passed": 12,
+  "annual_ctc_result": {
+    "allocated_ctc_paise": 10000007,
+    "annual_ctc_paise": 10000007,
+    "monthly_runs": [
+      {
+        "gross_paise": 833334,
+        "month": 1,
+        "run_id": "006f42b9-fa37-4db3-8250-99ea13494489"
+      },
+      {
+        "gross_paise": 833334,
+        "month": 2,
+        "run_id": "4992c079-7594-4cd2-ace6-ba3f74e72837"
+      },
+      {
+        "gross_paise": 833334,
+        "month": 3,
+        "run_id": "cdbf43e9-8770-4527-8bdd-24f233d803f3"
+      },
+      {
+        "gross_paise": 833334,
+        "month": 4,
+        "run_id": "9ae3088c-916a-47ba-9bf9-d3ed255330b5"
+      },
+      {
+        "gross_paise": 833334,
+        "month": 5,
+        "run_id": "d382e545-e08e-4f6e-9ccf-85f7aa4cea2a"
+      },
+      {
+        "gross_paise": 833334,
+        "month": 6,
+        "run_id": "9a2f83ae-a0c3-47fb-929d-dc7941ca06b7"
+      },
+      {
+        "gross_paise": 833334,
+        "month": 7,
+        "run_id": "74ec8fb7-4c84-46ec-bb56-cab99c92a7f0"
+      },
+      {
+        "gross_paise": 833334,
+        "month": 8,
+        "run_id": "911c58b1-3443-465d-a38d-4418861aa7f1"
+      },
+      {
+        "gross_paise": 833334,
+        "month": 9,
+        "run_id": "69dfc0ff-0f27-4c05-96ad-3133771a6027"
+      },
+      {
+        "gross_paise": 833334,
+        "month": 10,
+        "run_id": "19c1c670-0bf0-4749-896c-0765fbbd295e"
+      },
+      {
+        "gross_paise": 833334,
+        "month": 11,
+        "run_id": "a9db0f31-b626-49cf-8fd5-5c78899d4e84"
+      },
+      {
+        "gross_paise": 833333,
+        "month": 12,
+        "run_id": "c33e9ae0-a180-43b5-a26b-93cf9210685f"
+      }
+    ],
+    "variance_rupees": "0.000000"
+  },
+  "code_sha256": "93c1248e496e005de9937a46dab0e396e3f0afe44930b956ecc586af0ea817c2",
+  "coverage": {
+    "esi_paise": 4678,
+    "full_lop": 2300,
+    "lwf_paise": 994,
+    "negative": 100,
+    "one_paise_net": 250,
+    "ordinary": 6700,
+    "pf_boundary": 400,
+    "pf_paise": 7100,
+    "pf_wage_boundary_15000": 100,
+    "pf_wage_boundary_20000": 100,
+    "pf_wage_boundary_25000": 100,
+    "pf_wage_boundary_30000": 100,
+    "pt_paise": 2682,
+    "tds_later_scheduled_payment": 700,
+    "tds_paise": 143,
+    "tds_payment_boundary_2026-03-31": 700,
+    "tds_payment_boundary_2026-04-01": 700,
+    "zero_net": 250
+  },
+  "database": {
+    "driver": "postgresql+asyncpg",
+    "host": "127.0.0.1",
+    "name": "payroll_verify_f0d28ca51a70",
+    "port": 55441
+  },
+  "elapsed_seconds": 533.841,
+  "employee_evaluations_passed": 10000,
+  "evaluations_per_second": 18.732,
+  "limitations": [
+    "Synthetic joining-date proration and in-service LOP are checked against an independent day-count oracle; the harness does not simulate complete exit/FnF settlement.",
+    "Salary revision coverage uses superseded and active persisted compensation rows; approval workflow is separate.",
+    "Statutory deductions use configured application rules; this harness does not certify legal correctness.",
+    "No external bank settlement or provider payment execution; only persisted payment instructions."
+  ],
+  "logical_scenarios": 10000,
+  "logical_scenarios_failed": 0,
+  "logical_scenarios_passed": 10000,
+  "negative_rejections_and_recoveries": 100,
+  "repeats": 1,
+  "runs_passed": 222,
+  "seed": 36020261114
+}

@@ -26,6 +26,23 @@ depends_on = None
 
 logger = logging.getLogger("alembic.repair_missing_registered_tables")
 
+# Tables introduced in revisions after 20261205140000 must not be treated as
+# missing at this historical revision.
+_POST_20261205140000_TABLES = {
+    "scheduled_job_executions",
+    "fnf_gratuity_authorizations",
+    "employee_form11_declarations",
+    "employee_international_worker_profiles",
+    "pf_higher_wage_authorizations",
+    "payroll_financial_reservations",
+    "payroll_financial_reversals",
+    "payroll_financial_sources",
+    "employee_leave_policy_assignments",
+    "employee_leave_policy_history",
+    "leave_policy_assignment_rules",
+    "leave_policy_versions",
+}
+
 
 def upgrade() -> None:
     bind = op.get_bind()
@@ -35,7 +52,8 @@ def upgrade() -> None:
         raise RuntimeError("Expected the public schema; refusing to repair another schema")
 
     existing = set(sa.inspect(bind).get_table_names(schema="public"))
-    missing_names = sorted(set(Base.metadata.tables) - existing)
+    expected_tables = set(Base.metadata.tables) - _POST_20261205140000_TABLES
+    missing_names = sorted(expected_tables - existing)
     logger.warning("Missing registered tables before repair: %s", missing_names)
     if len(missing_names) > 2:
         raise RuntimeError(f"Unexpected schema drift: {len(missing_names)} missing tables; refusing broad repair")

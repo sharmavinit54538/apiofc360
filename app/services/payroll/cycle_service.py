@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import date, datetime, datetime
+from datetime import date, datetime
 from typing import Any, Optional
 from fastapi import HTTPException, status
 from sqlalchemy import desc, func, select
@@ -158,7 +158,7 @@ class PayrollCycleService:
         *,
         detail: str,
     ) -> None:
-        from app.models.payroll import PayrollRun, Payslip
+        from app.models.payroll import Payslip
 
         immutable_run = (
             await session.execute(
@@ -364,7 +364,6 @@ class PayrollCycleService:
         cycle = await cls.get_cycle(session, cycle_id, company_id=company_id)
         
         # Check if non-cancelled runs exist
-        from app.models.payroll import PayrollRun
         runs_stmt = select(PayrollRun).where(
             PayrollRun.period_id == cycle_id,
             PayrollRun.status.notin_(["CANCELLED", "VOID", "REJECTED"])

@@ -1,0 +1,18 @@
+{
+  "employee_count": 10000,
+  "profile_counts": {
+    "0": 3334,
+    "1": 3333,
+    "2": 3333
+  },
+  "engine_seconds": 38.229,
+  "employees_per_second": 261.579,
+  "setup_seconds": 17.628,
+  "gross_paise": 18999300000,
+  "deductions_paise": 2490914900,
+  "net_paise": 16508385100,
+  "synthetic": true,
+  "concurrency": 1,
+  "database": "payroll_verify_f0d28ca51a70",
+  "scope": "Three synthetic salaries, configured PF/ESI/PT/LWF, zero TDS, no loans or bank payments; no legal certification."
+}
