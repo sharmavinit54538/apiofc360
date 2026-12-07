@@ -372,3 +372,23 @@ class ExitDocumentResponse(BaseModel):
     document_type: str
     file_path: str
     generated_at: datetime
+
+
+class NoticePeriodAdjustmentRequest(BaseModel):
+    """Request to extend, reduce, waive, or buy out an employee's notice period (E18)."""
+
+    adjustment_type: str = Field(..., description="EXTENSION | EARLY_RELEASE | WAIVER | BUYOUT")
+    revised_last_working_date: date | None = None
+    notice_days_served: int | None = Field(None, ge=0, le=365)
+    reason: str = Field(..., min_length=5, max_length=500)
+    buyout_approved: bool = False
+    waiver_approved: bool = False
+
+    @field_validator("adjustment_type")
+    @classmethod
+    def validate_adjustment_type(cls, v: str) -> str:
+        allowed = {"EXTENSION", "EARLY_RELEASE", "WAIVER", "BUYOUT"}
+        upper = str(v).strip().upper()
+        if upper not in allowed:
+            raise ValueError(f"adjustment_type must be one of: {', '.join(sorted(allowed))}")
+        return upper

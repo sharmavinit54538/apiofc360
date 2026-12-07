@@ -350,6 +350,8 @@ class AILeaveService:
     ) -> ApprovalSuggestionItem:
         """Analyze a single leave request using real DB context + configured LLM (raises 503 if LLM fails)."""
         detail = await self.get_leave_request_detail(leave_request_id, ctx=ctx)
+        if detail.status != "PENDING":
+            raise BadRequestException(message="Only pending leave requests can be analyzed.", code="INVALID_LEAVE_STATE_TRANSITION")
 
         rules = await self.repo.get_company_leave_rules(ctx.company_id)
         balances, _ = await self.repo.get_employee_balances_read_only(

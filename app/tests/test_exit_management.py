@@ -974,6 +974,7 @@ class TestNoticeDaysCalculation:
         # Use real SQLAlchemy column objects that support all operators
         class MockEmployeeAttendance:
             employee_id = column('employee_id')
+            company_id = column('company_id')
             date = column('date')
             attendance_state = column('attendance_state')
             id = column('id')

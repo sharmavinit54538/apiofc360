@@ -681,6 +681,11 @@ class AILeaveRepository:
         *,
         allowed_employee_ids: Optional[Sequence[uuid.UUID]] = None,
         department_id: Optional[uuid.UUID] = None,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        employee_id: Optional[uuid.UUID] = None,
+        leave_type: Optional[str] = None,
+        leave_status: str = "APPROVED",
     ) -> List[Dict[str, Any]]:
         """Compute actual leave distribution from LeaveRequest rows; returns [] if none exist."""
         cid = self._require_company_id(company_id)
@@ -695,6 +700,15 @@ class AILeaveRepository:
             filters.append(Employee.id.in_(list(allowed_employee_ids)))
         if department_id is not None:
             filters.append(Employee.department_id == department_id)
+        if employee_id is not None:
+            filters.append(Employee.id == employee_id)
+        if leave_type is not None:
+            filters.append(LeaveRequest.leave_type == leave_type)
+        filters.append(LeaveRequest.status == leave_status)
+        if start_date is not None:
+            filters.append(LeaveRequest.start_date >= start_date)
+        if end_date is not None:
+            filters.append(LeaveRequest.start_date <= end_date)
 
         rows = (
             await self.session.execute(
@@ -778,26 +792,6 @@ class AILeaveRepository:
             }
 
         today = date.today()
-        on_leave_ids = set(
-            (
-                await self.session.execute(
-                    select(func.distinct(LeaveRequest.employee_id))
-                    .select_from(LeaveRequest)
-                    .join(Employee, LeaveRequest.employee_id == Employee.id)
-                    .where(
-                        and_(
-                            *emp_filters,
-                            func.upper(LeaveRequest.status) == "APPROVED",
-                            LeaveRequest.start_date <= today,
-                            LeaveRequest.end_date >= today,
-                        )
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-
         # Also map active effective-dated shift assignments where Employee.shift is null
         emp_ids = [r.id for r in emp_rows]
         shift_map: Dict[uuid.UUID, str] = {}
@@ -932,7 +926,7 @@ class AILeaveRepository:
         shift_stats: Dict[str, List[int]] = {}
         for eid, dept, emp_shift, *_ in emp_rows:
             dname = (str(dept).strip() if dept else "") or "General"
-            is_away = 1 if eid in on_leave_ids else 0
+            is_away = 1 if eid in approved_fraction else 0
             dbkt = dept_stats.setdefault(dname, [0, 0])
             dbkt[0] += 1
             dbkt[1] += is_away
@@ -1609,7 +1603,9 @@ class AILeaveRepository:
             cid, allowed_employee_ids=allowed_employee_ids, department_id=department_id
         )
         dist = await self.get_leave_distribution(
-            cid, allowed_employee_ids=allowed_employee_ids, department_id=department_id
+            cid, allowed_employee_ids=allowed_employee_ids, department_id=department_id,
+            start_date=since, end_date=until, employee_id=employee_id,
+            leave_type=leave_type, leave_status=leave_status,
         )
 
         trends_payload = {

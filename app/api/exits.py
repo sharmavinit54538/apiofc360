@@ -26,6 +26,7 @@ from app.schemas.exit import (
     FnfResponse,
     KTCreate,
     KTResponse,
+    NoticePeriodAdjustmentRequest,
     ResignationRequest,
 )
 from app.services.exit_service import ExitService, get_exit_service
@@ -356,6 +357,30 @@ async def start_notice_period(
     return APIResponse[ExitResponse](
         success=True,
         message="Notice period started successfully.",
+        data=res,
+        errors=None,
+    )
+
+
+@router.patch(
+    "/{id}/notice-period",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[ExitResponse],
+    summary="Adjust notice period (extension, early release, waiver, buyout)",
+)
+async def adjust_notice_period(
+    id: uuid.UUID,
+    payload: NoticePeriodAdjustmentRequest,
+    claims: Annotated[dict, Depends(require_tenant_hr_admin)],
+    service: Annotated[ExitService, Depends(get_exit_service)],
+) -> APIResponse[ExitResponse]:
+    """Adjust notice period terms with HR authorization and audit trail (E18)."""
+    actor_id, company_id, _ = _tenant_context(claims, roles={"hr_admin"})
+    await _tenant_exit(service, id, company_id)
+    res = await service.adjust_notice_period(id, payload, actor_user_id=actor_id)
+    return APIResponse[ExitResponse](
+        success=True,
+        message="Notice period adjusted successfully.",
         data=res,
         errors=None,
     )

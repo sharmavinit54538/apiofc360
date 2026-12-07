@@ -1,0 +1,29 @@
+AI Leave L28-L33 verification — 2026-12-07 (Asia/Calcutta)
+
+Baseline before AI changes:
+  python -m pytest tests/test_ai_leave_assistant_hardening.py tests/test_leave_security_regressions.py -q
+  9 passed, 1 failed, 4 errors. The disposable PostgreSQL cluster could not
+  initialize inside the sandbox (Windows restricted token error 87); one
+  pre-existing leave attendance mock lacked a required employee field.
+
+After remediation, disposable PostgreSQL cluster with elevated local execution:
+  python -m pytest tests/test_ai_leave_assistant_hardening.py -q
+  6 passed, 0 failed, 0 skipped, 2 unrelated OpenAPI operation-ID warnings.
+  Includes real PostgreSQL tenant/RBAC, AI stub failure, live forecast inputs,
+  trends, half-day capacity and pending/approved separation. The AI provider
+  itself was stubbed; live provider integration was not exercised.
+
+Combined regression:
+  python -m pytest tests/test_ai_leave_assistant_hardening.py tests/test_leave_security_regressions.py -q
+  12 passed, 3 failed, 0 skipped, 2 unrelated OpenAPI warnings.
+  All 3 failures are in existing leave security tests whose AsyncMock fixtures
+  do not model a concurrently added leave-policy assignment path and whose
+  attendance fixture omits leave.employee. These tests were not weakened.
+
+No large-organization performance benchmark was run. No production DB was used.
+
+Installer verification:
+  python verify_ai_leave_patch.py
+  PASS against an isolated copy of Git revision 387a880 for all eight target
+  files, including CRLF preservation, idempotent repeat application and
+  conflict detection without partial writes. No production repository changed.

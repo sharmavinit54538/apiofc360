@@ -1,0 +1,45 @@
+{
+  "source_revision": "387a880",
+  "files": [
+    {
+      "path": "app/api/v1/ai_hub/leave_assistant.py",
+      "source_sha256": "7306105481b52051ef49fd38b4a085f288dcc4d04463feca8854a01a6f246c66",
+      "target_sha256": "0947d520a9c9e81e7f1e2ef0330c55c8f31deac04633bc9b62aecd8defe9ca1b"
+    },
+    {
+      "path": "app/api/v1/ai_leave.py",
+      "source_sha256": "029c6667a89102e7901ce2c1c68c56de3577902d22d70c58b558d2c22780952f",
+      "target_sha256": "a3a3d55bb16c3cfcc1d9aee34027f765034b80cd1430e41aa14b264fe8a23fd0"
+    },
+    {
+      "path": "app/repositories/ai_leave_repository.py",
+      "source_sha256": "a6e58f98943770b0e969076c069508c84ef948a340e439d32a04f44204847570",
+      "target_sha256": "f8742ab81719e2cf9534811e501e472ef220090846aa9125f8fce314ee002f36"
+    },
+    {
+      "path": "app/routers/leave_assistant.py",
+      "source_sha256": "2f1423d14a36f4fedd1bebbfad861a1d34f5ce40cc1f2cb8d00b69d03f2ae8e4",
+      "target_sha256": "08769146e0359399e8d6eb1ba3a1bff09eaaa06c5b4aace21397434f52ebf597"
+    },
+    {
+      "path": "app/schemas/ai_leave.py",
+      "source_sha256": "53425528de00a2e32340645d0ef58fde7cb9dca57e0cadd7e3f83a63a87890bf",
+      "target_sha256": "cea7379a4f394a8998da0d19c145872971cba0e7939e12259742183a307f1fea"
+    },
+    {
+      "path": "app/services/ai_leave_service.py",
+      "source_sha256": "01fb1dd204dddc7e4bf1ea1ec8a23ed9a124e5ce7510564f7263b74d136ded0e",
+      "target_sha256": "2192789c77f8e403828d104d6064df8419f6c3f91b1bd2895ee958b5cf154069"
+    },
+    {
+      "path": "app/services/leave_assistant_access.py",
+      "source_sha256": "fb786ddc3d7940f5b0e627e97826b1033bfdd5197fcf12f1d73da268c7aaae8e",
+      "target_sha256": "7c195839961d9372a69e0ea5cec33bf8b512f9b988717c520bccd3cc2f3170e4"
+    },
+    {
+      "path": "tests/test_ai_leave_assistant_hardening.py",
+      "source_sha256": "964cfaee47300208ee6a8ddda35a4ead2edf05318f33de4bbce86c0814764654",
+      "target_sha256": "9014aac77e38e5e175a16b7636cc716d72f01ad6b67ea8094a02520f1512670d"
+    }
+  ]
+}

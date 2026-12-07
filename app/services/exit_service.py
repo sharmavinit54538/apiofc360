@@ -969,6 +969,60 @@ class ExitService:
             logger.exception("start_notice_period: db error", exc_info=exc)
             raise DatabaseException() from exc
 
+    async def adjust_notice_period(
+        self,
+        exit_uuid: uuid.UUID,
+        payload,
+        actor_user_id: uuid.UUID,
+    ) -> ExitResponse:
+        """Adjust notice period (extension, early release, waiver, or buyout) with audit trail (E18)."""
+        try:
+            exit_obj = await self.repo.get_exit_by_id(exit_uuid, for_update=True)
+            if not exit_obj:
+                raise AppException(message="Exit request not found.", status_code=status.HTTP_404_NOT_FOUND)
+            await self._verify_hr_actor_tenant(exit_obj, actor_user_id, require_actor=True)
+
+            if is_terminal(str(exit_obj.status or "").upper()):
+                raise AppException(
+                    message=f"Cannot adjust notice period for exit in terminal status '{exit_obj.status}'.",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
+
+            if payload.revised_last_working_date is not None:
+                if exit_obj.resignation_date and payload.revised_last_working_date < exit_obj.resignation_date:
+                    raise AppException(
+                        message="Revised last working date cannot be before resignation date.",
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                    )
+
+            orig_lwd = exit_obj.last_working_date
+            if payload.revised_last_working_date is not None:
+                exit_obj.last_working_date = payload.revised_last_working_date
+            if payload.notice_days_served is not None:
+                exit_obj.notice_period_days_served = payload.notice_days_served
+            if payload.adjustment_type == "WAIVER":
+                exit_obj.notice_waived = bool(payload.waiver_approved or True)
+            elif payload.adjustment_type == "BUYOUT":
+                exit_obj.notice_buyout = bool(payload.buyout_approved or True)
+
+            audit_note = (
+                f"[NOTICE_{payload.adjustment_type}] orig_lwd={orig_lwd} "
+                f"new_lwd={exit_obj.last_working_date} by={actor_user_id}: {payload.reason}"
+            )
+            exit_obj.hr_remarks = f"{exit_obj.hr_remarks}\n{audit_note}".strip() if exit_obj.hr_remarks else audit_note
+
+            await self.session.commit()
+            full_exit = await self.repo.get_exit_by_id(exit_uuid, company_id=exit_obj.company_id)
+            return ExitResponse.model_validate(full_exit)
+
+        except (AppException, ConflictException):
+            await self.session.rollback()
+            raise
+        except SQLAlchemyError as exc:
+            await self.session.rollback()
+            logger.exception("adjust_notice_period: db error", exc_info=exc)
+            raise DatabaseException() from exc
+
     # ------------------------------------------------------------------
     # Knowledge Transfer, Assets & Clearances
     # ------------------------------------------------------------------
@@ -981,6 +1035,28 @@ class ExitService:
 
             if is_terminal(str(exit_obj.status or "").upper()):
                 raise AppException(message=f"Cannot update knowledge transfer for exit in terminal status '{exit_obj.status}'.", status_code=status.HTTP_409_CONFLICT)
+
+            if getattr(payload, "handover_to_employee_id", None) is not None:
+                if payload.handover_to_employee_id == exit_obj.employee_id:
+                    raise AppException(
+                        message="Exiting employee cannot be assigned as their own knowledge transfer recipient.",
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                    )
+                recipient = await self.employee_repo.get_by_id(payload.handover_to_employee_id)
+                if (
+                    not recipient
+                    or getattr(recipient, "is_deleted", False)
+                    or recipient.company_id != exit_obj.company_id
+                ):
+                    raise AppException(
+                        message="Knowledge transfer recipient not found in this organization.",
+                        status_code=status.HTTP_404_NOT_FOUND,
+                    )
+                if str(getattr(recipient, "employment_status", "") or "").upper() in {"EXITED", "TERMINATED"}:
+                    raise AppException(
+                        message="Knowledge transfer recipient must be an active employee.",
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                    )
 
             data = payload.model_dump()
             if payload.is_completed and not payload.completion_date:
