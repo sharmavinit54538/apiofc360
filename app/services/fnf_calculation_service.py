@@ -1199,7 +1199,8 @@ class FnfCalculationService:
                     blockers.add("TAX_DECLARATION_TENANT_MISMATCH")
                     decl = None
             regime = (decl.tax_regime if decl else None) or getattr(sal_struct, "tax_regime", None) or getattr(effective_cfg, "default_tax_regime", "NEW") or "NEW"
-            annual_fy_income_paise = ytd_gross_paise + taxable_salary_part_paise
+            taxable_gratuity_paise = int(gratuity_validation.get("taxable_gratuity_paise") or 0) if isinstance(gratuity_validation, dict) else 0
+            annual_fy_income_paise = ytd_gross_paise + taxable_salary_part_paise + taxable_gratuity_paise
             tds_res = StatutoryService.calculate_tds(
                 annual_gross_paise=annual_fy_income_paise,
                 tax_regime=regime,
@@ -1207,6 +1208,9 @@ class FnfCalculationService:
                 current_month=last_working_date.month,
                 remaining_months=1,
                 ytd_tds_paise=ytd_tds_paise,
+                residency_status=getattr(emp, "residency_status", "RESIDENT") or "RESIDENT",
+                date_of_birth=getattr(emp, "date_of_birth", None),
+                is_exit_month=True,
             )
             tds_paise = tds_res["current_month_tds_paise"]
 

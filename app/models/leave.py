@@ -25,6 +25,7 @@ class LeaveRequest(Base):
 
     __tablename__ = "leave_requests"
     __table_args__ = (
+        UniqueConstraint("employee_id", "idempotency_key", name="uq_leave_requests_employee_idempotency"),
         Index("ix_leave_requests_employee_id", "employee_id"),
         Index("ix_leave_requests_status", "status"),
         Index("ix_leave_requests_dates", "start_date", "end_date"),
@@ -40,6 +41,8 @@ class LeaveRequest(Base):
     end_date: Mapped[date] = mapped_column(Date, nullable=False)
     total_days: Mapped[Decimal] = mapped_column(Numeric(4, 1), nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    idempotency_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="PENDING", server_default=text("'PENDING'"))  # PENDING, APPROVED, REJECTED, CANCELLED
     

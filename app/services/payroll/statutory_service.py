@@ -60,6 +60,12 @@ from app.services.payroll.pt_catalog import (
     evaluate_special_period_pt,
     evaluate_tn_municipality_pt,
 )
+from app.services.payroll.pf_eligibility_service import (
+    evaluate_form11_membership,
+    evaluate_higher_pension_authorizations,
+    evaluate_international_worker_pf,
+    historical_pf_ceiling_paise,
+)
 from app.models.payroll_models import PayrollPeriod, PayrollRunEmployee
 from app.services.storage_service import StorageService
 from app.services.payroll.money import as_decimal, round_to_rupee_paise, round_up_to_rupee_paise
@@ -398,6 +404,43 @@ class StatutoryService:
         else:
             uan_error = None
 
+        form11 = kwargs.get("form11")
+        iw_profile = kwargs.get("iw_profile")
+        hw_auths = kwargs.get("higher_wage_authorizations")
+        joining_date_val = kwargs.get("joining_date")
+        check_date = period_start_date or as_of_date or date.today()
+        f11_eval = evaluate_form11_membership(
+            form11=form11,
+            current_basic_paise=int(basic_paise or 0) + int(da_paise or 0),
+            age=age,
+            is_pf_eligible=is_pf_eligible,
+            pf_membership_active=pf_membership_active,
+            is_eps_eligible=True if eps_membership_active is None else bool(eps_membership_active),
+            is_international_worker=is_international_worker,
+            uan_number=uan_number,
+            joining_date=joining_date_val,
+            period_start=check_date,
+        )
+        if kwargs.get("require_form11_validation") and f11_eval["blocking_codes"]:
+            raise ValueError(f"PF Form 11 compliance check failed: {', '.join(f11_eval['blocking_codes'])}")
+        iw_eval = evaluate_international_worker_pf(
+            is_international_worker=is_international_worker,
+            iw_profile=iw_profile,
+            period_start=check_date,
+        )
+        if kwargs.get("require_iw_clearance") and iw_eval["blocking_codes"]:
+            raise ValueError(f"International Worker PF compliance blocked: {', '.join(iw_eval['blocking_codes'])}")
+        hw_eval = None
+        if hw_auths is not None or kwargs.get("require_higher_pension_approval"):
+            hw_eval = evaluate_higher_pension_authorizations(
+                emp_pf_higher_opted=pf_higher_wage_opted,
+                emp_eps_higher_opted=bool(eps_higher_wage_opted),
+                authorizations=list(hw_auths or []),
+                period_start=check_date,
+            )
+            if kwargs.get("require_higher_pension_approval") and hw_eval["blocking_codes"]:
+                raise ValueError(f"Higher pension/wage authorization required: {', '.join(hw_eval['blocking_codes'])}")
+
         wages_paise = max(0, int(basic_paise or 0) + int(da_paise or 0))
         enabled = bool(getattr(config, "pf_enabled", True)) if config else True
         zero = {
@@ -409,8 +452,14 @@ class StatutoryService:
             "total_pf_liability_paise": 0, "wage_ceiling_applied": False,
             "is_active": False, "uan_valid": uan_valid,
             "vpf_rate": 0.0,
+            "form11_status": f11_eval["verification_status"],
+            "historical_joining_ceiling_paise": f11_eval["joining_ceiling_paise"],
+            "iw_coc_exempt": iw_eval["coc_exempt"],
+            "iw_judicial_notice": iw_eval["judicial_notice"],
+            "employer_eps_additional_1_16_paise": 0,
         }
-        if not enabled or not is_pf_eligible or not pf_membership_active or wages_paise <= 0:
+        effective_pf_flag = f11_eval["effective_pf_member"] if form11 is not None else (is_pf_eligible and pf_membership_active)
+        if not enabled or not effective_pf_flag or iw_eval["coc_exempt"] or wages_paise <= 0:
             return zero
 
         full_basic = (
@@ -423,15 +472,21 @@ class StatutoryService:
         capped_wages_paise = cls._pf_ceiling_for_period_paise(
             period_start_date, period_end_date, config, wages_paise,
         ) if period_start_date and period_end_date else min(wages_paise, ceiling_paise)
-        higher_wage = bool(pf_higher_wage_opted)
-        eps_higher_wage = bool(eps_higher_wage_opted)  # EPF consent is not EPS consent
-        eps_active = is_pf_eligible if eps_membership_active is None else bool(eps_membership_active)
+        higher_wage = hw_eval["epf_higher_authorized"] if hw_eval is not None else bool(pf_higher_wage_opted)
+        eps_higher_wage = hw_eval["eps_higher_authorized"] if hw_eval is not None else bool(eps_higher_wage_opted)  # EPF consent is not EPS consent
+        eps_active = (
+            f11_eval["effective_eps_member"]
+            if form11 is not None
+            else (is_pf_eligible if eps_membership_active is None else bool(eps_membership_active))
+        )
+        if iw_eval["eps_exempt"]:
+            eps_active = False
 
-        if is_international_worker or higher_wage or not pf_wage_ceiling_applicable or full_basic:
+        if (is_international_worker and not iw_eval["coc_exempt"]) or higher_wage or not pf_wage_ceiling_applicable or full_basic:
             pf_wage_paise = wages_paise
         else:
             pf_wage_paise = capped_wages_paise
-        if is_international_worker or eps_higher_wage:
+        if (is_international_worker and not iw_eval["eps_exempt"] and not iw_eval["coc_exempt"]) or eps_higher_wage:
             eps_wage_paise = wages_paise
         else:
             eps_wage_paise = capped_wages_paise
@@ -456,8 +511,16 @@ class StatutoryService:
         employee_pf_paise = employee_epf_paise + employee_vpf_paise
         if not eps_active or (age is not None and age >= 58):
             employer_eps_paise = 0
+            employer_eps_addl_paise = 0
         else:
             employer_eps_paise = round_to_rupee_paise(Decimal(eps_wage_paise) * pension_rate)
+            addl_1_16 = bool(kwargs.get("additional_eps_1_16_pct_applicable") or (hw_eval and hw_eval["additional_1_16_pct_applicable"]))
+            employer_eps_addl_paise = (
+                round_to_rupee_paise(Decimal(max(0, eps_wage_paise - ceiling_paise)) * Decimal("0.0116"))
+                if (addl_1_16 and eps_higher_wage and eps_wage_paise > ceiling_paise)
+                else 0
+            )
+            employer_eps_paise += employer_eps_addl_paise
         total_employer_12_paise = round_to_rupee_paise(Decimal(pf_wage_paise) * employer_rate)
         if employer_eps_paise > total_employer_12_paise:
             raise ValueError("EPS diversion exceeds employer PF contribution; review statutory rates and authorization.")
@@ -475,6 +538,7 @@ class StatutoryService:
             "employee_pf_paise": employee_pf_paise,
             "employer_epf_paise": employer_epf_paise,
             "employer_eps_paise": employer_eps_paise,
+            "employer_eps_additional_1_16_paise": employer_eps_addl_paise,
             "employer_edli_paise": employer_edli_paise,
             "employer_admin_paise": employer_admin_paise,
             "total_employer_pf_paise": total_employer_pf_paise,
@@ -485,6 +549,10 @@ class StatutoryService:
             "uan_error": uan_error,
             "vpf_rate": float(vpf_rate_dec),
             "statutory_wage_ceiling_paise": ceiling_paise,
+            "historical_joining_ceiling_paise": f11_eval["joining_ceiling_paise"],
+            "form11_status": f11_eval["verification_status"],
+            "iw_coc_exempt": iw_eval["coc_exempt"],
+            "iw_judicial_notice": iw_eval["judicial_notice"],
             "eps_membership_active": eps_active,
             "eps_higher_wage_opted": eps_higher_wage,
         }
@@ -693,9 +761,8 @@ class StatutoryService:
             # Rule 51's current whole-rupee rounding text was substituted by
             # G.S.R. 316 dated 2004-08-26, effective 2004-10-01.
             rounding_rule_effective_from = "2004-10-01"
-        # ESI Rule 2(1B)/52: monthly time-rated wages use the full
-        # wage-period entitlement / 26, NOT earned gross / attendance days.
-        # For other wage types, do not guess from prorated gross.
+        # ESI Rule 2(1B)/52: monthly time-rated wages use full wage-period entitlement / 26;
+        # daily-rated and piece-rated wages use verified daily rate or earned wages / worked days.
         exemption_limit = (17600 if rounding_rule_date >= date(2019, 9, 6)
                            else 13700 if rounding_rule_date >= date(2016, 6, 14)
                            else None)
@@ -704,13 +771,40 @@ class StatutoryService:
                     or not isinstance(full_monthly_time_rate_wage_paise, int)
                     or full_monthly_time_rate_wage_paise < 0):
                 raise ValueError("Full monthly time-rated ESI wages must be nonnegative integer paise.")
-        exempt = bool(enabled and gross > 0 and covered and exemption_limit is not None
-                      and full_monthly_time_rate_wage_paise is not None
-                      and 0 < full_monthly_time_rate_wage_paise <= exemption_limit * 26)
-        exemption_review_required = bool(enabled and gross > 0 and covered
-                                         and (full_monthly_time_rate_wage_paise is None
-                                              or full_monthly_time_rate_wage_paise == 0
-                                              or exemption_limit is None))
+
+        wage_basis = str(kwargs.get("wage_basis") or ("MONTHLY_TIME_RATED" if full_monthly_time_rate_wage_paise is not None else "")).strip().upper()
+        daily_rate_paise = kwargs.get("daily_rate_paise")
+        piece_rate_wages_paise = kwargs.get("piece_rate_wages_paise")
+        worked_days = kwargs.get("worked_days")
+
+        computed_daily_avg_paise: Optional[int] = None
+        if wage_basis == "DAILY_RATED":
+            if daily_rate_paise is not None and not isinstance(daily_rate_paise, bool) and int(daily_rate_paise) >= 0:
+                computed_daily_avg_paise = int(daily_rate_paise)
+            elif worked_days is not None and Decimal(str(worked_days)) > 0:
+                computed_daily_avg_paise = int(
+                    (Decimal(wage_base) / Decimal(str(worked_days))).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                )
+        elif wage_basis == "PIECE_RATED":
+            piece_total = wage_base if piece_rate_wages_paise is None else int(piece_rate_wages_paise)
+            if worked_days is not None and Decimal(str(worked_days)) > 0:
+                computed_daily_avg_paise = int(
+                    (Decimal(piece_total) / Decimal(str(worked_days))).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                )
+
+        if computed_daily_avg_paise is not None and exemption_limit is not None:
+            exempt = bool(enabled and gross > 0 and covered and 0 < computed_daily_avg_paise <= exemption_limit)
+            exemption_review_required = bool(enabled and gross > 0 and covered and computed_daily_avg_paise <= 0)
+        else:
+            exempt = bool(enabled and gross > 0 and covered and exemption_limit is not None
+                          and full_monthly_time_rate_wage_paise is not None
+                          and 0 < full_monthly_time_rate_wage_paise <= exemption_limit * 26)
+            exemption_review_required = bool(enabled and gross > 0 and covered
+                                             and (full_monthly_time_rate_wage_paise is None
+                                                  or full_monthly_time_rate_wage_paise == 0
+                                                  or exemption_limit is None))
+        if exemption_review_required and kwargs.get("raise_on_missing_wage_basis"):
+            raise ValueError("ESI wage basis missing or ambiguous for employee-share exemption evaluation; statutory review required.")
         if not enabled or gross <= 0 or not covered:
             employee = employer = 0
         else:
@@ -732,6 +826,8 @@ class StatutoryService:
             "employer_esi_paise": employer,
             "employee_share_exempt": exempt,
             "employee_share_exemption_review_required": exemption_review_required,
+            "wage_basis": wage_basis or "UNSPECIFIED",
+            "computed_daily_average_paise": computed_daily_avg_paise,
             "full_monthly_time_rate_wage_paise": full_monthly_time_rate_wage_paise,
             "employee_share_exemption_daily_limit_paise": exemption_limit,
             "employee_share_exemption_rule": ("SO_6338E_2026_RULE_52" if rounding_rule_date >= date(2026, 11, 21) else "ESI_RULE_52"),
@@ -991,9 +1087,8 @@ class StatutoryService:
             raise ValueError("PT month must be between 1 and 12.")
         pt_meta = PT_JURISDICTION_META.get(code)
         defaults = cls._default_rule(code, effective_date) if code in cls.DEFAULT_STATE_RULES else {"pt_slabs": None}
-        if slabs := pt_slabs:
-            pass
-        else:
+        slabs = pt_slabs
+        if slabs is None:
             slabs = cls._rule_value(selected_rule, "pt_slabs_json", "pt_slabs", "slabs", default=None)
 
         corrected_seed = False
@@ -1466,8 +1561,50 @@ class StatutoryService:
         only after the proof cutoff (or when explicitly requested).
         """
         regime = "OLD" if str(tax_regime or "NEW").upper().strip().startswith("OLD") else "NEW"
+        residency = str(kwargs.get("residency_status") or "RESIDENT").strip().upper()
+        if residency in {"NRI", "NON-RESIDENT", "NON_RESIDENT"}:
+            residency = "NON_RESIDENT"
+        elif residency not in {"RESIDENT", "RNOR"}:
+            residency = "RESIDENT"
+        fy_start_yr = cls._fy_start_year(financial_year)
+        assessment_year = (
+            f"Tax Year {fy_start_yr}-{(fy_start_yr + 1) % 100:02d} (ITA 2025)"
+            if fy_start_yr >= 2026
+            else f"AY {fy_start_yr + 1}-{(fy_start_yr + 2) % 100:02d} (ITA 1961)"
+        )
+        dob_val = kwargs.get("date_of_birth")
+        resolved_age = kwargs.get("age")
+        if resolved_age is None and isinstance(dob_val, date):
+            fy_end_date = date(fy_start_yr + 1, 3, 31)
+            resolved_age = fy_end_date.year - dob_val.year - (1 if (fy_end_date.month, fy_end_date.day) < (dob_val.month, dob_val.day) else 0)
+        taxpayer_age_category = "GENERAL"
+        if regime == "OLD" and residency == "RESIDENT" and resolved_age is not None:
+            if int(resolved_age) >= 80:
+                taxpayer_age_category = "SUPER_SENIOR"
+            elif int(resolved_age) >= 60:
+                taxpayer_age_category = "SENIOR"
+
         supplied_rule = tax_rules if tax_rules is not None else tax_rule
         rule = cls._tax_rule_dict(supplied_rule, financial_year, regime)
+        if (
+            taxpayer_age_category in {"SENIOR", "SUPER_SENIOR"}
+            and supplied_rule is None
+            and kwargs.get("slabs") is None
+            and kwargs.get("tax_slabs") is None
+        ):
+            if taxpayer_age_category == "SUPER_SENIOR":
+                rule["slabs"] = [
+                    {"up_to_paise": 50000000, "rate": Decimal("0")},
+                    {"up_to_paise": 100000000, "rate": Decimal("0.20")},
+                    {"up_to_paise": None, "rate": Decimal("0.30")},
+                ]
+            else:
+                rule["slabs"] = [
+                    {"up_to_paise": 30000000, "rate": Decimal("0")},
+                    {"up_to_paise": 50000000, "rate": Decimal("0.05")},
+                    {"up_to_paise": 100000000, "rate": Decimal("0.20")},
+                    {"up_to_paise": None, "rate": Decimal("0.30")},
+                ]
         # Direct keyword overrides are useful for a payroll preview and avoid
         # requiring a database rule row for every what-if calculation.
         if kwargs.get("slabs") is not None or kwargs.get("tax_slabs") is not None:
@@ -1555,6 +1692,8 @@ class StatutoryService:
                 hra_exemption = computed_hra or claimed_hra
                 if actual_hra:
                     hra_exemption = min(hra_exemption, actual_hra)
+                if rent > 10_000_000 and not kwargs.get("landlord_pan") and kwargs.get("require_landlord_pan_for_hra"):
+                    hra_exemption = 0
                 exemption += hra_exemption + cls._declaration_paise(decl, "lta_claimed")
                 sec_24b = cls._declaration_paise(decl, "home_loan_interest_24b", cls._declaration_paise(decl, "section_24b"))
                 sec_24b_cap = limits.get("24B", 20000000)
@@ -1570,47 +1709,80 @@ class StatutoryService:
                 for section, value in values.items():
                     cap = limits.get(section)
                     chapter_via += min(value, cap) if cap is not None else value
-                chapter_via += cls._declaration_paise(decl, "other_deductions")
+                nps_employer = cls._declaration_paise(decl, "section_80ccd2")
+                if nps_employer and basic_annual_paise > 0:
+                    nps_pct = Decimal("0.14") if kwargs.get("is_govt_employer") else Decimal("0.10")
+                    nps_employer = min(nps_employer, int((Decimal(basic_annual_paise) * nps_pct).quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
+                chapter_via += nps_employer + cls._declaration_paise(decl, "other_deductions")
                 professional_tax = min(cls._declaration_paise(decl, "professional_tax"), 250000)
                 deduction = chapter_via + sec_24b + professional_tax
             else:
-                # New regime generally excludes Chapter VI-A/HRA/24b.  Employer
-                # NPS (80CCD(2)) remains separately configurable.
+                # New regime allows Sec 80CCD(2) employer NPS (14% from FY 2024-25 onwards / 10% prior non-govt).
                 nps_employer = cls._declaration_paise(decl, "section_80ccd2")
+                if nps_employer and basic_annual_paise > 0:
+                    nps_pct = Decimal("0.14") if (fy_start_yr >= 2024 or kwargs.get("is_govt_employer")) else Decimal("0.10")
+                    nps_employer = min(nps_employer, int((Decimal(basic_annual_paise) * nps_pct).quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
                 deduction = nps_employer
             taxable = max(0, gross - standard - exemption - deduction)
-            previous = 0
-            tax_before = 0
-            for slab in cls._normalise_slabs(rule.get("slabs"), cls._default_tax_rule(financial_year, regime)["slabs"]):
-                upper = slab["up_to_paise"]
-                band_end = taxable if upper is None else min(taxable, upper)
-                if band_end > previous:
-                    tax_before += int((Decimal(band_end - previous) * slab["rate"]).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-                if upper is None or taxable <= upper:
-                    break
-                previous = upper
+            norm_slabs = cls._normalise_slabs(rule.get("slabs"), cls._default_tax_rule(financial_year, regime)["slabs"])
+
+            def _slab_tax_on(amount_paise: int) -> int:
+                prev_b = 0
+                acc = 0
+                for sl in norm_slabs:
+                    up = sl["up_to_paise"]
+                    end_b = amount_paise if up is None else min(amount_paise, up)
+                    if end_b > prev_b:
+                        acc += int((Decimal(end_b - prev_b) * sl["rate"]).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                    if up is None or amount_paise <= up:
+                        break
+                    prev_b = up
+                return acc
+
+            tax_before = _slab_tax_on(taxable)
             rebate_limit = int(rule.get("rebate_87a_limit_paise") or 0)
             rebate_max = int(rule.get("rebate_87a_max_paise") or 0)
-            rebate = min(tax_before, rebate_max) if taxable <= rebate_limit else 0
+            # Non-residents are not eligible for Sec 87A rebate.
+            rebate = min(tax_before, rebate_max) if (residency != "NON_RESIDENT" and taxable <= rebate_limit) else 0
             after_rebate = max(0, tax_before - rebate)
             marginal_relief = 0
-            if regime == "NEW" and taxable > rebate_limit and rebate_limit > 0:
+            if regime == "NEW" and residency != "NON_RESIDENT" and taxable > rebate_limit and rebate_limit > 0:
                 excess = taxable - rebate_limit
                 if after_rebate > excess:
                     marginal_relief = after_rebate - excess
                     after_rebate = excess
-            surcharge_rate = Decimal("0")
+
+            parsed_surcharges: list[tuple[int, Decimal]] = []
             for item in rule.get("surcharge_slabs") or []:
                 above = item.get("above_paise")
                 is_paise = above is not None
                 if above is None:
                     above = item.get("above", item.get("threshold", 0))
                 above_paise = cls._amount_paise(above, paise=is_paise)
-                if taxable > above_paise:
-                    surcharge_rate = as_decimal(item.get("rate", 0))
-                    if surcharge_rate > 1:
-                        surcharge_rate /= Decimal("100")
+                rt = as_decimal(item.get("rate", 0))
+                if rt > 1:
+                    rt /= Decimal("100")
+                parsed_surcharges.append((above_paise, rt))
+            parsed_surcharges.sort(key=lambda x: x[0])
+
+            surcharge_rate = Decimal("0")
+            active_threshold: Optional[int] = None
+            prev_threshold_rate = Decimal("0")
+            for idx_s, (th_paise, rt) in enumerate(parsed_surcharges):
+                if taxable > th_paise:
+                    surcharge_rate = rt
+                    active_threshold = th_paise
+                    prev_threshold_rate = parsed_surcharges[idx_s - 1][1] if idx_s > 0 else Decimal("0")
+
             surcharge = int((Decimal(after_rebate) * surcharge_rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            surcharge_marginal_relief = 0
+            if active_threshold is not None and active_threshold > 0:
+                tax_at_th = _slab_tax_on(active_threshold)
+                surcharge_at_th = int((Decimal(tax_at_th) * prev_threshold_rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                max_allowed_tax_plus_surcharge = tax_at_th + surcharge_at_th + (taxable - active_threshold)
+                if (after_rebate + surcharge) > max_allowed_tax_plus_surcharge:
+                    surcharge_marginal_relief = (after_rebate + surcharge) - max_allowed_tax_plus_surcharge
+                    surcharge = max(0, max_allowed_tax_plus_surcharge - after_rebate)
             cess_rate = as_decimal(rule.get("cess_rate", Decimal("0.04")))
             if cess_rate > 1:
                 cess_rate /= Decimal("100")
@@ -1619,14 +1791,16 @@ class StatutoryService:
                 "standard": standard, "exemption": exemption + standard,
                 "hra": hra_exemption, "sec_24b": sec_24b, "chapter_via": chapter_via,
                 "professional": professional_tax, "taxable": taxable, "tax_before": tax_before, "rebate": rebate,
-                "marginal_relief": marginal_relief, "after_rebate": after_rebate,
-                "surcharge": surcharge, "cess": cess,
+                "marginal_relief": marginal_relief, "surcharge_marginal_relief": surcharge_marginal_relief,
+                "after_rebate": after_rebate, "surcharge": surcharge, "cess": cess,
                 "annual": after_rebate + surcharge + cess,
             }
 
         result = compute(total_gross)
         base_result = compute(base_gross) if one_time else result
-        if current_month is not None:
+        if kwargs.get("is_exit_month"):
+            rem = 1
+        elif current_month is not None:
             rem = max(1, min(12, 12 - ((int(current_month) - 4) % 12)))
         else:
             rem = max(1, min(12, int(remaining_months or 12)))
@@ -1638,8 +1812,13 @@ class StatutoryService:
         bonus_tax = max(0, result["annual"] - base_result["annual"])
         one_time_due = min(balance, bonus_tax)
         current_month_tds = min(balance, recurring_monthly + one_time_due)
+        rent_val = rent_paid_annual_paise or cls._declaration_paise(decl, "rent_paid_annual")
         return {
             "tax_regime": regime, "financial_year": financial_year,
+            "assessment_year": assessment_year,
+            "residency_status": residency,
+            "taxpayer_age_category": taxpayer_age_category,
+            "hra_landlord_pan_required": bool(regime == "OLD" and rent_val > 10_000_000 and not kwargs.get("landlord_pan")),
             "annual_gross_paise": total_gross, "current_employer_gross_paise": max(0, int(annual_gross_paise or 0)),
             "previous_employer_income_paise": int(previous_employer_income_paise or 0),
             "one_time_bonus_paise": int(one_time_bonus_paise or 0), "variable_pay_paise": int(variable_pay_paise or 0),
@@ -1650,7 +1829,9 @@ class StatutoryService:
             "taxable_income_paise": result["taxable"], "gross_tax_paise": result["tax_before"],
             "tax_before_cess_paise": result["after_rebate"] + result["surcharge"],
             "tax_after_rebate_paise": result["after_rebate"], "rebate_87a_paise": result["rebate"],
-            "marginal_relief_paise": result["marginal_relief"], "surcharge_paise": result["surcharge"],
+            "marginal_relief_paise": result["marginal_relief"],
+            "surcharge_marginal_relief_paise": result["surcharge_marginal_relief"],
+            "surcharge_paise": result["surcharge"],
             "cess_paise": result["cess"], "annual_tax_paise": result["annual"],
             "base_annual_tax_paise": base_result["annual"], "one_time_bonus_tax_paise": bonus_tax,
             "one_time_tax_paise": bonus_tax, "ytd_tds_paise": max(0, ytd_tds_paise),

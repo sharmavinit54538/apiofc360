@@ -128,6 +128,18 @@ async def authorize(session, *, company_id, settlement_id, actor_id, approved_am
             reject('MAKER_CHECKER_VIOLATION','Independent finance approver required.',403)
         if settlement.status not in {'UNDER_REVIEW','PENDING_APPROVAL'} or not settlement.reviewed_at or settlement.paid_amount_paise:
             reject('GRATUITY_REVIEW_REQUIRED','Only current unpaid FnF under review can be authorized.')
+        # Prevent duplicate gratuity payout across multiple settlements on the same employee/exit.
+        from app.models.payroll_models import FullAndFinalSettlement
+        dup_paid = (await session.execute(select(FullAndFinalSettlement).where(
+            FullAndFinalSettlement.company_id == company_id,
+            FullAndFinalSettlement.employee_id == employee.id,
+            FullAndFinalSettlement.id != settlement.id,
+            FullAndFinalSettlement.status.in_(('PAID', 'SETTLED', 'FINALIZED', 'PAYMENT_PENDING')),
+        ))).scalars().all()
+        for other_fnf in dup_paid:
+            other_br = other_fnf.settlement_breakup if isinstance(other_fnf.settlement_breakup, dict) else {}
+            if int(other_br.get('gratuity_paise') or 0) > 0:
+                reject('GRATUITY_DUPLICATE_DISBURSEMENT_BLOCKED', 'Another active or settled FnF already authorizes gratuity for this employee.')
         await SalaryOwnershipService.acquire(session,company_id=company_id,start=settlement.last_working_date,end=settlement.last_working_date)
         await F._assert_current_snapshot(session,settlement)
         br=F._validate_snapshot(settlement)

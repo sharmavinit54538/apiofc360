@@ -8,12 +8,16 @@ questions 6, 10, 13, 14, 17 and 19. The actual statutory wage definition,
 service history, exit reason, policy enhancements, cap and tax require review.
 """
 from calendar import monthrange
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP, localcontext
+from typing import Optional
 from app.services.payroll.fnf_remaining_source_evidence import exact_paise
 
 CODE_START = date(2025, 11, 21)
 DIRECT_FIXED_TERM = frozenset({'FIXED_TERM', 'FIXED_TERM_CONTRACT'})
+SEASONAL_MULTIPLIER_DAYS = 7
+DEFAULT_STATUTORY_DAYS_DENOM = 26
+INTEREST_RATE_SEC_7_3A = Decimal('10')
 
 
 def add_months(value, months):
@@ -24,7 +28,15 @@ def add_months(value, months):
     return date(year, month, min(value.day, monthrange(year, month)[1]))
 
 
-def service_years(start, end):
+def service_years(
+    start,
+    end,
+    *,
+    worked_days_in_final_year: Optional[int] = None,
+    is_five_day_week: bool = False,
+    is_mine_below_ground: bool = False,
+):
+    """Calculate completed service years & 6-month / 240-day / 190-day rounding."""
     if type(start) is not date or type(end) is not date or end < start:
         raise ValueError('Valid joining and last-working dates are required.')
     years = end.year - start.year
@@ -32,7 +44,81 @@ def service_years(start, end):
         years -= 1
     anniversary = add_months(start, years * 12)
     six_months = add_months(anniversary, 6)
+    day_threshold = 190 if (is_five_day_week or is_mine_below_ground) else 240
+    # Sec 2A Payment of Gratuity Act / Sec 53 Social Security Code deemed continuous service:
+    # completing 4 years + 240/190 days qualifies as 5 years; >6 months or >=threshold rounds up.
+    if worked_days_in_final_year is not None:
+        if years == 4 and int(worked_days_in_final_year) >= day_threshold:
+            return 5, False
+        rounded = (years >= 5 and int(worked_days_in_final_year) >= day_threshold) or bool(six_months and end > six_months)
+        return years, rounded
     return years, bool(six_months and end > six_months)
+
+
+def calculate_gratuity_interest_and_deadline(
+    gratuity_paise: int,
+    payable_from_date: Optional[date],
+    *,
+    actual_payment_date: Optional[date] = None,
+    employee_fault_delay: bool = False,
+    interest_rate_pct: Decimal = INTEREST_RATE_SEC_7_3A,
+) -> dict:
+    """Compute Sec 7(3)/(3A) 30-day statutory payment deadline and 10% simple interest."""
+    if payable_from_date is None or gratuity_paise <= 0:
+        return {
+            'payment_due_date': payable_from_date + timedelta(days=30) if payable_from_date else None,
+            'overdue_days': 0,
+            'interest_due_paise': 0,
+            'interest_rate_pct': float(interest_rate_pct),
+        }
+    due = payable_from_date + timedelta(days=30)
+    as_of = actual_payment_date
+    if as_of is None or as_of <= due or employee_fault_delay:
+        return {
+            'payment_due_date': due,
+            'overdue_days': 0,
+            'interest_due_paise': 0,
+            'interest_rate_pct': float(interest_rate_pct),
+        }
+    overdue = (as_of - due).days
+    interest_dec = Decimal(gratuity_paise) * (as_decimal_pct := (interest_rate_pct / Decimal('100'))) * Decimal(overdue) / Decimal('365')
+    interest_paise = min(gratuity_paise, int(interest_dec.quantize(Decimal('1'), rounding=ROUND_HALF_UP)))
+    return {
+        'payment_due_date': due,
+        'overdue_days': overdue,
+        'interest_due_paise': interest_paise,
+        'interest_rate_pct': float(interest_rate_pct),
+    }
+
+
+def calculate_gratuity_tax_breakdown(
+    paid_gratuity_paise: int,
+    *,
+    last_drawn_monthly_wage_paise: int,
+    completed_years_service: Decimal | int,
+    is_government_employee: bool = False,
+    covered_by_gratuity_act: bool = True,
+    prior_exempt_gratuity_paise: int = 0,
+) -> dict:
+    """Split paid gratuity into Sec 10(10) / ITA 2025 exempt vs taxable components."""
+    paid = max(0, int(paid_gratuity_paise or 0))
+    if paid <= 0:
+        return {'exempt_gratuity_paise': 0, 'taxable_gratuity_paise': 0}
+    if is_government_employee:
+        return {'exempt_gratuity_paise': paid, 'taxable_gratuity_paise': 0}
+    statutory_tax_cap = max(0, exact_paise(STATUTORY_CAP_2026, 'tax ceiling') - max(0, int(prior_exempt_gratuity_paise or 0)))
+    years_dec = Decimal(str(completed_years_service))
+    if covered_by_gratuity_act:
+        formula_cap = int(
+            (Decimal(max(0, last_drawn_monthly_wage_paise)) * Decimal(15) * years_dec / Decimal(26)).quantize(
+                Decimal('1'), rounding=ROUND_HALF_UP
+            )
+        )
+    else:
+        completed_floor = int(years_dec)
+        formula_cap = (max(0, last_drawn_monthly_wage_paise) * completed_floor) // 2
+    exempt = min(paid, formula_cap, statutory_tax_cap)
+    return {'exempt_gratuity_paise': exempt, 'taxable_gratuity_paise': max(0, paid - exempt)}
 
 
 def gratuity_estimate(basic, da, start, end, *, min_years=5, employment_type=None,
@@ -74,14 +160,35 @@ def gratuity_estimate(basic, da, start, end, *, min_years=5, employment_type=Non
 STATUTORY_CAP_2026 = Decimal('2000000.00')
 
 
-def gratuity_review(basic, da, start, end, *, employment_type=None, exit_type=None,
-                    policy_cap=None, statutory_wage=None, fixed_term_pro_rata=True):
+def gratuity_review(
+    basic,
+    da,
+    start,
+    end,
+    *,
+    employment_type=None,
+    exit_type=None,
+    policy_cap=None,
+    statutory_wage=None,
+    fixed_term_pro_rata=True,
+    worked_days_in_final_year: Optional[int] = None,
+    is_five_day_week: bool = False,
+    is_mine_below_ground: bool = False,
+    is_seasonal: bool = False,
+    seasons_worked: Optional[int] = None,
+    dismissal_forfeiture_ground: Optional[str] = None,
+    damage_caused_paise: int = 0,
+    is_government_employee: bool = False,
+    covered_by_gratuity_act: bool = True,
+    prior_exempt_gratuity_paise: int = 0,
+    actual_payment_date: Optional[date] = None,
+    employee_fault_delay: bool = False,
+):
     """Itemized eligibility estimate, explicit reasons, never payout authority.
 
-    ``statutory_wage`` is an independently verified wage figure when available.
-    Joining date is not continuous-service or contract evidence. A higher
-    company limit is flagged as a separate enhanced-benefit policy; it does
-    not silently raise the statutory ceiling or authorize ex-gratia.
+    Includes Sec 2A(2) 240/190 worked-day continuity, seasonal 7-day calculation,
+    Sec 4(6) forfeiture, Sec 7(3A) 30-day deadline & 10% simple interest, and
+    Sec 10(10) exempt vs taxable gratuity breakdown.
     """
     reasons = []
     result = {'eligible_estimate': None, 'amount_paise': 0,
@@ -91,6 +198,9 @@ def gratuity_review(basic, da, start, end, *, employment_type=None, exit_type=No
               'wage_basis_paise': None, 'basic_paise': None, 'da_paise': None,
               'exit_event': str(exit_type or '').strip().upper(),
               'service_years': None, 'reason_codes': reasons,
+              'exempt_gratuity_paise': 0, 'taxable_gratuity_paise': 0,
+              'forfeited_paise': 0, 'payment_due_date': None,
+              'interest_due_paise': 0, 'overdue_days': 0,
               'payout_authorized': False}
     if policy_cap is None:
         reasons.append('GRATUITY_CAP_CONFIGURATION_REVIEW_REQUIRED')
@@ -106,7 +216,13 @@ def gratuity_review(basic, da, start, end, *, employment_type=None, exit_type=No
         except ValueError:
             reasons.append('GRATUITY_INVALID_CAP_CONFIGURATION')
     try:
-        years, rounded=service_years(start,end)
+        years, rounded=service_years(
+            start,
+            end,
+            worked_days_in_final_year=worked_days_in_final_year,
+            is_five_day_week=is_five_day_week,
+            is_mine_below_ground=is_mine_below_ground,
+        )
         result['service_years']=years
     except (ValueError,TypeError):
         reasons.append('GRATUITY_SERVICE_HISTORY_REQUIRED');return result
@@ -157,12 +273,43 @@ def gratuity_review(basic, da, start, end, *, employment_type=None, exit_type=No
             if next_anniversary is None:
                 reasons.append('GRATUITY_SERVICE_HISTORY_REQUIRED');return result
             service=Decimal(years)+Decimal((end-anniversary).days)/Decimal((next_anniversary-anniversary).days)
-        uncapped = Decimal(wage)*15*service/26
+        if is_seasonal and seasons_worked is not None:
+            uncapped = Decimal(wage) * Decimal(SEASONAL_MULTIPLIER_DAYS) * Decimal(max(0, int(seasons_worked))) / Decimal(DEFAULT_STATUTORY_DAYS_DENOM)
+        else:
+            uncapped = Decimal(wage) * Decimal(15) * service / Decimal(DEFAULT_STATUTORY_DAYS_DENOM)
         result['uncapped_amount_paise'] = int(uncapped.quantize(Decimal('1'),rounding=ROUND_HALF_UP))
         result['cap_applied'] = uncapped > Decimal(result['statutory_cap_paise'])
         if result['cap_applied']:
             reasons.append('CAP_APPLIED')
-        result['amount_paise'] = min(result['uncapped_amount_paise'], result['statutory_cap_paise'])
+        payable = min(result['uncapped_amount_paise'], result['statutory_cap_paise'])
+        forf = str(dismissal_forfeiture_ground or '').strip().upper()
+        if forf in {'RIOTOUS_VIOLENT_CONDUCT', 'MORAL_TURPITUDE', 'FULL_FORFEITURE'}:
+            result['forfeited_paise'] = payable
+            payable = 0
+            reasons.append('GRATUITY_FULL_FORFEITURE_REVIEW_REQUIRED')
+        elif forf in {'WILLFUL_OMISSION_DAMAGE', 'PARTIAL_FORFEITURE'}:
+            dmg = max(0, int(damage_caused_paise or 0))
+            forfeited = min(payable, dmg)
+            result['forfeited_paise'] = forfeited
+            payable -= forfeited
+            reasons.append('GRATUITY_PARTIAL_FORFEITURE_DAMAGE_REVIEW_REQUIRED')
+        result['amount_paise'] = payable
+        tax_info = calculate_gratuity_tax_breakdown(
+            payable,
+            last_drawn_monthly_wage_paise=wage,
+            completed_years_service=service,
+            is_government_employee=is_government_employee,
+            covered_by_gratuity_act=covered_by_gratuity_act,
+            prior_exempt_gratuity_paise=prior_exempt_gratuity_paise,
+        )
+        result.update(tax_info)
+        deadline_info = calculate_gratuity_interest_and_deadline(
+            payable,
+            end,
+            actual_payment_date=actual_payment_date,
+            employee_fault_delay=employee_fault_delay,
+        )
+        result.update(deadline_info)
     return result
 
 

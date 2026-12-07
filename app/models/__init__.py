@@ -794,4 +794,14 @@ __all__ += ["AttendanceVerificationChallenge", "AttendanceIdempotencyRecord"]
 from app.models.scheduled_job_execution import ScheduledJobExecution
 
 from app.models.fnf_gratuity_authorization import FnfGratuityAuthorization
-__all__ += ['FnfGratuityAuthorization']
+from app.models.statutory_pf_profiles import (
+    EmployeeForm11Declaration,
+    EmployeeInternationalWorkerProfile,
+    PfHigherWageAuthorization,
+)
+__all__ += [
+    'FnfGratuityAuthorization',
+    'EmployeeForm11Declaration',
+    'EmployeeInternationalWorkerProfile',
+    'PfHigherWageAuthorization',
+]

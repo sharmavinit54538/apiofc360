@@ -18,6 +18,7 @@ Tests cover:
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -548,9 +549,12 @@ async def test_overlap_with_multiple_rows_does_not_raise():
     mock_session = AsyncMock()
     repo = LeaveRepository(mock_session)
 
-    # When query runs, simulate execute returning a row (first() is not None)
+    # When query runs, simulate multiple occupied ranges.
     mock_res = MagicMock()
-    mock_res.first.return_value = (uuid.uuid4(),)
+    mock_res.__iter__.return_value = iter([
+        SimpleNamespace(start_date=date(2026, 11, 1), end_date=date(2026, 11, 2), duration_type="FULL_DAY"),
+        SimpleNamespace(start_date=date(2026, 11, 3), end_date=date(2026, 11, 5), duration_type="FULL_DAY"),
+    ])
     mock_session.execute.return_value = mock_res
 
     has_overlap = await repo.check_leave_overlap(

@@ -142,10 +142,11 @@ class LeaveRepository:
         return res.scalar() or 0
 
     async def check_leave_overlap(
-        self, employee_id: uuid.UUID, start_date: date, end_date: date, exclude_leave_id: uuid.UUID | None = None
+        self, employee_id: uuid.UUID, start_date: date, end_date: date, exclude_leave_id: uuid.UUID | None = None,
+        duration_type: str = "FULL_DAY",
     ) -> bool:
         stmt = (
-            select(LeaveRequest.id)
+            select(LeaveRequest.start_date, LeaveRequest.end_date, LeaveRequest.duration_type)
             .where(
                 and_(
                     LeaveRequest.employee_id == employee_id,
@@ -157,9 +158,25 @@ class LeaveRepository:
         )
         if exclude_leave_id:
             stmt = stmt.where(LeaveRequest.id != exclude_leave_id)
-        stmt = stmt.limit(1)
         res = await self.session.execute(stmt)
-        return res.first() is not None
+        # HALF_DAY has no side in the legacy contract, so it occupies the first
+        # half. Mixed multi-day half_day_dates have no side either; they
+        # conservatively occupy their entire calendar range.
+        def bounds(first: date, last: date, kind: str) -> tuple[int, int]:
+            lower = (first - date(2000, 1, 1)).days * 2
+            upper = (last - date(2000, 1, 1)).days * 2 + 2
+            if first == last and kind in ("HALF_DAY", "FIRST_HALF"):
+                upper = lower + 1
+            elif first == last and kind == "SECOND_HALF":
+                lower += 1
+            return lower, upper
+
+        requested_start, requested_end = bounds(start_date, end_date, duration_type)
+        for row in res:
+            occupied_start, occupied_end = bounds(row.start_date, row.end_date, row.duration_type)
+            if requested_start < occupied_end and occupied_start < requested_end:
+                return True
+        return False
 
     async def get_employee_leave_policies(self, employee_id: uuid.UUID) -> list[EmployeeLeavePolicy]:
         stmt = select(EmployeeLeavePolicy).where(EmployeeLeavePolicy.employee_id == employee_id)

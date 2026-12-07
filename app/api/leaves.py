@@ -4,7 +4,7 @@ import uuid
 from datetime import date
 from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Header, Query, status
 
 from app.core.exceptions import AppException, NotFoundException
 from app.db.database import get_db_session
@@ -115,13 +115,14 @@ async def get_detailed_balances(
 )
 async def apply_leave(
     body: LeaveRequestCreate,
+    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
     claims: dict = Depends(get_current_user_claims),
     db: Any = Depends(get_db_session),
 ) -> APIResponse[LeaveRequestDetailResponse]:
     employee_id = await _get_current_employee_id(claims, db)
     role = claims.get("role", "employee")
     service = LeaveService(db)
-    leave = await service.apply_leave(employee_id, body, role=role)
+    leave = await service.apply_leave(employee_id, body, role=role, idempotency_key=idempotency_key)
     return APIResponse[LeaveRequestDetailResponse](
         success=True,
         message="Leave applied successfully.",

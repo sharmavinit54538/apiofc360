@@ -63,6 +63,21 @@ from app.services.payroll.money import (
 )
 from app.services.payroll.state_machine import PayrollRunStateMachine
 from app.services.payroll.statutory_service import StateStatutoryRule, StatutoryService
+from app.services.payroll.pf_eligibility_service import (
+    evaluate_form11_membership,
+    evaluate_higher_pension_authorizations,
+    evaluate_international_worker_pf,
+    load_pf_profiles_bulk,
+)
+from app.services.payroll.run_statutory_context import (
+    comp_monthly_fixed_gross_paise,
+    evaluate_pt_and_lwf_with_context,
+    half_year_pairs_for_period,
+    load_branches_entities_and_rules,
+    load_half_year_totals_by_employee,
+    project_income_over_cycle_pairs,
+    resolve_state_and_branch_for_employee,
+)
 from app.services.payroll.global_payroll import (
     CountryStatutoryInput,
     build_fx_snapshot,
@@ -1464,8 +1479,34 @@ class PayrollRunService:
         paid_other_emps: set[uuid.UUID] = set()
         var_by_emp: dict[uuid.UUID, list[VariableInput]] = {}
         arrear_emps: set[uuid.UUID] = set()
+        val_branches_by_id: dict[uuid.UUID, Branch] = {}
+        val_entities_by_id: dict[uuid.UUID, LegalEntity] = {}
+        val_state_rules_by_code: dict[str, StateStatutoryRule] = {}
+        val_transfers_by_emp: dict[uuid.UUID, Any] = {}
+        val_form11_by_emp: dict[uuid.UUID, Any] = {}
+        val_iw_by_emp: dict[uuid.UUID, Any] = {}
+        val_hw_by_emp: dict[uuid.UUID, list[Any]] = {}
 
         if emp_ids:
+            (
+                val_branches_by_id,
+                val_entities_by_id,
+                val_state_rules_by_code,
+                val_transfers_by_emp,
+            ) = await load_branches_entities_and_rules(
+                session,
+                company_id=run.company_id,
+                employees=employees,
+                period_start=period_start,
+                period_end=period_end,
+                table_available_fn=_table_available,
+            )
+            val_form11_by_emp, val_iw_by_emp, val_hw_by_emp = await load_pf_profiles_bulk(
+                session,
+                company_id=run.company_id,
+                employee_ids=emp_ids,
+                table_available_fn=_table_available,
+            )
             for c in (await session.execute(
                 select(Compensation).where(
                     bulk_membership(session, Compensation.employee_id, emp_ids),
@@ -1604,8 +1645,18 @@ class PayrollRunService:
             details: Optional[dict[str, Any]] = None,
         ) -> None:
             eid = emp.id if emp else None
-            # Allow manually RESOLVED warnings / attendance override (never bypasses BLOCKING_ERROR for missing salary structure or duplicate run!)
-            if (eid, code) in resolved_keys and code not in {"MISSING_SALARY_STRUCTURE", "DUPLICATE_PAYROLL_RUN", "INVALID_SALARY_COMPONENT", "NEGATIVE_NET_PAY"}:
+            # Allow manually RESOLVED warnings / attendance override (never bypasses BLOCKING_ERROR for missing salary structure, duplicate run, or statutory compliance blockers!)
+            if (eid, code) in resolved_keys and code not in {
+                "MISSING_SALARY_STRUCTURE",
+                "DUPLICATE_PAYROLL_RUN",
+                "INVALID_SALARY_COMPONENT",
+                "NEGATIVE_NET_PAY",
+                "STATUTORY_PT_COMPLIANCE_BLOCKED",
+                "STATUTORY_LWF_COMPLIANCE_BLOCKED",
+                "IW_COMPLIANCE_BLOCKED",
+                "HIGHER_PENSION_AUTHORIZATION_BLOCKED",
+                "PF_FORM11_EVIDENCE_BLOCKED",
+            }:
                 return
             structured_issues.append({
                 "employee_id": str(eid) if eid else None,
@@ -1734,6 +1785,168 @@ class PayrollRunService:
                     category="BANKING",
                     message=f"{emp.first_name} {emp.last_name} has no primary bank account configured.",
                 )
+
+            if str(getattr(run, "country_code", None) or "IN").upper() == "IN":
+                v_state, v_branch = resolve_state_and_branch_for_employee(
+                    emp=emp,
+                    branches_by_id=val_branches_by_id,
+                    entities_by_id=val_entities_by_id,
+                    transfers_by_emp=val_transfers_by_emp,
+                    config=config,
+                )
+                v_rule = val_state_rules_by_code.get(v_state)
+                v_monthly_gross = (
+                    comp_monthly_fixed_gross_paise(comp_segments[-1][0])
+                    if comp_segments
+                    else (int(as_decimal(getattr(emp_sals[0], "gross_salary", 0) or 0) * 100) if emp_sals else 0)
+                )
+                v_fy_start = run.period_year if run.period_month >= 4 else run.period_year - 1
+                v_fy_pairs = [(m, v_fy_start if m >= 4 else v_fy_start + 1) for m in range(4, 13)] + [(m, v_fy_start + 1) for m in range(1, 4)]
+                v_hy_pairs, _, _ = half_year_pairs_for_period(run.period_month, run.period_year)
+                v_has_salary = bool(comp_segments or emp_sals)
+                v_est_annual = (
+                    project_income_over_cycle_pairs(
+                        emp_comps=emp_comps,
+                        current_month_gross_paise=v_monthly_gross,
+                        current_recurring_monthly_paise=v_monthly_gross,
+                        one_time_paise=0,
+                        all_pairs=v_fy_pairs,
+                        current_pair=(run.period_month, run.period_year),
+                        prior_actual_gross_paise=0,
+                        has_prior_history=False,
+                        joining_date=joining_dates.get(emp.id),
+                        exit_date=exit_dates.get(emp.id),
+                    )
+                    if v_has_salary
+                    else None
+                )
+                v_est_hy = (
+                    project_income_over_cycle_pairs(
+                        emp_comps=emp_comps,
+                        current_month_gross_paise=v_monthly_gross,
+                        current_recurring_monthly_paise=v_monthly_gross,
+                        one_time_paise=0,
+                        all_pairs=v_hy_pairs,
+                        current_pair=(run.period_month, run.period_year),
+                        prior_actual_gross_paise=0,
+                        has_prior_history=False,
+                        joining_date=joining_dates.get(emp.id),
+                        exit_date=exit_dates.get(emp.id),
+                    )
+                    if v_has_salary
+                    else None
+                )
+                v_municipality = (
+                    getattr(v_branch, "municipality_code", None)
+                    or getattr(v_branch, "city", None)
+                    or getattr(emp, "municipality_code", None)
+                    or getattr(emp, "work_location", None)
+                )
+                try:
+                    StatutoryService.calculate_pt(
+                        gross_monthly_paise=v_monthly_gross,
+                        state=v_state,
+                        month=run.period_month,
+                        gender=getattr(emp, "gender", None),
+                        rule=v_rule,
+                        effective_date=period_start,
+                        municipality=v_municipality,
+                        annual_salary_paise=v_est_annual,
+                        half_yearly_income_paise=v_est_hy,
+                        date_of_birth=getattr(emp, "date_of_birth", None),
+                        is_pwd=bool(getattr(emp, "is_pwd", False)),
+                        is_armed_forces_exempt=bool(getattr(emp, "is_armed_forces_exempt", False)),
+                        is_exit_month=bool(exit_dates.get(emp.id) and period_start <= exit_dates[emp.id] <= period_end),
+                    )
+                except ValueError as pt_exc:
+                    _add_issue(
+                        emp=emp,
+                        code="STATUTORY_PT_COMPLIANCE_BLOCKED",
+                        severity="BLOCKING_ERROR",
+                        category="STATUTORY",
+                        message=f"PT compliance review required ({v_state}): {pt_exc}",
+                    )
+                try:
+                    StatutoryService.calculate_lwf(
+                        gross_monthly_paise=v_monthly_gross,
+                        state=v_state,
+                        month=run.period_month,
+                        rule=v_rule,
+                        effective_date=period_start,
+                        establishment_type=getattr(v_branch, "establishment_type", None) or getattr(emp, "establishment_type", None),
+                        establishment_employee_count=getattr(v_branch, "establishment_employee_count", None),
+                        sub_territory=getattr(v_branch, "sub_territory", None),
+                        employee_category=getattr(emp, "employee_lwf_category", None),
+                        is_apprentice=bool(getattr(emp, "is_apprentice", False)),
+                        is_part_time=bool(getattr(emp, "is_part_time", False)),
+                    )
+                except ValueError as lwf_exc:
+                    _add_issue(
+                        emp=emp,
+                        code="STATUTORY_LWF_COMPLIANCE_BLOCKED",
+                        severity="BLOCKING_ERROR",
+                        category="STATUTORY",
+                        message=f"LWF compliance review required ({v_state}): {lwf_exc}",
+                    )
+
+                if bool(getattr(config, "pf_enabled", True)):
+                    f11_check = evaluate_form11_membership(
+                        form11=val_form11_by_emp.get(emp.id),
+                        current_basic_paise=v_monthly_gross,
+                        age=None,
+                        is_pf_eligible=bool(getattr(emp, "is_pf_eligible", True)),
+                        pf_membership_active=bool(getattr(emp, "pf_membership_active", True)),
+                        is_eps_eligible=bool(getattr(emp, "is_eps_eligible", True)),
+                        is_international_worker=bool(getattr(emp, "is_international_worker", False)),
+                        uan_number=getattr(emp, "uan_number", None),
+                        joining_date=getattr(emp, "joining_date", None),
+                        period_start=period_start,
+                    )
+                    if f11_check["blocking_codes"]:
+                        _add_issue(
+                            emp=emp,
+                            code="PF_FORM11_EVIDENCE_BLOCKED",
+                            severity="BLOCKING_ERROR",
+                            category="STATUTORY",
+                            message=f"PF Form 11 compliance review required: {', '.join(f11_check['blocking_codes'])}",
+                        )
+                    elif bool(getattr(config, "require_form11_for_payroll", False)) and not f11_check["has_form11"]:
+                        _add_issue(
+                            emp=emp,
+                            code="PF_FORM11_EVIDENCE_BLOCKED",
+                            severity="BLOCKING_ERROR",
+                            category="STATUTORY",
+                            message=f"{emp.first_name} {emp.last_name} is missing mandatory verified Form 11 declaration.",
+                        )
+                    if bool(getattr(emp, "is_international_worker", False)):
+                        iw_check = evaluate_international_worker_pf(
+                            is_international_worker=True,
+                            iw_profile=val_iw_by_emp.get(emp.id),
+                            period_start=period_start,
+                        )
+                        if iw_check["blocking_codes"]:
+                            _add_issue(
+                                emp=emp,
+                                code="IW_COMPLIANCE_BLOCKED",
+                                severity="BLOCKING_ERROR",
+                                category="STATUTORY",
+                                message=f"International Worker PF/SSA compliance review required: {', '.join(iw_check['blocking_codes'])}",
+                            )
+                    if bool(getattr(emp, "eps_higher_wage_opted", False)):
+                        hw_check = evaluate_higher_pension_authorizations(
+                            emp_pf_higher_opted=bool(getattr(emp, "pf_higher_wage_opted", False)),
+                            emp_eps_higher_opted=True,
+                            authorizations=val_hw_by_emp.get(emp.id, []),
+                            period_start=period_start,
+                        )
+                        if hw_check["blocking_codes"]:
+                            _add_issue(
+                                emp=emp,
+                                code="HIGHER_PENSION_AUTHORIZATION_BLOCKED",
+                                severity="BLOCKING_ERROR",
+                                category="STATUTORY",
+                                message=f"Higher pension EPS requires approved EPFO joint option: {', '.join(hw_check['blocking_codes'])}",
+                            )
 
             # Variable input warnings & deduction checks (P-06 / P-11)
             for vi in var_by_emp.get(emp.id, []):
@@ -2556,12 +2769,17 @@ class PayrollRunService:
         branches_by_id: dict[uuid.UUID, Branch] = {}
         entities_by_id: dict[uuid.UUID, LegalEntity] = {}
         state_rules_by_code: dict[str, StateStatutoryRule] = {}
+        transfers_by_emp: dict[uuid.UUID, Any] = {}
         tax_rules_by_regime: dict[str, Any] = {}
         loans_by_emp: dict[uuid.UUID, list[AdvanceLoan]] = {}
         installments_by_loan: dict[uuid.UUID, AdvanceLoanInstallment] = {}
         decl_by_emp: dict[uuid.UUID, EmployeeInvestmentDeclaration] = {}
-        prior_payslip_totals_by_emp: dict[uuid.UUID, tuple[int, int, int]] = {}
-        imported_ytd_totals_by_emp: dict[uuid.UUID, tuple[int, int, int]] = {}
+        prior_payslip_totals_by_emp: dict[uuid.UUID, tuple[int, int, int, int]] = {}
+        imported_ytd_totals_by_emp: dict[uuid.UUID, tuple[int, int, int, int]] = {}
+        half_year_totals_by_emp: dict[uuid.UUID, tuple[int, int, int]] = {}
+        form11_by_emp: dict[uuid.UUID, Any] = {}
+        iw_by_emp: dict[uuid.UUID, Any] = {}
+        hw_by_emp: dict[uuid.UUID, list[Any]] = {}
         esi_first_payslip_by_emp: dict[uuid.UUID, Payslip] = {}
         esi_overtime_by_key: dict[tuple[uuid.UUID, uuid.UUID], int] = {}
         existing_run_emps_by_emp: dict[uuid.UUID, PayrollRunEmployee] = {}
@@ -2570,6 +2788,7 @@ class PayrollRunService:
         fy_label = ""
         rem_months = 12
         fy_start_year = run.period_year
+        fy_pairs: list[tuple[int, int]] = []
         elapsed_pairs: list[tuple[int, int]] = []
 
         if eligible_ids:
@@ -2598,39 +2817,25 @@ class PayrollRunService:
             )
             elapsed_pairs = fy_pairs[:current_fy_index]
 
-            branch_ids = list({e.branch_id for e in eligible_employees if getattr(e, "branch_id", None)})
-            if branch_ids and await _table_available(session, "branches"):
-                for br in (await session.execute(select(Branch).where(bulk_membership(session, Branch.id, branch_ids)))).scalars().all():
-                    branches_by_id[br.id] = br
-
-            entity_ids = list({e.legal_entity_id for e in eligible_employees if getattr(e, "legal_entity_id", None)})
-            if entity_ids and await _table_available(session, "legal_entities"):
-                for le in (await session.execute(select(LegalEntity).where(bulk_membership(session, LegalEntity.id, entity_ids)))).scalars().all():
-                    entities_by_id[le.id] = le
-
-            if await _table_available(session, "state_statutory_rules"):
-                rule_q = select(StateStatutoryRule).where(
-                    StateStatutoryRule.is_active == True,  # noqa: E712
-                    StateStatutoryRule.effective_from <= period_start,
-                    or_(StateStatutoryRule.effective_to.is_(None), StateStatutoryRule.effective_to >= period_start),
-                )
-                if run.company_id is not None:
-                    rule_q = rule_q.where(
-                        or_(StateStatutoryRule.company_id == run.company_id, StateStatutoryRule.company_id.is_(None))
-                    )
-                else:
-                    rule_q = rule_q.where(StateStatutoryRule.company_id.is_(None))
-                all_rules = list((await session.execute(rule_q)).scalars().all())
-                all_rules.sort(
-                    key=lambda r: (
-                        bool(run.company_id and r.company_id == run.company_id),
-                        r.effective_from,
-                    ),
-                    reverse=True,
-                )
-                for sr in all_rules:
-                    if sr.state_code not in state_rules_by_code:
-                        state_rules_by_code[sr.state_code] = sr
+            (
+                branches_by_id,
+                entities_by_id,
+                state_rules_by_code,
+                transfers_by_emp,
+            ) = await load_branches_entities_and_rules(
+                session,
+                company_id=run.company_id,
+                employees=eligible_employees,
+                period_start=period_start,
+                period_end=period_end,
+                table_available_fn=_table_available,
+            )
+            form11_by_emp, iw_by_emp, hw_by_emp = await load_pf_profiles_bulk(
+                session,
+                company_id=run.company_id,
+                employee_ids=eligible_ids,
+                table_available_fn=_table_available,
+            )
 
             if await _table_available(session, "advance_loans"):
                 loan_q = (
@@ -2681,6 +2886,7 @@ class PayrollRunService:
                         Payslip.employee_id,
                         func.coalesce(func.sum(Payslip.tds), 0),
                         func.coalesce(func.sum(Payslip.gross_earnings), 0),
+                        func.coalesce(func.sum(Payslip.professional_tax), 0),
                         func.count(Payslip.id),
                     )
                     .where(
@@ -2691,10 +2897,11 @@ class PayrollRunService:
                     )
                     .group_by(Payslip.employee_id)
                 )
-                for p_eid, p_tds, p_gross, p_cnt in (await session.execute(prior_stmt)).all():
+                for p_eid, p_tds, p_gross, p_pt, p_cnt in (await session.execute(prior_stmt)).all():
                     prior_payslip_totals_by_emp[p_eid] = (
                         int(as_decimal(p_tds) * 100),
                         int(as_decimal(p_gross) * 100),
+                        int(as_decimal(p_pt) * 100),
                         int(p_cnt or 0),
                     )
 
@@ -2709,6 +2916,7 @@ class PayrollRunService:
                             EmployeeYTDSalary.employee_id,
                             func.coalesce(func.sum(EmployeeYTDSalary.tds_paise), 0),
                             func.coalesce(func.sum(EmployeeYTDSalary.gross_earnings_paise), 0),
+                            func.coalesce(func.sum(EmployeeYTDSalary.pt_paise), 0),
                             func.count(EmployeeYTDSalary.id),
                         )
                         .where(
@@ -2720,12 +2928,23 @@ class PayrollRunService:
                     )
                     if run.company_id is not None:
                         ytd_stmt = ytd_stmt.where(EmployeeYTDSalary.company_id == run.company_id)
-                    for y_eid, y_tds, y_gross, y_cnt in (await session.execute(ytd_stmt)).all():
+                    for y_eid, y_tds, y_gross, y_pt, y_cnt in (await session.execute(ytd_stmt)).all():
                         imported_ytd_totals_by_emp[y_eid] = (
                             int(y_tds or 0),
                             int(y_gross or 0),
+                            int(y_pt or 0),
                             int(y_cnt or 0),
                         )
+
+            half_year_totals_by_emp = await load_half_year_totals_by_employee(
+                session,
+                company_id=run.company_id,
+                employee_ids=eligible_ids,
+                period_month=run.period_month,
+                period_year=run.period_year,
+                fy_label=fy_label,
+                table_available_fn=_table_available,
+            )
 
             if period_record is not None:
                 esi_on_date = period_record.start_date or date(period_record.period_year, period_record.period_month, 1)
@@ -3208,6 +3427,7 @@ class PayrollRunService:
                     - emp.date_of_birth.year
                     - ((on_date.month, on_date.day) < (emp.date_of_birth.month, emp.date_of_birth.day))
                 )
+            emp_hw_auths = hw_by_emp.get(emp.id)
             pf_res = StatutoryService.calculate_pf(
                 basic_paise=statutory_wages_paise,
                 config=config,
@@ -3223,6 +3443,11 @@ class PayrollRunService:
                 as_of_date=(period_record.start_date if period_record is not None else None),
                 period_start_date=(period_record.start_date if period_record is not None else None),
                 period_end_date=(period_record.end_date if period_record is not None else None),
+                form11=form11_by_emp.get(emp.id),
+                iw_profile=iw_by_emp.get(emp.id),
+                higher_wage_authorizations=emp_hw_auths if emp_hw_auths is not None else None,
+                joining_date=getattr(emp, "joining_date", None),
+                require_higher_pension_approval=bool(getattr(emp, "eps_higher_wage_opted", False)),
             )
             employee_pf_paise = pf_res["employee_pf_paise"]
 
@@ -3277,51 +3502,89 @@ class PayrollRunService:
             )
             employee_esi_paise = esi_res["employee_esi_paise"]
 
-            # Preloaded state resolution & StateStatutoryRule
-            br = branches_by_id.get(emp.branch_id) if getattr(emp, "branch_id", None) else None
-            le = entities_by_id.get(emp.legal_entity_id) if getattr(emp, "legal_entity_id", None) else None
-            if br is not None and br.company_id == emp.company_id and br.state_code:
-                emp_state = StatutoryService._state_code(br.state_code)
-            elif le is not None and le.company_id == emp.company_id and le.state_code:
-                emp_state = StatutoryService._state_code(le.state_code)
-            else:
-                legacy_state = (
-                    getattr(emp, "state_code", None)
-                    or getattr(emp, "state", None)
-                    or getattr(emp, "branch", None)
-                    or getattr(emp, "work_location", None)
-                    or config.pt_state
-                    or "MAHARASHTRA"
-                )
-                emp_state = StatutoryService._state_code(legacy_state)
+            # Preloaded state resolution, FY/HY projections & StateStatutoryRule
+            emp_state, br = resolve_state_and_branch_for_employee(
+                emp=emp,
+                branches_by_id=branches_by_id,
+                entities_by_id=entities_by_id,
+                transfers_by_emp=transfers_by_emp,
+                config=config,
+            )
             state_rule = state_rules_by_code.get(emp_state)
 
+            # Preloaded declaration & YTD salary projection (used by PT annual/HY states & TDS)
+            decl = decl_by_emp.get(emp.id)
+            emp_regime = (decl.tax_regime if decl else None) or config.default_tax_regime or "NEW"
+            current_one_time_variable_paise = sum(
+                int(v.amount_paise or 0)
+                for v in var_inputs
+                if str(v.type).lower() in {"bonus", "one_time_bonus", "incentive", "commission"}
+            )
+            current_one_time_paise = one_time_bonus_paise + current_one_time_variable_paise
+            current_recurring_monthly_paise = max(0, gross_paise - current_one_time_paise)
+            p_tds, p_gross, p_pt, p_cnt = prior_payslip_totals_by_emp.get(emp.id, (0, 0, 0, 0))
+            y_tds, y_gross, y_pt, y_cnt = imported_ytd_totals_by_emp.get(emp.id, (0, 0, 0, 0))
+            hy_gross_prior, hy_pt_prior, hy_cnt = half_year_totals_by_emp.get(emp.id, (0, 0, 0))
+            prior_tds_paise = p_tds + y_tds
+            prior_actual_gross_paise = p_gross + y_gross
+            prior_pt_paise = p_pt + y_pt
+            has_prior_history = (p_cnt + y_cnt) > 0
+            emp_exit_dt = exit_dates.get(emp.id)
+            emp_join_dt = joining_dates.get(emp.id)
+            is_exit_month = bool(emp_exit_dt and period_start <= emp_exit_dt <= period_end)
+
+            hy_all_pairs, _, _ = half_year_pairs_for_period(run.period_month, run.period_year)
+            prev_emp_inc = int(getattr(decl, "previous_employer_income_paise", 0) or 0) if decl else 0
+            annual_salary_for_pt = project_income_over_cycle_pairs(
+                emp_comps=emp_comps,
+                current_month_gross_paise=gross_paise,
+                current_recurring_monthly_paise=current_recurring_monthly_paise,
+                one_time_paise=current_one_time_paise,
+                all_pairs=fy_pairs or [(run.period_month, run.period_year)],
+                current_pair=(run.period_month, run.period_year),
+                prior_actual_gross_paise=prior_actual_gross_paise,
+                has_prior_history=has_prior_history,
+                joining_date=emp_join_dt,
+                exit_date=emp_exit_dt,
+                previous_employer_income_paise=prev_emp_inc,
+            )
+            half_yearly_income_for_pt = project_income_over_cycle_pairs(
+                emp_comps=emp_comps,
+                current_month_gross_paise=gross_paise,
+                current_recurring_monthly_paise=current_recurring_monthly_paise,
+                one_time_paise=current_one_time_paise,
+                all_pairs=hy_all_pairs,
+                current_pair=(run.period_month, run.period_year),
+                prior_actual_gross_paise=hy_gross_prior,
+                has_prior_history=(hy_cnt > 0),
+                joining_date=emp_join_dt,
+                exit_date=emp_exit_dt,
+                previous_employer_income_paise=0,
+            )
+
             if run_country == "IN":
-                pt_res = StatutoryService.calculate_pt(
-                    gross_monthly_paise=gross_paise,
-                    state=emp_state,
-                    month=run.period_month,
-                    gender=getattr(emp, "gender", None),
-                    rule=state_rule,
-                    effective_date=period_start,
+                pt_res, lwf_res = evaluate_pt_and_lwf_with_context(
+                    emp=emp,
+                    branch=br,
+                    emp_state=emp_state,
+                    state_rule=state_rule,
+                    gross_paise=gross_paise,
+                    period_month=run.period_month,
+                    period_start=period_start,
+                    annual_salary_paise=annual_salary_for_pt,
+                    half_yearly_income_paise=half_yearly_income_for_pt,
+                    ytd_pt_paise=prior_pt_paise,
+                    half_year_pt_paid_paise=hy_pt_prior,
+                    is_exit_month=is_exit_month,
+                    regime=emp_regime,
                 )
                 pt_paise = pt_res["pt_paise"]
-
-                lwf_res = StatutoryService.calculate_lwf(
-                    gross_monthly_paise=gross_paise,
-                    state=emp_state,
-                    month=run.period_month,
-                    rule=state_rule,
-                    effective_date=period_start,
-                )
                 employee_lwf_paise = lwf_res["employee_lwf_paise"]
             else:
                 pt_res = {"pt_paise": 0}
                 lwf_res = {"employee_lwf_paise": 0, "employer_lwf_paise": 0}
                 pt_paise = employee_lwf_paise = 0
 
-            # Preloaded declaration & YTD salary TDS projection
-            decl = decl_by_emp.get(emp.id)
             decl_dict = {
                 "section_80c": as_decimal(decl.section_80c) if decl else Decimal(0),
                 "section_80d": as_decimal(decl.section_80d) if decl else Decimal(0),
@@ -3335,23 +3598,10 @@ class PayrollRunService:
             } if decl else {
                 "professional_tax": as_decimal(getattr(emp, "professional_tax", 0) or 0) * 12
             }
-            emp_regime = (decl.tax_regime if decl else None) or config.default_tax_regime or "NEW"
             verified_declarations = (decl.verified_details_json if decl else None) or None
             cutoff_passed = bool(
                 decl and decl.proof_cutoff_date and decl.proof_cutoff_date <= (getattr(run, "end_date", None) or date.today())
             )
-            current_one_time_variable_paise = sum(
-                int(v.amount_paise or 0)
-                for v in var_inputs
-                if str(v.type).lower() in {"bonus", "one_time_bonus", "incentive", "commission"}
-            )
-            current_one_time_paise = one_time_bonus_paise + current_one_time_variable_paise
-            current_recurring_monthly_paise = max(0, gross_paise - current_one_time_paise)
-            p_tds, p_gross, p_cnt = prior_payslip_totals_by_emp.get(emp.id, (0, 0, 0))
-            y_tds, y_gross, y_cnt = imported_ytd_totals_by_emp.get(emp.id, (0, 0, 0))
-            prior_tds_paise = p_tds + y_tds
-            prior_actual_gross_paise = p_gross + y_gross
-            has_prior_history = (p_cnt + y_cnt) > 0
             recurring_annual_gross_paise = (
                 current_recurring_monthly_paise * rem_months + prior_actual_gross_paise
                 if has_prior_history
@@ -3377,6 +3627,9 @@ class PayrollRunService:
                 variable_pay_paise=int(getattr(decl, "variable_pay_paise", 0) or 0) if decl else 0,
                 basic_annual_paise=emp_basic_paise * 12,
                 hra_annual_paise=emp_hra_paise * 12,
+                residency_status=getattr(emp, "residency_status", "RESIDENT") or "RESIDENT",
+                date_of_birth=getattr(emp, "date_of_birth", None),
+                is_exit_month=is_exit_month,
             )
             tds_paise = tds_res["current_month_tds_paise"]
             if decl is not None and run_country == "IN":

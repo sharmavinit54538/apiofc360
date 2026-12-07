@@ -10,12 +10,13 @@ from typing import Any, Optional
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.db_helpers import bulk_membership
-from app.models.company import Branch, LegalEntity
+from app.services.payroll.bulk_membership import bulk_membership
+from app.models.company import Branch, EmployeeEntityTransfer, LegalEntity
 from app.models.payroll import Payslip
 from app.models.payroll_compliance import StateStatutoryRule
 from app.models.payroll_models import Compensation, EmployeeYTDSalary
 from app.services.payroll.money import as_decimal
+from app.services.payroll.statutory_service import StatutoryService
 
 
 def half_year_pairs_for_period(period_month: int, period_year: int) -> tuple[list[tuple[int, int]], list[tuple[int, int]], int]:
@@ -34,21 +35,17 @@ def half_year_pairs_for_period(period_month: int, period_year: int) -> tuple[lis
 
 def comp_monthly_fixed_gross_paise(comp: Compensation) -> int:
     """Compute monthly recurring fixed gross in paise from a Compensation row."""
-    allowances = sum(
-        int(getattr(comp, field, 0) or 0)
-        for field in (
-            "basic_monthly_paise",
-            "hra_monthly_paise",
-            "special_allowance_monthly_paise",
-            "conveyance_paise",
-            "medical_paise",
-            "lta_paise",
-        )
+    return max(
+        0,
+        sum(
+            int(getattr(comp, field, 0) or 0)
+            for field in (
+                "basic_monthly_paise",
+                "hra_monthly_paise",
+                "special_allowance_monthly_paise",
+            )
+        ),
     )
-    other = getattr(comp, "other_allowances", None) or {}
-    if isinstance(other, dict):
-        allowances += sum(int(v or 0) for v in other.values() if isinstance(v, (int, float)))
-    return max(0, allowances)
 
 
 def project_income_over_cycle_pairs(
@@ -107,22 +104,48 @@ async def load_branches_entities_and_rules(
     company_id: Optional[uuid.UUID],
     employees: list[Any],
     period_start: date,
+    period_end: Optional[date] = None,
     table_available_fn: Any,
-) -> tuple[dict[uuid.UUID, Branch], dict[uuid.UUID, LegalEntity], dict[str, StateStatutoryRule]]:
-    """Bulk preload branches, legal entities, and active StateStatutoryRule rows for a company."""
+) -> tuple[
+    dict[uuid.UUID, Branch],
+    dict[uuid.UUID, LegalEntity],
+    dict[str, StateStatutoryRule],
+    dict[uuid.UUID, EmployeeEntityTransfer],
+]:
+    """Bulk preload branches (including date-effective transfers), entities, and StateStatutoryRules."""
     branches_by_id: dict[uuid.UUID, Branch] = {}
     entities_by_id: dict[uuid.UUID, LegalEntity] = {}
     state_rules_by_code: dict[str, StateStatutoryRule] = {}
+    transfers_by_emp: dict[uuid.UUID, EmployeeEntityTransfer] = {}
 
     if not employees:
-        return branches_by_id, entities_by_id, state_rules_by_code
+        return branches_by_id, entities_by_id, state_rules_by_code, transfers_by_emp
 
-    branch_ids = list({e.branch_id for e in employees if getattr(e, "branch_id", None)})
+    on_end = period_end or period_start
+    emp_ids = [e.id for e in employees]
+    if emp_ids and await table_available_fn(session, "employee_entity_transfers"):
+        tr_stmt = select(EmployeeEntityTransfer).where(
+            bulk_membership(session, EmployeeEntityTransfer.employee_id, emp_ids),
+            EmployeeEntityTransfer.effective_date <= on_end,
+        ).order_by(EmployeeEntityTransfer.effective_date.desc())
+        if company_id is not None:
+            tr_stmt = tr_stmt.where(EmployeeEntityTransfer.company_id == company_id)
+        for tr in (await session.execute(tr_stmt)).scalars().all():
+            if tr.employee_id not in transfers_by_emp:
+                transfers_by_emp[tr.employee_id] = tr
+
+    branch_ids = list(
+        {e.branch_id for e in employees if getattr(e, "branch_id", None)}
+        | {t.to_branch_id for t in transfers_by_emp.values() if getattr(t, "to_branch_id", None)}
+    )
     if branch_ids and await table_available_fn(session, "branches"):
         for br in (await session.execute(select(Branch).where(bulk_membership(session, Branch.id, branch_ids)))).scalars().all():
             branches_by_id[br.id] = br
 
-    entity_ids = list({e.legal_entity_id for e in employees if getattr(e, "legal_entity_id", None)})
+    entity_ids = list(
+        {e.legal_entity_id for e in employees if getattr(e, "legal_entity_id", None)}
+        | {t.to_legal_entity_id for t in transfers_by_emp.values() if getattr(t, "to_legal_entity_id", None)}
+    )
     if entity_ids and await table_available_fn(session, "legal_entities"):
         for le in (await session.execute(select(LegalEntity).where(bulk_membership(session, LegalEntity.id, entity_ids)))).scalars().all():
             entities_by_id[le.id] = le
@@ -143,7 +166,96 @@ async def load_branches_entities_and_rules(
             if sr.state_code not in state_rules_by_code:
                 state_rules_by_code[sr.state_code] = sr
 
-    return branches_by_id, entities_by_id, state_rules_by_code
+    return branches_by_id, entities_by_id, state_rules_by_code, transfers_by_emp
+
+
+def resolve_state_and_branch_for_employee(
+    *,
+    emp: Any,
+    branches_by_id: dict[uuid.UUID, Branch],
+    entities_by_id: dict[uuid.UUID, LegalEntity],
+    transfers_by_emp: dict[uuid.UUID, EmployeeEntityTransfer],
+    config: Any,
+) -> tuple[str, Optional[Branch]]:
+    """Resolve work state and branch using effective transfers first, then current branch/entity/employee."""
+    tr = transfers_by_emp.get(emp.id)
+    eff_branch_id = (tr.to_branch_id if tr and tr.to_branch_id else None) or getattr(emp, "branch_id", None)
+    eff_entity_id = (tr.to_legal_entity_id if tr and tr.to_legal_entity_id else None) or getattr(emp, "legal_entity_id", None)
+    br = branches_by_id.get(eff_branch_id) if eff_branch_id else None
+    le = entities_by_id.get(eff_entity_id) if eff_entity_id else None
+    if br is not None and br.company_id == emp.company_id and br.state_code:
+        return StatutoryService._state_code(br.state_code), br
+    if le is not None and le.company_id == emp.company_id and le.state_code:
+        return StatutoryService._state_code(le.state_code), br
+    legacy_state = (
+        getattr(emp, "state_code", None)
+        or getattr(emp, "state", None)
+        or getattr(emp, "branch", None)
+        or getattr(emp, "work_location", None)
+        or getattr(config, "pt_state", None)
+        or "MAHARASHTRA"
+    )
+    return StatutoryService._state_code(legacy_state), br
+
+
+def evaluate_pt_and_lwf_with_context(
+    *,
+    emp: Any,
+    branch: Optional[Branch],
+    emp_state: str,
+    state_rule: Optional[StateStatutoryRule],
+    gross_paise: int,
+    period_month: int,
+    period_start: date,
+    annual_salary_paise: Optional[int],
+    half_yearly_income_paise: Optional[int],
+    ytd_pt_paise: Optional[int],
+    half_year_pt_paid_paise: int,
+    is_exit_month: bool,
+    regime: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Call StatutoryService.calculate_pt and calculate_lwf with complete resolved context."""
+    municipality = (
+        getattr(branch, "municipality_code", None)
+        or getattr(branch, "city", None)
+        or getattr(emp, "municipality_code", None)
+        or getattr(emp, "work_location", None)
+    )
+    prev_emp_pt = int(getattr(emp, "previous_employer_pt_paise", 0) or 0)
+    pt_res = StatutoryService.calculate_pt(
+        gross_monthly_paise=gross_paise,
+        state=emp_state,
+        month=period_month,
+        gender=getattr(emp, "gender", None),
+        rule=state_rule,
+        effective_date=period_start,
+        municipality=municipality,
+        annual_salary_paise=annual_salary_paise,
+        half_yearly_income_paise=half_yearly_income_paise,
+        ytd_pt_paise=ytd_pt_paise,
+        previous_employer_pt_paise=prev_emp_pt,
+        half_year_pt_paid_paise=half_year_pt_paid_paise,
+        age=None,
+        date_of_birth=getattr(emp, "date_of_birth", None),
+        is_pwd=bool(getattr(emp, "is_pwd", False)),
+        is_armed_forces_exempt=bool(getattr(emp, "is_armed_forces_exempt", False)),
+        is_exit_month=is_exit_month,
+        regime=regime,
+    )
+    lwf_res = StatutoryService.calculate_lwf(
+        gross_monthly_paise=gross_paise,
+        state=emp_state,
+        month=period_month,
+        rule=state_rule,
+        effective_date=period_start,
+        establishment_type=getattr(branch, "establishment_type", None) or getattr(emp, "establishment_type", None),
+        establishment_employee_count=getattr(branch, "establishment_employee_count", None),
+        sub_territory=getattr(branch, "sub_territory", None),
+        employee_category=getattr(emp, "employee_lwf_category", None),
+        is_apprentice=bool(getattr(emp, "is_apprentice", False)),
+        is_part_time=bool(getattr(emp, "is_part_time", False)),
+    )
+    return pt_res, lwf_res
 
 
 async def load_half_year_totals_by_employee(
@@ -168,7 +280,7 @@ async def load_half_year_totals_by_employee(
         select(
             Payslip.employee_id,
             func.coalesce(func.sum(Payslip.gross_earnings), 0),
-            func.coalesce(func.sum(Payslip.pt), 0),
+            func.coalesce(func.sum(Payslip.professional_tax), 0),
             func.count(Payslip.id),
         )
         .where(

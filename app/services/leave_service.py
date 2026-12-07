@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import hashlib
+import json
 import uuid
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -11,6 +13,7 @@ from typing import Any, Literal
 from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import IntegrityError
 
 from app.core.exceptions import AppException, BadRequestException, ConflictException, NotFoundException
 from app.models.employee import Employee
@@ -417,6 +420,7 @@ class LeaveService:
         employee_id: uuid.UUID,
         data: LeaveRequestCreate,
         role: str = "employee",
+        idempotency_key: str | None = None,
     ) -> LeaveRequest:
         """Apply for leave with server-side day calculation, backdating check, and pending reservation."""
         if role.lower() not in ("employee", "manager", "hr_admin"):
@@ -470,6 +474,15 @@ class LeaveService:
         if len(stripped_reason) < 5:
             raise BadRequestException(message="Reason must be at least 5 characters.")
         data.reason = stripped_reason
+        if idempotency_key is not None:
+            idempotency_key = idempotency_key.strip()
+            if not idempotency_key or len(idempotency_key) > 128:
+                raise BadRequestException(message="Idempotency-Key must contain 1 to 128 characters.")
+            payload_hash = hashlib.sha256(
+                json.dumps(data.model_dump(mode="json", exclude={"total_days"}), sort_keys=True).encode()
+            ).hexdigest()
+        else:
+            payload_hash = None
 
         # Backdating rules
         if role.lower() != "hr_admin":
@@ -486,17 +499,39 @@ class LeaveService:
         from app.services.payroll.legacy_balance_guard import assert_leave_unowned
         await assert_leave_unowned(self.session, company_id, employee_id)
 
+        # Serialize applications for an employee, including different leave types.
+        # This lock precedes the overlap and pending-reservation reads.
+        await self.session.execute(
+            select(Employee.id).where(
+                Employee.id == employee_id, Employee.company_id == company_id
+            ).with_for_update()
+        )
+        if idempotency_key is not None:
+            existing_id = await self.session.scalar(
+                select(LeaveRequest.id).where(
+                    LeaveRequest.employee_id == employee_id,
+                    LeaveRequest.idempotency_key == idempotency_key,
+                )
+            )
+            if existing_id is not None:
+                existing = await self.repo.get_leave_by_id(existing_id)
+                if existing.idempotency_hash != payload_hash:
+                    raise ConflictException(message="Idempotency key was used with a different payload.", code="IDEMPOTENCY_KEY_CONFLICT")
+                return existing
+
         # Check for active or pending overlapping leaves
-        has_overlap = await self.repo.check_leave_overlap(employee_id, data.start_date, data.end_date)
+        has_overlap = await self.repo.check_leave_overlap(
+            employee_id, data.start_date, data.end_date, duration_type=duration_type
+        )
         if has_overlap:
-            raise BadRequestException(message="You have an overlapping leave request that is active or pending.")
+            raise ConflictException(message="You have an overlapping leave request that is active or pending.", code="LEAVE_DATE_OVERLAP")
 
         # Check policy coverage for the start_date
         policy = await self.repo.get_employee_leave_policy_by_type_for_date(
             employee_id, data.leave_type, target_date=data.start_date, for_update=True
         )
         if not policy:
-            raise BadRequestException(message=f"No active leave allocation for {data.leave_type}.")
+            raise BadRequestException(message=f"No active leave allocation for {data.leave_type}.", code="LEAVE_POLICY_NOT_CONFIGURED")
 
         # Check employee eligibility
         await self._validate_employee_eligibility(employee_id, data.leave_type, data.start_date, data.end_date)
@@ -506,7 +541,8 @@ class LeaveService:
         available_days = policy.total_days - policy.used_days - pending_days
         if available_days < calculated_days:
             raise BadRequestException(
-                message=f"Insufficient leave balance. Available (after reserving pending requests): {float(available_days)} days, requested: {float(calculated_days)} days."
+                message=f"Insufficient leave balance. Available (after reserving pending requests): {float(available_days)} days, requested: {float(calculated_days)} days.",
+                code="INSUFFICIENT_LEAVE_BALANCE",
             )
 
         # Create leave request
@@ -517,10 +553,22 @@ class LeaveService:
             end_date=data.end_date,
             total_days=calculated_days,
             reason=data.reason,
+            idempotency_key=idempotency_key,
+            idempotency_hash=payload_hash,
             status="PENDING",
             duration_type=duration_type,
             half_day_dates=half_day_dates,
         )
+
+        # Flush while the employee and policy locks are held. The exclusion
+        # constraint is the final arbiter if another writer bypasses this flow.
+        try:
+            await self.session.flush()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            if getattr(getattr(exc.orig, "diag", None), "constraint_name", None) == "ex_leave_requests_active_occupancy":
+                raise ConflictException(message="Leave dates overlap an active request.", code="LEAVE_DATE_OVERLAP") from None
+            raise
 
         # Notify approving manager
         emp = await self.session.get(Employee, employee_id)

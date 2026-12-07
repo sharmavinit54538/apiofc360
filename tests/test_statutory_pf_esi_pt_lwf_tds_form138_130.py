@@ -132,7 +132,12 @@ def test_pf_vpf_higher_wage_and_uan_membership():
     assert result["employee_pf_paise"] == 255_000
     assert result["employer_eps_paise"] == 125_000
     higher = StatutoryService.calculate_pf(basic_paise=3_000_000, pf_higher_wage_opted=True)
-    assert higher["eps_wage_paise"] == 3_000_000
+    assert higher["pf_wage_paise"] == 3_000_000
+    assert higher["eps_wage_paise"] == 1_500_000
+    both_higher = StatutoryService.calculate_pf(
+        basic_paise=3_000_000, pf_higher_wage_opted=True, eps_higher_wage_opted=True
+    )
+    assert both_higher["eps_wage_paise"] == 3_000_000
     inactive = StatutoryService.calculate_pf(basic_paise=3_000_000, pf_membership_active=False)
     assert inactive["total_pf_liability_paise"] == 0
     with pytest.raises(ValueError):
