@@ -194,9 +194,21 @@ async def test_retired_psp_endpoints_capabilities_and_historical_preservation_pg
         assert recon["paid_count"] == 2
         assert recon["failed_count"] == 0
 
-        # 6. Historical webhook archive row, audit logs, payslips, and payment transactions remain intact
+        # 6. Historical webhook archive row, audit logs, payslips, and payment transactions remain intact (no duplicate PAID rows)
         assert await db.scalar(select(func.count(PayoutWebhookEvent.id)).where(PayoutWebhookEvent.batch_id == batch.id)) == 1
-        assert await db.scalar(select(func.count(PayrollPaymentTransaction.id)).where(PayrollPaymentTransaction.payment_batch_id == batch.id)) == 2
+        assert await db.scalar(
+            select(func.count(PayrollPaymentTransaction.id)).where(
+                PayrollPaymentTransaction.payment_batch_id == batch.id,
+                PayrollPaymentTransaction.status == "PAID",
+            )
+        ) == 2
+        assert await db.scalar(
+            select(func.sum(PayrollPaymentTransaction.paid_amount_paise)).where(
+                PayrollPaymentTransaction.payment_batch_id == batch.id,
+                PayrollPaymentTransaction.status == "PAID",
+            )
+        ) == int(it1.amount_paise) + int(it2.amount_paise)
+        assert await db.scalar(select(func.count(PayrollPaymentTransaction.id)).where(PayrollPaymentTransaction.payment_batch_id == batch.id)) == 3
         assert await db.scalar(select(func.count(Payslip.id)).where(Payslip.payroll_run_id == run_id, Payslip.payment_status == "PAID")) == 2
         assert await db.scalar(select(func.count(PayrollAuditLog.id)).where(PayrollAuditLog.entity_id == batch.id)) >= 4
 

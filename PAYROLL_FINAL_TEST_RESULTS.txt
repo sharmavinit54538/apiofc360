@@ -1,8 +1,8 @@
 ﻿================================================================================
 SECTION: 1. Git Branch, Bytecode Compile, AST Lint (E9,F63,F7,F82,F811), Diff Check & Alembic Head
-TIMESTAMP_UTC: 2026-12-07T10:29:54Z
+TIMESTAMP_UTC: 2026-12-07T11:05:16Z
 ================================================================================
-EXIT_CODE: 0 | ELAPSED_SECONDS: 13.441
+EXIT_CODE: 0 | ELAPSED_SECONDS: 20.583
 --- git branch ---
 dev
 --- python -m compileall -q app tests alembic ---
@@ -31,41 +31,21 @@ INFO  [alembic.runtime.migration] Running upgrade 20261207100001 -> 202612071000
 assignment/history tables, payout webhook ledger, and CA signoff log.
 alembic_sql_rc=0 sql_lines=322
 --- git diff --check ---
-git : warning: in the working copy of 'app/api/v2/payroll/payment_batches.py', LF will be replaced by CRLF the next 
-time Git touches it
+git : warning: in the working copy of 'tests/test_payout_provider_and_webhooks.py', LF will be replaced by CRLF the 
+next time Git touches it
 At C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\scratch\payroll-verification-20261115\run_final_matrix.ps1:61 char:5
 +     git diff --check
 +     ~~~~~~~~~~~~~~~~
     + CategoryInfo          : NotSpecified: (warning: in the... Git touches it:String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
  
-warning: in the working copy of 'app/api/v2/payroll/router.py', LF will be replaced by CRLF the next time Git touches 
-it
-warning: in the working copy of 'app/api/v2/payroll/salary_processing.py', LF will be replaced by CRLF the next time 
-Git touches it
-warning: in the working copy of 'app/core/readiness.py', LF will be replaced by CRLF the next time Git touches it
-warning: in the working copy of 'app/models/__init__.py', LF will be replaced by CRLF the next time Git touches it
-warning: in the working copy of 'app/models/payroll_models.py', LF will be replaced by CRLF the next time Git touches 
-it
-warning: in the working copy of 'app/services/payroll/employee_payroll_service.py', LF will be replaced by CRLF the 
-next time Git touches it
-warning: in the working copy of 'app/services/payroll/pt_catalog.py', LF will be replaced by CRLF the next time Git 
-touches it
-warning: in the working copy of 'tests/test_financial_registry_postgres.py', LF will be replaced by CRLF the next time 
-Git touches it
-warning: in the working copy of 'tests/test_payroll_compliance_and_leave_fixes.py', LF will be replaced by CRLF the 
-next time Git touches it
-warning: in the working copy of 'tests/test_statutory_lwf_all_india.py', LF will be replaced by CRLF the next time Git 
-touches it
-warning: in the working copy of 'tests/test_statutory_pt_tn_mp_all_india.py', LF will be replaced by CRLF the next 
-time Git touches it
 
 
 ================================================================================
 SECTION: 2. Five Baseline Payroll & Statutory Regression Suites
-TIMESTAMP_UTC: 2026-12-07T10:30:08Z
+TIMESTAMP_UTC: 2026-12-07T11:05:37Z
 ================================================================================
-EXIT_CODE: 0 | ELAPSED_SECONDS: 15.098
+EXIT_CODE: 0 | ELAPSED_SECONDS: 13.837
 ============================= test session starts =============================
 platform win32 -- Python 3.14.3, pytest-9.0.3, pluggy-1.7.0 -- C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Scripts\python.exe
 cachedir: .pytest_cache
@@ -269,14 +249,14 @@ tests/test_statutory_pt_state_closeout.py::test_invalid_month[0] PASSED  [ 98%]
 tests/test_statutory_pt_state_closeout.py::test_invalid_month[13] PASSED [ 99%]
 tests/test_statutory_pt_state_closeout.py::test_wb_full_year_new_top_band PASSED [100%]
 
-============================= 193 passed in 9.05s =============================
+============================= 193 passed in 8.45s =============================
 
 
 ================================================================================
 SECTION: 3. OpenAPI, Redis/Celery Config, All-India LWF & PT (TN 25 Corps / MP Annual / Establishment Floor)
-TIMESTAMP_UTC: 2026-12-07T10:30:23Z
+TIMESTAMP_UTC: 2026-12-07T11:05:50Z
 ================================================================================
-EXIT_CODE: 0 | ELAPSED_SECONDS: 78.105
+EXIT_CODE: 0 | ELAPSED_SECONDS: 77.085
 ============================= test session starts =============================
 platform win32 -- Python 3.14.3, pytest-9.0.3, pluggy-1.7.0 -- C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Scripts\python.exe
 cachedir: .pytest_cache
@@ -478,14 +458,14 @@ tests/test_statutory_pt_tn_mp_all_india.py::test_lwf_establishment_level_floor_a
     tables = [t for t in Base.metadata.sorted_tables if t.name in {
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-============ 95 passed, 1 skipped, 24 warnings in 60.83s (0:01:00) ============
+================= 95 passed, 1 skipped, 24 warnings in 59.62s =================
 
 
 ================================================================================
 SECTION: 4A. Authoritative Post-Hardening Unit & SQLite Payroll, Statutory, FnF, Gratuity, Legacy, RBAC & Stress Suites
-TIMESTAMP_UTC: 2026-12-07T10:31:41Z
+TIMESTAMP_UTC: 2026-12-07T11:07:08Z
 ================================================================================
-EXIT_CODE: 0 | ELAPSED_SECONDS: 175.854
+EXIT_CODE: 0 | ELAPSED_SECONDS: 179.63
 ============================= test session starts =============================
 platform win32 -- Python 3.14.3, pytest-9.0.3, pluggy-1.7.0 -- C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Scripts\python.exe
 cachedir: .pytest_cache
@@ -614,8 +594,8 @@ tests/test_fnf_workflow_snapshot_guards.py::test_incomplete_manifest_rejected[wi
 tests/test_fnf_workflow_snapshot_guards.py::test_incomplete_manifest_rejected[financial_sources] PASSED [ 43%]
 tests/test_fnf_workflow_snapshot_guards.py::test_incomplete_manifest_rejected[finalization_blockers] PASSED [ 44%]
 tests/test_fnf_workflow_snapshot_guards.py::test_incomplete_manifest_rejected[calculation_is_provisional] PASSED [ 44%]
-tests/test_fnf_workflow_snapshot_guards.py::test_invalid_snapshot_rejected[employee_id-45ad1853-3449-4bc4-91dd-73a90668aa58] PASSED [ 44%]
-tests/test_fnf_workflow_snapshot_guards.py::test_invalid_snapshot_rejected[exit_id-b494b225-33e1-4dcf-b152-abaa2f811702] PASSED [ 45%]
+tests/test_fnf_workflow_snapshot_guards.py::test_invalid_snapshot_rejected[employee_id-7f6d2da8-0e6a-437f-9dc4-5ae84a812850] PASSED [ 44%]
+tests/test_fnf_workflow_snapshot_guards.py::test_invalid_snapshot_rejected[exit_id-41ce6b70-01dd-4ac6-b371-86224ab80cc6] PASSED [ 45%]
 tests/test_fnf_workflow_snapshot_guards.py::test_invalid_snapshot_rejected[last_working_date-2026-10-01] PASSED [ 45%]
 tests/test_fnf_workflow_snapshot_guards.py::test_invalid_snapshot_rejected[net_payable_paise-9999] PASSED [ 45%]
 tests/test_fnf_workflow_snapshot_guards.py::test_invalid_snapshot_rejected[source_manifest_version-True] PASSED [ 46%]
@@ -671,8 +651,8 @@ tests/test_fnf_source_posting_unit.py::test_unreconciled_manifest_rejected[calcu
 tests/test_fnf_source_posting_unit.py::test_unreconciled_manifest_rejected[finalization_blockers-value1] PASSED [ 64%]
 tests/test_fnf_source_posting_unit.py::test_unreconciled_manifest_rejected[withheld_financial_sources-value2] PASSED [ 65%]
 tests/test_fnf_source_posting_unit.py::test_invalid_source_rejected[type-leave_balance] PASSED [ 65%]
-tests/test_fnf_source_posting_unit.py::test_invalid_source_rejected[employee_id-7d2029c2-627e-46b0-83a8-cb5188f9e304] PASSED [ 66%]
-tests/test_fnf_source_posting_unit.py::test_invalid_source_rejected[company_id-24d86291-6298-40cf-8d4c-ec30b1ea1d40] PASSED [ 66%]
+tests/test_fnf_source_posting_unit.py::test_invalid_source_rejected[employee_id-d0742bd7-eefa-4d42-985e-daad3bd4a00b] PASSED [ 66%]
+tests/test_fnf_source_posting_unit.py::test_invalid_source_rejected[company_id-1668e193-43b0-49fe-91de-7fe1113ee2ef] PASSED [ 66%]
 tests/test_fnf_source_posting_unit.py::test_invalid_source_rejected[period-None] PASSED [ 66%]
 tests/test_fnf_source_posting_unit.py::test_invalid_source_rejected[amount_paise-True] PASSED [ 67%]
 tests/test_fnf_source_posting_unit.py::test_invalid_source_rejected[amount_paise-0] PASSED [ 67%]
@@ -780,14 +760,14 @@ tests/test_legacy_writer_hardening.py::test_legacy_writer_uses_authoritative_fy_
     tables = [t for t in Base.metadata.sorted_tables if t.name in {
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-================= 268 passed, 5 warnings in 153.58s (0:02:33) =================
+================= 268 passed, 5 warnings in 158.60s (0:02:38) =================
 
 
 ================================================================================
 SECTION: 4B. Pre-Phase-1 Legacy Test Suites Diagnostic (Exposes Stale Pre-Hardening Assertions vs Fail-Closed Statutory/Ledger Guards)
-TIMESTAMP_UTC: 2026-12-07T10:34:37Z
+TIMESTAMP_UTC: 2026-12-07T11:10:07Z
 ================================================================================
-EXIT_CODE: 1 | ELAPSED_SECONDS: 145.023
+EXIT_CODE: 1 | ELAPSED_SECONDS: 156.975
 ..FF.F....F.FF...F...FF..F.FF.FF.....F                                   [100%]
 ================================== FAILURES ===================================
 E   sqlite3.OperationalError: no such table: payroll_financial_sources
@@ -797,7 +777,7 @@ E   sqlalchemy.exc.OperationalError: (sqlite3.OperationalError) no such table: p
     [SQL: SELECT payroll_financial_sources.id 
     FROM payroll_financial_sources 
     WHERE payroll_financial_sources.company_id = ? AND payroll_financial_sources.source_type = ? AND payroll_financial_sources.source_id = ?]
-    [parameters: ('ef08baf6cfa043548c36e62097b19dd7', 'BONUS_AWARD', '3856ee50d29e449e81e46d6183b34987')]
+    [parameters: ('611b2e0b9fc54698977d3718e8ed9b43', 'BONUS_AWARD', 'b41d4baf1ea14030a19ca57e2536aa33')]
     (Background on this error at: https://sqlalche.me/e/20/e3q8)
 C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Lib\site-packages\aiosqlite\core.py:63: sqlalchemy.exc.OperationalError: (sqlite3.OperationalError) no such table: payroll_financial_sources
 E   ValueError: Active organization actor not found.
@@ -809,7 +789,7 @@ E   sqlalchemy.exc.OperationalError: (sqlite3.OperationalError) no such table: p
     [SQL: SELECT payroll_financial_sources.id 
     FROM payroll_financial_sources 
     WHERE payroll_financial_sources.company_id = ? AND payroll_financial_sources.source_type = ? AND payroll_financial_sources.source_id = ?]
-    [parameters: ('985b9a282e0141fc8c9aae238e677a4f', 'REIMBURSEMENT_CLAIM', '157a846c36364efc9ba893595f820644')]
+    [parameters: ('02585b60a8274a3c85774e23f3ec9217', 'REIMBURSEMENT_CLAIM', '9d6546123c104256bb36d09f22d38529')]
     (Background on this error at: https://sqlalche.me/e/20/e3q8)
 C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Lib\site-packages\aiosqlite\core.py:63: sqlalchemy.exc.OperationalError: (sqlite3.OperationalError) no such table: payroll_financial_sources
 E   AssertionError: assert Decimal('5416.66') <= Decimal('0.05')
@@ -818,14 +798,14 @@ E   AssertionError: assert Decimal('5416.66') <= Decimal('0.05')
      +  and   Decimal('0.05') = Decimal('0.05')
 C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\tests\test_payroll_phases_1_and_2.py:81: AssertionError: assert Decimal('5416.66') <= Decimal('0.05')
 E   AssertionError: assert Decimal('0.00') == Decimal('200.00')
-     +  where Decimal('0.00') = <function PayrollService._compute_pt at 0x000001BC7DD80670>(Decimal('15000.00'), 'KARNATAKA', 4)
-     +    where <function PayrollService._compute_pt at 0x000001BC7DD80670> = PayrollService._compute_pt
+     +  where Decimal('0.00') = <function PayrollService._compute_pt at 0x000002890C5F07D0>(Decimal('15000.00'), 'KARNATAKA', 4)
+     +    where <function PayrollService._compute_pt at 0x000002890C5F07D0> = PayrollService._compute_pt
      +    and   Decimal('15000.00') = Decimal('15000.00')
      +  and   Decimal('200.00') = Decimal('200.00')
 C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\tests\test_payroll_phases_1_and_2.py:140: AssertionError: assert Decimal('0.00') == Decimal('200.00')
 E   fastapi.exceptions.HTTPException: 409: {'code': 'LEGACY_SALARY_RECONCILIATION_REQUIRED', 'message': 'Existing payroll or financial evidence requires reconciliation. No destructive recalculation or rollback is allowed.'}
 ------------------------------ Captured log call ------------------------------
-INFO     app.services.payroll_service:payroll_service.py:913 PayCycle d55310c3-749b-4412-ad76-87888b7b9ae1 processed: 2 employees, gross=152000.00, net=148000.00
+INFO     app.services.payroll_service:payroll_service.py:913 PayCycle 8fcc744d-25ae-4a20-8955-f6f02792437f processed: 2 employees, gross=152000.00, net=148000.00
 C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\app\services\payroll\legacy_salary_guard.py:18: fastapi.exceptions.HTTPException: 409: {'code': 'LEGACY_SALARY_RECONCILIATION_REQUIRED', 'message': 'Existing payroll or financial evidence requires reconciliation. No destructive recalculation or rollback is allowed.'}
 E   assert 409 == 200
      +  where 409 = <Response [409 Conflict]>.status_code
@@ -849,21 +829,21 @@ INFO     app.main:main.py:658   CORS allowed origin: http://127.0.0.1:3000
 INFO     app.main:main.py:658   CORS allowed origin: http://localhost:4173
 INFO     app.main:main.py:658   CORS allowed origin: http://127.0.0.1:4173
 ------------------------------ Captured log call ------------------------------
-INFO     app.timing:timing.py:71 API POST /api/v1/payroll/periods -> 201 (22.7ms) | req=3e83f420-98b9-4ff6-a59a-7ed373c47fda
+INFO     app.timing:timing.py:71 API POST /api/v1/payroll/periods -> 201 (25.8ms) | req=7d77cde9-dc17-4700-87aa-574ab4d8d1bc
 INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v1/payroll/periods "HTTP/1.1 201 Created"
-WARNING  app.timing:timing.py:44 API POST /api/v1/payroll/run -> 201 (349.2ms) [HIGH >200ms] | req=6e69cb3c-8c80-4505-9859-c9f986d055f5
+WARNING  app.timing:timing.py:44 API POST /api/v1/payroll/run -> 201 (400.2ms) [HIGH >200ms] | req=02c8a1c3-c1ca-4a24-8238-c6e7be8350b4
 INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v1/payroll/run "HTTP/1.1 201 Created"
-INFO     app.timing:timing.py:71 API GET /api/v1/payroll/runs/0cb0bd4e-ae[MASKED_PII]f-55a8079d086f -> 200 (24.9ms) | req=630b617b-a526-41f3-abec-83dd8dd15ebd
-INFO     httpx:_client.py:1740 HTTP Request: GET http://test/api/v1/payroll/runs/0cb0bd4e-ae[MASKED_PII]f-55a8079d086f "HTTP/1.1 200 OK"
-INFO     app.timing:timing.py:71 API GET /api/v1/payroll/runs/0cb0bd4e-ae[MASKED_PII]f-55a8079d086f/preview -> 200 (14.9ms) | req=351048b3-e[MASKED_PII]f-aa890e9c1bac
-INFO     httpx:_client.py:1740 HTTP Request: GET http://test/api/v1/payroll/runs/0cb0bd4e-ae[MASKED_PII]f-55a8079d086f/preview "HTTP/1.1 200 OK"
-WARNING  app.timing:timing.py:53 API GET /api/v1/payroll/runs/0cb0bd4e-ae[MASKED_PII]f-55a8079d086f/validation -> 200 (150.1ms) [MEDIUM >100ms] | req=9b67ec6e-66a1-4540-a2e9-b4d9a056cb7f
-INFO     httpx:_client.py:1740 HTTP Request: GET http://test/api/v1/payroll/runs/0cb0bd4e-ae[MASKED_PII]f-55a8079d086f/validation "HTTP/1.1 200 OK"
-WARNING  app.timing:timing.py:53 API POST /api/v2/payroll/runs/0cb0bd4e-ae[MASKED_PII]f-55a8079d086f/validate -> 200 (154.9ms) [MEDIUM >100ms] | req=[MASKED_PII]-3bcd-4582-a02c-8a78566a7377
-INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/0cb0bd4e-ae[MASKED_PII]f-55a8079d086f/validate "HTTP/1.1 200 OK"
-WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v2/payroll/runs/0cb0bd4e-ae[MASKED_PII]f-55a8079d086f/calculate | RequestID: 609203be-6e15-4d6a-83c9-006c2db0dc6b | User: 85c83dbc-bb22-4703-b698-def301fadee5 | Role: hr_admin | Status: 409 | Msg: Run must be VALIDATED before processing (current: DRAFT).
-INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/0cb0bd4e-ae[MASKED_PII]f-55a8079d086f/calculate -> 409 (37.3ms) | req=609203be-6e15-4d6a-83c9-006c2db0dc6b
-INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/0cb0bd4e-ae[MASKED_PII]f-55a8079d086f/calculate "HTTP/1.1 409 Conflict"
+INFO     app.timing:timing.py:71 API GET /api/v1/payroll/runs/1947f277-fd2b-4cac-9de8-e8ac7d2f5f5d -> 200 (20.6ms) | req=d[MASKED_PII]e-410b-a622-b0d0a83c9230
+INFO     httpx:_client.py:1740 HTTP Request: GET http://test/api/v1/payroll/runs/1947f277-fd2b-4cac-9de8-e8ac7d2f5f5d "HTTP/1.1 200 OK"
+INFO     app.timing:timing.py:71 API GET /api/v1/payroll/runs/1947f277-fd2b-4cac-9de8-e8ac7d2f5f5d/preview -> 200 (16.8ms) | req=12da30be-5997-4f26-b9ff-e365b76b1c4e
+INFO     httpx:_client.py:1740 HTTP Request: GET http://test/api/v1/payroll/runs/1947f277-fd2b-4cac-9de8-e8ac7d2f5f5d/preview "HTTP/1.1 200 OK"
+WARNING  app.timing:timing.py:53 API GET /api/v1/payroll/runs/1947f277-fd2b-4cac-9de8-e8ac7d2f5f5d/validation -> 200 (198.3ms) [MEDIUM >100ms] | req=38172e31-e036-46bc-9564-d012d85bbcae
+INFO     httpx:_client.py:1740 HTTP Request: GET http://test/api/v1/payroll/runs/1947f277-fd2b-4cac-9de8-e8ac7d2f5f5d/validation "HTTP/1.1 200 OK"
+WARNING  app.timing:timing.py:53 API POST /api/v2/payroll/runs/1947f277-fd2b-4cac-9de8-e8ac7d2f5f5d/validate -> 200 (170.1ms) [MEDIUM >100ms] | req=edae5736-f4bf-47ae-b49f-a62b1e025564
+INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/1947f277-fd2b-4cac-9de8-e8ac7d2f5f5d/validate "HTTP/1.1 200 OK"
+WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v2/payroll/runs/1947f277-fd2b-4cac-9de8-e8ac7d2f5f5d/calculate | RequestID: cea[MASKED_PII]f1b-a698-c088ee531572 | User: 44cb7397-97bb-4eed-a0df-af784c1bf70a | Role: hr_admin | Status: 409 | Msg: Run must be VALIDATED before processing (current: DRAFT).
+INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/1947f277-fd2b-4cac-9de8-e8ac7d2f5f5d/calculate -> 409 (46.8ms) | req=cea[MASKED_PII]f1b-a698-c088ee531572
+INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/1947f277-fd2b-4cac-9de8-e8ac7d2f5f5d/calculate "HTTP/1.1 409 Conflict"
 C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\tests\test_payroll_full_suite.py:317: assert 409 == 200
 E   PermissionError: Tenant requests require scoped ORM SQL
 ----------------------------- Captured log setup ------------------------------
@@ -886,8 +866,8 @@ INFO     app.main:main.py:658   CORS allowed origin: http://127.0.0.1:3000
 INFO     app.main:main.py:658   CORS allowed origin: http://localhost:4173
 INFO     app.main:main.py:658   CORS allowed origin: http://127.0.0.1:4173
 ------------------------------ Captured log call ------------------------------
-ERROR    app.timing:timing.py:35 API POST /api/v2/payroll/full-and-final -> 500 (21.3ms) | req=a8be32d6-e304-4f33-b735-e2d06a34bc0a
-ERROR    app.core.exceptions:exceptions.py:631 Unhandled error on POST /api/v2/payroll/full-and-final | RequestID: a8be32d6-e304-4f33-b735-e2d06a34bc0a | User: 8707713d-c691-4d3e-996b-3a42e6ec3ccd | Role: hr_admin
+ERROR    app.timing:timing.py:35 API POST /api/v2/payroll/full-and-final -> 500 (21.7ms) | req=899d5b5f-38d5-423d-a950-2700ea7d5130
+ERROR    app.core.exceptions:exceptions.py:631 Unhandled error on POST /api/v2/payroll/full-and-final | RequestID: 899d5b5f-38d5-423d-a950-2700ea7d5130 | User: 4463461d-d95e-4930-be7c-a90b90d99712 | Role: hr_admin
 Traceback (most recent call last):
   File "C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Lib\site-packages\starlette\middleware\errors.py", line 165, in __call__
     await self.app(scope, receive, _send)
@@ -999,42 +979,42 @@ INFO     app.main:main.py:658   CORS allowed origin: http://127.0.0.1:3000
 INFO     app.main:main.py:658   CORS allowed origin: http://localhost:4173
 INFO     app.main:main.py:658   CORS allowed origin: http://127.0.0.1:4173
 ------------------------------ Captured log call ------------------------------
-INFO     app.timing:timing.py:71 API POST /api/v1/payroll/periods -> 201 (10.8ms) | req=6937eac1-c437-4471-b3ed-f9dabfd0c7b8
+INFO     app.timing:timing.py:71 API POST /api/v1/payroll/periods -> 201 (25.0ms) | req=f722d5f3-997e-4d56-8f0c-477ee7639e8e
 INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v1/payroll/periods "HTTP/1.1 201 Created"
-INFO     app.timing:timing.py:71 API POST /api/v1/payroll/run -> 201 (49.5ms) | req=6baaea6d-9d3e-4e66-b0d5-c7e1a2b3bb51
+WARNING  app.timing:timing.py:53 API POST /api/v1/payroll/run -> 201 (151.4ms) [MEDIUM >100ms] | req=25f960cf-bbf4-444e-acb5-38cd21eac800
 INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v1/payroll/run "HTTP/1.1 201 Created"
-INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/d0863dd3-46bb-4885-a3d2-6d12339a37d5/validate -> 200 (41.9ms) | req=25cc895f-0945-4144-b73d-b0787a5f97f2
-INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/d0863dd3-46bb-4885-a3d2-6d12339a37d5/validate "HTTP/1.1 200 OK"
-WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v2/payroll/runs/d0863dd3-46bb-4885-a3d2-6d12339a37d5/calculate | RequestID: 9dbc1862-1cc0-4548-a82c-1b80c753edd6 | User: bf3f83cf-f687-4b62-8fef-904969542a46 | Role: hr_admin | Status: 409 | Msg: Run must be VALIDATED before processing (current: DRAFT).
-INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/d0863dd3-46bb-4885-a3d2-6d12339a37d5/calculate -> 409 (7.5ms) | req=9dbc1862-1cc0-4548-a82c-1b80c753edd6
-INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/d0863dd3-46bb-4885-a3d2-6d12339a37d5/calculate "HTTP/1.1 409 Conflict"
+WARNING  app.timing:timing.py:53 API POST /api/v2/payroll/runs/57d23060-c2ea-4730-83f0-6810bf0eeb59/validate -> 200 (122.8ms) [MEDIUM >100ms] | req=66ef09e2-a623-4813-8d57-2f62efbdb723
+INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/57d23060-c2ea-4730-83f0-6810bf0eeb59/validate "HTTP/1.1 200 OK"
+WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v2/payroll/runs/57d23060-c2ea-4730-83f0-6810bf0eeb59/calculate | RequestID: 2d0fe6a2-3f0e-4fb1-8daf-7202118e4531 | User: 39094ee2-d254-4f73-9aed-1e3ce7d317c9 | Role: hr_admin | Status: 409 | Msg: Run must be VALIDATED before processing (current: DRAFT).
+INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/57d23060-c2ea-4730-83f0-6810bf0eeb59/calculate -> 409 (28.0ms) | req=2d0fe6a2-3f0e-4fb1-8daf-7202118e4531
+INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/57d23060-c2ea-4730-83f0-6810bf0eeb59/calculate "HTTP/1.1 409 Conflict"
 C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\tests\test_payroll_full_suite.py:627: assert 409 == 200
 E   assert 409 == 200
      +  where 409 = <Response [409 Conflict]>.status_code
 ------------------------------ Captured log call ------------------------------
-WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v1/payroll/run | RequestID: e296ec5a-4af7-4bfd-9e4d-919225f2f8d3 | User: ff4446d4-a8ef-4e28-8f26-e035f429e2ee | Role: payroll_admin | Status: 409 | Msg: A payroll run (DRAFT) already exists for 09/2026.
-INFO     app.timing:timing.py:71 API POST /api/v1/payroll/run -> 409 (31.1ms) | req=e296ec5a-4af7-4bfd-9e4d-919225f2f8d3
+WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v1/payroll/run | RequestID: 8fdee2c5-5e[MASKED_PII]c013eb4c9c4 | User: 784541ea-77ce-452d-b952-1dae859b5ebc | Role: payroll_admin | Status: 409 | Msg: A payroll run (DRAFT) already exists for 09/2026.
+INFO     app.timing:timing.py:71 API POST /api/v1/payroll/run -> 409 (29.7ms) | req=8fdee2c5-5e[MASKED_PII]c013eb4c9c4
 INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v1/payroll/run "HTTP/1.1 409 Conflict"
-WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v1/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/approve | RequestID: a00337ec-9b00-493f-a3ad-7ab03edbb112 | User: da825fa7-5302-49bd-97ab-0bc3fe7c5473 | Role: finance_admin | Status: 409 | Msg: Invalid PayrollRun status transition from 'DRAFT' to 'APPROVED' (approve payroll run). Allowed targets: ['CANCELLED', 'VALIDATED'].
-INFO     app.timing:timing.py:71 API POST /api/v1/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/approve -> 409 (28.5ms) | req=a00337ec-9b00-493f-a3ad-7ab03edbb112
-INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v1/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/approve "HTTP/1.1 409 Conflict"
-WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/approve | RequestID: e5b8d4f8-a1db-4149-9977-8fadcf569eee | User: da825fa7-5302-49bd-97ab-0bc3fe7c5473 | Role: finance_admin | Status: 409 | Msg: Invalid PayrollRun status transition from 'DRAFT' to 'APPROVED' (approve payroll run). Allowed targets: ['CANCELLED', 'VALIDATED'].
-INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/approve -> 409 (25.3ms) | req=e5b8d4f8-a1db-4149-9977-8fadcf569eee
-INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/approve "HTTP/1.1 409 Conflict"
-WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v1/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/finalize | RequestID: 3eb1cbc9-21fd-48bf-aae0-02929f2d005b | User: 828e0939-75c1-4d32-b6ad-936e631d9b57 | Role: org_owner | Status: 409 | Msg: Invalid PayrollRun status transition from 'DRAFT' to 'LOCKED' (finalize payroll run). Allowed targets: ['CANCELLED', 'VALIDATED'].
-INFO     app.timing:timing.py:71 API POST /api/v1/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/finalize -> 409 (29.3ms) | req=3eb1cbc9-21fd-48bf-aae0-02929f2d005b
-INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v1/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/finalize "HTTP/1.1 409 Conflict"
-WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/finalize | RequestID: f4700ad5-bd03-4659-b5fb-d80ac1d002c1 | User: 828e0939-75c1-4d32-b6ad-936e631d9b57 | Role: org_owner | Status: 409 | Msg: Invalid PayrollRun status transition from 'DRAFT' to 'LOCKED' (finalize payroll run). Allowed targets: ['CANCELLED', 'VALIDATED'].
-INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/finalize -> 409 (23.8ms) | req=f4700ad5-bd03-4659-b5fb-d80ac1d002c1
-INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/finalize "HTTP/1.1 409 Conflict"
-WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/calculate | RequestID: a3609bd3-d4e9-4fc4-8895-4b6e02353ba9 | User: ff4446d4-a8ef-4e28-8f26-e035f429e2ee | Role: payroll_admin | Status: 409 | Msg: Run must be VALIDATED before processing (current: DRAFT).
-INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/calculate -> 409 (34.6ms) | req=a3609bd3-d4e9-4fc4-8895-4b6e02353ba9
-INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/calculate "HTTP/1.1 409 Conflict"
-WARNING  app.timing:timing.py:44 API POST /api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/validate -> 200 (238.2ms) [HIGH >200ms] | req=05e91e96-1463-45ec-a218-ec359190e02c
-INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/validate "HTTP/1.1 200 OK"
-WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/calculate | RequestID: 87306c6d-0aba-4b2b-8a8f-52adeffe29ce | User: ff4446d4-a8ef-4e28-8f26-e035f429e2ee | Role: payroll_admin | Status: 409 | Msg: Run must be VALIDATED before processing (current: DRAFT).
-INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/calculate -> 409 (19.0ms) | req=87306c6d-0aba-4b2b-8a8f-52adeffe29ce
-INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/a7ffcfca-faa7-4760-9f16-9fe97e060412/calculate "HTTP/1.1 409 Conflict"
+WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v1/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/approve | RequestID: e10693ec-5a7f-4459-91d6-24aa1176521f | User: 5a807e1d-ab29-405b-8ffb-15616d893803 | Role: finance_admin | Status: 409 | Msg: Invalid PayrollRun status transition from 'DRAFT' to 'APPROVED' (approve payroll run). Allowed targets: ['CANCELLED', 'VALIDATED'].
+INFO     app.timing:timing.py:71 API POST /api/v1/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/approve -> 409 (22.3ms) | req=e10693ec-5a7f-4459-91d6-24aa1176521f
+INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v1/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/approve "HTTP/1.1 409 Conflict"
+WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/approve | RequestID: c8cd3bd2-386e-435d-851a-64bbb3674e74 | User: 5a807e1d-ab29-405b-8ffb-15616d893803 | Role: finance_admin | Status: 409 | Msg: Invalid PayrollRun status transition from 'DRAFT' to 'APPROVED' (approve payroll run). Allowed targets: ['CANCELLED', 'VALIDATED'].
+INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/approve -> 409 (18.5ms) | req=c8cd3bd2-386e-435d-851a-64bbb3674e74
+INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/approve "HTTP/1.1 409 Conflict"
+WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v1/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/finalize | RequestID: 5624ec7d-b22c-4d0a-ab64-f9142ce5b3cb | User: fd5ad365-0d9e-4d7e-8af2-aba93978064c | Role: org_owner | Status: 409 | Msg: Invalid PayrollRun status transition from 'DRAFT' to 'LOCKED' (finalize payroll run). Allowed targets: ['CANCELLED', 'VALIDATED'].
+INFO     app.timing:timing.py:71 API POST /api/v1/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/finalize -> 409 (20.0ms) | req=5624ec7d-b22c-4d0a-ab64-f9142ce5b3cb
+INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v1/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/finalize "HTTP/1.1 409 Conflict"
+WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/finalize | RequestID: 09b77cb1-4ea9-40ee-b1a9-31d4fb22697a | User: fd5ad365-0d9e-4d7e-8af2-aba93978064c | Role: org_owner | Status: 409 | Msg: Invalid PayrollRun status transition from 'DRAFT' to 'LOCKED' (finalize payroll run). Allowed targets: ['CANCELLED', 'VALIDATED'].
+INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/finalize -> 409 (19.8ms) | req=09b77cb1-4ea9-40ee-b1a9-31d4fb22697a
+INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/finalize "HTTP/1.1 409 Conflict"
+WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/calculate | RequestID: 963db5a2-2467-4fca-a127-92bde2cc3a61 | User: 784541ea-77ce-452d-b952-1dae859b5ebc | Role: payroll_admin | Status: 409 | Msg: Run must be VALIDATED before processing (current: DRAFT).
+INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/calculate -> 409 (32.0ms) | req=963db5a2-2467-4fca-a127-92bde2cc3a61
+INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/calculate "HTTP/1.1 409 Conflict"
+WARNING  app.timing:timing.py:44 API POST /api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/validate -> 200 (223.0ms) [HIGH >200ms] | req=941d6a92-eb88-4a6d-8cfe-89bb8c984326
+INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/validate "HTTP/1.1 200 OK"
+WARNING  app.core.exceptions:exceptions.py:421 HTTPException on POST /api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/calculate | RequestID: b36a7cfc-27f7-4205-b90d-92ea78240a82 | User: 784541ea-77ce-452d-b952-1dae859b5ebc | Role: payroll_admin | Status: 409 | Msg: Run must be VALIDATED before processing (current: DRAFT).
+INFO     app.timing:timing.py:71 API POST /api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/calculate -> 409 (39.8ms) | req=b36a7cfc-27f7-4205-b90d-92ea78240a82
+INFO     httpx:_client.py:1740 HTTP Request: POST http://test/api/v2/payroll/runs/8de16644-a501-4e92-885d-7b6b5a372c46/calculate "HTTP/1.1 409 Conflict"
 C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\tests\test_payroll_remediation_comprehensive.py:446: assert 409 == 200
 E   sqlalchemy.exc.MissingGreenlet: greenlet_spawn has not been called; can't call await_only() here. Was IO attempted in an unexpected place? (Background on this error at: https://sqlalche.me/e/20/xd2s)
 C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Lib\site-packages\sqlalchemy\util\_concurrency_py3k.py:123: sqlalchemy.exc.MissingGreenlet: greenlet_spawn has not been called; can't call await_only() here. Was IO attempted in an unexpected place? (Background on this error at: https://sqlalche.me/e/20/xd2s)
@@ -1082,14 +1062,14 @@ FAILED tests/test_payroll_remediation_comprehensive.py::test_p06_p07_p08_p09_p10
 FAILED tests/test_payroll_remediation_comprehensive.py::test_p11_payslip_draft_guard_integrity_and_security_headers
 FAILED tests/test_payroll_remediation_comprehensive.py::test_p12_constant_query_budget_and_scale_benchmarks
 FAILED tests/test_fnf_and_gratuity.py::test_end_to_end_fnf_preview_and_submission
-15 failed, 23 passed in 123.73s (0:02:03)
+15 failed, 23 passed in 134.47s (0:02:14)
 
 
 ================================================================================
 SECTION: 5. Isolated Financial Source Registry SQLite Constraints (--noconftest) & Bank Formats
-TIMESTAMP_UTC: 2026-12-07T10:37:02Z
+TIMESTAMP_UTC: 2026-12-07T11:12:44Z
 ================================================================================
-EXIT_CODE: 0 | ELAPSED_SECONDS: 31.34
+EXIT_CODE: 0 | ELAPSED_SECONDS: 32.409
 ============================= test session starts =============================
 platform win32 -- Python 3.14.3, pytest-9.0.3, pluggy-1.7.0 -- C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Scripts\python.exe
 cachedir: .pytest_cache
@@ -1114,7 +1094,7 @@ tests/test_financial_source_registry.py::test_invalid_amount_rejected[-922337203
 tests/test_financial_source_registry.py::test_invalid_amount_rejected[10] PASSED [ 92%]
 tests/test_financial_source_registry.py::test_signed_paise_and_stable_digest PASSED [100%]
 
-============================= 14 passed in 7.25s ==============================
+============================= 14 passed in 8.06s ==============================
 ============================= test session starts =============================
 platform win32 -- Python 3.14.3, pytest-9.0.3, pluggy-1.7.0 -- C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Scripts\python.exe
 cachedir: .pytest_cache
@@ -1126,14 +1106,14 @@ collecting ... collected 9 items / 8 deselected / 1 selected
 
 tests/test_batch5_p1_modules.py::test_bank_formats_and_utr_reconciliation_with_single_repayout PASSED [100%]
 
-====================== 1 passed, 8 deselected in 11.27s =======================
+====================== 1 passed, 8 deselected in 11.03s =======================
 
 
 ================================================================================
 SECTION: 6A. Live Disposable PostgreSQL 18 Integration - Concurrency, Crash Recovery, Financial & Legacy Writers
-TIMESTAMP_UTC: 2026-12-07T10:37:33Z
+TIMESTAMP_UTC: 2026-12-07T11:13:17Z
 ================================================================================
-EXIT_CODE: 0 | ELAPSED_SECONDS: 219.245
+EXIT_CODE: 0 | ELAPSED_SECONDS: 251.079
 ============================= test session starts =============================
 platform win32 -- Python 3.14.3, pytest-9.0.3, pluggy-1.7.0 -- C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Scripts\python.exe
 cachedir: .pytest_cache
@@ -1212,14 +1192,14 @@ tests/test_fnf_remaining_posting_postgres.py::test_remaining_atomic_failure_then
 tests/test_fnf_remaining_posting_postgres.py::test_stale_leave_rejects_all_postings PASSED [ 98%]
 tests/test_fnf_remaining_posting_postgres.py::test_remaining_outer_rollback_restores_every_ledger PASSED [100%]
 
-======================= 68 passed in 200.12s (0:03:20) ========================
+======================= 68 passed in 231.66s (0:03:51) ========================
 
 
 ================================================================================
-SECTION: 6B. Live Disposable PostgreSQL 18 Integration - FnF, Gratuity, PSP/Webhooks, CA Signoff, Security & E2E
-TIMESTAMP_UTC: 2026-12-07T10:41:15Z
+SECTION: 6B. Live Disposable PostgreSQL 18 Integration - FnF, Gratuity, Bank-File/Retired-PSP, CA Signoff, Security & E2E
+TIMESTAMP_UTC: 2026-12-07T11:17:30Z
 ================================================================================
-EXIT_CODE: 0 | ELAPSED_SECONDS: 133.95
+EXIT_CODE: 0 | ELAPSED_SECONDS: 168.703
 ============================= test session starts =============================
 platform win32 -- Python 3.14.3, pytest-9.0.3, pluggy-1.7.0 -- C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Scripts\python.exe
 cachedir: .pytest_cache
@@ -1250,8 +1230,8 @@ tests/test_payroll_closeout_postgres.py::test_foreign_tax_declaration_blocks_reg
 tests/test_payroll_closeout_postgres.py::test_mixed_statutory_engine_benchmark PASSED [ 50%]
 tests/test_payroll_payment_batches_e2e.py::test_payment_batch_complete_lifecycle_summary_and_security PASSED [ 52%]
 tests/test_payment_reconciliation_recovery.py::test_reconciliation_rejects_dup_utr_mismatch_cross_tenant_and_recovers_idempotently PASSED [ 55%]
-tests/test_payout_provider_and_webhooks.py::test_psp_disabled_by_default_and_capabilities_honest PASSED [ 57%]
-tests/test_payout_provider_and_webhooks.py::test_psp_unknown_timeout_blocks_retry_until_sync_and_signed_webhook_replay PASSED [ 60%]
+tests/test_payout_provider_and_webhooks.py::test_bank_file_only_adapter_and_retired_psp_rejected PASSED [ 57%]
+tests/test_payout_provider_and_webhooks.py::test_retired_psp_endpoints_capabilities_and_historical_preservation_pg PASSED [ 60%]
 tests/test_ca_signoff_workflow.py::test_ca_signoff_anti_self_approval_rule_invalidation_and_expiry PASSED [ 63%]
 tests/test_payroll_security_and_monitoring.py::test_monitoring_health_rbac_superadmin_block_and_disabled_user PASSED [ 65%]
 tests/test_payroll_compliance_and_leave_fixes.py::test_long_leave_type_review_migration_and_atomic_rollback PASSED [ 68%]
@@ -1268,14 +1248,14 @@ tests/test_consolidated_payroll_postgres.py::test_reversal_outer_rollback PASSED
 tests/test_consolidated_payroll_postgres.py::test_legacy_guards_hold_posted_balances PASSED [ 97%]
 tests/test_consolidated_payroll_postgres.py::test_independent_leave_policy_blocks_posting PASSED [100%]
 
-======================= 38 passed in 115.77s (0:01:55) ========================
+======================= 38 passed in 147.52s (0:02:27) ========================
 
 
 ================================================================================
 SECTION: 7. Schema Drift Inspector & Global Model/Migration Parity on Disposable PG 18
-TIMESTAMP_UTC: 2026-12-07T10:43:28Z
+TIMESTAMP_UTC: 2026-12-07T11:20:18Z
 ================================================================================
-EXIT_CODE: 0 | ELAPSED_SECONDS: 29.022
+EXIT_CODE: 0 | ELAPSED_SECONDS: 30.696
 INSPECT_SCHEMA_DRIFT: {
   "revision_match": true,
   "database_revisions": [
@@ -1332,9 +1312,9 @@ ________________________ test_migrations_match_models _________________________
         await engine.dispose()
     
 >       assert len(diffs) == 0, f"Detected {len(diffs)} schema differences between models and database: {diffs}"
-E       AssertionError: Detected 25 schema differences between models and database: [[('modify_default', None, 'applications', 'country', {'existing_nullable': True, 'existing_type': VARCHAR(length=100), 'existing_comment': None}, None, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C16D6750>, for_update=False))], [('modify_default', None, 'applications', 'state', {'existing_nullable': True, 'existing_type': VARCHAR(length=100), 'existing_comment': None}, None, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C16D6810>, for_update=False))], [('modify_default', None, 'applications', 'city', {'existing_nullable': True, 'existing_type': VARCHAR(length=100), 'existing_comment': None}, None, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C16D68D0>, for_update=False))], [('modify_default', None, 'asset_damage_reports', 'status', {'existing_nullable': False, 'existing_type': VARCHAR(length=30), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C5002450>, for_update=False), None)], ('remove_index', Index('ix_asset_damage_reports_status', Column('status', VARCHAR(length=30), table=<asset_damage_reports>, nullable=False, server_default=DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C5002450>, for_update=False)))), ('remove_index', Index('ix_asset_requests_status', Column('status', ENUM('PENDING', 'APPROVED', 'REJECTED', 'FULFILLED', 'CANCELLED', name='asset_request_status'), table=<asset_requests>, nullable=False, server_default=DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C5B39610>, for_update=False)))), ('remove_index', Index('uq_exit_asset_return', Column('exit_id', UUID(), table=<asset_returns>, nullable=False), <alembic.util.sqla_compat._textual_index_element object at 0x00000273C5271390>, unique=True)), ('add_index', Index('uq_exit_asset_return', Column('exit_id', UUID(), table=<asset_returns>, nullable=False), <alembic.util.sqla_compat._textual_index_element object at 0x00000273C4D8FDD0>, unique=True)), ('remove_index', Index('ix_branches_company_id', Column('company_id', UUID(), table=<branches>))), ('remove_index', Index('ix_branches_legal_entity_id', Column('legal_entity_id', UUID(), table=<branches>, nullable=False))), ('remove_index', Index('uq_exit_department_clearance', Column('exit_id', UUID(), table=<departmental_clearances>, nullable=False), <alembic.util.sqla_compat._textual_index_element object at 0x00000273C7C3A990>, unique=True)), ('add_index', Index('uq_exit_department_clearance', Column('exit_id', UUID(), table=<departmental_clearances>, nullable=False), <alembic.util.sqla_compat._textual_index_element object at 0x00000273C524D8B0>, unique=True)), ('remove_index', Index('ix_employees_branch_id', Column('branch_id', UUID(), table=<employees>))), ('remove_index', Index('ix_employees_legal_entity_id', Column('legal_entity_id', UUID(), table=<employees>))), ('remove_index', Index('uq_exit_document_standard_letter', Column('exit_id', UUID(), table=<exit_documents>, nullable=False), <alembic.util.sqla_compat._textual_index_element object at 0x00000273C5034440>, unique=True)), ('add_index', Index('uq_exit_document_standard_letter', Column('exit_id', UUID(), table=<exit_documents>, nullable=False), <alembic.util.sqla_compat._textual_index_element object at 0x00000273C50345F0>, unique=True)), [('modify_default', None, 'interview_invitations', 'status', {'existing_nullable': False, 'existing_type': VARCHAR(length=20), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C5456330>, for_update=False), None)], [('modify_default', None, 'interview_invitations', 'device_check_completed', {'existing_nullable': False, 'existing_type': BOOLEAN(), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C54563F0>, for_update=False), None)], [('modify_default', None, 'interview_invitations', 'consent_given', {'existing_nullable': False, 'existing_type': BOOLEAN(), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C5456450>, for_update=False), None)], [('modify_default', None, 'interview_invitations', 'reconnect_count', {'existing_nullable': False, 'existing_type': INTEGER(), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C54564B0>, for_update=False), None)], [('modify_default', None, 'interview_invitations', 'max_reconnects', {'existing_nullable': False, 'existing_type': INTEGER(), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C5456510>, for_update=False), None)], ('remove_index', Index('ix_legal_entities_company_id', Column('company_id', UUID(), table=<legal_entities>))), [('modify_comment', None, 'managers', 'can_manage_announcements', {'existing_nullable': False, 'existing_type': BOOLEAN(), 'existing_server_default': DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C5D69970>, for_update=False)}, None, 'Can manage team announcements')], ('remove_index', Index('ux_single_platform_owner', Column('role', ENUM('super_admin', 'hr_admin', 'manager', 'employee', 'executive', 'it_admin', 'intern', 'admin', 'company_admin', 'hr_manager', 'ceo', 'cto', 'cfo', 'coo', 'cmo', 'clo', 'ciso', 'cio', 'org_owner', 'payroll_admin', 'finance_admin', name='user_role'), table=<users>, nullable=False, server_default=DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C533C110>, for_update=False)), unique=True)), [('modify_default', None, 'visitors', 'status', {'existing_nullable': False, 'existing_type': VARCHAR(length=30), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C60974D0>, for_update=False), None)]]
+E       AssertionError: Detected 25 schema differences between models and database: [[('modify_default', None, 'applications', 'country', {'existing_nullable': True, 'existing_type': VARCHAR(length=100), 'existing_comment': None}, None, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F4E9CEB10>, for_update=False))], [('modify_default', None, 'applications', 'state', {'existing_nullable': True, 'existing_type': VARCHAR(length=100), 'existing_comment': None}, None, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F4E9CEBD0>, for_update=False))], [('modify_default', None, 'applications', 'city', {'existing_nullable': True, 'existing_type': VARCHAR(length=100), 'existing_comment': None}, None, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F4E9CEC90>, for_update=False))], [('modify_default', None, 'asset_damage_reports', 'status', {'existing_nullable': False, 'existing_type': VARCHAR(length=30), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F52302750>, for_update=False), None)], ('remove_index', Index('ix_asset_damage_reports_status', Column('status', VARCHAR(length=30), table=<asset_damage_reports>, nullable=False, server_default=DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F52302750>, for_update=False)))), ('remove_index', Index('ix_asset_requests_status', Column('status', ENUM('PENDING', 'APPROVED', 'REJECTED', 'FULFILLED', 'CANCELLED', name='asset_request_status'), table=<asset_requests>, nullable=False, server_default=DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F52DC6E10>, for_update=False)))), ('remove_index', Index('uq_exit_asset_return', Column('exit_id', UUID(), table=<asset_returns>, nullable=False), <alembic.util.sqla_compat._textual_index_element object at 0x0000024F5254CD70>, unique=True)), ('add_index', Index('uq_exit_asset_return', Column('exit_id', UUID(), table=<asset_returns>, nullable=False), <alembic.util.sqla_compat._textual_index_element object at 0x0000024F5208FDD0>, unique=True)), ('remove_index', Index('ix_branches_company_id', Column('company_id', UUID(), table=<branches>))), ('remove_index', Index('ix_branches_legal_entity_id', Column('legal_entity_id', UUID(), table=<branches>, nullable=False))), ('remove_index', Index('uq_exit_department_clearance', Column('exit_id', UUID(), table=<departmental_clearances>, nullable=False), <alembic.util.sqla_compat._textual_index_element object at 0x0000024F54F3AAF0>, unique=True)), ('add_index', Index('uq_exit_department_clearance', Column('exit_id', UUID(), table=<departmental_clearances>, nullable=False), <alembic.util.sqla_compat._textual_index_element object at 0x0000024F54F89B30>, unique=True)), ('remove_index', Index('ix_employees_branch_id', Column('branch_id', UUID(), table=<employees>))), ('remove_index', Index('ix_employees_legal_entity_id', Column('legal_entity_id', UUID(), table=<employees>))), ('remove_index', Index('uq_exit_document_standard_letter', Column('exit_id', UUID(), table=<exit_documents>, nullable=False), <alembic.util.sqla_compat._textual_index_element object at 0x0000024F523344D0>, unique=True)), ('add_index', Index('uq_exit_document_standard_letter', Column('exit_id', UUID(), table=<exit_documents>, nullable=False), <alembic.util.sqla_compat._textual_index_element object at 0x0000024F52334680>, unique=True)), [('modify_default', None, 'interview_invitations', 'status', {'existing_nullable': False, 'existing_type': VARCHAR(length=20), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F52EF14F0>, for_update=False), None)], [('modify_default', None, 'interview_invitations', 'device_check_completed', {'existing_nullable': False, 'existing_type': BOOLEAN(), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F52EF15B0>, for_update=False), None)], [('modify_default', None, 'interview_invitations', 'consent_given', {'existing_nullable': False, 'existing_type': BOOLEAN(), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F52EF1610>, for_update=False), None)], [('modify_default', None, 'interview_invitations', 'reconnect_count', {'existing_nullable': False, 'existing_type': INTEGER(), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F52EF1670>, for_update=False), None)], [('modify_default', None, 'interview_invitations', 'max_reconnects', {'existing_nullable': False, 'existing_type': INTEGER(), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F52EF16D0>, for_update=False), None)], ('remove_index', Index('ix_legal_entities_company_id', Column('company_id', UUID(), table=<legal_entities>))), [('modify_comment', None, 'managers', 'can_manage_announcements', {'existing_nullable': False, 'existing_type': BOOLEAN(), 'existing_server_default': DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F5272A030>, for_update=False)}, None, 'Can manage team announcements')], ('remove_index', Index('ux_single_platform_owner', Column('role', ENUM('super_admin', 'hr_admin', 'manager', 'employee', 'executive', 'it_admin', 'intern', 'admin', 'company_admin', 'hr_manager', 'ceo', 'cto', 'cfo', 'coo', 'cmo', 'clo', 'ciso', 'cio', 'org_owner', 'payroll_admin', 'finance_admin', name='user_role'), table=<users>, nullable=False, server_default=DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F53182ED0>, for_update=False)), unique=True)), [('modify_default', None, 'visitors', 'status', {'existing_nullable': False, 'existing_type': VARCHAR(length=30), 'existing_comment': None}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F52A6CB30>, for_update=False), None)]]
 E       assert 25 == 0
-E        +  where 25 = len([[('modify_default', None, 'applications', 'country', {'existing_comment': None, 'existing_nullable': True, 'existing_type': VARCHAR(length=100)}, None, ...)], [('modify_default', None, 'applications', 'state', {'existing_comment': None, 'existing_nullable': True, 'existing_type': VARCHAR(length=100)}, None, ...)], [('modify_default', None, 'applications', 'city', {'existing_comment': None, 'existing_nullable': True, 'existing_type': VARCHAR(length=100)}, None, ...)], [('modify_default', None, 'asset_damage_reports', 'status', {'existing_comment': None, 'existing_nullable': False, 'existing_type': VARCHAR(length=30)}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C5002450>, for_update=False), ...)], ('remove_index', Index('ix_asset_damage_reports_status', Column('status', VARCHAR(length=30), table=<asset_damage_reports>, nullable=False, server_default=DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C5002450>, for_update=False)))), ('remove_index', Index('ix_asset_requests_status', Column('status', ENUM('PENDING', 'APPROVED', 'REJECTED', 'FULFILLED', 'CANCELLED', name='asset_request_status'), table=<asset_requests>, nullable=False, server_default=DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x00000273C5B39610>, for_update=False)))), ...])
+E        +  where 25 = len([[('modify_default', None, 'applications', 'country', {'existing_comment': None, 'existing_nullable': True, 'existing_type': VARCHAR(length=100)}, None, ...)], [('modify_default', None, 'applications', 'state', {'existing_comment': None, 'existing_nullable': True, 'existing_type': VARCHAR(length=100)}, None, ...)], [('modify_default', None, 'applications', 'city', {'existing_comment': None, 'existing_nullable': True, 'existing_type': VARCHAR(length=100)}, None, ...)], [('modify_default', None, 'asset_damage_reports', 'status', {'existing_comment': None, 'existing_nullable': False, 'existing_type': VARCHAR(length=30)}, DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F52302750>, for_update=False), ...)], ('remove_index', Index('ix_asset_damage_reports_status', Column('status', VARCHAR(length=30), table=<asset_damage_reports>, nullable=False, server_default=DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F52302750>, for_update=False)))), ('remove_index', Index('ix_asset_requests_status', Column('status', ENUM('PENDING', 'APPROVED', 'REJECTED', 'FULFILLED', 'CANCELLED', name='asset_request_status'), table=<asset_requests>, nullable=False, server_default=DefaultClause(<sqlalchemy.sql.elements.TextClause object at 0x0000024F52DC6E10>, for_update=False)))), ...])
 
 tests\test_migrations_match_models.py:55: AssertionError
 ============================== warnings summary ===============================
@@ -1345,26 +1325,79 @@ tests/test_migrations_match_models.py::test_migrations_match_models
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 =========================== short test summary info ===========================
 FAILED tests/test_migrations_match_models.py::test_migrations_match_models - ...
-======================== 1 failed, 1 warning in 14.15s ========================
+======================== 1 failed, 1 warning in 13.49s ========================
 
 
 ================================================================================
 SECTION: 8. Local Solo-Worker Celery SQLite Smoke (Non-Production Dev Broker Fallback Only)
-TIMESTAMP_UTC: 2026-12-07T10:43:57Z
+TIMESTAMP_UTC: 2026-12-07T11:20:49Z
 ================================================================================
-EXIT_CODE: 0 | ELAPSED_SECONDS: 80.052
+EXIT_CODE: 0 | ELAPSED_SECONDS: 77.518
 {
   "broker": "Kombu SQLite",
   "worker_pool": "solo",
   "deliveries": 3,
-  "run_id": "d4625e04-23b7-41b1-9c3c-88f680e2cf8f",
+  "run_id": "f9ed5584-6628-4178-8471-bc436da8a2aa",
   "counts": {
     "payslips": 1,
     "postings": 1,
     "commits": 1
   },
-  "worker_log": "C:\\Users\\Dell\\OneDrive\\Desktop\\ofcb\\apiofc360\\scratch\\payroll-verification-20261115\\celery-2997ec5065a140c5b6a99624714b6009\\worker.log",
+  "worker_log": "C:\\Users\\Dell\\OneDrive\\Desktop\\ofcb\\apiofc360\\scratch\\payroll-verification-20261115\\celery-67b65076780444f0ae33f4c914509933\\worker.log",
   "redis_rabbitmq_crash_redelivery_verified": false
 }
+
+
+================================================================================
+SECTION: 9. SaaS Subscription Billing Preservation (Razorpay Billing Unchanged, Isolated PG 18)
+TIMESTAMP_UTC: 2026-12-07T11:22:07Z
+================================================================================
+EXIT_CODE: 0 | ELAPSED_SECONDS: 110.395
+============================= test session starts =============================
+platform win32 -- Python 3.14.3, pytest-9.0.3, pluggy-1.7.0 -- C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360
+configfile: pytest.ini
+plugins: anyio-4.16.0, asyncio-1.3.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=session, asyncio_default_test_loop_scope=session
+collecting ... collected 23 items
+
+tests/test_payments_razorpay.py::test_get_payment_plans PASSED           [  4%]
+tests/test_payments_razorpay.py::test_create_order_starter_hr_exact_payload_and_gst PASSED [  8%]
+tests/test_payments_razorpay.py::test_create_order_all_plans_and_billing_cycles[starter-starter_hr-50-monthly-2499.0-0.0-449.82-294882] PASSED [ 13%]
+tests/test_payments_razorpay.py::test_create_order_all_plans_and_billing_cycles[starter-starter_hr-75-monthly-3474.0-0.0-625.32-409932] PASSED [ 17%]
+tests/test_payments_razorpay.py::test_create_order_all_plans_and_billing_cycles[starter-starter_hr-20-monthly-2499.0-0.0-449.82-294882] PASSED [ 21%]
+tests/test_payments_razorpay.py::test_create_order_all_plans_and_billing_cycles[starter-starter_hr-50-yearly-29988.0-5997.6-4318.27-2830867] PASSED [ 26%]
+tests/test_payments_razorpay.py::test_create_order_all_plans_and_billing_cycles[growth-business_hr-50-monthly-4999.0-0.0-899.82-589882] PASSED [ 30%]
+tests/test_payments_razorpay.py::test_create_order_all_plans_and_billing_cycles[growth-business_hr-60-yearly-68268.0-13653.6-9830.59-6444499] PASSED [ 34%]
+tests/test_payments_razorpay.py::test_create_order_all_plans_and_billing_cycles[enterprise-enterprise-200-monthly-9999.0-0.0-1799.82-1179882] PASSED [ 39%]
+tests/test_payments_razorpay.py::test_create_order_all_plans_and_billing_cycles[enterprise-enterprise-200-yearly-119988.0-23997.6-17278.27-11326867] PASSED [ 43%]
+tests/test_payments_razorpay.py::test_create_order_payload_validation_failures PASSED [ 47%]
+tests/test_payments_razorpay.py::test_create_order_unauthorized_user PASSED [ 52%]
+tests/test_payments_razorpay.py::test_create_order_idempotency_and_reconciliation_before_retry PASSED [ 56%]
+tests/test_payments_razorpay.py::test_create_order_individual_error_categories_and_no_secret_leaks PASSED [ 60%]
+tests/test_payments_razorpay.py::test_verify_payment_valid_signature PASSED [ 65%]
+tests/test_payments_razorpay.py::test_verify_payment_invalid_signature PASSED [ 69%]
+tests/test_payments_razorpay.py::test_verify_payment_cross_company_isolation PASSED [ 73%]
+tests/test_payments_razorpay.py::test_verify_payment_idempotency PASSED  [ 78%]
+tests/test_payments_razorpay.py::test_webhook_payment_captured_success PASSED [ 82%]
+tests/test_payments_razorpay.py::test_webhook_invalid_signature PASSED   [ 86%]
+tests/test_payments_razorpay.py::test_get_payment_history_and_details PASSED [ 91%]
+tests/test_payments_razorpay.py::test_postgresql_end_to_end_order_verify_and_persistence PASSED [ 95%]
+tests/test_payments_razorpay.py::test_gateway_readiness_and_webhook_secret_enforcement PASSED [100%]
+
+============================= 23 passed in 43.42s =============================
+============================= test session starts =============================
+platform win32 -- Python 3.14.3, pytest-9.0.3, pluggy-1.7.0 -- C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\.venv-payroll-verify\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360
+configfile: pytest.ini
+plugins: anyio-4.16.0, asyncio-1.3.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=session, asyncio_default_test_loop_scope=session
+collecting ... collected 17 items / 16 deselected / 1 selected
+
+tests/test_security_fixes.py::TestRazorpayReceipt::test_receipt_uniqueness PASSED [100%]
+
+====================== 1 passed, 16 deselected in 37.65s ======================
 
 

@@ -32,7 +32,7 @@ Authenticated tenant telemetry endpoint **`GET /api/v2/payroll/monitoring/health
 | :--- | :---: | :--- | :--- |
 | `DB_SCHEMA_DRIFT` | `CRITICAL` | Alembic revision mismatch or missing tables/columns | Halt traffic & run `alembic upgrade head` in deployment window |
 | `DB_UNAVAILABLE` | `CRITICAL` | PostgreSQL connectivity probe failed | Check DB primary availability & asyncpg pool saturation |
-| `UNKNOWN_PAYOUT_ITEMS` | `CRITICAL` | One or more `PaymentBatchItem.status == 'UNKNOWN'` | Run `POST /payment-batches/{batchId}/sync-psp-status` or bank reconciliation; do NOT retry item blind |
+| `UNKNOWN_PAYOUT_ITEMS` | `CRITICAL` | One or more legacy `PaymentBatchItem.status == 'UNKNOWN'` | Reconcile manually via bank statement / UTR verification (`POST /payment-batches/{batchId}/reconcile`); do NOT retry item blind |
 | `STUCK_PAYROLL_RUNS` | `HIGH` | `PayrollRun` stuck in `PROCESSING > 15m` | Inspect worker lease & run `recover-abandoned-payroll-claims` |
 | `CA_COMPLIANCE_GATE_OPEN` | `HIGH` | Tenant lacks valid, unexpired, rule-hash-matching CA signoff | Submit verified CA approval on `/statutory/ca-signoff/external` before release |
 | `FAILED_PAYROLL_RUNS` | `MEDIUM` | `PayrollRun.status == 'FAILED'` | Inspect validation/calculation error & revalidate |

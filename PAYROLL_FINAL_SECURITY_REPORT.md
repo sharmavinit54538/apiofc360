@@ -1,7 +1,7 @@
 # OFC360 Payroll Production Security Audit & Hardening Report (Task 09)
 
 - **Repository**: `C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360` (branch `dev`)
-- **Status**: **`COMPLETE`** (RBAC, Super Admin firewall, JWT claim/type/blacklist/disabled-user checks, maker-checker dual control, webhook HMAC, log masking, and production secret validators verified).
+- **Status**: **`COMPLETE`** (RBAC, Super Admin firewall, JWT claim/type/blacklist/disabled-user checks, maker-checker dual control, retired webhook surface removal, bank account masking, and production secret validators verified).
 
 ## 1. Authentication, JWT & Session Hardening
 
@@ -20,8 +20,7 @@
 ## 3. Sensitive Data Masking & Webhook Integrity
 
 - **Bank Account & Broker Credential Redaction**:
-  - [`mask_account_number`](file:///c:/Users/Dell/OneDrive/Desktop/ofcb/apiofc360/app/services/payroll/payout_provider_adapter.py#L49-L54) masks all leading digits (`"50200011223344"` -> `"**********3344"`).
-  - [`sanitize_provider_message`](file:///c:/Users/Dell/OneDrive/Desktop/ofcb/apiofc360/app/services/payroll/payout_provider_adapter.py#L57-L65) strips Basic/Bearer headers and API secret substrings prior to DB storage or error responses.
+  - [`mask_account_number`](file:///c:/Users/Dell/OneDrive/Desktop/ofcb/apiofc360/app/services/payroll/payout_provider_adapter.py) masks all leading digits (`"50200011223344"` -> `"**********3344"`), matching employee payroll & payment-batch serialization masking.
   - [`redact_broker_url`](file:///c:/Users/Dell/OneDrive/Desktop/ofcb/apiofc360/app/workers/celery_app.py) masks Redis credentials in all startup logs, readiness telemetry, and monitoring JSON responses (`"password"` / secret strings absent in API responses).
-- **Webhook Authenticity & Replay Prevention**: `POST /api/v2/payroll/payment-batches/webhooks/{provider}` validates constant-time HMAC-SHA256 signatures via `hmac.compare_digest` and rejects tampered signatures before parsing or mutating settlement state; unique constraint `uq_payout_webhook_provider_event` drops duplicate event deliveries safely.
+- **Direct PSP Webhook Surface Removed**: Unauthenticated payroll payout webhook ingestion (`webhook_router`) was removed completely (`404 Not Found`), and retired PSP endpoints (`/dispatch-psp`, `/sync-psp-status`) fail closed (`410 Gone`) behind RBAC/tenant authorization; SaaS subscription billing webhook security in `app/api/payments.py` remains isolated and verified separately (`tests/test_payments_razorpay.py`).
 - **Database Credential Isolation**: Production `.env` (`equnixsphere_prod`) untouched throughout verification; disposable PG tests enforce `require_disposable_postgres` allowlist guard (`test_payroll_disposable_guard_unit.py`).

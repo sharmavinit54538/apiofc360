@@ -6,11 +6,8 @@ No React, TypeScript, TanStack Start, or Vite frontend repository is present und
 
 ### 1. OpenAPI & Route Registration Status
 
-- **Payroll v2 Route Count & Isolated OpenAPI Verification**:
-  - `create_app()` mounts **`528`** routes matching `/payroll` across v1 and v2.
-  - Generating OpenAPI strictly for `app.api.v2.payroll.router` (`/api/v2/payroll/*`) succeeds cleanly with **`206` paths** (`PAYROLL_V2_OPENAPI_PATHS = 206`).
-- **Global `app.openapi()` Blocker (Pre-Existing Unrelated Route)**:
-  - Calling `create_app().openapi()` on the full backend raises `PydanticUserError` (`ForwardRef('Annotated[AsyncSession, Depends(get_db_session)]') is not fully defined`) caused by missing runtime `AsyncSession` import alongside `from __future__ import annotations` in `app/api/v2/wellness_api.py` lines 231, 279, 326, and 363. Automated full-app OpenAPI TypeScript codegen remains blocked until that annotation bug is fixed.
+- **Global & Payroll v2 OpenAPI Verified**:
+  - `create_app().openapi()` succeeds cleanly (`2,014` global paths, `1,603` schemas, zero `ForwardRef`, `211` `/api/v2/payroll` paths, `213` `/api/v1/payroll` paths; see [`PAYROLL_OPENAPI_VERIFICATION_REPORT.md`](file:///C:/Users/Dell/OneDrive/Desktop/ofcb/apiofc360/PAYROLL_OPENAPI_VERIFICATION_REPORT.md)).
 
 ### 2. Permissions and Role Defaults
 
@@ -48,4 +45,4 @@ The 15 core permissions are `payroll.read`, `payroll.calculate`, `payroll.valida
 - **Full & Final & Gratuity Authorization**:
   - `/api/v2/payroll/full-and-final/{fnfId}` lifecycle (`calculate`, `submit-for-review`, `approve`, `authorize-gratuity`, `finalize`, `initiate-payment`, `confirm-payment`, `reject`, `settle`, `statement/download`). Finance gratuity authorization is separate from provisional FnF calculation.
 - **Payment Batches & Bank-Feed Reconciliation**:
-  - `/api/v2/payroll/payment-batches/{batchId}` (`validate`, `submit-for-approval`, `approve`, `reject`, `bank-file`, `bank-response/preview`, `bank-response/apply`, `reconcile`, `retry-failed`, `items/{itemId}/hold|release|retry`). Note: no automated PSP disbursement API exists (`Task 22 BLOCKED`); integrate bank file download + bank-feed response reconciliation.
+  - `/api/v2/payroll/payment-batches/{batchId}` (`validate`, `submit-for-approval`, `approve`, `reject`, `bank-file`, `bank-response/preview`, `bank-response/apply`, `reconcile`, `retry-failed`, `items/{itemId}/hold|release|retry`). Salary disbursement uses **bank-file workflow only** (`GET /api/v2/payroll/payment-batches/capabilities` returns `BANK_FILE`); direct PSP disbursement/webhooks have been retired (`NOT APPLICABLE`).
