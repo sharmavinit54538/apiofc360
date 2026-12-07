@@ -403,8 +403,10 @@ def test_dynamic_pt_lwf_and_maharashtra_february():
     assert StatutoryService.calculate_pt(2_000_000, "RJ", 5, rule=custom)["pt_paise"] == 12_345
     assert StatutoryService.calculate_lwf(2_000_000, "RJ", 5, rule=custom)["employer_lwf_paise"] == 1_000
     assert StatutoryService.calculate_lwf(2_000_000, "RJ", 6, rule=custom)["employee_lwf_paise"] == 0
-    assert StatutoryService.calculate_lwf(2_000_000, "MH", 6)["employee_lwf_paise"] == 1_200
-    assert StatutoryService.calculate_lwf(2_000_000, "MH", 7)["employee_lwf_paise"] == 0
+    assert StatutoryService.calculate_lwf(2_000_000, "MH", 6, effective_date=date(2024, 1, 1))["employee_lwf_paise"] == 1_200
+    assert StatutoryService.calculate_lwf(2_000_000, "MH", 6, effective_date=date(2026, 6, 1))["employee_lwf_paise"] == 2_500
+    assert StatutoryService.calculate_lwf(2_000_000, "MH", 6)["employee_lwf_paise"] == 2_500
+    assert StatutoryService.calculate_lwf(2_000_000, "MH", 7, effective_date=date(2026, 7, 1))["employee_lwf_paise"] == 0
 
 
 def test_maharashtra_pt_female_exemption_is_effective_from_april_2023():

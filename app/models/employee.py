@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import uuid
 
 from sqlalchemy import (
-    Boolean, Date, DateTime, ForeignKey, Index, Integer,
+    BigInteger, Boolean, Date, DateTime, ForeignKey, Index, Integer,
     Numeric, String, func, text, CheckConstraint, JSON, event,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID, JSONB
@@ -184,6 +184,13 @@ class Employee(Base):
     vpf_rate: Mapped[Decimal] = mapped_column(Numeric(7, 6), nullable=False, default=Decimal("0"), server_default=text("0"))
     is_pwd: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     state_code: Mapped[str | None] = mapped_column(String(2), nullable=True)
+    municipality_code: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    employee_lwf_category: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    is_apprentice: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    is_part_time: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    is_armed_forces_exempt: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    residency_status: Mapped[str] = mapped_column(String(20), nullable=False, default="RESIDENT", server_default=text("'RESIDENT'"))
+    previous_employer_pt_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text("0"))
     esi_covered_at_period_start: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     active_pf_membership = synonym("pf_membership_active")
     is_person_with_disability = synonym("is_pwd")

@@ -3252,11 +3252,24 @@ class PayrollRunService:
                 esi_c_start = None
                 covered_at_start = explicit_esi
             coverage_wage_now = max(0, gross_paise - var_component_paise.get("OVERTIME", 0))
+            # Simple monthly time-rated fixed pay: use the full contractual
+            # earnings, not earned gross after LOP. Complex/variable earnings
+            # need wage-classification evidence before exemption can be granted.
+            esi_full_monthly_wage = None
+            if (not is_earnings_only and len(comp_segments) <= 1
+                    and not variable_earnings_paise
+                    and not total_arrear_paise and not one_time_bonus_paise
+                    and not custom_earning_breakup and not reimbursement_monthly_paise
+                    and not lta_monthly_paise and not statutory_bonus_monthly_paise
+                    and not other_fixed_allowances_paise):
+                esi_full_monthly_wage = (basic_monthly_paise + hra_monthly_paise
+                                         + special_monthly_paise + conveyance_monthly_paise)
             esi_res = StatutoryService.calculate_esi(
                 gross_monthly_paise=gross_paise,
                 config=config,
                 contribution_wage_paise=gross_paise,
                 coverage_wage_paise=coverage_wage_now,
+                full_monthly_time_rate_wage_paise=esi_full_monthly_wage,
                 is_pwd=is_pwd,
                 covered_at_period_start=covered_at_start or (coverage_wage_now <= current_esi_ceiling),
                 contribution_period_start=esi_c_start,
@@ -3288,7 +3301,7 @@ class PayrollRunService:
                     gross_monthly_paise=gross_paise,
                     state=emp_state,
                     month=run.period_month,
-                    gender=getattr(emp, "gender", "MALE") or "MALE",
+                    gender=getattr(emp, "gender", None),
                     rule=state_rule,
                     effective_date=period_start,
                 )
@@ -3299,6 +3312,7 @@ class PayrollRunService:
                     state=emp_state,
                     month=run.period_month,
                     rule=state_rule,
+                    effective_date=period_start,
                 )
                 employee_lwf_paise = lwf_res["employee_lwf_paise"]
             else:
@@ -3577,6 +3591,10 @@ class PayrollRunService:
                 "employer_ctc_monthly": float(paise_to_rupees(employer_cost_paise)),
                 "pf_paise": employee_pf_paise,
                 "esi_paise": employee_esi_paise,
+                "esi_employee_share_exempt": esi_res.get("employee_share_exempt", False),
+                "esi_employee_share_exemption_review_required": esi_res.get("employee_share_exemption_review_required", False),
+                "esi_full_monthly_time_rate_wage_paise": esi_res.get("full_monthly_time_rate_wage_paise"),
+                "esi_employee_share_exemption_rule": esi_res.get("employee_share_exemption_rule"),
                 "pt_paise": pt_paise,
                 "lwf_paise": employee_lwf_paise,
                 "tds_paise": tds_paise,

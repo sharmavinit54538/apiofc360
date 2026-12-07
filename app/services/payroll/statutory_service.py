@@ -45,6 +45,21 @@ from app.models.payroll_compliance import (
     StateStatutoryRule,
     StatutoryForm,
 )
+from app.services.payroll.lwf_catalog import (
+    ALL_INDIA_JURISDICTION_CODES,
+    LWF_CATALOG,
+    LWF_STATE_ALIASES,
+    evaluate_lwf_from_spec,
+    resolve_lwf_version,
+)
+from app.services.payroll.pt_catalog import (
+    CONSTITUTIONAL_PT_ANNUAL_CAP_PAISE,
+    MONTHLY_PT_SLABS_BY_CODE,
+    PT_JURISDICTION_META,
+    check_pt_exemption,
+    evaluate_special_period_pt,
+    evaluate_tn_municipality_pt,
+)
 from app.models.payroll_models import PayrollPeriod, PayrollRunEmployee
 from app.services.storage_service import StorageService
 from app.services.payroll.money import as_decimal, round_to_rupee_paise, round_up_to_rupee_paise
@@ -108,19 +123,7 @@ class StatutoryService:
 
     """Business logic for Indian statutory calculations, compliance config, and filing reports."""
 
-    STATE_ALIASES = {
-        "MAHARASHTRA": "MH", "MH": "MH", "KARNATAKA": "KA", "KA": "KA",
-        "TAMIL NADU": "TN", "TAMILNADU": "TN", "TN": "TN", "TELANGANA": "TS",
-        "TS": "TS", "TG": "TS", "DELHI": "DL", "DL": "DL", "HARYANA": "HR",
-        "HR": "HR", "UTTAR PRADESH": "UP", "UP": "UP", "WEST BENGAL": "WB",
-        "WB": "WB", "GUJARAT": "GJ", "GJ": "GJ", "RAJASTHAN": "RJ", "RJ": "RJ",
-        "MADHYA PRADESH": "MP", "MP": "MP", "ANDHRA PRADESH": "AP", "AP": "AP",
-        "MUMBAI": "MH", "PUNE": "MH", "NAGPUR": "MH", "BENGALURU": "KA",
-        "BANGALORE": "KA", "CHENNAI": "TN", "HYDERABAD": "TS", "NEW DELHI": "DL",
-        "GURUGRAM": "HR", "GURGAON": "HR", "FARIDABAD": "HR", "NOIDA": "UP",
-        "LUCKNOW": "UP", "KOLKATA": "WB", "AHMEDABAD": "GJ", "SURAT": "GJ",
-        "JAIPUR": "RJ", "INDORE": "MP", "BHOPAL": "MP",
-    }
+    STATE_ALIASES = {**LWF_STATE_ALIASES}
 
     # Seeded defaults are also used as a safe offline fallback for a new tenant.
     # Every amount is paise; ``max_gross_paise=None`` means no upper bound.
@@ -130,7 +133,7 @@ class StatutoryService:
             {"min_gross_paise": 750001, "max_gross_paise": 1000000, "amount_paise": 17500, "gender": "MALE"},
             {"min_gross_paise": 0, "max_gross_paise": 1000000, "amount_paise": 0, "gender": "FEMALE"},
             {"min_gross_paise": 1000001, "max_gross_paise": None, "amount_paise": 20000, "monthly_amounts": {"2": 30000}},
-        ], "lwf_employee_paise": 1200, "lwf_employer_paise": 3600, "lwf_frequency": "SEMI_ANNUAL", "lwf_applicable_months": [6, 12]},
+        ], "lwf_employee_paise": 2500, "lwf_employer_paise": 7500, "lwf_frequency": "SEMI_ANNUAL", "lwf_applicable_months": [6, 12]},
         "KA": {"state_name": "Karnataka", "pt_slabs": [
             {"min_gross_paise": 0, "max_gross_paise": 1499999, "amount_paise": 0},
             {"min_gross_paise": 1500000, "max_gross_paise": None, "amount_paise": 20000},
@@ -142,33 +145,33 @@ class StatutoryService:
             {"min_gross_paise": 4500001, "max_gross_paise": 6000000, "amount_paise": 51000},
             {"min_gross_paise": 6000001, "max_gross_paise": 7500000, "amount_paise": 76000},
             {"min_gross_paise": 7500001, "max_gross_paise": None, "amount_paise": 102500},
-        ], "lwf_employee_paise": 0, "lwf_employer_paise": 0, "lwf_frequency": "ANNUAL", "lwf_applicable_months": [12]},
+        ], "lwf_employee_paise": 2000, "lwf_employer_paise": 4000, "lwf_frequency": "ANNUAL", "lwf_applicable_months": [12]},
         "TS": {"state_name": "Telangana", "pt_slabs": [
             {"min_gross_paise": 0, "max_gross_paise": 1500000, "amount_paise": 0},
             {"min_gross_paise": 1500001, "max_gross_paise": 2000000, "amount_paise": 15000},
             {"min_gross_paise": 2000001, "max_gross_paise": None, "amount_paise": 20000},
-        ], "lwf_employee_paise": 0, "lwf_employer_paise": 0, "lwf_frequency": "ANNUAL", "lwf_applicable_months": [12]},
-        "DL": {"state_name": "Delhi", "pt_slabs": [], "lwf_employee_paise": 100, "lwf_employer_paise": 300, "lwf_frequency": "SEMI_ANNUAL", "lwf_applicable_months": [6, 12]},
-        "HR": {"state_name": "Haryana", "pt_slabs": [], "lwf_employee_paise": 2500, "lwf_employer_paise": 5000, "lwf_frequency": "MONTHLY", "lwf_applicable_months": list(range(1, 13)), "lwf_employee_rate": "0.002", "lwf_employee_cap_paise": 2500, "lwf_employer_cap_paise": 5000},
-        "UP": {"state_name": "Uttar Pradesh", "pt_slabs": [], "lwf_employee_paise": 0, "lwf_employer_paise": 0, "lwf_frequency": "MONTHLY", "lwf_applicable_months": []},
+        ], "lwf_employee_paise": 200, "lwf_employer_paise": 500, "lwf_frequency": "ANNUAL", "lwf_applicable_months": [12]},
+        "DL": {"state_name": "Delhi", "pt_slabs": [], "lwf_employee_paise": 75, "lwf_employer_paise": 225, "lwf_frequency": "SEMI_ANNUAL", "lwf_applicable_months": [6, 12]},
+        "HR": {"state_name": "Haryana", "pt_slabs": [], "lwf_employee_paise": 3500, "lwf_employer_paise": 7000, "lwf_frequency": "MONTHLY", "lwf_applicable_months": list(range(1, 13)), "lwf_employee_rate": "0.002", "lwf_employee_cap_paise": 3500, "lwf_employer_cap_paise": 7000},
+        "UP": {"state_name": "Uttar Pradesh", "pt_slabs": [], "lwf_employee_paise": 0, "lwf_employer_paise": 0, "lwf_frequency": "NONE", "lwf_applicable_months": []},
         "WB": {"state_name": "West Bengal", "pt_slabs": [
             {"min_gross_paise": 0, "max_gross_paise": 1000000, "amount_paise": 0},
             {"min_gross_paise": 1000001, "max_gross_paise": 1500000, "amount_paise": 11000},
             {"min_gross_paise": 1500001, "max_gross_paise": 2500000, "amount_paise": 13000},
             {"min_gross_paise": 2500001, "max_gross_paise": 4000000, "amount_paise": 15000},
             {"min_gross_paise": 4000001, "max_gross_paise": None, "amount_paise": 20000},
-        ], "lwf_employee_paise": 0, "lwf_employer_paise": 0, "lwf_frequency": "SEMI_ANNUAL", "lwf_applicable_months": [6, 12]},
+        ], "lwf_employee_paise": 300, "lwf_employer_paise": 3000, "lwf_frequency": "SEMI_ANNUAL", "lwf_applicable_months": [6, 12]},
         "GJ": {"state_name": "Gujarat", "pt_slabs": [
             {"min_gross_paise": 0, "max_gross_paise": 1200000, "amount_paise": 0},
             {"min_gross_paise": 1200001, "max_gross_paise": None, "amount_paise": 20000},
-        ], "lwf_employee_paise": 600, "lwf_employer_paise": 1200, "lwf_frequency": "SEMI_ANNUAL", "lwf_applicable_months": [6, 12]},
-        "RJ": {"state_name": "Rajasthan", "pt_slabs": [], "lwf_employee_paise": 0, "lwf_employer_paise": 0, "lwf_frequency": "MONTHLY", "lwf_applicable_months": []},
+        ], "lwf_employee_paise": 1200, "lwf_employer_paise": 2400, "lwf_frequency": "SEMI_ANNUAL", "lwf_applicable_months": [6, 12]},
+        "RJ": {"state_name": "Rajasthan", "pt_slabs": [], "lwf_employee_paise": 0, "lwf_employer_paise": 0, "lwf_frequency": "NONE", "lwf_applicable_months": []},
         "MP": {"state_name": "Madhya Pradesh", "pt_slabs": [
             {"min_gross_paise": 0, "max_gross_paise": 1875000, "amount_paise": 0},
             {"min_gross_paise": 1875001, "max_gross_paise": 2500000, "amount_paise": 12500},
             {"min_gross_paise": 2500001, "max_gross_paise": 3333300, "amount_paise": 16700},
             {"min_gross_paise": 3333301, "max_gross_paise": None, "amount_paise": 20800, "monthly_amounts": {"3": 21200}},
-        ], "lwf_employee_paise": 0, "lwf_employer_paise": 0, "lwf_frequency": "SEMI_ANNUAL", "lwf_applicable_months": [6, 12]},
+        ], "lwf_employee_paise": 1000, "lwf_employer_paise": 5000, "lwf_frequency": "SEMI_ANNUAL", "lwf_applicable_months": [6, 12]},
     }
 
 
@@ -435,6 +438,8 @@ class StatutoryService:
         if not eps_active or (age is not None and age >= 58):
             eps_wage_paise = 0
         edli_wage_paise = capped_wages_paise
+        if eps_wage_paise > pf_wage_paise:
+            raise ValueError("EPS pensionable wages exceed EPF contribution wages; verify higher-wage authorizations.")
 
         employee_rate = as_decimal(getattr(config, "employee_pf_rate", Decimal("0.12")) if config else Decimal("0.12"))
         employer_rate = as_decimal(getattr(config, "employer_pf_rate", Decimal("0.12")) if config else Decimal("0.12"))
@@ -628,6 +633,7 @@ class StatutoryService:
         period_start: Optional[date] = None,
         previously_covered: Optional[bool] = None,
         coverage_wage_paise: Optional[int] = None,
+        full_monthly_time_rate_wage_paise: Optional[int] = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Calculate ESI with the PwD ceiling and six-month coverage lock.
@@ -687,6 +693,24 @@ class StatutoryService:
             # Rule 51's current whole-rupee rounding text was substituted by
             # G.S.R. 316 dated 2004-08-26, effective 2004-10-01.
             rounding_rule_effective_from = "2004-10-01"
+        # ESI Rule 2(1B)/52: monthly time-rated wages use the full
+        # wage-period entitlement / 26, NOT earned gross / attendance days.
+        # For other wage types, do not guess from prorated gross.
+        exemption_limit = (17600 if rounding_rule_date >= date(2019, 9, 6)
+                           else 13700 if rounding_rule_date >= date(2016, 6, 14)
+                           else None)
+        if full_monthly_time_rate_wage_paise is not None:
+            if (isinstance(full_monthly_time_rate_wage_paise, bool)
+                    or not isinstance(full_monthly_time_rate_wage_paise, int)
+                    or full_monthly_time_rate_wage_paise < 0):
+                raise ValueError("Full monthly time-rated ESI wages must be nonnegative integer paise.")
+        exempt = bool(enabled and gross > 0 and covered and exemption_limit is not None
+                      and full_monthly_time_rate_wage_paise is not None
+                      and 0 < full_monthly_time_rate_wage_paise <= exemption_limit * 26)
+        exemption_review_required = bool(enabled and gross > 0 and covered
+                                         and (full_monthly_time_rate_wage_paise is None
+                                              or full_monthly_time_rate_wage_paise == 0
+                                              or exemption_limit is None))
         if not enabled or gross <= 0 or not covered:
             employee = employer = 0
         else:
@@ -695,7 +719,7 @@ class StatutoryService:
             # Rule 51 of the ESI (Central) Rules, 1950 and Rule 19 of the
             # Social Security (Central) Rules, 2026 both require each share
             # to be rounded to the next higher rupee (not nearest rupee).
-            employee = round_up_to_rupee_paise(Decimal(wage_base) * emp_rate)
+            employee = 0 if exempt else round_up_to_rupee_paise(Decimal(wage_base) * emp_rate)
             employer = round_up_to_rupee_paise(Decimal(wage_base) * empr_rate)
 
         applicable = bool(enabled and gross > 0 and covered)
@@ -706,6 +730,11 @@ class StatutoryService:
             "contribution_wage_paise": wage_base,
             "employee_esi_paise": employee,
             "employer_esi_paise": employer,
+            "employee_share_exempt": exempt,
+            "employee_share_exemption_review_required": exemption_review_required,
+            "full_monthly_time_rate_wage_paise": full_monthly_time_rate_wage_paise,
+            "employee_share_exemption_daily_limit_paise": exemption_limit,
+            "employee_share_exemption_rule": ("SO_6338E_2026_RULE_52" if rounding_rule_date >= date(2026, 11, 21) else "ESI_RULE_52"),
             "rounding_rule_version": rounding_rule_version,
             "rounding_rule_effective_from": rounding_rule_effective_from,
             "total_esi_liability_paise": employee + employer,
@@ -754,21 +783,61 @@ class StatutoryService:
     @classmethod
     def _default_rule(cls, state: str, effective_date: Optional[date] = None) -> dict[str, Any]:
         code = cls._state_code(state)
-        rule = cls.DEFAULT_STATE_RULES.get(code, {
-            "state_name": code, "pt_slabs": [
-                {"min_gross_paise": 0, "max_gross_paise": 1000000, "amount_paise": 0},
-                {"min_gross_paise": 1000001, "max_gross_paise": None, "amount_paise": 20000},
-            ], "lwf_employee_paise": 1000, "lwf_employer_paise": 2000,
-            "lwf_frequency": "MONTHLY", "lwf_applicable_months": list(range(1, 13)),
-        })
-        if code == "MH" and (effective_date or date.today()) >= date(2023, 4, 1):
-            rule = dict(rule)
+        spec = LWF_CATALOG.get(code)
+        rule = dict(cls.DEFAULT_STATE_RULES.get(code, {
+            "state_name": spec.state_name if spec else code,
+            "pt_slabs": [],
+            "lwf_employee_paise": 0,
+            "lwf_employer_paise": 0,
+            "lwf_frequency": "NONE",
+            "lwf_applicable_months": [],
+        }))
+        on_date = effective_date or date.today()
+        if spec is not None and not (
+            spec.requires_establishment_category or spec.requires_establishment_count or spec.requires_sub_territory_review
+        ):
+            _, lwf_ver = resolve_lwf_version(code, on_date)
+            rule.update(
+                state_name=spec.state_name,
+                lwf_employee_paise=lwf_ver.employee_paise,
+                lwf_employer_paise=lwf_ver.employer_paise,
+                lwf_frequency=lwf_ver.frequency,
+                lwf_applicable_months=list(lwf_ver.applicable_months),
+            )
+            if lwf_ver.employee_rate is not None:
+                rule["lwf_employee_rate"] = lwf_ver.employee_rate
+            if lwf_ver.employee_cap_paise is not None:
+                rule["lwf_employee_cap_paise"] = lwf_ver.employee_cap_paise
+            if lwf_ver.employer_cap_paise is not None:
+                rule["lwf_employer_cap_paise"] = lwf_ver.employer_cap_paise
+        if code == "KA":
+            # Karnataka Acts 14/2023 and 33/2025, salary schedule entry 1.
+            if on_date >= date(2023, 4, 1):
+                taxable = {"min_gross_paise": 2500000, "max_gross_paise": None, "amount_paise": 20000}
+                if on_date >= date(2025, 4, 1):
+                    taxable["monthly_amounts"] = {"2": 30000}
+                rule["pt_slabs"] = [
+                    {"min_gross_paise": 0, "max_gross_paise": 2499999, "amount_paise": 0}, taxable,
+                ]
+            # Karnataka Act 05/2025, section 7A(2). Annual December wages.
+            if on_date >= date(2025, 1, 10):
+                rule.update(lwf_employee_paise=5000, lwf_employer_paise=10000)
+        if code == "MH" and on_date >= date(2023, 4, 1):
             rule["pt_slabs"] = [
                 {"min_gross_paise": 0, "max_gross_paise": 750000, "amount_paise": 0, "gender": "MALE"},
                 {"min_gross_paise": 750001, "max_gross_paise": 1000000, "amount_paise": 17500, "gender": "MALE"},
                 {"min_gross_paise": 1000001, "max_gross_paise": None, "amount_paise": 20000, "monthly_amounts": {"2": 30000}, "gender": "MALE"},
                 {"min_gross_paise": 0, "max_gross_paise": 2500000, "amount_paise": 0, "gender": "FEMALE"},
                 {"min_gross_paise": 2500001, "max_gross_paise": None, "amount_paise": 20000, "monthly_amounts": {"2": 30000}, "gender": "FEMALE"},
+            ]
+        if code == "WB" and on_date >= date(2026, 10, 1):
+            # Kolkata Gazette 1607-F.T., 16 September 2026, Part A entry 1.
+            rule["pt_slabs"] = [
+                {"min_gross_paise": 0, "max_gross_paise": 2000000, "amount_paise": 0},
+                {"min_gross_paise": 2000001, "max_gross_paise": 3000000, "amount_paise": 10000},
+                {"min_gross_paise": 3000001, "max_gross_paise": 5000000, "amount_paise": 14000},
+                {"min_gross_paise": 5000001, "max_gross_paise": 10000000, "amount_paise": 17000},
+                {"min_gross_paise": 10000001, "max_gross_paise": None, "amount_paise": 20800},
             ]
         return rule
 
@@ -800,26 +869,50 @@ class StatutoryService:
     async def seed_state_statutory_rules(
         cls, session: AsyncSession, company_id: Optional[uuid.UUID] = None,
     ) -> int:
-        """Idempotently seed the eleven requested state rule sets."""
+        """Idempotently seed all 36 Indian states & UTs and effective-dated versions.
+
+        Preserves every valid tenant-specific rule (`company_id IS NOT NULL`)
+        and never mutates finalized payroll records. Global obsolete seed rows
+        (`company_id IS NULL`) have `effective_to` closed when superseded.
+        """
         created = 0
-        for code, values in cls.DEFAULT_STATE_RULES.items():
-            versions = [(date(2020, 1, 1), values["pt_slabs"])]
-            if code == "MH":
-                versions.append((date(2023, 4, 1), cls._default_rule(code, date(2023, 4, 1))["pt_slabs"]))
-            for effective_from, slabs in versions:
+        seed_dates_by_code: dict[str, list[date]] = {
+            "MH": [date(2020, 1, 1), date(2023, 4, 1), date(2024, 3, 18)],
+            "KA": [date(2020, 1, 1), date(2023, 4, 1), date(2025, 1, 10), date(2025, 4, 1)],
+            "HR": [date(2020, 1, 1), date(2024, 1, 1), date(2025, 1, 1), date(2026, 1, 1)],
+            "WB": [date(2020, 1, 1), date(2024, 1, 1), date(2026, 10, 1)],
+            "MP": [date(2020, 1, 1), date(2025, 1, 1)],
+            "GA": [date(2000, 1, 1), date(2015, 1, 1)],
+        }
+        codes_to_seed = list(ALL_INDIA_JURISDICTION_CODES) if company_id is None else list(cls.DEFAULT_STATE_RULES.keys())
+        for code in codes_to_seed:
+            spec = LWF_CATALOG.get(code)
+            if company_id is None and spec is not None and (
+                spec.requires_establishment_category or spec.requires_establishment_count or spec.requires_sub_territory_review
+            ):
+                continue
+            versions = seed_dates_by_code.get(code, [date(2020, 1, 1)])
+            for idx, effective_from in enumerate(versions):
+                values = cls._default_rule(code, effective_from)
+                next_effective = versions[idx + 1] if idx + 1 < len(versions) else None
+                expected_effective_to = next_effective - timedelta(days=1) if next_effective else None
                 stmt = select(StateStatutoryRule).where(
                     StateStatutoryRule.state_code == code,
                     StateStatutoryRule.company_id.is_(None) if company_id is None else StateStatutoryRule.company_id == company_id,
                     StateStatutoryRule.effective_from == effective_from,
                 )
-                if (await session.execute(stmt)).scalar_one_or_none():
+                existing = (await session.execute(stmt)).scalar_one_or_none()
+                if existing:
+                    if company_id is None and expected_effective_to is not None and existing.effective_to is None:
+                        existing.effective_to = expected_effective_to
                     continue
                 session.add(StateStatutoryRule(
                     company_id=company_id, state_code=code, state_name=values["state_name"],
-                    effective_from=effective_from, pt_slabs_json=slabs,
+                    effective_from=effective_from, effective_to=expected_effective_to,
+                    pt_slabs_json=values["pt_slabs"],
                     lwf_employee_paise=values.get("lwf_employee_paise", 0),
                     lwf_employer_paise=values.get("lwf_employer_paise", 0),
-                    lwf_frequency=values.get("lwf_frequency", "MONTHLY"),
+                    lwf_frequency=values.get("lwf_frequency", "NONE"),
                     lwf_applicable_months=values.get("lwf_applicable_months", []),
                     needs_ca_validation=True,
                 ))
@@ -843,7 +936,7 @@ class StatutoryService:
             StateStatutoryRule.company_id.is_(None) if company_id is None else StateStatutoryRule.company_id == company_id,
         )
         rule = (await session.execute(stmt)).scalar_one_or_none()
-        defaults = cls._default_rule(code)
+        defaults = cls._default_rule(code, effective_from)
         if not rule:
             rule = StateStatutoryRule(
                 state_code=code, state_name=defaults["state_name"], company_id=company_id,
@@ -887,68 +980,187 @@ class StatutoryService:
         effective_date: Optional[date] = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Evaluate PT slabs by state, gender and month using integer paise."""
+        """Evaluate PT slabs by state, local body, period basis, exemptions, and FY cap."""
         selected_rule = rule or state_rule
         code = cls._state_code(state)
         effective_date = effective_date or kwargs.get("as_of") or kwargs.get("period_start")
         if isinstance(effective_date, str):
             effective_date = date.fromisoformat(effective_date)
-        if code not in cls.DEFAULT_STATE_RULES and selected_rule is None and pt_slabs is None:
-            raise ValueError(f"PT rules missing for jurisdiction {code}; statutory review required.")
+        on_date = effective_date or date.today()
+        if not 1 <= int(month) <= 12:
+            raise ValueError("PT month must be between 1 and 12.")
+        pt_meta = PT_JURISDICTION_META.get(code)
         defaults = cls._default_rule(code, effective_date) if code in cls.DEFAULT_STATE_RULES else {"pt_slabs": None}
-        slabs = pt_slabs
-        if slabs is None:
+        if slabs := pt_slabs:
+            pass
+        else:
             slabs = cls._rule_value(selected_rule, "pt_slabs_json", "pt_slabs", "slabs", default=None)
-        if slabs is None:
-            slabs = defaults["pt_slabs"]
-        if slabs is None:
-            raise ValueError(f"Explicit PT slabs required for jurisdiction {code}.")
+
+        corrected_seed = False
+        if code in {"KA", "MH", "WB"} and pt_slabs is None and selected_rule is not None:
+            row_date = cls._rule_value(selected_rule, "effective_from")
+            if isinstance(row_date, date) and row_date < on_date:
+                previous = cls._default_rule(code, row_date)["pt_slabs"]
+                if slabs == previous and previous != defaults["pt_slabs"]:
+                    slabs = defaults["pt_slabs"]
+                    corrected_seed = True
+            if code in {"MH", "WB"} and slabs == cls.DEFAULT_STATE_RULES[code]["pt_slabs"] and slabs != defaults["pt_slabs"]:
+                slabs = defaults["pt_slabs"]
+                corrected_seed = True
+
         gross = max(0, int(gross_monthly_paise or 0))
-        gender_code = (gender or "MALE").strip().upper()
+        exempt_reason = check_pt_exemption(
+            code,
+            on_date,
+            age=kwargs.get("age"),
+            date_of_birth=kwargs.get("date_of_birth"),
+            is_pwd=bool(kwargs.get("is_pwd", False)),
+            disability_percent=kwargs.get("disability_percent"),
+            is_armed_forces_exempt=bool(kwargs.get("is_armed_forces_exempt", False)),
+        )
+        if code == "AS" and on_date >= date(2025, 4, 2) and (slabs is None or slabs == []):
+            if 1500000 < gross < 1500100:
+                raise ValueError("Assam PT fractional wage boundary requires statutory review.")
+            slabs = [
+                {"min_gross_paise": 0, "max_gross_paise": 1500000, "amount_paise": 0},
+                {"min_gross_paise": 1500100, "max_gross_paise": 2499999, "amount_paise": 18000},
+                {"min_gross_paise": 2500000, "max_gross_paise": None, "amount_paise": 20800},
+            ]
+        elif code == "OD" and on_date >= date(2026, 4, 1):
+            if slabs and any(cls._amount_paise(x.get("amount_paise"), paise=True)
+                             or x.get("amount") or x.get("pt_amount")
+                             or x.get("monthly_amounts") or x.get("february_amount_paise")
+                             for x in slabs if isinstance(x, dict)):
+                raise ValueError("Odisha PT repealed from 2026-04-01; review conflicting rule or historical liability.")
+            slabs = []
+        elif code == "CG":
+            if on_date >= date(2011, 4, 1) and (slabs is None or slabs == []):
+                slabs = []
+            elif on_date < date(2011, 4, 1) and slabs is None:
+                raise ValueError("PT rules missing for historical CG period before 2011-04-01; statutory review required.")
+
+        has_custom_tn_mp = (
+            slabs is not None
+            and code in cls.DEFAULT_STATE_RULES
+            and slabs != cls.DEFAULT_STATE_RULES[code]["pt_slabs"]
+            and len(slabs) > 0
+        )
+
+        special_meta: dict[str, Any] = {}
+        amount = 0
+        selected_slab: Optional[dict[str, Any]] = None
+        gender_code = (gender or "").strip().upper()
         if gender_code in {"M", "MALE"}:
             gender_code = "MALE"
         elif gender_code in {"F", "FEMALE", "W", "WOMAN"}:
             gender_code = "FEMALE"
-        candidates: list[tuple[int, int, dict[str, Any]]] = []
-        for slab in slabs or []:
-            if not isinstance(slab, dict):
-                continue
-            slab_gender = str(slab.get("gender", slab.get("applicable_gender", "ALL"))).upper()
-            if slab_gender not in {"ALL", "ANY", "BOTH", gender_code}:
-                continue
-            months = slab.get("months", slab.get("applicable_months"))
-            if months and int(month) not in {int(m) for m in months}:
-                continue
-            if slab.get("month") is not None and int(slab["month"]) != int(month):
-                continue
-            min_gross = slab.get("min_gross_paise")
-            min_gross = cls._amount_paise(min_gross, paise=True) if min_gross is not None else cls._amount_paise(slab.get("min_gross", slab.get("from", 0)))
-            max_raw = slab.get("max_gross_paise", slab.get("max_gross", slab.get("to")))
-            max_gross = None if max_raw is None else cls._amount_paise(max_raw, paise="max_gross_paise" in slab)
-            if gross < min_gross or (max_gross is not None and gross > max_gross):
-                continue
-            candidates.append((1 if slab_gender == gender_code else 0, min_gross, slab))
-        amount = 0
-        selected_slab: Optional[dict[str, Any]] = None
-        if candidates:
-            _, _, selected_slab = max(candidates, key=lambda item: (item[0], item[1]))
-            monthly = selected_slab.get("monthly_amounts", {})
-            if str(month) in monthly:
-                amount = cls._amount_paise(monthly[str(month)], paise=True)
-            elif month in monthly:
-                amount = cls._amount_paise(monthly[month], paise=True)
-            elif month == 2 and selected_slab.get("february_amount_paise") is not None:
-                amount = cls._amount_paise(selected_slab["february_amount_paise"], paise=True)
-            elif "amount_paise" in selected_slab:
-                amount = cls._amount_paise(selected_slab["amount_paise"], paise=True)
-            else:
-                amount = cls._amount_paise(selected_slab.get("amount", selected_slab.get("pt_amount", 0)))
+
+        if code == "TN" and not has_custom_tn_mp:
+            tn_res = evaluate_tn_municipality_pt(
+                municipality=kwargs.get("municipality") or kwargs.get("municipality_code"),
+                half_yearly_income_paise=kwargs.get("half_yearly_income_paise"),
+                month=month,
+                on_date=on_date,
+                is_exit_month=bool(kwargs.get("is_exit_month", False)),
+                half_year_pt_paid_paise=int(kwargs.get("half_year_pt_paid_paise") or 0),
+                previous_employer_half_year_pt_paise=int(kwargs.get("previous_employer_half_year_pt_paise") or 0),
+            )
+            amount = tn_res["pt_paise"]
+            selected_slab = tn_res["slab"]
+            special_meta = tn_res
+        elif code in {"MP", "KL", "PY", "BR", "JH", "ML", "MN", "PB"} and (
+            slabs is None or slabs == [] or (code == "MP" and not has_custom_tn_mp)
+        ):
+            spec_res = evaluate_special_period_pt(
+                code,
+                month,
+                on_date,
+                annual_salary_paise=kwargs.get("annual_salary_paise"),
+                half_yearly_income_paise=kwargs.get("half_yearly_income_paise"),
+                is_exit_month=bool(kwargs.get("is_exit_month", False)),
+                ytd_pt_paise=int(kwargs.get("ytd_pt_paise") or 0),
+                previous_employer_pt_paise=int(kwargs.get("previous_employer_pt_paise") or 0),
+                regime=str(kwargs.get("regime") or "NEW"),
+            )
+            if spec_res is not None:
+                amount = spec_res["pt_paise"]
+                special_meta = spec_res
+        else:
+            if slabs is None and code in MONTHLY_PT_SLABS_BY_CODE:
+                slabs = MONTHLY_PT_SLABS_BY_CODE[code]
+            elif slabs is None and pt_meta is not None and not pt_meta.is_applicable and code not in {"AS", "OD"}:
+                slabs = []
+            if slabs is None:
+                slabs = defaults["pt_slabs"]
+            if slabs is None:
+                raise ValueError(f"PT rules missing for jurisdiction {code}; statutory review required. Explicit PT slabs required.")
+            if code == "MH" and gender_code not in {"MALE", "FEMALE"} and any(
+                    str(s.get("gender", s.get("applicable_gender", "ALL"))).upper() in {"MALE", "FEMALE"}
+                    for s in slabs if isinstance(s, dict)):
+                raise ValueError("Maharashtra PT requires a reviewed applicable gender classification.")
+            candidates: list[tuple[int, int, dict[str, Any]]] = []
+            for slab in slabs or []:
+                if not isinstance(slab, dict):
+                    continue
+                slab_gender = str(slab.get("gender", slab.get("applicable_gender", "ALL"))).upper()
+                if slab_gender not in {"ALL", "ANY", "BOTH", gender_code}:
+                    continue
+                months = slab.get("months", slab.get("applicable_months"))
+                if months and int(month) not in {int(m) for m in months}:
+                    continue
+                if slab.get("month") is not None and int(slab["month"]) != int(month):
+                    continue
+                min_gross = slab.get("min_gross_paise")
+                min_gross = cls._amount_paise(min_gross, paise=True) if min_gross is not None else cls._amount_paise(slab.get("min_gross", slab.get("from", 0)))
+                max_raw = slab.get("max_gross_paise", slab.get("max_gross", slab.get("to")))
+                max_gross = None if max_raw is None else cls._amount_paise(max_raw, paise="max_gross_paise" in slab)
+                if gross < min_gross or (max_gross is not None and gross > max_gross):
+                    continue
+                candidates.append((1 if slab_gender == gender_code else 0, min_gross, slab))
+            if candidates:
+                _, _, selected_slab = max(candidates, key=lambda item: (item[0], item[1]))
+                monthly = selected_slab.get("monthly_amounts", {})
+                if str(month) in monthly:
+                    amount = cls._amount_paise(monthly[str(month)], paise=True)
+                elif month in monthly:
+                    amount = cls._amount_paise(monthly[month], paise=True)
+                elif month == 2 and selected_slab.get("february_amount_paise") is not None:
+                    amount = cls._amount_paise(selected_slab["february_amount_paise"], paise=True)
+                elif "amount_paise" in selected_slab:
+                    amount = cls._amount_paise(selected_slab["amount_paise"], paise=True)
+                else:
+                    amount = cls._amount_paise(selected_slab.get("amount", selected_slab.get("pt_amount", 0)))
+
+        if exempt_reason is not None and pt_slabs is None and not has_custom_tn_mp:
+            amount = 0
+
+        cap_applied = False
+        ytd_pt = kwargs.get("ytd_pt_paise")
+        prev_pt = kwargs.get("previous_employer_pt_paise")
+        if ytd_pt is not None or prev_pt is not None:
+            paid_total = max(0, int(ytd_pt or 0)) + max(0, int(prev_pt or 0))
+            remaining_cap = max(0, CONSTITUTIONAL_PT_ANNUAL_CAP_PAISE - paid_total)
+            if amount > remaining_cap:
+                amount = remaining_cap
+                cap_applied = True
+
         return {
-            "state": code, "state_code": code, "gross_paise": gross,
+            "state": code, "state_code": code,
+            "state_name": pt_meta.state_name if pt_meta else code,
+            "gross_paise": gross,
             "pt_paise": max(0, amount), "pt_inr": Decimal(max(0, amount)) / 100,
             "month": int(month), "gender": gender_code,
+            "exempt_reason": exempt_reason,
+            "constitutional_cap_applied": cap_applied,
+            "return_form": special_meta.get("return_form") or (pt_meta.return_form if pt_meta else None),
+            "payment_due_rule": pt_meta.payment_due_rule if pt_meta else None,
+            "municipality_code": special_meta.get("municipality_code"),
+            "municipality_name": special_meta.get("municipality_name"),
+            "half_year_assessed_pt_paise": special_meta.get("half_year_assessed_pt_paise"),
+            "annual_target_paise": special_meta.get("annual_target_paise"),
             "rule_id": str(cls._rule_value(selected_rule, "id", default="")) or None,
-            "needs_ca_validation": bool(cls._rule_value(selected_rule, "needs_ca_validation", default=True)),
+            "needs_ca_validation": corrected_seed or bool(cls._rule_value(selected_rule, "needs_ca_validation", default=True)),
+            "used_corrected_seed": corrected_seed,
             "slab": selected_slab,
         }
 
@@ -960,55 +1172,34 @@ class StatutoryService:
         month: int = 6,
         rule: Any = None,
         state_rule: Any = None,
+        effective_date: Optional[date] = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Calculate state/month-specific employee and employer LWF in paise."""
+        """Calculate jurisdiction-, date-, establishment-, and exemption-aware LWF in paise."""
         selected_rule = rule or state_rule
         code = cls._state_code(state)
-        if code not in cls.DEFAULT_STATE_RULES and selected_rule is None:
-            raise ValueError(f"LWF rules missing for jurisdiction {code}; statutory review required.")
-        defaults = cls._default_rule(code) if code in cls.DEFAULT_STATE_RULES else {}
-        if code not in cls.DEFAULT_STATE_RULES:
-            for field in ("lwf_employee_paise", "lwf_employer_paise", "lwf_frequency", "lwf_applicable_months"):
-                if cls._rule_value(selected_rule, field, default=None) is None:
-                    raise ValueError(f"Explicit {field} required for jurisdiction {code}.")
-        gross = max(0, int(gross_monthly_paise or 0))
-        frequency = str(cls._rule_value(selected_rule, "lwf_frequency", "frequency", default=defaults.get("lwf_frequency", "MONTHLY"))).upper()
-        months = cls._rule_value(selected_rule, "lwf_applicable_months", "applicable_months", default=None)
-        if months is None:
-            months = defaults.get("lwf_applicable_months", [])
-        # An explicitly empty schedule means no collection, not monthly collection.
-        if months is None:
-            months = list(range(1, 13)) if frequency == "MONTHLY" else ([12] if frequency == "ANNUAL" else [6, 12])
-        applicable_month = int(month) in {int(m) for m in months}
-        employee = cls._rule_value(selected_rule, "lwf_employee_paise", "employee_lwf_paise", default=None)
-        employer = cls._rule_value(selected_rule, "lwf_employer_paise", "employer_lwf_paise", default=None)
-        if employee is None:
-            employee = defaults.get("lwf_employee_paise", 0)
-        if employer is None:
-            employer = defaults.get("lwf_employer_paise", 0)
-        employee_paise = cls._amount_paise(employee, paise=True)
-        employer_paise = cls._amount_paise(employer, paise=True)
-        # Some states express LWF as a percentage with a monthly cap (HR).
-        emp_rate = cls._rule_value(selected_rule, "lwf_employee_rate", "employee_rate", default=defaults.get("lwf_employee_rate"))
-        if emp_rate is not None:
-            employee_paise = round_to_rupee_paise(Decimal(gross) * as_decimal(emp_rate))
-            cap = cls._rule_value(selected_rule, "lwf_employee_cap_paise", "employee_cap_paise", default=defaults.get("lwf_employee_cap_paise"))
-            if cap is not None:
-                employee_paise = min(employee_paise, cls._amount_paise(cap, paise=True))
-            employer_paise = employee_paise * 2
-            employer_cap = cls._rule_value(selected_rule, "lwf_employer_cap_paise", "employer_cap_paise", default=defaults.get("lwf_employer_cap_paise"))
-            if employer_cap is not None:
-                employer_paise = min(employer_paise, cls._amount_paise(employer_cap, paise=True))
-        if gross <= 0 or not applicable_month:
-            employee_paise = employer_paise = 0
-        return {
-            "employee_lwf_paise": employee_paise, "employer_lwf_paise": employer_paise,
-            "is_applicable": bool(employee_paise + employer_paise), "state": code,
-            "state_code": code, "month": int(month), "frequency": frequency,
-            "applicable_months": sorted({int(m) for m in months}),
-            "rule_id": str(cls._rule_value(selected_rule, "id", default="")) or None,
-        }
+        effective_date = effective_date or kwargs.get("as_of") or kwargs.get("period_start")
+        if isinstance(effective_date, str):
+            effective_date = date.fromisoformat(effective_date)
+        on_date = effective_date or date.today()
+        return evaluate_lwf_from_spec(
+            code=code,
+            gross_monthly_paise=gross_monthly_paise,
+            month=month,
+            on_date=on_date,
+            selected_rule=selected_rule,
+            rule_value_fn=cls._rule_value,
+            amount_paise_fn=cls._amount_paise,
+            establishment_type=kwargs.get("establishment_type"),
+            establishment_employee_count=kwargs.get("establishment_employee_count"),
+            sub_territory=kwargs.get("sub_territory"),
+            employee_category=kwargs.get("employee_category"),
+            is_apprentice=bool(kwargs.get("is_apprentice", False)),
+            is_part_time=bool(kwargs.get("is_part_time", False)),
+            is_managerial=kwargs.get("is_managerial"),
+            is_supervisory=kwargs.get("is_supervisory"),
+            raw_state=state,
+        )
 
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -1072,6 +1263,16 @@ class StatutoryService:
                 {"up_to_paise": None, "rate": Decimal("0.30")},
             ]
             rebate_limit, rebate_max = 120000000, 6000000
+        elif cls._fy_start_year(financial_year) == 2023:
+            slabs = [
+                {"up_to_paise": 30000000, "rate": Decimal("0")},
+                {"up_to_paise": 60000000, "rate": Decimal("0.05")},
+                {"up_to_paise": 90000000, "rate": Decimal("0.10")},
+                {"up_to_paise": 120000000, "rate": Decimal("0.15")},
+                {"up_to_paise": 150000000, "rate": Decimal("0.20")},
+                {"up_to_paise": None, "rate": Decimal("0.30")},
+            ]
+            rebate_limit, rebate_max = 70000000, 2500000
         else:
             slabs = [
                 {"up_to_paise": 30000000, "rate": Decimal("0")},
@@ -1393,7 +1594,7 @@ class StatutoryService:
             rebate = min(tax_before, rebate_max) if taxable <= rebate_limit else 0
             after_rebate = max(0, tax_before - rebate)
             marginal_relief = 0
-            if taxable > rebate_limit and rebate_limit > 0:
+            if regime == "NEW" and taxable > rebate_limit and rebate_limit > 0:
                 excess = taxable - rebate_limit
                 if after_rebate > excess:
                     marginal_relief = after_rebate - excess
@@ -1530,12 +1731,18 @@ class StatutoryService:
             basic_paise=pro_basic,
             config=config,
             pf_on_full_basic=pf_on_full_basic,
+            as_of_date=effective_date,
         )
 
         # 2. ESI
         esi_res = cls.calculate_esi(
             gross_monthly_paise=earned_gross_paise,
             config=config,
+            as_of_date=effective_date,
+            full_monthly_time_rate_wage_paise=(
+                basic_monthly_paise + hra_monthly_paise + special_allowance_monthly_paise
+                if not other_earnings_paise else None
+            ),
         )
 
         # 3. PT
@@ -1551,6 +1758,7 @@ class StatutoryService:
             gross_monthly_paise=earned_gross_paise,
             state=state,
             month=month,
+            effective_date=effective_date,
         )
 
         # 5. TDS
@@ -1560,6 +1768,7 @@ class StatutoryService:
             tax_regime=tax_regime,
             declarations=declarations,
             remaining_months=(16 - month) if month >= 4 else (4 - month),
+            **({"financial_year": cls.financial_year_for_salary_payment(effective_date)} if effective_date else {}),
         )
 
         # 6. Gratuity
@@ -2427,6 +2636,33 @@ class StatutoryService:
         return max(0, gross_paise - int(overtime)) if overtime is not None else gross_paise
 
 
+    @staticmethod
+    async def _stored_esi_exemption_snapshot(
+        session: AsyncSession, payslip: Payslip, company_id: uuid.UUID,
+    ) -> Optional[dict]:
+        stmt = select(PayrollRunEmployee.deductions_breakup).where(
+            PayrollRunEmployee.run_id == payslip.payroll_run_id,
+            PayrollRunEmployee.employee_id == payslip.employee_id,
+            PayrollRunEmployee.company_id == company_id,
+        )
+        try:
+            snapshot = (await session.execute(stmt)).scalar_one_or_none()
+        except OperationalError as exc:
+            if session.bind is None or session.bind.dialect.name != "sqlite" or "no such table" not in str(exc).lower():
+                raise
+            return None
+        return snapshot if isinstance(snapshot, dict) and "esi_employee_share_exemption_rule" in snapshot else None
+
+    @staticmethod
+    def _esi_report_amounts(payslip: Payslip, calculated: dict, snapshot: Optional[dict]) -> tuple[int, int]:
+        # New calculations must report the posted amounts, not recompute them
+        # using present-day settings. Legacy imports retain their existing path
+        # pending a separately reviewed reconciliation/migration.
+        if snapshot is not None:
+            return (int(as_decimal(payslip.employee_esi or 0) * 100),
+                    int(as_decimal(payslip.employer_esi or 0) * 100))
+        return calculated["employee_esi_paise"], calculated["employer_esi_paise"]
+
     @classmethod
     async def generate_esi_return(
         cls, session: AsyncSession, period_id: uuid.UUID,
@@ -2457,8 +2693,8 @@ class StatutoryService:
                 as_of_date=period.start_date or date(period.period_year, period.period_month, 1),
             )
             name = f"{emp.first_name} {emp.last_name}".strip()
-            employee = result["employee_esi_paise"]
-            employer = result["employer_esi_paise"]
+            snapshot = await cls._stored_esi_exemption_snapshot(session, ps, company_id or period.company_id)
+            employee, employer = cls._esi_report_amounts(ps, result, snapshot)
             totals["gross"] += gross_paise
             totals["employee"] += employee
             totals["employer"] += employer
@@ -2468,7 +2704,9 @@ class StatutoryService:
                 "gross_wages_paise": gross_paise, "employee_esi_paise": employee,
                 "employer_esi_paise": employer, "total_esi_paise": employee + employer,
                 "is_applicable": result["is_applicable"], "contribution_period_lock": result["contribution_period_lock"],
-                "reason": result["reason"],
+                "reason": ("Posted ESI; employee share exempt" if snapshot and snapshot.get("esi_employee_share_exempt")
+                           else "Posted ESI; exemption review required" if snapshot and snapshot.get("esi_employee_share_exemption_review_required")
+                           else "Posted ESI" if snapshot is not None else result["reason"] + "; legacy calculation requires reconciliation"),
             }
             items.append(item)
             writer.writerow([item["ip_number"] or "", emp.employee_id, name, f"{Decimal(gross_paise) / 100:.2f}", f"{Decimal(employee) / 100:.2f}", f"{Decimal(employer) / 100:.2f}", f"{Decimal(employee + employer) / 100:.2f}", result["contribution_period_start"], result["reason"]])
@@ -2560,20 +2798,52 @@ class StatutoryService:
         for ps, emp in rows:
             state = cls._employee_state(emp, config)
             rule = await cls.get_state_statutory_rule(session, state, company_id or period.company_id, period.start_date)
-            result = cls.calculate_lwf(int(as_decimal(ps.gross_earnings or 0) * 100), state, period.period_month, rule=rule)
+            branch = getattr(emp, "branch", None)
+            result = cls.calculate_lwf(
+                int(as_decimal(ps.gross_earnings or 0) * 100),
+                state,
+                period.period_month,
+                rule=rule,
+                effective_date=period.start_date,
+                establishment_type=getattr(branch, "establishment_type", None) or getattr(emp, "establishment_type", None),
+                establishment_employee_count=getattr(branch, "establishment_employee_count", None) or len(rows),
+                sub_territory=getattr(branch, "sub_territory", None),
+                employee_category=getattr(emp, "employee_lwf_category", None),
+                is_apprentice=bool(getattr(emp, "is_apprentice", False)),
+                is_part_time=bool(getattr(emp, "is_part_time", False)),
+            )
             item = {
                 "employee_id": str(emp.id), "employee_code": emp.employee_id,
                 "employee_name": f"{emp.first_name} {emp.last_name}".strip(),
                 "state_code": result["state_code"], "month": period.period_month, **result,
             }
             items.append(item)
-            group = grouped.setdefault(result["state_code"], {"state_code": result["state_code"], "employee_count": 0, "employee_lwf_paise": 0, "employer_lwf_paise": 0, "total_lwf_paise": 0, "frequency": result["frequency"], "applicable_months": result["applicable_months"]})
+            group = grouped.setdefault(result["state_code"], {
+                "state_code": result["state_code"],
+                "state_name": result.get("state_name", result["state_code"]),
+                "employee_count": 0, "employee_lwf_paise": 0, "employer_lwf_paise": 0,
+                "total_lwf_paise": 0, "frequency": result["frequency"],
+                "applicable_months": result["applicable_months"],
+                "payment_due_rule": result.get("payment_due_rule"),
+                "return_form": result.get("return_form"),
+                "return_due_rule": result.get("return_due_rule"),
+                "notification": result.get("notification"),
+                "min_establishment_employer_paise": result.get("min_establishment_employer_paise", 0),
+                "employer_floor_topup_paise": 0,
+            })
             group["employee_count"] += 1
             group["employee_lwf_paise"] += result["employee_lwf_paise"]
             group["employer_lwf_paise"] += result["employer_lwf_paise"]
             group["total_lwf_paise"] += result["employee_lwf_paise"] + result["employer_lwf_paise"]
-        employee_total = sum(i["employee_lwf_paise"] for i in items)
-        employer_total = sum(i["employer_lwf_paise"] for i in items)
+        for group in grouped.values():
+            floor_paise = int(group.get("min_establishment_employer_paise") or 0)
+            if floor_paise > 0 and group["employer_lwf_paise"] > 0 and group["employer_lwf_paise"] < floor_paise:
+                topup = floor_paise - group["employer_lwf_paise"]
+                group["employer_floor_topup_paise"] = topup
+                group["employer_lwf_paise"] = floor_paise
+                group["total_lwf_paise"] = group["employee_lwf_paise"] + floor_paise
+        employee_total = sum(g["employee_lwf_paise"] for g in grouped.values())
+        employer_total = sum(g["employer_lwf_paise"] for g in grouped.values())
         return {
             "period_id": str(period_id), "period_month": period.period_month, "period_year": period.period_year,
             "items": items, "rows": items, "states": list(grouped.values()),

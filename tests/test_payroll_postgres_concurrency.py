@@ -1,8 +1,8 @@
 """PostgreSQL-only claim and failure-recovery integration tests.
 
 Run only with PAYROLL_POSTGRES_TEST_URL pointing to a disposable PostgreSQL
-database. The test fixture creates the model schema in that database; it never
-reads the application's DATABASE_URL.
+database with PAYROLL_TEST_DISPOSABLE=1. The schema must already be migrated;
+it never reads the application's DATABASE_URL.
 """
 from __future__ import annotations
 
@@ -14,9 +14,10 @@ from datetime import date
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, update, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
+from payroll_disposable_guard import require_disposable_postgres
 
 pytestmark = pytest.mark.asyncio
 TEST_DATABASE_URL = os.getenv("PAYROLL_POSTGRES_TEST_URL")
@@ -26,15 +27,20 @@ TEST_DATABASE_URL = os.getenv("PAYROLL_POSTGRES_TEST_URL")
 async def pg_sessions():
     if not TEST_DATABASE_URL:
         pytest.skip("PAYROLL_POSTGRES_TEST_URL must point to a disposable PostgreSQL database")
-    if not TEST_DATABASE_URL.startswith("postgresql+asyncpg://"):
-        pytest.fail("PAYROLL_POSTGRES_TEST_URL must use postgresql+asyncpg")
+    try:
+        url = require_disposable_postgres(TEST_DATABASE_URL, os.getenv("PAYROLL_TEST_DISPOSABLE"))
+    except ValueError as exc:
+        pytest.fail(str(exc))
 
     import app.models  # noqa: F401 - register all model metadata
     from app.db.base import Base
 
-    engine = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool)
+    engine = create_async_engine(url, poolclass=NullPool)
     try:
         # Schema already applied by alembic upgrade head; do not call create_all
+        async with engine.connect() as connection:
+            assert await connection.scalar(text("SELECT current_database()")) == url.database
+            assert await connection.scalar(text("SELECT version_num FROM alembic_version"))
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
         await engine.dispose()
