@@ -141,13 +141,14 @@ async def test_atomic_rollback_on_mid_run_audit_failure(phase2_db: AsyncSession,
     val = await PayrollRunService.validate_run(phase2_db, run.id, company_id=company.id)
     assert val["has_blocking_errors"] is False
 
-    from app.models.payroll import PayrollAuditLog
+    commit_calls = [0]
     orig_commit = phase2_db.commit
-    async def fail_on_commit_audit(*args, **kwargs):
-        if any(isinstance(o, PayrollAuditLog) and getattr(o, "action", None) == "CALCULATION_COMMITTED" for o in phase2_db.new):
+    async def fail_on_final_commit(*args, **kwargs):
+        commit_calls[0] += 1
+        if commit_calls[0] == 2:
             raise RuntimeError("Simulated mid-transaction audit outage")
         return await orig_commit(*args, **kwargs)
-    monkeypatch.setattr(phase2_db, "commit", fail_on_commit_audit)
+    monkeypatch.setattr(phase2_db, "commit", fail_on_final_commit)
 
     with pytest.raises(RuntimeError, match="Simulated mid-transaction audit outage"):
         await PayrollRunService.execute_run_calculation(phase2_db, run.id, user_id=maker.id, company_id=company.id)
@@ -268,9 +269,12 @@ async def test_fnf_full_lifecycle_and_exit_sync(phase2_db: AsyncSession):
         phase2_db, fnf.id, user_id=checker.id, user_role="finance_admin", company_id=company.id,
     )
     assert fnf.status == "APPROVED"
-    fnf = await FullAndFinalService.finalize_settlement(
-        phase2_db, fnf.id, user_id=checker.id, user_role="finance_admin", company_id=company.id,
-    )
-    assert fnf.status == "FINALIZED"
+    # Provisional/unreconciled FnF without CA validation must fail closed before mutating ExitStatus
+    with pytest.raises(HTTPException) as err_fin:
+        await FullAndFinalService.finalize_settlement(
+            phase2_db, fnf.id, user_id=checker.id, user_role="finance_admin", company_id=company.id,
+        )
+    assert err_fin.value.status_code == 409
+    assert err_fin.value.detail["code"] == "FNF_RECONCILIATION_REQUIRED"
     await phase2_db.refresh(exit_obj)
-    assert exit_obj.status == ExitStatus.FNF_FINALIZED.value
+    assert exit_obj.status == ExitStatus.FNF_PENDING.value

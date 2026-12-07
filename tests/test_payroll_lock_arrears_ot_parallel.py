@@ -62,7 +62,11 @@ TEST_TABLES = (
     "shift_allowance_policies", "comp_off_ledgers", "arrear_ledgers",
     "parallel_payroll_comparison_reports", "statutory_compliance_configs",
     "employee_investment_declarations", "employee_ytd_salaries", "pay_components",
-    "full_and_final_settlements", "payroll_audit_logs",
+    "full_and_final_settlements", "payroll_validation_exceptions",
+    "state_statutory_rules", "financial_year_tax_rules",
+    "payroll_financial_sources", "payroll_financial_reservations", "payroll_financial_reversals",
+    "employee_form11_declarations", "employee_international_worker_profiles", "pf_higher_wage_authorizations",
+    "payroll_audit_logs",
 )
 
 

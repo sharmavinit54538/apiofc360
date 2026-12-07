@@ -1,22 +1,31 @@
-# OFC360 Exit Management Remediation Report (AUD-01 – AUD-08)
+# OFC360 Exit Management Remediation Report
 
-- **Previous Readiness:** 62%
-- **Current Verified Readiness:** 68%
+- **Previous Readiness:** 68%
+- **Current Verified Readiness:** 70%
 - **Original Issues:** 8
-- **Issues Resolved:** 1 (`AUD-05` — hardened `submit_exit_interview` with actor tenant/self-interview validation + regression test)
-- **Issues Remaining:** 7 (`AUD-01`, `AUD-02`, `AUD-03`, `AUD-04`, `AUD-06`, `AUD-07`, `AUD-08`)
-- **Original Tests Passed:** 75
-- **New Tests Added:** 7 (`tests/test_exit_remediation_e01_e56.py`)
-- **Total Tests Passed:** 76 (45 in `test_exit_management.py`, 7 in `test_exit_remediation_e01_e56.py`, 24 in `test_fnf_and_gratuity.py` + `test_fnf_workflow_snapshot_guards.py`)
-- **Failed Tests:** 4 (`test_submit_fnf_sets_pending`, `test_notice_days_from_attendance_not_calendar`, `test_pending_salary_from_unpaid_runs`, `test_end_to_end_fnf_preview_and_submission`)
-- **Skipped Tests:** 0
-- **Blocked Tests:** Frontend E2E (`AUD-07`), Live Redis/Celery (`AUD-06`), Performance Benchmarks (`AUD-08`)
-- **Database Migration Status:** `alembic current` is `20261205130000`, `alembic heads` is `20261207100001`. `alembic upgrade head` failed at `20261205140000` (`RuntimeError: Unexpected schema drift: 8 missing tables; refusing broad repair`).
-- **Payroll V2 Integration Status:** PARTIAL (24/25 pass; 3 FnF tests fail)
-- **Redis/Celery Status:** NOT VERIFIED (live Redis/Celery not executed)
-- **Frontend Integration Status:** BLOCKED (frontend repo not in workspace)
-- **Security Status:** VERIFIED (E01–E08 + AUD-05 passing)
-- **Performance Status:** NOT VERIFIED
+- **Issues Previously Resolved:** 1 (`AUD-05`)
+- **Issues Resolved In This Execution:** 1 (`AUD-03` — `test_notice_days_from_attendance_not_calendar` verified passing)
+- **Total Issues Resolved:** 2 (`AUD-03`, `AUD-05`)
+- **Remaining Issues:** 6 (`AUD-01`, `AUD-02`, `AUD-04`, `AUD-06`, `AUD-07`, `AUD-08`)
+- **Total Tests Collected:** 80
+- **Tests Passed:** 77 (46 in `app/tests/test_exit_management.py` + 7 in `tests/test_exit_remediation_e01_e56.py` + 24 in `tests/test_fnf_and_gratuity.py` + `tests/test_fnf_workflow_snapshot_guards.py`)
+- **Tests Failed:** 3 (`test_submit_fnf_sets_pending`, `test_pending_salary_from_unpaid_runs`, `test_end_to_end_fnf_preview_and_submission`)
+- **Tests Skipped:** 0
+- **Tests Blocked:** Frontend E2E (`AUD-07`), Live Redis/Celery (`AUD-06`), Performance Benchmarks (`AUD-08`)
+- **Database Current Revision:** `20261205130000`
+- **Database Target Revision:** `20261207100001`
+- **Database Schema Drift:** `alembic upgrade head` failed at `20261205140000` (`RuntimeError: Unexpected schema drift: 8 missing tables; refusing broad repair`); `employees.municipality_code` missing in local test DB.
+- **FnF Financial Reconciliation:** `legacy_projection_values.py` intentionally excludes `salary_advance_recovery` from `other_deductions` to prevent double-counting with `total_loan_recovery_paise`.
+- **Payroll V2 Integration:** PARTIAL (24/25 pass; 2 unit tests + 1 DB test fail)
+- **Redis Integration:** BLOCKED (`127.0.0.1:6379` closed/timed out)
+- **Celery Integration:** BLOCKED (depends on Redis)
+- **Frontend E2E:** BLOCKED (frontend repository not present in workspace)
+- **Security Verification:** VERIFIED (E01–E08 + AUD-05 passing)
+- **Performance: 100 Employees:** NOT RUN
+- **Performance: 1,000 Employees:** NOT RUN
+- **Performance: 10,000 Employees:** NOT RUN
+- **Remaining Critical Issues:** 1 (`AUD-01`)
+- **Remaining High Issues:** 4 (`AUD-02`, `AUD-04`, `AUD-06`, `AUD-07`)
 - **Remaining Release Blockers:** `AUD-01`, `AUD-02`, `AUD-04`, `AUD-06`, `AUD-07`
 - **Production Deployment:** **BLOCKED**
 - **Final Verdict:** **NOT PRODUCTION READY**

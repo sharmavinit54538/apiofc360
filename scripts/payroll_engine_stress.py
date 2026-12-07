@@ -264,6 +264,7 @@ async def main(args: argparse.Namespace) -> int:
                             employee_id=f"S{namespace.hex[:8]}{repetition}{item['scenario']:08d}",
                             first_name="Synthetic", last_name="Payroll", personal_email=f"{eid.hex}@example.test",
                             phone="9876543210", department="Verification", designation="Test",
+                            gender="MALE" if item["scenario"] % 2 == 0 else "FEMALE",
                             joining_date=date.fromisoformat(item["joining_date"]), work_location=item["state"],
                             is_deleted=False, status="ACTIVE",
                         ))

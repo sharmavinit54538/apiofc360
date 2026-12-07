@@ -34,10 +34,14 @@ def redact_broker_url(url: str | None) -> str:
 try:
     from celery import Celery
 
+    _broker_url = os.getenv("CELERY_BROKER_URL") or settings.CELERY_BROKER_URL
+    _backend_url = os.getenv("CELERY_RESULT_BACKEND") or settings.CELERY_RESULT_BACKEND
+    _redis_schemes = ("redis://", "rediss://", "sentinel://")
+
     celery_app = Celery(
         "ofc360",
-        broker=settings.CELERY_BROKER_URL,
-        backend=settings.CELERY_RESULT_BACKEND,
+        broker=_broker_url,
+        backend=_backend_url,
         include=[
             "app.workers.resume_tasks",
             "app.workers.screening_tasks",
@@ -49,7 +53,7 @@ try:
         ],
     )
 
-    celery_app.conf.update(
+    _conf_updates: dict[str, Any] = dict(
         task_serializer="json",
         accept_content=["json"],
         result_serializer="json",
@@ -70,17 +74,23 @@ try:
         redis_max_connections=20,
         result_backend_always_retry=True,
         result_backend_max_retries=5,
-        broker_transport_options={
-            "visibility_timeout": max(3600, settings.CELERY_TASK_TIME_LIMIT + 300),
-            "socket_connect_timeout": 5,
-            "socket_timeout": 5,
-        },
         visibility_timeout=max(3600, settings.CELERY_TASK_TIME_LIMIT + 300),
-        result_backend_transport_options={
+    )
+    if str(_broker_url or "").startswith(_redis_schemes):
+        _conf_updates["broker_transport_options"] = {
             "visibility_timeout": max(3600, settings.CELERY_TASK_TIME_LIMIT + 300),
             "socket_connect_timeout": 5,
             "socket_timeout": 5,
-        },
+        }
+    if str(_backend_url or "").startswith(_redis_schemes):
+        _conf_updates["result_backend_transport_options"] = {
+            "visibility_timeout": max(3600, settings.CELERY_TASK_TIME_LIMIT + 300),
+            "socket_connect_timeout": 5,
+            "socket_timeout": 5,
+        }
+
+    celery_app.conf.update(
+        **_conf_updates,
         task_routes={
             "app.workers.resume_tasks.*": {"queue": "resume_parsing"},
             "app.workers.notification_tasks.*": {"queue": "notifications"},
