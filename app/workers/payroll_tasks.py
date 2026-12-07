@@ -15,13 +15,13 @@ import asyncio
 import contextlib
 import json
 import logging
+import random
 import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 from app.core.config import settings
-from app.core.redis_client import redis_client
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +112,8 @@ def _execute_celery_coro(task_self: Any, coro: Any, *, task_label: str) -> Any:
             )
             raise
         retries = int(getattr(getattr(task_self, "request", None), "retries", 0) or 0)
-        max_retries = int(getattr(task_self, "max_retries", 3) or 3)
+        max_retries = getattr(task_self, "max_retries", 3)
+        max_retries = 3 if max_retries is None else int(max_retries)
         if retries >= max_retries:
             logger.error(
                 "Celery task %s exhausted %d retries | task_id=%s | error=%s",
@@ -122,7 +123,7 @@ def _execute_celery_coro(task_self: Any, coro: Any, *, task_label: str) -> Any:
                 exc,
             )
             raise
-        countdown = min(60, (2 ** retries) * 5)
+        countdown = random.randint(1, min(60, (2 ** retries) * 5))
         logger.warning(
             "Celery task %s hit transient error (%s), retrying in %ds (%d/%d)",
             task_label,
@@ -138,6 +139,36 @@ class PayrollJobTracker:
     """Manages job status in Redis and local memory for status polling."""
 
     PREFIX = "payroll:job:"
+
+    @classmethod
+    @asynccontextmanager
+    async def _redis(cls):
+        # Celery uses asyncio.run for each invocation: never share an async pool
+        # across those event loops or inherit an API process pool after fork.
+        from redis.asyncio import Redis
+        client = Redis.from_url(settings.REDIS_URL, decode_responses=True,
+                                socket_connect_timeout=5, socket_timeout=5,
+                                max_connections=2)
+        try:
+            yield client
+        finally:
+            await client.aclose()
+
+    @classmethod
+    async def _write(cls, job_id, job, *, required=False):
+        if not settings.USE_CELERY and not settings.is_production:
+            _IN_MEMORY_JOBS[job_id] = job
+            return
+        try:
+            async with cls._redis() as client:
+                await client.set(f"{cls.PREFIX}{job_id}", json.dumps(job), ex=86400)
+        except Exception as exc:
+            logger.warning("Payroll job status store unavailable (job_id=%s, type=%s)", job_id, type(exc).__name__)
+            if required and settings.is_production:
+                from fastapi import HTTPException
+                raise HTTPException(status_code=503, detail="Payroll job status store unavailable.") from exc
+            if not settings.is_production:
+                _IN_MEMORY_JOBS[job_id] = job
 
     @classmethod
     async def create_job(cls, job_type: str, metadata: dict[str, Any] | None = None) -> str:
@@ -157,12 +188,7 @@ class PayrollJobTracker:
             "updated_at": now,
             "metadata": metadata or {},
         }
-        _IN_MEMORY_JOBS[job_id] = job_data
-        try:
-            if getattr(redis_client, "_client", None) is not None:
-                await redis_client.set(f"{cls.PREFIX}{job_id}", json.dumps(job_data), ttl_seconds=86400)
-        except Exception as exc:
-            logger.debug("PayrollJobTracker Redis write skipped (%s): %s", job_id, exc)
+        await cls._write(job_id, job_data, required=True)
         return job_id
 
     @classmethod
@@ -203,25 +229,23 @@ class PayrollJobTracker:
             job["error"] = error
         job["updated_at"] = time.time()
 
-        _IN_MEMORY_JOBS[job_id] = job
-        try:
-            if getattr(redis_client, "_client", None) is not None:
-                await redis_client.set(f"{cls.PREFIX}{job_id}", json.dumps(job), ttl_seconds=86400)
-        except Exception as exc:
-            logger.debug("PayrollJobTracker Redis update skipped (%s): %s", job_id, exc)
+        if status in {"PROCESSING", "COMPLETED"} and error is None:
+            job["error"] = None
+        await cls._write(job_id, job)
 
     @classmethod
     async def get_job(cls, job_id: str) -> Optional[dict[str, Any]]:
         if not job_id:
             return None
-        try:
-            if getattr(redis_client, "_client", None) is not None:
-                val = await redis_client.get(f"{cls.PREFIX}{job_id}")
+        if settings.USE_CELERY or settings.is_production:
+            try:
+                async with cls._redis() as client:
+                    val = await client.get(f"{cls.PREFIX}{job_id}")
                 if val:
                     return json.loads(val)
-        except Exception as exc:
-            logger.debug("PayrollJobTracker Redis read skipped (%s): %s", job_id, exc)
-        return _IN_MEMORY_JOBS.get(job_id)
+            except Exception as exc:
+                logger.warning("Payroll job status read unavailable (job_id=%s, type=%s)", job_id, type(exc).__name__)
+        return None if settings.is_production else _IN_MEMORY_JOBS.get(job_id)
 
 
 # ── Celery Task Definitions ──────────────────────────────────────────────────
@@ -407,10 +431,10 @@ async def _async_process_payroll_run(run_id_str: str, job_id: str, company_id_st
                     session, uuid.UUID(run_id_str),
                     company_id=uuid.UUID(company_id_str) if company_id_str else None,
                 )
-                # Handle both active processing and already-completed runs.
-                # A duplicate worker may arrive after the original has already finished.
-                completed_states = {"PROCESSED", "PENDING_APPROVAL", "APPROVED", "FINALIZED", "LOCKED", "PAID"}
-                if run.status == "PROCESSING" or run.status in completed_states:
+                # Only a live competing claim can be acknowledged without posting.
+                # Completed runs are already verified by execute_run_calculation;
+                # its 409 can mean a financial reconciliation failure, not replay success.
+                if run.status == "PROCESSING":
                     return {"run_id": run_id_str, "status": run.status}
         logger.exception("Error processing payroll run %s: %s", run_id_str, e)
         await PayrollJobTracker.update_job(job_id, "FAILED", error=str(e))
@@ -613,6 +637,9 @@ def _send_or_fallback(
     fallback_coro_factory: Any,
 ) -> str:
     """Enqueue Celery task with deterministic task_id, or run tracked local asyncio fallback in dev."""
+    if settings.is_production and not settings.USE_CELERY:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=503, detail="Payroll requires a durable background worker.")
     if settings.USE_CELERY:
         from app.workers.celery_app import CELERY_AVAILABLE, celery_app
         if not CELERY_AVAILABLE or celery_app is None:

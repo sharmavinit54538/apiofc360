@@ -421,7 +421,7 @@ class StatutoryService:
             period_start_date, period_end_date, config, wages_paise,
         ) if period_start_date and period_end_date else min(wages_paise, ceiling_paise)
         higher_wage = bool(pf_higher_wage_opted)
-        eps_higher_wage = higher_wage if eps_higher_wage_opted is None else bool(eps_higher_wage_opted)
+        eps_higher_wage = bool(eps_higher_wage_opted)  # EPF consent is not EPS consent
         eps_active = is_pf_eligible if eps_membership_active is None else bool(eps_membership_active)
 
         if is_international_worker or higher_wage or not pf_wage_ceiling_applicable or full_basic:
@@ -454,7 +454,9 @@ class StatutoryService:
         else:
             employer_eps_paise = round_to_rupee_paise(Decimal(eps_wage_paise) * pension_rate)
         total_employer_12_paise = round_to_rupee_paise(Decimal(pf_wage_paise) * employer_rate)
-        employer_epf_paise = max(0, total_employer_12_paise - employer_eps_paise)
+        if employer_eps_paise > total_employer_12_paise:
+            raise ValueError("EPS diversion exceeds employer PF contribution; review statutory rates and authorization.")
+        employer_epf_paise = total_employer_12_paise - employer_eps_paise
         employer_edli_paise = round_to_rupee_paise(Decimal(edli_wage_paise) * edli_rate_dec)
         employer_admin_paise = round_to_rupee_paise(Decimal(pf_wage_paise) * admin_rate_dec)
         total_employer_pf_paise = employer_epf_paise + employer_eps_paise
@@ -891,12 +893,16 @@ class StatutoryService:
         effective_date = effective_date or kwargs.get("as_of") or kwargs.get("period_start")
         if isinstance(effective_date, str):
             effective_date = date.fromisoformat(effective_date)
-        defaults = cls._default_rule(code, effective_date)
+        if code not in cls.DEFAULT_STATE_RULES and selected_rule is None and pt_slabs is None:
+            raise ValueError(f"PT rules missing for jurisdiction {code}; statutory review required.")
+        defaults = cls._default_rule(code, effective_date) if code in cls.DEFAULT_STATE_RULES else {"pt_slabs": None}
         slabs = pt_slabs
         if slabs is None:
             slabs = cls._rule_value(selected_rule, "pt_slabs_json", "pt_slabs", "slabs", default=None)
         if slabs is None:
             slabs = defaults["pt_slabs"]
+        if slabs is None:
+            raise ValueError(f"Explicit PT slabs required for jurisdiction {code}.")
         gross = max(0, int(gross_monthly_paise or 0))
         gender_code = (gender or "MALE").strip().upper()
         if gender_code in {"M", "MALE"}:
@@ -959,13 +965,20 @@ class StatutoryService:
         """Calculate state/month-specific employee and employer LWF in paise."""
         selected_rule = rule or state_rule
         code = cls._state_code(state)
-        defaults = cls._default_rule(code)
+        if code not in cls.DEFAULT_STATE_RULES and selected_rule is None:
+            raise ValueError(f"LWF rules missing for jurisdiction {code}; statutory review required.")
+        defaults = cls._default_rule(code) if code in cls.DEFAULT_STATE_RULES else {}
+        if code not in cls.DEFAULT_STATE_RULES:
+            for field in ("lwf_employee_paise", "lwf_employer_paise", "lwf_frequency", "lwf_applicable_months"):
+                if cls._rule_value(selected_rule, field, default=None) is None:
+                    raise ValueError(f"Explicit {field} required for jurisdiction {code}.")
         gross = max(0, int(gross_monthly_paise or 0))
         frequency = str(cls._rule_value(selected_rule, "lwf_frequency", "frequency", default=defaults.get("lwf_frequency", "MONTHLY"))).upper()
         months = cls._rule_value(selected_rule, "lwf_applicable_months", "applicable_months", default=None)
         if months is None:
             months = defaults.get("lwf_applicable_months", [])
-        if not months:
+        # An explicitly empty schedule means no collection, not monthly collection.
+        if months is None:
             months = list(range(1, 13)) if frequency == "MONTHLY" else ([12] if frequency == "ANNUAL" else [6, 12])
         applicable_month = int(month) in {int(m) for m in months}
         employee = cls._rule_value(selected_rule, "lwf_employee_paise", "employee_lwf_paise", default=None)
@@ -1423,7 +1436,7 @@ class StatutoryService:
         recurring_monthly = int((Decimal(recurring_balance) / Decimal(rem)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
         bonus_tax = max(0, result["annual"] - base_result["annual"])
         one_time_due = min(balance, bonus_tax)
-        current_month_tds = recurring_monthly + one_time_due
+        current_month_tds = min(balance, recurring_monthly + one_time_due)
         return {
             "tax_regime": regime, "financial_year": financial_year,
             "annual_gross_paise": total_gross, "current_employer_gross_paise": max(0, int(annual_gross_paise or 0)),
@@ -1800,6 +1813,8 @@ class StatutoryService:
         )
         if company_id:
             ps_stmt = ps_stmt.where(Payslip.company_id == company_id, Employee.company_id == company_id)
+        # Even internal callers omitting company_id must use the period tenant.
+        ps_stmt = ps_stmt.where(Payslip.company_id == period.company_id, Employee.company_id == period.company_id)
         rows = (await session.execute(ps_stmt)).all()
         records: list[dict[str, Any]] = []
         raw_lines: list[str] = []
@@ -1845,6 +1860,11 @@ class StatutoryService:
                 period_end_date=period.end_date,
             )
             gross_paise = int(as_decimal(ps.gross_earnings or 0) * 100)
+            if strict and (
+                pf["employee_pf_paise"] != int(as_decimal(ps.employee_pf or 0) * 100)
+                or pf["total_employer_pf_paise"] != int(as_decimal(ps.employer_pf or 0) * 100)
+            ):
+                validation_errors.append({"employee_id": str(emp.id), "reason": "ECR recalculation differs from posted PF; historical rule/wage snapshot required"})
             if not uan_valid or not active or not member_active or not eligible:
                 # Legacy compatibility: retain a visibly invalid row, but never
                 # invent a contribution for an inactive/invalid member.

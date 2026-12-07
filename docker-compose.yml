@@ -28,13 +28,14 @@ services:
     restart: always
     env_file:
       - .env
-    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    # Broker queues share this instance with the cache: never evict queued tasks.
+    command: ["sh", "-c", "exec redis-server --appendonly yes --appendfsync everysec --maxmemory 128mb --maxmemory-policy noeviction --requirepass \"$$REDIS_PASSWORD\""]
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -qx PONG"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -116,6 +117,7 @@ services:
     command: celery -A app.workers.celery_app worker -Q default,resume_parsing,notifications --concurrency=1 --max-tasks-per-child=50 --loglevel=info
     environment:
       - RUN_MIGRATIONS=false
+      - USE_CELERY=true
       - ENVIRONMENT=${ENVIRONMENT:-local}
     env_file:
       - .env

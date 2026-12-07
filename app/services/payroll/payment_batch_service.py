@@ -39,6 +39,7 @@ from app.schemas.payroll_v2.runs import HeldEmployeeItem
 from app.services.payroll.attendance_integration_service import _table_available
 from app.services.payroll.audit_service import PayrollAuditService
 from app.services.payroll.money import as_decimal, paise_to_rupees, round_paise
+from app.services.payroll.bank_feed_values import bank_feed_amount_paise, missing_feed_items
 from app.services.payroll.state_machine import PayrollRunStateMachine
 
 logger = logging.getLogger(__name__)
@@ -2476,6 +2477,18 @@ class PaymentBatchService:
                 continue
             seen_item_ids.add(item.id)
 
+            amount_fields = {"amount_paise": norm_row.get("amount paise") or None,
+                             "amount": norm_row.get("amount") or None}
+            try:
+                bank_amount = bank_feed_amount_paise(amount_fields)
+                if bank_amount != int(item.amount_paise):
+                    raise ValueError("Bank amount does not match payout instruction.")
+            except ValueError as exc:
+                invalid_rows += 1
+                errors.append({"rowNumber": idx, "paymentReference": display_ref,
+                               "errorCode": "INVALID_AMOUNT", "errorMessage": str(exc)})
+                continue
+
             if status_val in {"SUCCESS", "PAID", "COMPLETED"}:
                 resolved_utr = (utr or tx_ref).strip()
                 if not resolved_utr:
@@ -2565,11 +2578,12 @@ class PaymentBatchService:
                     "error_message": err or None,
                     "payment_date": pay_date_str or None,
                     "matched": True,
+                    "amount_paise": bank_amount,
                 }
             )
 
         preview_token = f"bnk_tok_{uuid.uuid4().hex[:16]}"
-        cache_data = {"batch_id": str(batch_id), "company_id": str(batch.company_id), "rows": rows}
+        cache_data = {"batch_id": str(batch_id), "company_id": str(batch.company_id), "rows": rows, "invalid_rows": invalid_rows}
         await redis_client.set(
             f"{cls.BANK_RESP_PREFIX}{preview_token}",
             json.dumps(cache_data),
@@ -2618,7 +2632,13 @@ class PaymentBatchService:
         data = json.loads(cached)
         if data.get("batch_id") != str(batch.id):
             raise HTTPException(status_code=404, detail="Bank response preview does not belong to this batch.")
+        if "invalid_rows" not in data:
+            raise HTTPException(status_code=409, detail="Bank preview must be regenerated with amount validation.")
+        if data["invalid_rows"] and not allow_partial:
+            raise HTTPException(status_code=400, detail="Bank response contains invalid rows; correct them or explicitly apply only valid rows.")
         rows = data.get("rows", [])
+        if not rows:
+            raise HTTPException(status_code=400, detail="No validated bank response rows to apply.")
 
         res = await cls.record_payment_results(
             session=session,
@@ -2708,18 +2728,22 @@ class PaymentBatchService:
             if (item.status or "").upper() == "HELD":
                 continue
 
-            # Optional explicit amount validation (P-01): exact paise match required
-            raw_amt_paise = row.get("amount_paise") if row.get("amount_paise") is not None else row.get("amountPaise")
-            if raw_amt_paise is None and row.get("amount") is not None:
-                raw_amt_paise = round_paise(as_decimal(row.get("amount")) * 100)
-            if raw_amt_paise is not None and int(raw_amt_paise) != int(item.amount_paise):
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"Payment amount mismatch for item '{item.id}': "
-                        f"expected {item.amount_paise} paise, got {int(raw_amt_paise)} paise."
-                    ),
-                )
+            # Instruction amount and actual paid amount have distinct meanings.
+            # The API schema uses paidAmountPaise, not amountPaise.
+            try:
+                if any(row.get(key) is not None for key in ("amount_paise", "amountPaise", "amount")):
+                    if bank_feed_amount_paise(row) != int(item.amount_paise):
+                        raise ValueError("Bank instruction amount mismatch.")
+                paid_amount = row.get("paid_amount_paise")
+                if paid_amount is None:
+                    paid_amount = row.get("paidAmountPaise")
+                if paid_amount is not None:
+                    outcome = str(row.get("status") or "").strip().upper()
+                    expected = int(item.amount_paise) if outcome in {"SUCCESS", "PAID", "COMPLETED"} else 0
+                    if bank_feed_amount_paise({"amount_paise": paid_amount}) != expected:
+                        raise ValueError("Actual paid amount does not match payout outcome.")
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
 
             payslip = (
                 await session.execute(
@@ -3698,7 +3722,7 @@ class PaymentBatchService:
         if not rows:
             raise HTTPException(status_code=400, detail="At least one bank response row is required.")
         batch = await cls.get_batch(session, batch_id, lock=True, company_id=company_id)
-        if batch.status not in {"APPROVED", "FILE_GENERATED", "SUBMITTED", "PROCESSING", "PARTIAL", "PAID", "RECONCILED"}:
+        if batch.status not in {"APPROVED", "FILE_GENERATED", "SUBMITTED", "PROCESSING", "PARTIAL", "PAID", "FAILED", "RECONCILED"}:
             raise HTTPException(status_code=409, detail="Only an approved/submitted batch can be reconciled.")
         items = (
             await session.execute(
@@ -3720,6 +3744,7 @@ class PaymentBatchService:
         resolved: list[tuple[PaymentBatchItem, str, str | None, str | None, str | None]] = []
         errors: list[str] = []
         seen: set[uuid.UUID] = set()
+        seen_utrs: set[str] = set()
         for index, row in enumerate(rows, start=1):
             item = None
             item_id = row.get("item_id") or row.get("itemId")
@@ -3736,13 +3761,15 @@ class PaymentBatchService:
                     continue
                 item = matches[0] if matches else None
             if item is None:
-                if not allow_partial:
-                    errors.append(f"Row {index}: no matching payout item.")
+                errors.append(f"Row {index}: no matching payout item.")
                 continue
             if item.id in seen:
                 errors.append(f"Row {index}: duplicate payout item.")
                 continue
             seen.add(item.id)
+            if str(item.status).upper() == "HELD":
+                errors.append(f"Row {index}: held payout cannot be reconciled.")
+                continue
             raw_status = str(row.get("status") or row.get("Status") or "").strip().upper()
             if raw_status in {"SUCCESS", "COMPLETED", "PAID"}:
                 canonical_status = "PAID"
@@ -3756,19 +3783,25 @@ class PaymentBatchService:
             if canonical_status == "PAID" and not utr:
                 errors.append(f"Row {index}: UTR is required for a paid payout.")
                 continue
-            if item.status == "PAID" and (canonical_status != "PAID" or (item.utr_number and item.utr_number != utr)):
+            if str(item.status).upper() in {"PAID", "SUCCESS"} and (canonical_status != "PAID" or (item.utr_number and item.utr_number.upper() != (utr or "").upper())):
                 errors.append(f"Row {index}: a paid payout cannot be changed by a later feed.")
                 continue
             if item.repayout_batch_id and canonical_status == "PAID":
                 errors.append(f"Row {index}: a replacement instruction already exists; manual settlement review is required.")
                 continue
-            raw_amt_paise = row.get("amount_paise") if row.get("amount_paise") is not None else row.get("amountPaise")
-            if raw_amt_paise is None and row.get("amount") is not None:
-                raw_amt_paise = round_paise(as_decimal(row.get("amount")) * 100)
-            if raw_amt_paise is not None and int(raw_amt_paise) != int(item.amount_paise):
-                errors.append(f"Row {index}: amount mismatch (expected {item.amount_paise} paise, got {int(raw_amt_paise)}).")
+            try:
+                raw_amt_paise = bank_feed_amount_paise(row)
+            except ValueError as exc:
+                errors.append(f"Row {index}: {exc}")
+                continue
+            if raw_amt_paise != int(item.amount_paise):
+                errors.append(f"Row {index}: amount mismatch (expected {item.amount_paise} paise, got {raw_amt_paise}).")
                 continue
             if canonical_status == "PAID" and utr:
+                if utr.upper() in seen_utrs:
+                    errors.append(f"Row {index}: duplicate UTR in bank feed.")
+                    continue
+                seen_utrs.add(utr.upper())
                 dup_utr_item = (
                     await session.execute(
                         select(PaymentBatchItem.id).where(
@@ -3784,6 +3817,9 @@ class PaymentBatchService:
                     continue
             error_message = row.get("error_message") or row.get("reason") or row.get("Error")
             resolved.append((item, canonical_status, utr, reference, error_message))
+        missing = missing_feed_items(items, seen)
+        if missing and not allow_partial:
+            errors.append(f"{len(missing)} payable payout item(s) have no bank result.")
         if errors:
             raise HTTPException(status_code=400, detail={"code": "INVALID_BANK_FEED", "errors": errors})
         if not resolved:
@@ -3798,8 +3834,8 @@ class PaymentBatchService:
             item.utr_number = utr
             item.transaction_ref = reference or utr or item.transaction_ref
             item.payment_reference = utr or item.transaction_ref
-            item.payment_date = now if canonical_status == "PAID" else None
-            item.reconciled_at = now
+            item.payment_date = (item.payment_date or now) if canonical_status == "PAID" else None
+            item.reconciled_at = item.reconciled_at or now
             item.reconciliation_status = "RECONCILED"
             item.error_message = str(error_message)[:500] if error_message else None
             if canonical_status == "PAID":
@@ -3815,7 +3851,7 @@ class PaymentBatchService:
             if payslip and item.repayout_batch_id is None:
                 payslip.payment_status = canonical_status
                 payslip.payment_reference = utr
-                payslip.payment_date = date.today() if canonical_status == "PAID" else None
+                payslip.payment_date = (payslip.payment_date or now.date()) if canonical_status == "PAID" else None
 
             if has_ppt and batch.company_id is not None:
                 ppt_idem = f"feed:{batch.id}:item:{item.id}:{canonical_status}:{utr or 'NONE'}"
@@ -3908,10 +3944,14 @@ class PaymentBatchService:
                 retry_batch = await session.get(PaymentBatch, retry_id)
 
         old_status = batch.status
-        await cls.recompute_batch_totals(session, batch)
-        batch.status = "RECONCILED"
-        batch.reconciled_by = user_id
-        batch.reconciled_at = now
+        totals = await cls.recompute_batch_totals(session, batch)
+        batch.status = "PARTIAL" if missing or totals["pending_count"] else "RECONCILED"
+        if batch.status == "RECONCILED":
+            batch.reconciled_by = user_id
+            batch.reconciled_at = batch.reconciled_at or now
+        else:
+            batch.reconciled_by = None
+            batch.reconciled_at = None
         from app.services.payroll.run_service import PayrollRunService
         await PayrollRunService.sync_run_payment_status(
             session,
@@ -3929,7 +3969,7 @@ class PaymentBatchService:
             actor_id=user_id,
             actor_role=user_role,
             before_status=old_status,
-            after_status="RECONCILED",
+            after_status=batch.status,
             reason=f"UTR feed: {paid_count} paid, {failed_count} failed; re-payout {retry_batch.id if retry_batch else 'not required'}",
         )
         await session.commit()
@@ -3937,6 +3977,8 @@ class PaymentBatchService:
             "batch_id": str(batch.id),
             "status": batch.status,
             "updated_count": len(resolved),
+            "missing_count": len(missing),
+            "missing_item_ids": sorted(str(item_id) for item_id in missing),
             "paid_count": paid_count,
             "failed_count": failed_count,
             "repayout_batch_id": str(retry_batch.id) if retry_batch else None,

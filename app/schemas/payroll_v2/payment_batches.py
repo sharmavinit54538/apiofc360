@@ -64,6 +64,7 @@ class BankReconciliationRow(PayrollBaseModel):
     account_number: Optional[str] = Field(None, alias="accountNumber")
     transaction_ref: Optional[str] = Field(None, alias="transactionRef")
     status: str
+    amount_paise: int = Field(..., alias="amountPaise", strict=True, ge=0, le=2**63 - 1)
     utr_number: Optional[str] = Field(None, alias="utrNumber")
     error_message: Optional[str] = Field(None, alias="errorMessage")
 
@@ -157,7 +158,7 @@ class PaymentBatchResultItem(PayrollBaseModel):
     item_id: Optional[str] = Field(None, alias="itemId")
     employee_id: Optional[str] = Field(None, alias="employeeId")
     status: str
-    paid_amount_paise: Optional[int] = Field(None, alias="paidAmountPaise")
+    paid_amount_paise: Optional[int] = Field(None, alias="paidAmountPaise", strict=True, ge=0, le=2**63 - 1)
     transaction_ref: Optional[str] = Field(None, alias="transactionRef")
     utr_number: Optional[str] = Field(None, alias="utrNumber")
     payment_date: Optional[datetime] = Field(None, alias="paymentDate")

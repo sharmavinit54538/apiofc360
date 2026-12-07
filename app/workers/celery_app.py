@@ -64,13 +64,20 @@ try:
         worker_send_task_events=True,
         result_expires=86400,          # Results expire after 24 hours
         broker_connection_retry_on_startup=True,
-        broker_connection_max_retries=5,
+        broker_connection_retry=True,
+        broker_connection_max_retries=None,  # worker must recover after prolonged broker outage
+        broker_pool_limit=10,
+        redis_max_connections=20,
+        result_backend_always_retry=True,
+        result_backend_max_retries=5,
         broker_transport_options={
-            "visibility_timeout": 3600,
+            "visibility_timeout": max(3600, settings.CELERY_TASK_TIME_LIMIT + 300),
             "socket_connect_timeout": 5,
             "socket_timeout": 5,
         },
+        visibility_timeout=max(3600, settings.CELERY_TASK_TIME_LIMIT + 300),
         result_backend_transport_options={
+            "visibility_timeout": max(3600, settings.CELERY_TASK_TIME_LIMIT + 300),
             "socket_connect_timeout": 5,
             "socket_timeout": 5,
         },

@@ -2556,6 +2556,7 @@ class PayrollRunService:
         branches_by_id: dict[uuid.UUID, Branch] = {}
         entities_by_id: dict[uuid.UUID, LegalEntity] = {}
         state_rules_by_code: dict[str, StateStatutoryRule] = {}
+        tax_rules_by_regime: dict[str, Any] = {}
         loans_by_emp: dict[uuid.UUID, list[AdvanceLoan]] = {}
         installments_by_loan: dict[uuid.UUID, AdvanceLoanInstallment] = {}
         decl_by_emp: dict[uuid.UUID, EmployeeInvestmentDeclaration] = {}
@@ -2584,6 +2585,9 @@ class PayrollRunService:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
             fy_label = StatutoryService.financial_year_for_salary_payment(salary_payment_date)
+            if await _table_available(session, "financial_year_tax_rules"):
+                for regime in ("OLD", "NEW"):
+                    tax_rules_by_regime[regime] = await StatutoryService.get_financial_year_tax_rule(session, fy_label, regime, company_id=run.company_id)
             rem_months = 16 - salary_payment_date.month if salary_payment_date.month >= 4 else 4 - salary_payment_date.month
             fy_start_year = salary_payment_date.year if salary_payment_date.month >= 4 else salary_payment_date.year - 1
             fy_pairs = [(m, fy_start_year if m >= 4 else fy_start_year + 1) for m in range(4, 13)] + [
@@ -3279,23 +3283,28 @@ class PayrollRunService:
                 emp_state = StatutoryService._state_code(legacy_state)
             state_rule = state_rules_by_code.get(emp_state)
 
-            pt_res = StatutoryService.calculate_pt(
-                gross_monthly_paise=gross_paise,
-                state=emp_state,
-                month=run.period_month,
-                gender=getattr(emp, "gender", "MALE") or "MALE",
-                rule=state_rule,
-                effective_date=period_start,
-            )
-            pt_paise = pt_res["pt_paise"]
+            if run_country == "IN":
+                pt_res = StatutoryService.calculate_pt(
+                    gross_monthly_paise=gross_paise,
+                    state=emp_state,
+                    month=run.period_month,
+                    gender=getattr(emp, "gender", "MALE") or "MALE",
+                    rule=state_rule,
+                    effective_date=period_start,
+                )
+                pt_paise = pt_res["pt_paise"]
 
-            lwf_res = StatutoryService.calculate_lwf(
-                gross_monthly_paise=gross_paise,
-                state=emp_state,
-                month=run.period_month,
-                rule=state_rule,
-            )
-            employee_lwf_paise = lwf_res["employee_lwf_paise"]
+                lwf_res = StatutoryService.calculate_lwf(
+                    gross_monthly_paise=gross_paise,
+                    state=emp_state,
+                    month=run.period_month,
+                    rule=state_rule,
+                )
+                employee_lwf_paise = lwf_res["employee_lwf_paise"]
+            else:
+                pt_res = {"pt_paise": 0}
+                lwf_res = {"employee_lwf_paise": 0, "employer_lwf_paise": 0}
+                pt_paise = employee_lwf_paise = 0
 
             # Preloaded declaration & YTD salary TDS projection
             decl = decl_by_emp.get(emp.id)
@@ -3332,7 +3341,7 @@ class PayrollRunService:
             recurring_annual_gross_paise = (
                 current_recurring_monthly_paise * rem_months + prior_actual_gross_paise
                 if has_prior_history
-                else current_recurring_monthly_paise * 12
+                else current_recurring_monthly_paise * (rem_months if getattr(emp, "joining_date", None) and emp.joining_date >= date(fy_start_year, 4, 1) and emp.joining_date >= period_start else 12)
             )
             declared_ytd_paise = int(getattr(decl, "ytd_tds_paise", 0) or 0) if decl else 0
             ytd_for_projection = max(declared_ytd_paise, prior_tds_paise)
@@ -3344,6 +3353,7 @@ class PayrollRunService:
                 use_verified_declarations=bool(decl and decl.use_verified_amounts and cutoff_passed),
                 proof_cutoff_passed=cutoff_passed,
                 financial_year=fy_label,
+                tax_rule=tax_rules_by_regime.get("OLD" if str(emp_regime).upper().strip().startswith("OLD") else "NEW"),
                 current_month=salary_payment_date.month,
                 remaining_months=rem_months,
                 ytd_tds_paise=ytd_for_projection,

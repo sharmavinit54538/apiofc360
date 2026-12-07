@@ -533,8 +533,8 @@ async def test_bank_formats_and_utr_reconciliation_with_single_repayout(db):
             db, batch.id, [{"item_id": str(first.id), "status": "PAID"}], company_id=company.id,
         )
     rows = [
-        {"item_id": str(first.id), "status": "SUCCESS", "utr_number": "UTR-PAID-1"},
-        {"item_id": str(second.id), "status": "FAILED", "reason": "Account closed"},
+        {"item_id": str(first.id), "status": "SUCCESS", "utr_number": "UTR-PAID-1", "amount_paise": 10000},
+        {"item_id": str(second.id), "status": "FAILED", "reason": "Account closed", "amount_paise": 10000},
     ]
     result = await PaymentBatchService.reconcile_bank_feed(
         db, batch.id, rows, company_id=company.id, user_id=checker.id, user_role="admin",
