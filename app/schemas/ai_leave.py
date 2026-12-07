@@ -142,6 +142,7 @@ class TeamAvailabilityResponse(BaseModel):
     """Team Availability Analysis metrics."""
 
     total_employees: int = 0
+    target_date: Optional[date] = None
     available_count: int = 0
     on_leave_count: int = 0
     availability_percentage: Optional[float] = None

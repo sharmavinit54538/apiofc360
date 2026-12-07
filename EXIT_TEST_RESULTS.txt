@@ -1,0 +1,24 @@
+OFC360 EXIT MANAGEMENT TEST RESULTS
+======================================
+
+1. Baseline Exit Management Suite:
+   Command: python -m pytest app\tests\test_exit_management.py -v
+   Result: 48 collected, 45 passed, 3 failed (9.60s)
+   Failures:
+   - TestPreventFakePaidState::test_submit_fnf_sets_pending (AssertionError: Decimal('18') == Decimal('23') on legacy_projection.other_deductions)
+   - TestNoticeDaysCalculation::test_notice_days_from_attendance_not_calendar (AttributeError: MockEmployeeAttendance has no attribute 'company_id')
+   - TestPendingSalaryCalculation::test_pending_salary_from_unpaid_runs (AssertionError: gross_earnings_paise 20192308 != 0)
+
+2. New E01-E56 Remediation Regression Suite:
+   Command: python -m pytest tests\test_exit_remediation_e01_e56.py -v
+   Result: 6 collected, 6 passed (10.86s)
+   Passed:
+   - test_e18_adjust_notice_period_extension_and_buyout
+   - test_e18_adjust_notice_period_rejects_terminal_exit
+   - test_e29_complete_kt_rejects_self_handover
+   - test_e29_complete_kt_rejects_cross_tenant_recipient
+   - test_e06_hr_cannot_approve_own_exit
+   - test_e08_finance_cannot_approve_it_clearance
+
+3. Live PostgreSQL / Redis / Celery Integration Suites:
+   Status: NOT RUN (live disposable PostgreSQL/Redis/Celery infrastructure not executed in this session).

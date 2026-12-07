@@ -292,12 +292,14 @@ async def get_team_availability(
     ctx: Annotated[LeaveAssistantContext, Depends(require_leave_assistant_access)],
     service: Annotated[AILeaveService, Depends(get_ai_leave_service)],
     department_id: Optional[uuid.UUID] = Query(None),
+    target_date: Optional[date] = Query(None),
 ) -> APIResponse[TeamAvailabilityResponse]:
     """Retrieve real team, department, and shift availability metrics."""
     require_leave_manager_or_admin(ctx)
     data = await service.get_team_availability(
         company_id=ctx.company_id,
         department_id=department_id,
+        target_date=target_date,
         allowed_employee_ids=ctx.allowed_employee_ids,
     )
     return APIResponse[TeamAvailabilityResponse](
@@ -324,6 +326,8 @@ async def get_leave_trends(
     leave_type: Optional[str] = Query(None),
     leave_status: str = Query("APPROVED"),
     group_by: str = Query("monthly"),
+    location: Optional[str] = Query(None),
+    reporting_manager_id: Optional[uuid.UUID] = Query(None),
 ) -> APIResponse[LeaveTrendsResponse]:
     """Retrieve historical leave volume trends across months from PostgreSQL."""
     data = await service.get_trends(
@@ -335,6 +339,8 @@ async def get_leave_trends(
         leave_type=leave_type,
         leave_status=leave_status,
         group_by=group_by,
+        location=location,
+        reporting_manager_id=reporting_manager_id,
         allowed_employee_ids=ctx.allowed_employee_ids,
     )
     return APIResponse[LeaveTrendsResponse](
@@ -360,6 +366,8 @@ async def get_leave_analytics(
     employee_id: Optional[uuid.UUID] = Query(None),
     leave_type: Optional[str] = Query(None),
     leave_status: str = Query("APPROVED"),
+    location: Optional[str] = Query(None),
+    reporting_manager_id: Optional[uuid.UUID] = Query(None),
 ) -> APIResponse[LeaveAnalyticsResponse]:
     """Retrieve real leave performance analytics, availability rate, and peak months."""
     data = await service.get_analytics(
@@ -370,6 +378,8 @@ async def get_leave_analytics(
         employee_id=employee_id,
         leave_type=leave_type,
         leave_status=leave_status,
+        location=location,
+        reporting_manager_id=reporting_manager_id,
         allowed_employee_ids=ctx.allowed_employee_ids,
     )
     return APIResponse[LeaveAnalyticsResponse](

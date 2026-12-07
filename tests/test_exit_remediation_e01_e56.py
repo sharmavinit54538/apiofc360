@@ -123,9 +123,8 @@ async def test_e29_complete_kt_rejects_self_handover():
     service = _make_service(exit_obj)
 
     payload = KTCreate(
-        handover_to_employee_id=emp.id,
+        replacement_assigned_id=emp.id,
         projects_handed_over="Project Alpha",
-        handover_notes="Self handover",
         is_completed=True,
     )
     with pytest.raises(AppException) as exc:
@@ -143,9 +142,8 @@ async def test_e29_complete_kt_rejects_cross_tenant_recipient():
     service = _make_service(exit_obj, recipient_employee=emp_b)
 
     payload = KTCreate(
-        handover_to_employee_id=emp_b.id,
+        replacement_assigned_id=emp_b.id,
         projects_handed_over="Project Alpha",
-        handover_notes="Cross tenant handover",
         is_completed=True,
     )
     with pytest.raises(AppException) as exc:

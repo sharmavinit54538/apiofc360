@@ -686,6 +686,8 @@ class AILeaveRepository:
         employee_id: Optional[uuid.UUID] = None,
         leave_type: Optional[str] = None,
         leave_status: str = "APPROVED",
+        location: Optional[str] = None,
+        reporting_manager_id: Optional[uuid.UUID] = None,
     ) -> List[Dict[str, Any]]:
         """Compute actual leave distribution from LeaveRequest rows; returns [] if none exist."""
         cid = self._require_company_id(company_id)
@@ -700,6 +702,11 @@ class AILeaveRepository:
             filters.append(Employee.id.in_(list(allowed_employee_ids)))
         if department_id is not None:
             filters.append(Employee.department_id == department_id)
+        if location is not None:
+            filters.append(Employee.work_location == location)
+        if reporting_manager_id is not None:
+            filters.append(or_(Employee.reporting_manager_id == reporting_manager_id,
+                               Employee.manager_id == reporting_manager_id))
         if employee_id is not None:
             filters.append(Employee.id == employee_id)
         if leave_type is not None:
@@ -755,6 +762,7 @@ class AILeaveRepository:
         *,
         allowed_employee_ids: Optional[Sequence[uuid.UUID]] = None,
         department_id: Optional[uuid.UUID] = None,
+        target_date: Optional[date] = None,
     ) -> Dict[str, Any]:
         """Compute real department and shift availability from active employees and approved leaves today."""
         cid = self._require_company_id(company_id)
@@ -764,6 +772,7 @@ class AILeaveRepository:
                 "available_count": 0,
                 "on_leave_count": 0,
                 "availability_percentage": None,
+                "target_date": target_date or date.today(),
                 "department_breakdown": [],
                 "shift_breakdown": [],
             }
@@ -787,11 +796,14 @@ class AILeaveRepository:
                 "available_count": 0,
                 "on_leave_count": 0,
                 "availability_percentage": None,
+                "target_date": target_date or date.today(),
                 "department_breakdown": [],
                 "shift_breakdown": [],
             }
 
-        today = date.today()
+        today = target_date or date.today()
+        if abs((today - date.today()).days) > 366:
+            raise BadRequestException(message="Availability date must be within one year of today.")
         # Also map active effective-dated shift assignments where Employee.shift is null
         emp_ids = [r.id for r in emp_rows]
         shift_map: Dict[uuid.UUID, str] = {}
@@ -852,7 +864,7 @@ class AILeaveRepository:
             select(Attendance.employee_id, Attendance.status, Attendance.punch_verified_by)
             .where(Attendance.company_id == cid, Attendance.date == today,
                    Attendance.employee_id.in_(emp_ids))
-        )).fetchall()
+        )).fetchall() if today <= date.today() else []
         actual_present_ids = {r.employee_id for r in attendance_rows
                               if str(r.status).lower() == "present" and r.punch_verified_by != "LEAVE_APPROVAL"}
 
@@ -972,6 +984,7 @@ class AILeaveRepository:
         avail_count = len(scheduled_ids) - sum(value == Decimal("1") for value in approved_fraction.values())
         return {
             "total_employees": total_emp,
+            "target_date": today,
             "available_count": avail_count,
             "on_leave_count": on_leave_count,
             "availability_percentage": round(float(available / capacity * 100), 1) if capacity else None,
@@ -1063,6 +1076,14 @@ class AILeaveRepository:
         lb_map: Dict[Tuple[uuid.UUID, str], LeaveBalance] = {}
         for lb in lb_rows:
             lb_map[(lb.employee_id, normalize_leave_type(lb.leave_type))] = lb
+        reservation_rows = (await self.session.execute(
+            select(LeaveRequest.employee_id, LeaveRequest.leave_type,
+                   func.coalesce(func.sum(LeaveRequest.total_days), Decimal("0")))
+            .where(LeaveRequest.employee_id.in_(emp_ids), LeaveRequest.status == "PENDING")
+            .group_by(LeaveRequest.employee_id, LeaveRequest.leave_type)
+        )).fetchall()
+        reservations = {(eid, normalize_leave_type(kind)): Decimal(str(days or 0))
+                        for eid, kind, days in reservation_rows}
 
         # Fetch company-wide active leave dates & department headcount for real availability math
         dept_counts_rows = (
@@ -1121,9 +1142,14 @@ class AILeaveRepository:
 
             rem_days: Optional[float] = None
             if ep is not None:
-                rem_days = round(max(0.0, float(ep.total_days or 0) - float(ep.used_days or 0)), 1)
+                rem_days = round(max(0.0, float(Decimal(str(ep.total_days or 0))
+                                              - Decimal(str(ep.used_days or 0))
+                                              - reservations.get((r.employee_id, norm_type), Decimal("0"))
+                                              + Decimal(str(r.total_days or 0)))), 1)
             elif lb is not None:
-                rem_days = round(float(lb.remaining_days), 1)
+                rem_days = round(max(0.0, float(Decimal(str(lb.remaining_days))
+                                              - reservations.get((r.employee_id, norm_type), Decimal("0"))
+                                              + Decimal(str(r.total_days or 0)))), 1)
             # A company template does not establish an employee allocation.
 
             dept_tot = dept_headcount.get(dept_name, 0)
@@ -1502,6 +1528,8 @@ class AILeaveRepository:
         leave_type: Optional[str] = None,
         leave_status: str = "APPROVED",
         group_by: str = "monthly",
+        location: Optional[str] = None,
+        reporting_manager_id: Optional[uuid.UUID] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Aggregate actual leave duration within tenant and caller scope."""
         cid = self._require_company_id(company_id)
@@ -1531,6 +1559,11 @@ class AILeaveRepository:
             filters.append(Employee.id.in_(list(allowed_employee_ids)))
         if department_id is not None:
             filters.append(Employee.department_id == department_id)
+        if location is not None:
+            filters.append(Employee.work_location == location)
+        if reporting_manager_id is not None:
+            filters.append(or_(Employee.reporting_manager_id == reporting_manager_id,
+                               Employee.manager_id == reporting_manager_id))
         if employee_id is not None:
             filters.append(Employee.id == employee_id)
         if leave_type is not None:
@@ -1606,6 +1639,7 @@ class AILeaveRepository:
             cid, allowed_employee_ids=allowed_employee_ids, department_id=department_id,
             start_date=since, end_date=until, employee_id=employee_id,
             leave_type=leave_type, leave_status=leave_status,
+            location=location, reporting_manager_id=reporting_manager_id,
         )
 
         trends_payload = {

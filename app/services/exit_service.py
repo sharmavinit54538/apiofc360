@@ -1036,13 +1036,14 @@ class ExitService:
             if is_terminal(str(exit_obj.status or "").upper()):
                 raise AppException(message=f"Cannot update knowledge transfer for exit in terminal status '{exit_obj.status}'.", status_code=status.HTTP_409_CONFLICT)
 
-            if getattr(payload, "handover_to_employee_id", None) is not None:
-                if payload.handover_to_employee_id == exit_obj.employee_id:
+            recipient_id = getattr(payload, "replacement_assigned_id", None) or getattr(payload, "handover_to_employee_id", None)
+            if recipient_id is not None:
+                if recipient_id == exit_obj.employee_id:
                     raise AppException(
                         message="Exiting employee cannot be assigned as their own knowledge transfer recipient.",
                         status_code=status.HTTP_400_BAD_REQUEST,
                     )
-                recipient = await self.employee_repo.get_by_id(payload.handover_to_employee_id)
+                recipient = await self.employee_repo.get_by_id(recipient_id)
                 if (
                     not recipient
                     or getattr(recipient, "is_deleted", False)

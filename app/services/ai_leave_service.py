@@ -215,6 +215,7 @@ class AILeaveService:
         *,
         department_id: Optional[uuid.UUID] = None,
         allowed_employee_ids: Optional[List[uuid.UUID]] = None,
+        target_date: Optional[date] = None,
     ) -> TeamAvailabilityResponse:
         if company_id is None:
             raise AppException(message="Company context required.", status_code=403)
@@ -222,6 +223,7 @@ class AILeaveService:
             company_id=company_id,
             allowed_employee_ids=allowed_employee_ids,
             department_id=department_id,
+            target_date=target_date,
         )
         return TeamAvailabilityResponse(**data)
 
@@ -237,6 +239,8 @@ class AILeaveService:
         leave_type: Optional[str] = None,
         leave_status: str = "APPROVED",
         group_by: str = "monthly",
+        location: Optional[str] = None,
+        reporting_manager_id: Optional[uuid.UUID] = None,
     ) -> LeaveTrendsResponse:
         if company_id is None:
             raise AppException(message="Company context required.", status_code=403)
@@ -250,6 +254,8 @@ class AILeaveService:
             leave_type=leave_type,
             leave_status=leave_status,
             group_by=group_by,
+            location=location,
+            reporting_manager_id=reporting_manager_id,
         )
         return LeaveTrendsResponse(
             period=trends_raw["period"],
@@ -268,6 +274,8 @@ class AILeaveService:
         employee_id: Optional[uuid.UUID] = None,
         leave_type: Optional[str] = None,
         leave_status: str = "APPROVED",
+        location: Optional[str] = None,
+        reporting_manager_id: Optional[uuid.UUID] = None,
     ) -> LeaveAnalyticsResponse:
         if company_id is None:
             raise AppException(message="Company context required.", status_code=403)
@@ -280,6 +288,8 @@ class AILeaveService:
             employee_id=employee_id,
             leave_type=leave_type,
             leave_status=leave_status,
+            location=location,
+            reporting_manager_id=reporting_manager_id,
         )
         return LeaveAnalyticsResponse(**analytics_raw)
 
