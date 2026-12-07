@@ -360,16 +360,28 @@ class AILeaveService:
         )
         norm_type = normalize_leave_type(detail.leave_type)
         bal = next((b for b in balances if b["leave_type"] == norm_type), None)
-        rem_days = float(bal["remaining_days"]) if bal else None
+        rem_days = float(bal.get("_raw_available_days", bal["remaining_days"])) if bal else None
         if rem_days is not None and detail.status == "PENDING":
             # The balance reader includes this request in pending reservations.
             rem_days += detail.total_days
+        if rem_days is not None:
+            rem_days = max(0.0, rem_days)
 
         team_avail = await self.repo.get_team_availability(
             ctx.company_id,
             allowed_employee_ids=ctx.allowed_employee_ids,
         )
         avail_pct = team_avail.get("availability_percentage")
+        def unavailable() -> ApprovalSuggestionItem:
+            return ApprovalSuggestionItem(
+                leave_request_id=detail.id, employee_id=detail.employee_id,
+                employee_name=detail.employee_name, department=detail.department,
+                leave_type=norm_type, start_date=detail.start_date, end_date=detail.end_date,
+                total_days=detail.total_days, recommendation="ANALYSIS_UNAVAILABLE",
+                confidence_score=None, analysis_source="UNAVAILABLE",
+                reason="AI analysis is unavailable; a human must assess the request.",
+                leave_balance_remaining=rem_days, team_availability_pct=avail_pct,
+            )
         if bal is None:
             return ApprovalSuggestionItem(
                 leave_request_id=detail.id,
@@ -409,14 +421,15 @@ class AILeaveService:
             )
         except (LLMUnavailableError, ProviderRequestError, asyncio.TimeoutError) as exc:
             logger.warning("LLM leave analysis unavailable: %s", type(exc).__name__)
-            raise LLMUnavailableError(reason="AI analysis provider unavailable.", provider="llm") from exc
+            return unavailable()
         except Exception as exc:
             logger.error("Unexpected LLM failure in analyze_leave_request: %s", type(exc).__name__)
-            raise LLMUnavailableError(reason="AI analysis provider unavailable.", provider="llm") from exc
+            return unavailable()
 
         parsed = ResponseParser.extract_json_object(res_text or "")
         if not isinstance(parsed, dict):
-            raise LLMUnavailableError(reason="AI provider returned malformed analysis.", provider="llm")
+            logger.warning("LLM leave analysis returned malformed JSON")
+            return unavailable()
 
         rec = parsed.get("recommendation")
         reason = parsed.get("reason")
@@ -427,7 +440,8 @@ class AILeaveService:
             or isinstance(score, bool) or not isinstance(score, (int, float))
             or not math.isfinite(score) or not 0 <= score <= 100
         ):
-            raise LLMUnavailableError(reason="AI provider returned an invalid analysis schema.", provider="llm")
+            logger.warning("LLM leave analysis returned invalid schema")
+            return unavailable()
 
         source = "AI"
         # Deterministic policy validation overrides an unsafe AI response.

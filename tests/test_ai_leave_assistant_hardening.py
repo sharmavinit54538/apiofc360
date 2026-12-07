@@ -397,7 +397,7 @@ async def test_rbac_auth_and_self_scoping(pg_ctx) -> None:
         ).status_code == 403
         assert (
             await client.get(f"/api/v1/ai/leave/request/{lr_emp2.id}", headers=_auth_headers(emp1_user))
-        ).status_code == 403
+        ).status_code == 404
         assert (
             await client.get(f"/api/v1/ai/leave/request/{lr_emp1.id}", headers=_auth_headers(emp1_user))
         ).status_code == 200
@@ -425,7 +425,7 @@ async def test_rbac_auth_and_self_scoping(pg_ctx) -> None:
         assert "Vikram" not in json.dumps(mgr_payload)
         assert (
             await client.get(f"/api/v1/ai/leave/request/{lr_sales.id}", headers=_auth_headers(mgr_user))
-        ).status_code == 403
+        ).status_code == 404
 
         # 5. HR Admin -> company-wide scope including Engineering & Sales
         r_hr = await client.get("/api/v1/ai/leave-assistant", headers=_auth_headers(hr_user))
@@ -781,7 +781,7 @@ async def test_ai_chat_analyze_persistence_guardrails_and_503_failure(pg_ctx, mo
             "app.services.ai_leave_service.get_llm_client",
             lambda: _StubLLMClient(
                 chat_resp="Based on your R&D Annual Leave balance, you have 1.0 EARNED days remaining.",
-                complete_resp='{"recommendation": "APPROVE", "confidence_score": 88, "reason": "Request looks fine."}',
+                complete_resp='{"recommendation": "RECOMMEND_APPROVAL", "confidence_score": 88, "reason": "Request looks fine."}',
             ),
         )
         r_chat = await client.post(
@@ -814,16 +814,18 @@ async def test_ai_chat_analyze_persistence_guardrails_and_503_failure(pg_ctx, mo
             ).scalars().all()
             assert len(rows) == 1
 
-        # 2. Policy safety guardrail overrides LLM APPROVE -> REJECT when remaining balance (1.0) < requested (3.0)
+        # 2. Deterministic policy guardrail overrides an unsafe AI recommendation.
         r_analyze = await client.post(
             "/api/v1/ai/leave/analyze",
             json={"leave_request_id": str(lr.id)},
             headers=_auth_headers(hr_user),
         )
         assert r_analyze.status_code == 200
-        assert r_analyze.json()["data"]["recommendation"] == "REJECT"
+        assert r_analyze.json()["data"]["recommendation"] == "MANUAL_REVIEW_REQUIRED"
+        assert r_analyze.json()["data"]["analysis_source"] == "DETERMINISTIC_ONLY"
+        assert r_analyze.json()["data"]["confidence_score"] is None
 
-        # 3. Failing / offline LLM raises clean 503 LLMUnavailableError instead of returning fake APPROVE/answer
+        # 3. Failing / offline LLM returns explicit unavailability, never fake approval.
         monkeypatch.setattr(
             "app.services.ai_leave_service.get_llm_client",
             lambda: _StubLLMClient(raise_exc=LLMUnavailableError(reason="Ollama offline", provider="ollama")),
@@ -840,7 +842,21 @@ async def test_ai_chat_analyze_persistence_guardrails_and_503_failure(pg_ctx, mo
             json={"leave_request_id": str(lr.id)},
             headers=_auth_headers(hr_user),
         )
-        assert r_analyze_503.status_code == 503
+        assert r_analyze_503.status_code == 200
+        assert r_analyze_503.json()["data"]["recommendation"] == "ANALYSIS_UNAVAILABLE"
+        assert r_analyze_503.json()["data"]["analysis_source"] == "UNAVAILABLE"
+        assert r_analyze_503.json()["data"]["confidence_score"] is None
+
+        monkeypatch.setattr(
+            "app.services.ai_leave_service.get_llm_client",
+            lambda: _StubLLMClient(complete_resp='{"recommendation":"APPROVE","confidence_score":95,"reason":"unsafe"}'),
+        )
+        invalid_ai = await client.post(
+            "/api/v1/ai/leave/analyze", json={"leave_request_id": str(lr.id)},
+            headers=_auth_headers(hr_user),
+        )
+        assert invalid_ai.status_code == 200
+        assert invalid_ai.json()["data"]["recommendation"] == "ANALYSIS_UNAVAILABLE"
 
         # Empty LLM string -> also clean 503 (not fake success)
         monkeypatch.setattr(
@@ -890,3 +906,62 @@ async def test_ai_chat_analyze_persistence_guardrails_and_503_failure(pg_ctx, mo
             co_hols = await agent.get_upcoming_holidays(co.id)
             assert [h["name"] for h in co_hols] == ["Quantum Symposium"]
             assert await agent.get_upcoming_holidays(None) == []
+
+
+async def test_forecast_trends_and_fractional_capacity_from_postgres(pg_ctx) -> None:
+    session, _ = pg_ctx
+    co = await _make_company(session, "Capacity Lab")
+    hr = await _make_user(session, company_id=co.id, role=UserRole.HR_ADMIN, name="Capacity HR")
+    employees = []
+    for idx in range(3):
+        user = await _make_user(session, company_id=co.id, role=UserRole.EMPLOYEE, name=f"Capacity {idx}")
+        employees.append(await _make_employee(
+            session, company_id=co.id, user=user, emp_code=f"CAP-{idx}",
+            first_name=f"Cap{idx}", last_name="Tester", department="Operations",
+        ))
+    session.add(CompanySettings(
+        id=uuid.uuid4(), company_id=co.id,
+        working_days=["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"],
+    ))
+    today = date.today()
+    session.add_all([
+        LeaveRequest(id=uuid.uuid4(), employee_id=employees[0].id, leave_type="SICK",
+                     start_date=today, end_date=today, total_days=Decimal("1.0"),
+                     reason="Current illness", status="APPROVED"),
+        LeaveRequest(id=uuid.uuid4(), employee_id=employees[1].id, leave_type="CASUAL",
+                     start_date=today, end_date=today, total_days=Decimal("0.5"),
+                     duration_type="FIRST_HALF", reason="Morning appointment", status="APPROVED"),
+        LeaveRequest(id=uuid.uuid4(), employee_id=employees[2].id, leave_type="CASUAL",
+                     start_date=today, end_date=today, total_days=Decimal("1.0"),
+                     reason="Pending appointment", status="PENDING"),
+    ])
+    await session.commit()
+
+    async with AsyncClient(transport=ASGITransport(app=fastapi_app), base_url="http://test") as client:
+        headers = _auth_headers(hr)
+        availability = (await client.get("/api/v1/ai/leave/team-availability", headers=headers)).json()["data"]
+        assert availability["scheduled_capacity"] == 3.0
+        assert availability["available_capacity"] == 1.5
+        assert availability["availability_percentage"] == 50.0
+        assert availability["projected_availability_percentage"] == pytest.approx(16.7, abs=0.1)
+        assert availability["approved_full_day_leave"] == 1
+        assert availability["approved_half_day_leave"] == 1
+        assert availability["pending_leave"] == 1
+
+        forecast = (await client.get(
+            "/api/v1/ai/leave/forecast", headers=headers,
+            params={"group_by": "daily", "days_ahead": 1},
+        )).json()["data"]
+        assert forecast["status"] == "OBSERVED_ONLY"
+        assert forecast["data"][0]["confirmed_employee_absences"] == 2
+        assert forecast["data"][0]["pending_requests"] == 1
+        assert forecast["data"][0]["predicted_additional_absences"] is None
+        assert forecast["data"][0]["expected_leave_days"] == 1.5
+
+        trends = (await client.get(
+            "/api/v1/ai/leave/trends", headers=headers,
+            params={"start_date": today.isoformat(), "end_date": today.isoformat(),
+                    "group_by": "daily", "leave_status": "APPROVED"},
+        )).json()["data"]
+        assert trends["data"][0]["leave_count"] == 2
+        assert trends["data"][0]["days_sum"] == 1.5

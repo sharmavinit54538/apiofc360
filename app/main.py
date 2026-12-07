@@ -50,6 +50,7 @@ from app.api.hr_admin_onboarding import router as hr_admin_onboarding_router
 from app.api.sidebar import router as sidebar_router
 from app.routers.notifications import router as core_notifications_router
 from app.api.departments import router as departments_router
+from app.api.leave_policy_assignments import router as leave_policy_assignments_router
 from app.api.hr_interview_dashboard import router as hr_interview_dashboard_router
 from app.api.file_downloads import router as file_downloads_router
 
@@ -764,6 +765,9 @@ def create_app() -> FastAPI:
     
     # Authenticated file downloads for private uploads (onboarding, connect)
     app.include_router(file_downloads_router)
+    
+    # Leave Policy Assignments
+    app.include_router(leave_policy_assignments_router, prefix="/api")
     
     # ── HR Interview Dashboard ──────────────────────────────────────────────
     app.include_router(hr_interview_dashboard_router, prefix="/api")

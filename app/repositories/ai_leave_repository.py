@@ -451,6 +451,7 @@ class AILeaveRepository:
             pend = pending_map.get(ltype, 0.0)
             rem = max(0.0, alloc - used - pend)
             by_type[ltype] = {
+                "_raw_available_days": alloc - used - pend,
                 "leave_type": ltype,
                 "allocated_days": round(alloc, 1),
                 "carried_forward_days": 0.0,
@@ -481,6 +482,7 @@ class AILeaveRepository:
             base_rem = float(lb.remaining_days)
             rem = max(0.0, base_rem - pend)
             by_type[ltype] = {
+                "_raw_available_days": base_rem - pend,
                 "leave_type": ltype,
                 "allocated_days": round(alloc, 1),
                 "carried_forward_days": round(cf, 1),
@@ -1465,8 +1467,9 @@ class AILeaveRepository:
                         pending_ids.add(r.id)
             predicted = None
             if qualified:
-                predicted = sum((hist_daily_avg.get((w_start + timedelta(days=n)).month, Decimal("0"))
-                                 for n in range((w_end - w_start).days + 1)), Decimal("0"))
+                baseline = sum((hist_daily_avg.get((w_start + timedelta(days=n)).month, Decimal("0"))
+                                for n in range((w_end - w_start).days + 1)), Decimal("0"))
+                predicted = max(Decimal("0"), baseline - confirmed_days)
             expected = confirmed_days + (predicted or Decimal("0"))
             top_dept = max(dept_days.items(), key=lambda x: x[1])[0] if dept_days else None
             points.append({
@@ -1486,7 +1489,7 @@ class AILeaveRepository:
             "group_by": group_by,
             "has_data": bool(upcoming_rows) or qualified,
             "data": points,
-            "status": "FORECAST_AVAILABLE" if qualified else "INSUFFICIENT_DATA",
+            "status": "FORECAST_AVAILABLE" if qualified else ("OBSERVED_ONLY" if upcoming_rows else "INSUFFICIENT_DATA"),
             "historical_request_count": hist_count,
             "prediction_uncertainty": "Historical monthly mean; uncalibrated" if qualified else None,
             "methodology": "Confirmed approved leave and separate pending requests; historical monthly mean only with at least 12 requests across multiple years.",

@@ -12,7 +12,7 @@ Provides comprehensive transaction-safe business logic for:
 from __future__ import annotations
 
 import base64
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import html
 import logging
@@ -1361,15 +1361,26 @@ class HRAdminOnboardingService:
         )
 
     async def update_leave_policy(
-        self, company_id: uuid.UUID, policy_id: uuid.UUID, payload: LeavePolicyUpdateInput
+        self, company_id: uuid.UUID, policy_id: uuid.UUID, payload: LeavePolicyUpdateInput, actor_id: uuid.UUID | None = None
     ) -> LeavePolicyResponse:
-        """Update leave policy."""
+        """Update leave policy with version history."""
+        from app.services.leave_policy_version_service import LeavePolicyVersionService
+        
         res = await self.session.execute(
             select(LeavePolicy).where(LeavePolicy.id == policy_id, LeavePolicy.company_id == company_id)
         )
         p = res.scalar_one_or_none()
         if not p:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Leave policy not found.")
+
+        # Create version snapshot before changes
+        version_service = LeavePolicyVersionService(self.session)
+        await version_service.create_version_snapshot(
+            p, 
+            changed_by=actor_id, 
+            change_reason="Policy updated via HR Admin",
+            effective_from=date.today(),
+        )
 
         if payload.name:
             clean = payload.name.strip()
