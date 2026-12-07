@@ -6,7 +6,6 @@ import uuid
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
-from fastapi import Header
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
@@ -43,9 +42,7 @@ from app.schemas.payroll_v2.payment_batches import (
 from app.schemas.payroll_v2.runs import HeldEmployeeItem
 from app.services.payroll.idempotency_service import require_idempotency_key
 from app.services.payroll.payment_batch_service import PaymentBatchService
-from app.services.payroll.payout_provider_adapter import BankFilePayoutAdapter, RazorpayXPayoutAdapter
-
-webhook_router = APIRouter(tags=["Payroll v2 - Payment Webhooks"])
+from app.services.payroll.payout_provider_adapter import BankFilePayoutAdapter
 
 
 async def _payment_batch_scope(
@@ -109,11 +106,11 @@ async def get_eligible_payroll_runs(
     return _ok(runs, "Eligible payroll runs retrieved successfully")
 
 
-@router.get("/payment-batches/capabilities", summary="Get salary disbursement provider capabilities")
+@router.get("/payment-batches/capabilities", summary="Get salary disbursement capabilities (bank-file mode)")
 async def get_payout_provider_capabilities(claims: Claims = None):
     _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_PAYMENT_INITIATE, PAYROLL_PAYMENT_RECONCILE)
     _require_tenant_id(claims)
-    adapters = [BankFilePayoutAdapter().capability(), RazorpayXPayoutAdapter().capability()]
+    adapters = [BankFilePayoutAdapter().capability()]
     return _ok(
         [
             {
@@ -129,7 +126,7 @@ async def get_payout_provider_capabilities(claims: Claims = None):
             }
             for c in adapters
         ],
-        "Payout provider capabilities retrieved",
+        "Bank-file disbursement capabilities retrieved",
     )
 
 
@@ -831,56 +828,35 @@ async def export_payment_batch_reconciliation_report(
     )
 
 
-@router.post("/payment-batches/{batchId}/dispatch-psp", summary="Dispatch approved payment batch via configured PSP API")
-async def dispatch_batch_via_psp(
-    batchId: uuid.UUID,
-    provider_code: str = Query("RAZORPAYX"),
-    claims: Claims = None,
-    db: AsyncSession = Depends(get_db_session),
-):
-    _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
-    c_uuid = _require_tenant_id(claims)
-    result = await PaymentBatchService.dispatch_via_provider(
-        db,
-        batchId,
-        provider_code=provider_code,
-        company_id=c_uuid,
-        user_id=_uid(claims),
-        user_role=_role(claims),
+@router.post(
+    "/payment-batches/{batchId}/dispatch-psp",
+    deprecated=True,
+    include_in_schema=False,
+    summary="Retired direct PSP payout endpoint",
+)
+async def dispatch_batch_via_psp(batchId: uuid.UUID):
+    del batchId
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "code": "DIRECT_PSP_PAYOUT_RETIRED",
+            "message": "Automated direct PSP salary payouts have been retired. Use bank-file generation and UTR reconciliation.",
+        },
     )
-    return _ok(result, "Payment batch dispatched via PSP")
 
 
-@router.post("/payment-batches/{batchId}/sync-psp-status", summary="Poll PSP status for PROCESSING/UNKNOWN batch items")
-async def sync_batch_psp_status(
-    batchId: uuid.UUID,
-    claims: Claims = None,
-    db: AsyncSession = Depends(get_db_session),
-):
-    _require_payroll_permission(claims, PAYROLL_PAYMENT_RECONCILE)
-    c_uuid = _require_tenant_id(claims)
-    result = await PaymentBatchService.sync_provider_payout_statuses(
-        db,
-        batchId,
-        company_id=c_uuid,
-        user_id=_uid(claims),
-        user_role=_role(claims),
+@router.post(
+    "/payment-batches/{batchId}/sync-psp-status",
+    deprecated=True,
+    include_in_schema=False,
+    summary="Retired direct PSP status sync endpoint",
+)
+async def sync_batch_psp_status(batchId: uuid.UUID):
+    del batchId
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "code": "DIRECT_PSP_PAYOUT_RETIRED",
+            "message": "Automated direct PSP status sync has been retired. Use manual bank statement / UTR reconciliation.",
+        },
     )
-    return _ok(result, "PSP payout status sync complete")
-
-
-@webhook_router.post("/payment-batches/webhooks/{provider}", summary="Receive HMAC-signed salary payout provider webhook")
-async def receive_payout_provider_webhook(
-    provider: str,
-    request: Request,
-    x_razorpay_signature: Optional[str] = Header(None, alias="X-Razorpay-Signature"),
-    db: AsyncSession = Depends(get_db_session),
-):
-    raw_body = await request.body()
-    result = await PaymentBatchService.process_provider_webhook(
-        db,
-        provider_code=provider,
-        raw_body=raw_body,
-        signature=x_razorpay_signature,
-    )
-    return _ok(result, "Webhook event handled")

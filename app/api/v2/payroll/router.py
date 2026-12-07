@@ -26,7 +26,7 @@ from app.api.v2.payroll.employee_payroll import router as employee_payroll_route
 from app.api.v2.payroll.full_and_final import router as full_and_final_router
 from app.api.v2.payroll.monitoring import router as monitoring_router
 from app.api.v2.payroll.pay_components import router as pay_components_router
-from app.api.v2.payroll.payment_batches import router as payment_batches_router, webhook_router as payment_webhook_router
+from app.api.v2.payroll.payment_batches import router as payment_batches_router
 from app.api.v2.payroll.payslips import router as payslips_router
 from app.api.v2.payroll.reports import router as reports_router
 from app.api.v2.payroll.runs import router as runs_router
@@ -98,7 +98,6 @@ router.include_router(full_and_final_router)
 router.include_router(payslips_router)
 router.include_router(pay_components_router)
 router.include_router(payment_batches_router)
-router.include_router(payment_webhook_router)
 router.include_router(monitoring_router)
 router.include_router(reports_router)
 router.include_router(runs_router)

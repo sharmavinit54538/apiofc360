@@ -59,7 +59,17 @@ def test_isolated_payroll_v2_router_openapi_paths():
         "/api/v2/payroll/statutory/returns/lwf",
         "/api/v2/payroll/statutory/returns/tds-quarterly",
         "/api/v2/payroll/statutory/returns/gratuity",
+        "/api/v2/payroll/payment-batches/capabilities",
+        "/api/v2/payroll/payment-batches/{batchId}/bank-file",
         "/api/v2/payroll/payment-batches/{batchId}/reconcile",
         "/api/v2/payroll/full-and-final/{fnfId}/finalize",
     ):
         assert required in spec["paths"]
+
+    # Retired direct PSP payout and webhook routes must not appear in published OpenAPI
+    for retired in (
+        "/api/v2/payroll/payment-batches/{batchId}/dispatch-psp",
+        "/api/v2/payroll/payment-batches/{batchId}/sync-psp-status",
+        "/api/v2/payroll/payment-batches/webhooks/{provider}",
+    ):
+        assert retired not in spec["paths"]

@@ -122,7 +122,7 @@ async def get_payroll_monitoring_health(
     if failed_runs > 0:
         alerts.append({"severity": "MEDIUM", "code": "FAILED_PAYROLL_RUNS", "count": failed_runs, "message": "Payroll runs in FAILED state require review."})
     if unknown_payout_items > 0:
-        alerts.append({"severity": "CRITICAL", "code": "UNKNOWN_PAYOUT_ITEMS", "count": unknown_payout_items, "message": "Payout items in UNKNOWN state require provider/bank reconciliation before retry."})
+        alerts.append({"severity": "CRITICAL", "code": "UNKNOWN_PAYOUT_ITEMS", "count": unknown_payout_items, "message": "Legacy unconfirmed payout items require manual bank-statement / UTR reconciliation before retry."})
     if failed_payment_items > 0:
         alerts.append({"severity": "MEDIUM", "code": "FAILED_PAYMENT_ITEMS", "count": failed_payment_items, "message": "Unreplaced failed salary payout items require re-payout review."})
     if not ca_gate.get("release_approved"):

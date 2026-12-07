@@ -1385,7 +1385,7 @@ class PayrollFinancialReversal(Base):
 
 
 class PayoutWebhookEvent(Base):
-    """Durable deduplication and audit ledger for signed salary-payout PSP webhooks."""
+    """Legacy read-only archive table for retired PSP webhook events; retained for historical audit and migration parity."""
 
     __tablename__ = "payout_webhook_events"
     __table_args__ = (
