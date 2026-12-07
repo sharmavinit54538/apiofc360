@@ -229,11 +229,18 @@ class FullAndFinalService:
         return breakup
 
     @classmethod
-    def _require_reconciled_breakup(cls, settlement):
+    def _require_reconciled_breakup(cls, settlement, *, gratuity_authorized=False):
         breakup = cls._validate_snapshot(settlement)
         # Phase one has no FnF posting adapter. Withheld amounts are NOT evidence
         # of bank payment and cannot be silently treated as reconciled.
         blockers = set(breakup["finalization_blockers"])
+        from app.services.payroll.fnf_gratuity_values import gratuity_posting_blockers
+        blockers.update(gratuity_posting_blockers(breakup))
+        if gratuity_authorized:
+            # Only the DB-backed path can set this argument. Entitlement does
+            # not attest tax, final statutory reconciliation or other sources.
+            from app.services.payroll.gratuity_authorization_service import ATTESTABLE
+            blockers.difference_update(ATTESTABLE | {'GRATUITY_VERIFIED_ENTITLEMENT_REQUIRED'})
         if breakup["withheld_financial_sources"]:
             blockers.add("WITHHELD_FINANCIAL_SOURCES_REQUIRE_RECONCILIATION")
         if breakup["financial_sources"]:
@@ -248,6 +255,18 @@ class FullAndFinalService:
             })
         if settlement.net_payable_paise <= 0:
             raise HTTPException(status_code=409, detail="Zero/negative settlement requires a separate authorized closure workflow.")
+
+    @classmethod
+    async def _require_reconciled_for_posting(cls, session, settlement):
+        br = getattr(settlement, 'settlement_breakup', None)
+        if isinstance(br, dict) and type(br.get('gratuity_paise')) is int and br['gratuity_paise'] > 0:
+            from app.services.payroll.gratuity_authorization_service import current_authorization
+            if (session.get_bind().dialect.name == 'postgresql' and
+                    await session.scalar(text("SELECT to_regclass('fnf_gratuity_authorizations')"))):
+                authorization = await current_authorization(session, settlement)
+                if authorization is not None:
+                    return cls._require_reconciled_breakup(settlement, gratuity_authorized=True)
+        return cls._require_reconciled_breakup(settlement)
 
     @classmethod
     async def _assert_current_snapshot(cls, session, settlement):
@@ -559,28 +578,46 @@ class FullAndFinalService:
         user_role: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> FullAndFinalSettlement:
-        cls._require_actor(user_id)
-        settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
-        old_status = settlement.status
-        FnFStateMachine.assert_transition(old_status, "FINALIZED", context="finalize_settlement")
+        # This command owns the transaction. A failure must not leave partial
+        # settlement/exit/audit writes available for a later caller commit.
+        try:
+            cls._require_actor(user_id)
+            settlement = await cls.get_settlement(session, fnf_id, company_id=company_id, lock=True)
+            old_status = settlement.status
+            FnFStateMachine.assert_transition(old_status, "FINALIZED", context="finalize_settlement")
 
-        # Maker-checker: finalization cannot be performed by the original maker/creator alone
-        from app.services.fnf_calculation_service import FnfCalculationService
-        await FnfCalculationService.enforce_settlement_maker_checker(
-            session,
-            settlement=settlement,
-            approver_id=user_id,
-            actor_role=user_role,
-            action="FINALIZE",
-        )
+            # Maker-checker: finalization cannot be performed by the original maker/creator alone
+            from app.services.fnf_calculation_service import FnfCalculationService
+            await FnfCalculationService.enforce_settlement_maker_checker(
+                session,
+                settlement=settlement,
+                approver_id=user_id,
+                actor_role=user_role,
+                action="FINALIZE",
+            )
 
-        cls._require_reconciled_breakup(settlement)
-        # Same transaction lock as regular payroll. Recompute after acquiring
-        # it, not before; do not release until settlement commit or rollback.
-        from app.services.payroll.salary_ownership_service import SalaryOwnershipService
-        await SalaryOwnershipService.acquire(session, company_id=settlement.company_id,
-            start=settlement.last_working_date, end=settlement.last_working_date)
-        await cls._assert_current_snapshot(session, settlement)
+            await cls._require_reconciled_for_posting(session, settlement)
+            # Same transaction lock as regular payroll. Recompute after acquiring
+            # it, not before; do not release until settlement commit or rollback.
+            from app.services.payroll.salary_ownership_service import SalaryOwnershipService
+            await SalaryOwnershipService.acquire(session, company_id=settlement.company_id,
+                start=settlement.last_working_date, end=settlement.last_working_date)
+            await cls._assert_current_snapshot(session, settlement)
+            await cls._write_finalization(session, settlement, notes=notes, user_id=user_id,
+                                          user_role=user_role, old_status=old_status)
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+        await session.refresh(settlement)
+        return settlement
+
+    @classmethod
+    async def _write_finalization(cls, session, settlement, *, notes, user_id, user_role, old_status):
+        """Shared status, exit projection and audit writes; caller owns transaction.
+
+        Call only after source, actor, snapshot and payment-state validation.
+        """
         settlement.status = "FINALIZED"
         settlement.finalized_by = user_id
         settlement.finalized_at = datetime.now(UTC)
@@ -630,7 +667,7 @@ class FullAndFinalService:
         # A coordinated reservation protocol with regular payroll is required.
         # _require_reconciled_breakup rejects any shared/unverified sources.
 
-        await PayrollAuditService.log_event(
+        audit = await PayrollAuditService.log_event(
             session=session,
             entity_type="FullAndFinalSettlement",
             entity_id=settlement.id,
@@ -642,8 +679,31 @@ class FullAndFinalService:
             after_status="FINALIZED",
             reason=notes or "Finalized F&F settlement",
         )
-        await session.commit()
-        await session.refresh(settlement)
+        from sqlalchemy import inspect
+        if not inspect(audit).persistent:
+            raise HTTPException(status_code=503, detail="Finalization audit could not be persisted; rollback required.")
+
+    @classmethod
+    async def finalize_remaining_review(cls, session, *, company_id, fnf_id, actor_id, period_id):
+        """Exercise real finalization writes atomically with remaining-source review posting.
+
+        No route or production authorization. Adapter verifies the disposable DB,
+        synthetic snapshot, maker/checker and exact source ownership. No bank payment.
+        """
+        from app.services.payroll.fnf_remaining_posting_service import FnfRemainingPostingService
+        from app.models.user import User
+        from app.services.fnf_calculation_service import FnfCalculationService
+        async with FnfRemainingPostingService.posting_transaction(session,
+            company_id=company_id, fnf_id=fnf_id, actor_id=actor_id, period_id=period_id) as settlement:
+            old_status = settlement.status
+            FnFStateMachine.assert_transition(old_status, "FINALIZED", context="finalize_remaining_review")
+            actor = await session.get(User, actor_id)
+            role = str(getattr(actor.role, 'value', actor.role))
+            await FnfCalculationService.enforce_settlement_maker_checker(session, settlement=settlement,
+                approver_id=actor_id, actor_role=role, action="FINALIZE")
+            await cls._write_finalization(session, settlement, notes="Disposable remaining-source review",
+                                          user_id=actor_id, user_role=role, old_status=old_status)
+        # Explicitly no commit; the caller may verify and roll back all writes.
         return settlement
 
     @classmethod
@@ -666,7 +726,7 @@ class FullAndFinalService:
         if str(settlement.payment_status or "").upper() == "PAID":
             raise HTTPException(status_code=409, detail="FnF settlement has already been paid.")
 
-        cls._require_reconciled_breakup(settlement)
+        await cls._require_reconciled_for_posting(session, settlement)
         if not await _table_available(session, "payroll_payment_transactions"):
             raise HTTPException(status_code=503, detail="Payment ledger unavailable.")
         if int(settlement.paid_amount_paise or 0) != 0:
@@ -758,7 +818,7 @@ class FullAndFinalService:
             raise HTTPException(status_code=409, detail=f"Payment not allowed in status {old_status}.")
         if settlement.payment_status == "PAID" or int(settlement.paid_amount_paise or 0) != 0:
             raise HTTPException(status_code=409, detail="Existing payment requires reconciliation.")
-        cls._require_reconciled_breakup(settlement)
+        await cls._require_reconciled_for_posting(session, settlement)
         if not str(evidence_notes or "").strip():
             raise HTTPException(status_code=422, detail="Authorized bank reconciliation evidence is required.")
         if payment_date_val is None:
@@ -984,5 +1044,13 @@ class FullAndFinalService:
             f"Net Settlement Payable:  Rs. {paise_to_rupees(int(settlement.net_payable_paise or 0)):,.2f}\n"
             f"===================================\n"
         )
+        report = br.get("statutory_history_review")
+        if isinstance(report, dict):
+            statement_text += "\nSTATUTORY HISTORY REVIEW (not remittance proof)\n"
+            for line in report.get("lines", []):
+                statement_text += (f"{line['component']}: observed prior paise={line['observed_history_paise']}; "
+                    f"FnF estimate paise={line['fnf_estimate_paise']}; "
+                    f"assessment delta paise={line['delta_paise']}; {line['status']}\n")
+            statement_text += f"Missing history months: {report.get('missing_months', [])}\n"
         filename = f"FnF_Statement_{settlement.id}.txt"
         return statement_text.encode("utf-8"), filename

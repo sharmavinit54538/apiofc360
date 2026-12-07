@@ -15,8 +15,11 @@ logger = logging.getLogger(__name__)
 
 async def process_due_announcements_once(session_factory: Any = AsyncSessionLocal) -> dict[str, int]:
     """Process due scheduled publications and elapsed expirations across all active companies."""
-    async with session_factory() as db:
-        return await CommunicationService.process_due_scheduled_and_expired_for_session(db)
+    from app.services.scheduled_job_guard import guarded_poll
+    async def execute():
+        async with session_factory() as db:
+            return await CommunicationService.process_due_scheduled_and_expired_for_session(db)
+    return await guarded_poll(session_factory, 'announcement_recovery', execute, {'published': 0, 'expired': 0})
 
 
 if celery_app is not None:

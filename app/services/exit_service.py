@@ -1323,24 +1323,11 @@ class ExitService:
         """Copy display fields from Payroll V2; never calculate or pay here."""
         breakup = payroll_fnf.settlement_breakup if isinstance(payroll_fnf.settlement_breakup, dict) else {}
 
-        def amount(key: str) -> Decimal:
-            return Decimal(str(breakup.get(key, 0) or 0))
-
+        from app.services.payroll.legacy_projection_values import amounts
+        projected = amounts(breakup)
         legacy_fnf.payroll_settlement_id = payroll_fnf.id
-        legacy_fnf.last_salary = amount("last_salary")
-        legacy_fnf.pending_salary = amount("pending_salary")
-        legacy_fnf.leave_encashment = amount("leave_encashment")
-        legacy_fnf.gratuity = amount("gratuity")
-        legacy_fnf.bonus = amount("bonus")
-        legacy_fnf.incentives = amount("incentives")
-        legacy_fnf.recoveries = Decimal("0.00")
-        legacy_fnf.notice_recovery = amount("notice_recovery")
-        legacy_fnf.asset_recovery = amount("asset_recovery")
-        legacy_fnf.loan_recovery = amount("total_loan_recovery_paise") / Decimal("100")
-        legacy_fnf.other_deductions = sum(
-            (amount(key) for key in ("salary_advance_recovery", "statutory_pf", "statutory_esi", "professional_tax", "tds", "other_deductions")),
-            Decimal("0.00"),
-        )
+        for field, value in projected.items():
+            setattr(legacy_fnf, field, value)
         legacy_fnf.net_payable_amount = Decimal(int(payroll_fnf.net_payable_paise or 0)) / Decimal("100")
         legacy_fnf.payment_status = "PAID" if str(payroll_fnf.payment_status or "").upper() == "PAID" else "PENDING"
         legacy_fnf.payment_date = payroll_fnf.payment_date
@@ -1349,6 +1336,8 @@ class ExitService:
         legacy_fnf.payment_utr = payroll_fnf.payment_utr
         legacy_fnf.payment_confirmed_by = payroll_fnf.payment_confirmed_by
         legacy_fnf.payment_confirmed_at = payroll_fnf.payment_confirmed_at
+        if getattr(payroll_fnf, "payment_evidence", None) is not None:
+            legacy_fnf.payment_remarks = payroll_fnf.payment_evidence
         legacy_fnf.statement_path = payroll_fnf.statement_path
         legacy_fnf.statement_hash = payroll_fnf.settlement_sheet_hash
         legacy_fnf.settlement_breakup = breakup

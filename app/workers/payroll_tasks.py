@@ -372,8 +372,11 @@ async def _payroll_worker_session():
 async def _async_recover_abandoned_payroll_runs():
     from app.services.payroll.run_service import PayrollRunService
 
-    async with _payroll_worker_session() as session:
-        return await PayrollRunService.recover_abandoned_runs(session)
+    from app.services.scheduled_job_guard import guarded_poll
+    async def execute():
+        async with _payroll_worker_session() as session:
+            return await PayrollRunService.recover_abandoned_runs(session)
+    return await guarded_poll(_payroll_worker_session, 'payroll_claim_recovery', execute, [])
 
 
 async def _async_process_payroll_run(run_id_str: str, job_id: str, company_id_str: str | None = None):

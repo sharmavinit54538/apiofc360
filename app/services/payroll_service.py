@@ -513,6 +513,10 @@ class PayrollService:
         """Process full salary computation for a PayCycle - OPTIMIZED with batch loading."""
         from app.services.payroll.legacy_award_guard import require_tenant
         require_tenant(cycle.company_id)
+        from app.services.payroll.legacy_salary_guard import guard_legacy_period
+        from app.services.payroll.salary_ownership_service import SalaryOwnershipService
+        start, end = await guard_legacy_period(self.db, company_id=cycle.company_id,
+            year=cycle.period_year, month=cycle.period_month, cycle_id=cycle.id)
         config_stmt = select(StatutoryComplianceConfig).where(
             StatutoryComplianceConfig.is_active == True  # noqa: E712
         )
@@ -569,6 +573,8 @@ class PayrollService:
             await self.db.refresh(cycle)
             return cycle
 
+        await SalaryOwnershipService.assert_no_finalized_fnf(self.db, company_id=cycle.company_id,
+            employee_ids=[emp.id for emp in employees], start=start, end=end)
         # Ensure matching PayrollRun exists for FK integrity
         from app.models.payroll import PayrollRun
         run_res = await self.db.execute(select(PayrollRun).where(PayrollRun.id == cycle.id))
@@ -750,6 +756,8 @@ class PayrollService:
 
             total_ded = employee_pf + employee_esi + professional_tax + tds + vol_deductions + loan_emi_total
             net_pay = gross_earnings - total_ded
+            if net_pay < 0:
+                raise ValidationException(message="Negative net salary requires reconciliation before posting.")
 
             payslip_serial_base += 1
             payslip_no = f"PAY-{cycle.period_year}{cycle.period_month:02d}-{payslip_serial_base:05d}"

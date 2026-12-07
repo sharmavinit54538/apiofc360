@@ -789,3 +789,9 @@ from app.attendance.models.attendance_security import (
     AttendanceIdempotencyRecord,
 )
 __all__ += ["AttendanceVerificationChallenge", "AttendanceIdempotencyRecord"]
+
+# Durable scheduled financial job claims.
+from app.models.scheduled_job_execution import ScheduledJobExecution
+
+from app.models.fnf_gratuity_authorization import FnfGratuityAuthorization
+__all__ += ['FnfGratuityAuthorization']

@@ -5,12 +5,15 @@ import hashlib
 import json
 import uuid
 from datetime import date, datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import delete as sql_delete, select
+from sqlalchemy import delete as sql_delete, select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.exceptions import ConflictException
+from app.services.payroll.legacy_balance_guard import assert_leave_unowned, lock_leave_scope
+from app.services.payroll.legacy_ytd_values import read_amount as _paise, validate_totals
 from app.models.data_migration import DataMigrationBatch, DataMigrationRecord
 from app.models.employee import Employee
 from app.models.leave_balance import LeaveBalance
@@ -59,26 +62,11 @@ def _decimal(value: Any, field: str, default: Decimal = Decimal("0")) -> Decimal
         result = Decimal(str(value))
     except Exception as exc:
         raise ValueError(f"{field} must be numeric.") from exc
-    if result < 0:
-        raise ValueError(f"{field} cannot be negative.")
+    if not result.is_finite() or result < 0:
+        raise ValueError(f"{field} must be finite and nonnegative.")
     return result
 
 
-def _paise(row: dict[str, Any], base: str, *aliases: str, default: int | None = 0) -> int | None:
-    paise_key = f"{base}_paise"
-    if row.get(paise_key) not in (None, ""):
-        try:
-            value = int(row[paise_key])
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"{paise_key} must be an integer.") from exc
-        if value < 0:
-            raise ValueError(f"{paise_key} cannot be negative.")
-        return value
-    raw = next((row[key] for key in (base, *aliases) if row.get(key) not in (None, "")), None)
-    if raw is None:
-        return default
-    amount = _decimal(raw, base)
-    return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 class DataMigrationService:
@@ -172,6 +160,9 @@ class DataMigrationService:
                 year = int(str(year_raw)[:4]) if year_raw not in (None, "") else None
                 allocated = _decimal(row.get("allocated_days") or row.get("total_days"), "allocated_days")
                 used = _decimal(row.get("used_days"), "used_days")
+                encashed = _decimal(row.get("encashed_days"), "encashed_days")
+                if encashed != 0:
+                    raise ValueError("Historical encashed_days requires verified financial posting evidence; not supported by opening balance import.")
                 carried = _decimal(row.get("carried_forward_days") or row.get("carry_forward_days"), "carried_forward_days")
                 balance = _decimal(row.get("balance_days") if row.get("balance_days") not in (None, "") else row.get("opening_balance"), "balance_days", allocated + carried - used)
                 if balance < 0:
@@ -195,7 +186,7 @@ class DataMigrationService:
                 continue
             valid.append({
                 "_row_number": row_number, "employee": employee, "leave_type": leave_type, "year": year,
-                "allocated_days": allocated, "used_days": used, "carried_forward_days": carried,
+                "allocated_days": allocated, "used_days": used, "carried_forward_days": carried, "encashed_days": encashed,
                 "balance_days": balance, "encashable": encashable, "encashable_days": encashable_days,
                 "encashment_base": basis, "encashment_divisor": divisor,
             })
@@ -243,14 +234,9 @@ class DataMigrationService:
                 pt = _paise(row, "pt", "professional_tax")
                 lwf = _paise(row, "lwf")
                 tds = _paise(row, "tds", "income_tax")
-                deductions = _paise(row, "total_deductions", "deductions", default=None)
-                if deductions is None:
-                    deductions = pf + esi + pt + lwf + tds
-                net = _paise(row, "net_pay", "net", default=None)
-                if net is None:
-                    net = gross - deductions
-                if net < 0:
-                    raise ValueError("net_pay cannot be negative; verify gross and deductions.")
+                deductions, net = validate_totals(gross,
+                    _paise(row, "total_deductions", "deductions", default=None),
+                    _paise(row, "net_pay", "net", default=None), (pf, esi, pt, lwf, tds))
             except (ValueError, TypeError) as exc:
                 row_errors.append(str(exc))
                 errors.extend({"row": row_number, "message": message} for message in row_errors)
@@ -270,24 +256,12 @@ class DataMigrationService:
                 "net_pay_paise": net,
             })
         
-        # Batch fetch existing EmployeeYTDSalary to avoid N+1 queries
-        if valid:
-            keys = [(v["employee"].id, v["period_month"], v["period_year"]) for v in valid]
-            from sqlalchemy import tuple_
-            ytd_stmt = select(EmployeeYTDSalary).where(
-                EmployeeYTDSalary.company_id == company_id,
-                tuple_(EmployeeYTDSalary.employee_id, EmployeeYTDSalary.period_month, EmployeeYTDSalary.period_year).in_(keys)
-            )
-            ytd_res = await self.session.execute(ytd_stmt)
-            existing_map = {(ytd.employee_id, ytd.period_month, ytd.period_year): ytd for ytd in ytd_res.scalars().all()}
-            for v in valid:
-                key = (v["employee"].id, v["period_month"], v["period_year"])
-                v["existing"] = existing_map.get(key)
-        
         return valid, errors
 
     async def commit_batch(self, batch_id: uuid.UUID, *, company_id: uuid.UUID) -> DataMigrationBatch:
-        batch = await self.session.get(DataMigrationBatch, batch_id)
+        batch = await self.session.scalar(select(DataMigrationBatch).where(
+            DataMigrationBatch.id == batch_id, DataMigrationBatch.company_id == company_id
+        ).with_for_update().execution_options(populate_existing=True))
         if batch is None or batch.company_id != company_id:
             raise ValueError("Migration batch not found in the current tenant.")
         if batch.status == "COMMITTED":
@@ -312,10 +286,19 @@ class DataMigrationService:
             batch.committed_at = datetime.now(timezone.utc)
             await self.session.commit()
             return batch
+        except ConflictException:
+            # A financial ownership conflict is retryable after reconciliation;
+            # preserve the validated batch and all ledgers.
+            await self.session.rollback()
+            raise
         except Exception:
             await self.session.rollback()
-            batch.status = "COMMIT_FAILED"
-            await self.session.commit()
+            failed = await self.session.scalar(select(DataMigrationBatch).where(
+                DataMigrationBatch.id == batch_id, DataMigrationBatch.company_id == company_id
+            ).with_for_update().execution_options(populate_existing=True))
+            if failed is not None and failed.status == "VALIDATED":
+                failed.status = "COMMIT_FAILED"
+                await self.session.commit()
             raise
 
     @staticmethod
@@ -350,20 +333,37 @@ class DataMigrationService:
     @staticmethod
     def _leave_values(item: dict[str, Any]) -> dict[str, Any]:
         return {key: item[key] for key in (
-            "leave_type", "year", "allocated_days", "used_days", "carried_forward_days", "balance_days",
+            "leave_type", "year", "allocated_days", "used_days", "carried_forward_days", "encashed_days", "balance_days",
             "encashable", "encashable_days", "encashment_base", "encashment_divisor",
         )}
 
     async def _commit_leave(self, batch: DataMigrationBatch, rows: list[dict[str, Any]]):
+        # Acquire the same employee locks as FnF before reading or writing any
+        # balance. Stable order across batches avoids lock-order inversion.
+        for employee_id in sorted({item["employee"].id for item in rows}, key=str):
+            await assert_leave_unowned(self.session, batch.company_id, employee_id)
         for item in rows:
-            existing = item["existing"]
+            employee_id = item["employee"].id
+            # Validation's pre-lock lookup may be stale and tuple IN misses NULL
+            # years. Re-read under the shared lock, including legacy bad scope.
+            candidates = (await self.session.scalars(select(LeaveBalance).where(
+                LeaveBalance.employee_id == employee_id,
+                func.lower(LeaveBalance.leave_type) == item["leave_type"].lower(),
+                LeaveBalance.year == item["year"],
+            ).with_for_update().execution_options(populate_existing=True))).all()
+            if len(candidates) > 1 or any(row.company_id != batch.company_id for row in candidates):
+                raise ConflictException(message="Ambiguous or unscoped leave ledger; reconcile before import.", code="LEAVE_IMPORT_SCOPE")
+            existing = candidates[0] if candidates else None
+            if existing is not None and existing.encashed_days != 0:
+                raise ConflictException(message="Previously encashed leave requires reconciliation before import.", code="LEAVE_IMPORT_ENCASHED")
             before = self._snapshot("LEAVE_BALANCE", existing) if existing else None
             if existing is None:
-                existing = LeaveBalance(company_id=batch.company_id, employee_id=item["employee"].id)
+                existing = LeaveBalance(company_id=batch.company_id, employee_id=employee_id)
                 self.session.add(existing)
             for key, value in self._leave_values(item).items():
                 setattr(existing, key, value)
             await self.session.flush()
+            await self.session.refresh(existing)
             self.session.add(self._record(batch, item["_row_number"], "LEAVE_BALANCE", existing, "UPDATE" if before else "CREATE", before))
 
     async def _commit_ytd(self, batch: DataMigrationBatch, rows: list[dict[str, Any]]):
@@ -371,8 +371,17 @@ class DataMigrationService:
             "financial_year", "period_month", "period_year", "gross_earnings_paise", "arrears_paise",
             "pf_paise", "esi_paise", "pt_paise", "lwf_paise", "tds_paise", "total_deductions_paise", "net_pay_paise",
         )
+        # Serialize cooperating historical imports and rollback by employee.
+        for employee_id in sorted({item["employee"].id for item in rows}, key=str):
+            await lock_leave_scope(self.session, batch.company_id, employee_id)
         for item in rows:
-            existing = item["existing"]
+            existing = await self.session.scalar(select(EmployeeYTDSalary).where(
+                EmployeeYTDSalary.employee_id == item["employee"].id,
+                EmployeeYTDSalary.period_month == item["period_month"],
+                EmployeeYTDSalary.period_year == item["period_year"],
+            ).with_for_update().execution_options(populate_existing=True))
+            if existing is not None and existing.company_id != batch.company_id:
+                raise ConflictException(message="YTD history tenant scope requires review.", code="YTD_IMPORT_SCOPE")
             before = self._snapshot("YTD_SALARY", existing) if existing else None
             if existing is None:
                 existing = EmployeeYTDSalary(company_id=batch.company_id, employee_id=item["employee"].id)
@@ -391,15 +400,74 @@ class DataMigrationService:
         if entity_type == "EMPLOYEE":
             fields = ("employee_id", "first_name", "last_name", "personal_email", "company_email", "phone", "department", "designation", "joining_date", "employment_type", "employment_status", "status", "branch_id", "legal_entity_id", "department_id", "reporting_manager_id", "company_id")
         elif entity_type == "LEAVE_BALANCE":
-            fields = ("employee_id", "company_id", "leave_type", "year", "allocated_days", "used_days", "carried_forward_days", "balance_days", "encashable", "encashable_days", "encashment_base", "encashment_divisor")
+            fields = ("employee_id", "company_id", "leave_type", "year", "allocated_days", "used_days", "carried_forward_days", "encashed_days", "balance_days", "encashable", "encashable_days", "encashment_base", "encashment_divisor")
         else:
             fields = ("employee_id", "company_id", "financial_year", "period_month", "period_year", "gross_earnings_paise", "arrears_paise", "pf_paise", "esi_paise", "pt_paise", "lwf_paise", "tds_paise", "total_deductions_paise", "net_pay_paise", "source", "migration_batch_id")
         return _safe({field: getattr(entity, field, None) for field in fields})
 
+    async def _preflight_leave_rollback(self, batch, records):
+        # All-or-nothing validation before deleting/restoring any ledger.
+        employee_ids = set()
+        for record in records:
+            snap = record.after_snapshot_json or {}
+            if (record.company_id != batch.company_id or record.entity_type != "LEAVE_BALANCE"
+                or record.action not in {"CREATE", "UPDATE"} or record.status != "COMMITTED"
+                or snap.get("company_id") != str(batch.company_id)):
+                raise ConflictException(message="Invalid leave migration history.", code="LEAVE_ROLLBACK_HISTORY")
+            try:
+                employee_ids.add(uuid.UUID(snap["employee_id"]))
+            except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                raise ConflictException(message="Missing leave employee evidence.", code="LEAVE_ROLLBACK_HISTORY") from exc
+        for employee_id in sorted(employee_ids, key=str):
+            await assert_leave_unowned(self.session, batch.company_id, employee_id)
+        from app.services.payroll.leave_import_values import snapshots_match
+        for record in records:
+            entity = await self.session.scalar(select(LeaveBalance).where(
+                LeaveBalance.id == record.entity_id, LeaveBalance.company_id == batch.company_id,
+            ).with_for_update().execution_options(populate_existing=True))
+            if entity is None or not snapshots_match(self._snapshot("LEAVE_BALANCE", entity), record.after_snapshot_json):
+                raise ConflictException(message="Leave changed after import; rollback would erase newer activity.", code="LEAVE_ROLLBACK_STALE")
+            if record.action == "UPDATE":
+                before = record.before_snapshot_json or {}
+                if (before.get("company_id") != str(batch.company_id) or before.get("employee_id") != str(entity.employee_id)
+                    or set(before) not in (set(record.after_snapshot_json), set(record.after_snapshot_json)-{"encashed_days"})):
+                    raise ConflictException(message="Incomplete original leave snapshot.", code="LEAVE_ROLLBACK_HISTORY")
+
+    async def _preflight_ytd_rollback(self, batch, records):
+        employee_ids = set()
+        for record in records:
+            after = record.after_snapshot_json or {}
+            if (record.company_id != batch.company_id or record.entity_type != "YTD_SALARY"
+                    or record.action not in {"CREATE", "UPDATE"} or record.status != "COMMITTED"
+                    or after.get("company_id") != str(batch.company_id)
+                    or after.get("migration_batch_id") != str(batch.id)):
+                raise ConflictException(message="Invalid YTD migration history.", code="YTD_ROLLBACK_HISTORY")
+            try:
+                employee_ids.add(uuid.UUID(after["employee_id"]))
+            except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                raise ConflictException(message="Invalid YTD employee evidence.", code="YTD_ROLLBACK_HISTORY") from exc
+        for employee_id in sorted(employee_ids, key=str):
+            await lock_leave_scope(self.session, batch.company_id, employee_id)
+        for record in records:
+            entity = await self.session.scalar(select(EmployeeYTDSalary).where(
+                EmployeeYTDSalary.id == record.entity_id,
+                EmployeeYTDSalary.company_id == batch.company_id,
+            ).with_for_update().execution_options(populate_existing=True))
+            after = record.after_snapshot_json
+            if entity is None or self._snapshot("YTD_SALARY", entity) != after:
+                raise ConflictException(message="YTD history changed after import; rollback would erase newer activity.", code="YTD_ROLLBACK_STALE")
+            if record.action == "UPDATE":
+                before = record.before_snapshot_json or {}
+                if (set(before) != set(after) or before.get("company_id") != after["company_id"]
+                        or before.get("employee_id") != after["employee_id"]):
+                    raise ConflictException(message="Incomplete original YTD snapshot.", code="YTD_ROLLBACK_HISTORY")
+
     async def rollback_batch(
         self, batch_id: uuid.UUID, *, company_id: uuid.UUID, reason: str | None = None,
     ) -> DataMigrationBatch:
-        batch = await self.session.get(DataMigrationBatch, batch_id)
+        batch = await self.session.scalar(select(DataMigrationBatch).where(
+            DataMigrationBatch.id == batch_id, DataMigrationBatch.company_id == company_id
+        ).with_for_update().execution_options(populate_existing=True))
         if batch is None or batch.company_id != company_id:
             raise ValueError("Migration batch not found in the current tenant.")
         if batch.status == "ROLLED_BACK":
@@ -409,6 +477,10 @@ class DataMigrationService:
         records = (await self.session.execute(select(DataMigrationRecord).where(
             DataMigrationRecord.batch_id == batch.id
         ).order_by(DataMigrationRecord.row_number.desc()))).scalars().all()
+        if batch.migration_type == "LEAVE_BALANCES":
+            await self._preflight_leave_rollback(batch, records)
+        elif batch.migration_type == "YTD_SALARY":
+            await self._preflight_ytd_rollback(batch, records)
         employee_ids = [record.entity_id for record in records if record.entity_type == "EMPLOYEE" and record.action == "CREATE"]
         if employee_ids:
             employees = (await self.session.execute(select(Employee).where(
@@ -439,7 +511,7 @@ class DataMigrationService:
                         value = uuid.UUID(value)
                     elif key == "joining_date" and value:
                         value = date.fromisoformat(value)
-                    elif key in {"allocated_days", "used_days", "carried_forward_days", "balance_days", "encashable_days"} and value is not None:
+                    elif key in {"allocated_days", "used_days", "carried_forward_days", "encashed_days", "balance_days", "encashable_days"} and value is not None:
                         value = Decimal(value)
                     setattr(entity, key, value)
             record.status = "ROLLED_BACK"

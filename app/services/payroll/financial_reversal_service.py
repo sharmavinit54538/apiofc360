@@ -108,12 +108,23 @@ class FinancialReversalService:
                 if source.source_type=='LOAN_RECOVERY':
                     installments=(await session.scalars(select(AdvanceLoanInstallment).where(
                         AdvanceLoanInstallment.loan_id==row.id).with_for_update().execution_options(populate_existing=True))).all()
-                    if (len(installments)!=1 or installments[0].fnf_settlement_id!=owner.id or
-                        installments[0].pay_cycle_id is not None or installments[0].status!='DEDUCTED' or
-                        installments[0].emi_amount!=Decimal(source.amount_paise)/100 or installments[0].balance_after!=0 or
-                        (installments[0].period_year,installments[0].period_month)!=(owner.last_working_date.year,owner.last_working_date.month)):
-                        R.conflict('REVERSAL_STALE_SOURCE','Loan installment changed.')
-                    inst=installments[0]
+                    from app.services.payroll.fnf_remaining_source_evidence import loan_evidence
+                    own = [i for i in installments if i.fnf_settlement_id == owner.id]
+                    historical = [i for i in installments if i.fnf_settlement_id != owner.id]
+                    try:
+                        current = loan_evidence(row, installments)
+                        approved_history = snap['manifest']['evidence']['installments']
+                        # Compare the original chronological rows without the new FnF debit.
+                        current_history = [i for i in current['installments'] if i['fnf_settlement_id'] != str(owner.id)]
+                        if (len(own) != 1 or current['issues'] or current_history != approved_history
+                            or len(historical) != len(approved_history) or own[0].pay_cycle_id is not None
+                            or own[0].status != 'DEDUCTED' or own[0].emi_amount != Decimal(source.amount_paise)/100
+                            or own[0].balance_after != row.outstanding_balance
+                            or (own[0].period_year, own[0].period_month) != (owner.last_working_date.year, owner.last_working_date.month)):
+                            raise ValueError('Loan installment history changed.')
+                    except (KeyError, ValueError, TypeError, ArithmeticError) as exc:
+                        R.conflict('REVERSAL_STALE_SOURCE', str(exc))
+                    inst = own[0]
                 planned.append((source,res,row,changes,inst,key))
             ids=[]
             for source,res,row,changes,inst,key in planned:

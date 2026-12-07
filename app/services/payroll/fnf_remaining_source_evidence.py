@@ -71,12 +71,14 @@ def loan_evidence(loan, installments, *, history_available=True):
     seen = set()
     for row in sorted(installments, key=lambda r: (r.period_year, r.period_month, str(r.id))):
         key = (row.period_year, row.period_month)
-        if key in seen or not 1 <= row.period_month <= 12:
+        if key in seen or not 1 <= row.period_month <= 12 or not 1 <= row.period_year <= 9999:
             issues.add('INVALID_LOAN_INSTALLMENT_PERIOD')
         seen.add(key)
         amount = exact_paise(row.emi_amount, 'installment amount')
         after = exact_paise(row.balance_after, 'installment balance_after')
         status = str(row.status).upper()
+        if amount <= 0:
+            issues.add('INVALID_LOAN_INSTALLMENT_AMOUNT')
         if status == 'DEDUCTED':
             deducted += amount
             count += 1
@@ -87,7 +89,8 @@ def loan_evidence(loan, installments, *, history_available=True):
         rows.append({'id': str(row.id), 'period_year': row.period_year,
                      'period_month': row.period_month, 'status': status,
                      'amount_paise': amount, 'balance_after_paise': after,
-                     'pay_cycle_id': str(row.pay_cycle_id) if row.pay_cycle_id else None})
+                     'pay_cycle_id': str(row.pay_cycle_id) if row.pay_cycle_id else None,
+                     'fnf_settlement_id': str(row.fnf_settlement_id) if getattr(row, 'fnf_settlement_id', None) else None})
     if principal - deducted != outstanding or count != loan.installments_paid:
         issues.add('LOAN_HISTORY_DOES_NOT_RECONCILE')
     return {'principal_paise': principal, 'outstanding_paise': outstanding,

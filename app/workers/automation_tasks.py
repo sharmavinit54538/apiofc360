@@ -8,7 +8,7 @@ from app.models.automation_jobs import AutomationExecution
 from app.workers.celery_app import celery_app
 
 
-async def drain_jobs(limit=50):
+async def _drain_jobs(limit=50):
     from app.services.notification_automation import schedule_due, execute_notification
     from app.services.autopilot_workflows import execute_onboarding_retry
     context = tenant_id_ctx.set(None)
@@ -47,6 +47,11 @@ async def drain_jobs(limit=50):
         return {"completed": completed}
     finally:
         tenant_id_ctx.reset(context)
+
+
+async def drain_jobs(limit=50):
+    from app.services.scheduled_job_guard import guarded_poll
+    return await guarded_poll(AsyncSessionLocal, 'automation_drain', lambda: _drain_jobs(limit), {'completed': 0, 'skipped': True})
 
 
 if celery_app is not None:

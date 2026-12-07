@@ -2,7 +2,8 @@
 
 No API caller. Not statutory or historical payment authorization. Do not remove
 review DB guard until ALL legacy writers and shared origin identities are coordinated.
-Only exit-only whole-source settlement, never reusable slices or partial recovery.
+Supports isolated historical and explicitly approved partial debit review.
+The residual stays registry-held; no reusable source slices or production API.
 """
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -73,7 +74,9 @@ class FnfRemainingPostingService:
                     .with_for_update().execution_options(populate_existing=True))).all()
                 if item.get('period') is not None or (row.start_from_year,row.start_from_month) > (period.period_year,period.period_month):
                     raise ValueError('Loan recovery start date is future.')
-                changes = loan_delta(row, installments,evidence,amount)
+                changes = loan_delta(row, installments, evidence, amount,
+                    period=(period.period_year, period.period_month),
+                    allow_partial=br.get('review_allow_partial_loan_recovery') is True)
                 await P._actor(session, owner.company_id, row.approved_by)
                 field = 'salary_advance_recovery_paise' if str(row.loan_type).upper() == 'ADVANCE' else 'loan_recovery_paise'
             else:
@@ -219,7 +222,7 @@ class FnfRemainingPostingService:
                 if entry[0]=='advance_loan':
                     session.add(AdvanceLoanInstallment(id=uuid.uuid4(),loan_id=row.id,fnf_settlement_id=owner.id,
                         period_month=period.period_month,period_year=period.period_year,emi_amount=Decimal(entry[2])/100,
-                        balance_after=Decimal('0'),status='DEDUCTED'))
+                        balance_after=changes['outstanding_balance'],status='DEDUCTED'))
                 res.status='CONSUMED';res.consumed_amount_paise=res.reserved_amount_paise;res.consumed_at=now
                 session.add(PayrollAuditLog(entity_type='FinancialReservation',entity_id=res.id,company_id=company_id,
                     actor_id=actor_id,action='SOURCE_CONSUMED',old_status='RESERVED',new_status='CONSUMED',

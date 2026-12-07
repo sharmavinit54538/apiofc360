@@ -23,13 +23,35 @@ def leave_delta(row, evidence, amount, wage_paise):
         'encashable_days': None if row.encashable_days is None else Decimal(fresh['encashable_days']) - days}
 
 
-def loan_delta(row, installments, evidence, amount):
-    """Review supports only a first and full recovery; prior deductions need proof."""
+def loan_delta(row, installments, evidence, amount, *, period=None, allow_partial=False):
+    """Exact isolated-review debit. A partial balance stays on ownership hold.
+
+    Existing DEDUCTED rows establish ledger arithmetic, not bank recovery.
+    The period must follow every historical installment. This does not authorize
+    a production partial-source reservation or subsequent residual collection.
+    """
     fresh = loan_evidence(row, installments)
-    if (fresh != evidence or fresh['issues'] or installments or row.installments_paid != 0
-        or row.status != 'ACTIVE' or not row.approved_by or row.total_installments < 1
-        or amount <= 0 or amount != fresh['outstanding_paise']):
+    if (fresh != evidence or fresh['issues'] or row.status != 'ACTIVE' or not row.approved_by
+        or type(row.total_installments) is not int or not 0 <= row.installments_paid < row.total_installments
+        or type(amount) is not int or not 0 < amount <= fresh['outstanding_paise']
+        or fresh['emi_paise'] <= 0):
         raise ValueError('Loan history, approval or exact outstanding requires reconciliation.')
-    return {'outstanding_balance': Decimal('0.00'), 'installments_paid': 1, 'status': 'CLOSED'}
-
-
+    if period is None:
+        if installments:
+            raise ValueError('Historical recovery requires an explicit period.')
+    else:
+        if (not isinstance(period, tuple) or len(period) != 2 or any(type(x) is not int for x in period)
+                or not 1 <= period[0] <= 9999 or not 1 <= period[1] <= 12):
+            raise ValueError('Invalid loan recovery period.')
+        start = (row.start_from_year, row.start_from_month)
+        if start > period or not 1 <= start[0] <= 9999 or not 1 <= start[1] <= 12:
+            raise ValueError('Invalid loan start period.')
+        for item in fresh['installments']:
+            key = (item['period_year'], item['period_month'])
+            if not start <= key < period or item['fnf_settlement_id'] is not None:
+                raise ValueError('Historical installment is not an earlier regular deduction.')
+    residual = fresh['outstanding_paise'] - amount
+    if residual and (allow_partial is not True or period is None or row.installments_paid + 1 >= row.total_installments):
+        raise ValueError('Partial recovery requires explicit review and remaining schedule capacity.')
+    return {'outstanding_balance': Decimal(residual)/100, 'installments_paid': row.installments_paid+1,
+            'status': 'ACTIVE' if residual else 'CLOSED'}

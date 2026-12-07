@@ -54,7 +54,7 @@ class FnfCalculationService:
 
     #: `Employee.employment_type` values that qualify for pro-rata gratuity
     #: without the 5-year minimum tenure (fixed-term contract employees).
-    FIXED_TERM_EMPLOYMENT_TYPES = frozenset({"FIXED_TERM", "FIXED_TERM_CONTRACT", "CONTRACT"})
+    FIXED_TERM_EMPLOYMENT_TYPES = frozenset({"FIXED_TERM", "FIXED_TERM_CONTRACT"})
 
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -113,46 +113,9 @@ class FnfCalculationService:
 
     @staticmethod
     def _calculate_completed_years(joining_date: date, last_working_date: date) -> tuple[int, bool]:
-        """Calculate completed years of service using calendar anniversaries.
-
-        Returns:
-            (completed_years, rounded_up) where rounded_up indicates if the final
-            partial year exceeded 6 months and was rounded up (for calculation purposes only).
-        """
-        if last_working_date <= joining_date:
-            return 0, False
-
-        # Helper to get anniversary date for a given year, handling Feb 29
-        def get_anniversary(year: int) -> date:
-            try:
-                return date(year, joining_date.month, joining_date.day)
-            except ValueError:
-                # Feb 29 in non-leap year -> Feb 28
-                return date(year, 2, 28)
-
-        # Count completed anniversaries (anniversaries that have passed)
-        completed_years = 0
-        current_year = joining_date.year + 1
-        while True:
-            anniversary = get_anniversary(current_year)
-            if anniversary <= last_working_date:
-                completed_years += 1
-                current_year += 1
-            else:
-                break
-
-        # Find the last completed anniversary
-        if completed_years > 0:
-            last_anniversary = get_anniversary(joining_date.year + completed_years)
-        else:
-            # No completed anniversaries yet
-            last_anniversary = joining_date
-
-        # Check if partial year exceeds 6 months (182.5 days)
-        days_past_anniversary = (last_working_date - last_anniversary).days
-        rounded_up = days_past_anniversary > 182
-
-        return completed_years, rounded_up
+        """Calendar service estimate; six months means calendar months."""
+        from app.services.payroll.fnf_gratuity_values import service_years
+        return service_years(joining_date, last_working_date)
 
     @staticmethod
     def compute_gratuity(
@@ -165,52 +128,11 @@ class FnfCalculationService:
         da_monthly: Decimal = Decimal("0.00"),
         gratuity_ceiling: Decimal = Decimal("2000000.00"),
     ) -> Decimal:
-        """Compute Gratuity per Payment of Gratuity Act 1972:
-        Gratuity = (last_drawn_basic / 26) * 15 * completed_years_of_service.
-
-        Eligible if employee has completed 5+ years (60+ months) of continuous service.
-        If service in final year exceeds 6 months, it is rounded up to next full year.
-
-        Uses calendar-based anniversary calculation for accurate service duration.
-        """
-        if not joining_date or not last_working_date or last_working_date <= joining_date:
-            return Decimal("0.00")
-        basic_da_monthly = Decimal(str(basic_monthly)) + Decimal(str(da_monthly or 0))
-        ceiling = Decimal(str(gratuity_ceiling)) if gratuity_ceiling is not None else None
-
-        # Fixed-term employees: under the Payment of Gratuity (Amendment) Act,
-        # 2018 (carried forward by the Code on Wages, 2019) a fixed-term employee
-        # earns gratuity on a pro-rata basis for the period actually served, with
-        # NO five-year minimum tenure requirement.
-        if FnfCalculationService.is_fixed_term(employment_type) and fixed_term_pro_rata:
-            # For fixed-term, use precise calendar-based pro-rata calculation
-            total_days = (last_working_date - joining_date).days
-            if total_days <= 0 or basic_da_monthly <= 0:
-                return Decimal("0.00")
-            # Calculate exact years including fractional part using calendar
-            years_exact = Decimal(str(total_days)) / Decimal("365.25")  # Approximation for pro-rata
-            pro_rata = (
-                (Decimal("15.0") / Decimal("26.0"))
-                * basic_da_monthly
-                * years_exact
-            )
-            if ceiling is not None:
-                pro_rata = min(pro_rata, ceiling)
-            return pro_rata.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-        # Regular employees: calendar-based completed years
-        completed_years, rounded_up = FnfCalculationService._calculate_completed_years(joining_date, last_working_date)
-
-        if completed_years < min_years_required:
-            return Decimal("0.00")
-
-        # Apply rounding up for calculation purposes only (after eligibility is confirmed)
-        calculation_years = completed_years + (1 if rounded_up else 0)
-
-        gratuity = (Decimal("15.0") / Decimal("26.0")) * basic_da_monthly * Decimal(str(calculation_years))
-        if ceiling is not None:
-            gratuity = min(gratuity, ceiling)
-        return gratuity.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        """Provisional gratuity estimate, not payment authority."""
+        from app.services.payroll.fnf_gratuity_values import gratuity_estimate
+        return gratuity_estimate(basic_monthly, da_monthly, joining_date, last_working_date,
+            min_years=min_years_required, employment_type=employment_type,
+            fixed_term_pro_rata=fixed_term_pro_rata, ceiling=gratuity_ceiling)
 
     @staticmethod
     def compute_leave_encashment(
@@ -226,11 +148,13 @@ class FnfCalculationService:
             raise ValueError("Leave encashment basis must be BASIC or GROSS.")
         if divisor not in {26, 30}:
             raise ValueError("Leave encashment divisor must be 26 or 30.")
-        monthly = Decimal(str(gross_monthly if normalized_basis == "GROSS" and gross_monthly is not None else basic_monthly))
-        if unused_leave_days <= 0 or monthly <= 0:
+        from app.services.payroll.encashment_review_values import quote
+        if unused_leave_days == 0:
             return Decimal("0.00")
-        encashment = Decimal(str(unused_leave_days)) * (monthly / Decimal(str(divisor)))
-        return encashment.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if normalized_basis == "GROSS" and gross_monthly is None:
+            raise ValueError("GROSS encashment requires a gross wage; BASIC fallback is not permitted.")
+        monthly = gross_monthly if normalized_basis == "GROSS" else basic_monthly
+        return paise_to_rupees(quote(unused_leave_days, monthly, divisor))
 
     @staticmethod
     def compute_notice_recovery(
@@ -604,19 +528,34 @@ class FnfCalculationService:
         )
 
 
-        # 2. Gratuity (Payment of Gratuity Act 1972 / Code on Social Security)
-        gratuity = self.compute_gratuity(
-            basic_monthly=basic_monthly,
-            joining_date=emp.joining_date,
-            last_working_date=last_working_date,
+        # 2. Gratuity: distinguish eligibility evidence from payment authority.
+        from app.models.labour_codes_config import LabourCodesConfig
+        from app.services.payroll.fnf_gratuity_values import gratuity_review
+        policy_cap = None
+        if await _table_available(self.db, "labour_codes_configs"):
+            policy = (await self.db.scalars(select(LabourCodesConfig).where(
+                LabourCodesConfig.company_id == company_id,
+                LabourCodesConfig.is_active.is_(True),
+                LabourCodesConfig.effective_from <= last_working_date,
+            ).order_by(LabourCodesConfig.effective_from.desc(), LabourCodesConfig.id).limit(1))).first()
+            if policy is not None:
+                policy_cap = policy.gratuity_max_limit
+        # Only a linked exit supplies the event from the employee exit ledger.
+        # Standalone previews cannot assert death/disablement or contract expiry.
+        gratuity_validation = gratuity_review(basic_monthly, da, emp.joining_date, last_working_date,
             employment_type=emp.employment_type,
-            fixed_term_pro_rata=fixed_term_pro_rata,
-            da_monthly=da,
-            gratuity_ceiling=Decimal("2000000.00"),
-        )
-        gratuity_paise = rupees_to_paise(gratuity)
-        if gratuity_paise or self.is_fixed_term(emp.employment_type):
+            exit_type=exit_obj.exit_type if exit_obj is not None else None,
+            policy_cap=policy_cap, fixed_term_pro_rata=fixed_term_pro_rata)
+        gratuity_paise = gratuity_validation["amount_paise"]
+        gratuity = paise_to_rupees(gratuity_paise)
+        if (gratuity_paise or self.is_fixed_term(emp.employment_type)
+                or str(emp.employment_type or '').strip().upper() == 'CONTRACT'
+                or gratuity_validation["eligible_estimate"] is None
+                or (exit_obj is not None and str(exit_obj.exit_type).lower() in {"death","disablement","disability"})):
             blockers.add("GRATUITY_ENTITLEMENT_AND_TAX_REVIEW_REQUIRED")
+            blockers.update(gratuity_validation["reason_codes"])
+        if gratuity_validation["ex_gratia_review_required"]:
+            blockers.add("GRATUITY_ENHANCED_BENEFIT_REVIEW_REQUIRED")
 
         # 3. Leave Encashment
         leave_breakup: list[dict] = []
@@ -1180,9 +1119,12 @@ class FnfCalculationService:
                 else Decimal("0")
             )
             prorated_basic_paise = round_paise(Decimal(rupees_to_paise(basic_monthly)) * worked_ratio) if prorated_salary_paise > 0 else 0
-            if prorated_basic_paise > 0 and bool(getattr(effective_cfg, "pf_enabled", True)):
+            prorated_da_paise = round_paise(Decimal(rupees_to_paise(da)) * worked_ratio) if prorated_salary_paise > 0 else 0
+            if prorated_basic_paise + prorated_da_paise > 0 and bool(getattr(effective_cfg, "pf_enabled", True)):
                 pf_res = StatutoryService.calculate_pf(
                     basic_paise=prorated_basic_paise,
+                    da_paise=prorated_da_paise,
+                    vpf_rate=getattr(emp, "vpf_rate", 0),
                     config=effective_cfg,
                     is_pf_eligible=bool(getattr(emp, "is_pf_eligible", True)),
                     pf_membership_active=bool(getattr(emp, "pf_membership_active", True)),
@@ -1252,6 +1194,10 @@ class FnfCalculationService:
                         )
                     )
                 ).scalars().first()
+                if decl is not None and decl.company_id is not None and decl.company_id != company_id:
+                    # Never use a foreign tenant's declaration in the estimate.
+                    blockers.add("TAX_DECLARATION_TENANT_MISMATCH")
+                    decl = None
             regime = (decl.tax_regime if decl else None) or getattr(sal_struct, "tax_regime", None) or getattr(effective_cfg, "default_tax_regime", "NEW") or "NEW"
             annual_fy_income_paise = ytd_gross_paise + taxable_salary_part_paise
             tds_res = StatutoryService.calculate_tds(
@@ -1295,6 +1241,15 @@ class FnfCalculationService:
         # The remaining preview is still provisional: historical ownership,
         # salary coverage, tax and all other financial sources are unresolved.
 
+        statutory_review = None
+        if await _table_available(self.db, "payslips") and await _table_available(self.db, "payroll_runs"):
+            from app.services.payroll.statutory_history_review_service import review
+            statutory_review = await review(self.db, company_id=company_id, employee_id=emp.id,
+                joining_date=emp.joining_date, as_of=last_working_date, current={
+                    "PF":statutory_pf_paise, "ESI":statutory_esi_paise, "PT":statutory_pt_paise,
+                    "TDS":tds_paise, "GRATUITY":gratuity_paise, "BONUS":bonus_paise,
+                    "LEAVE_ENCASHMENT":leave_encashment_paise})
+
         return {
             "exit_id": str(exit_id) if exit_id else None,
             "employee_id": str(emp.id),
@@ -1316,7 +1271,9 @@ class FnfCalculationService:
                 {**item, "days": float(item["days"]), "amount": float(item["amount"])} for item in leave_breakup
             ],
             "gratuity": float(gratuity),
-            "gratuity_ceiling": 2000000.0,
+            "gratuity_ceiling": float(paise_to_rupees(gratuity_validation["statutory_cap_paise"])),
+            "gratuity_validation": gratuity_validation,
+            "statutory_history_review": statutory_review,
             "bonus": float(paise_to_rupees(bonus_paise)),
             "incentives": float(paise_to_rupees(incentives_paise + notice_payout_paise)),
             "reimbursements": float(paise_to_rupees(reimbursements_paise)),

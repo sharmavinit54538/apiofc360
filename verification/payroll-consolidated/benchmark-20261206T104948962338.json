@@ -1,0 +1,13 @@
+{
+  "employee_count": 10000,
+  "engine_seconds": 43.848,
+  "employees_per_second": 228.059,
+  "setup_seconds": 40.81,
+  "gross_paise": 1000000000,
+  "deductions_paise": 0,
+  "net_paise": 1000000000,
+  "database": "payroll_verify_f0d28ca51a70",
+  "synthetic": true,
+  "concurrency": 1,
+  "scope": "Single tenant, uniform salary, no loans, no bank payments; not statutory certification."
+}

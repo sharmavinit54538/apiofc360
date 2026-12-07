@@ -40,6 +40,17 @@ class FullAndFinalApproveRequest(PayrollBaseModel):
     remarks: Optional[str] = Field(None)
 
 
+class FullAndFinalGratuityAuthorizeRequest(PayrollBaseModel):
+    approved_amount_paise: int = Field(..., strict=True, gt=0, le=9223372036854775807)
+    verified_wage_paise: int = Field(..., strict=True, gt=0, le=9223372036854775807)
+    service_ref: str = Field(..., min_length=1, max_length=160)
+    wage_ref: str = Field(..., min_length=1, max_length=160)
+    policy_ref: str = Field(..., min_length=1, max_length=160)
+    event_ref: Optional[str] = Field(None, max_length=160)
+    beneficiary_ref: Optional[str] = Field(None, max_length=160)
+    attested: bool = Field(..., strict=True)
+
+
 class FullAndFinalFinalizeRequest(PayrollBaseModel):
     notes: Optional[str] = Field(None)
 

@@ -25,6 +25,7 @@ from app.api.payroll.permissions import (
 from app.db.database import get_db_session
 from app.schemas.payroll_v2.full_and_final import (
     FullAndFinalApproveRequest,
+    FullAndFinalGratuityAuthorizeRequest,
     FullAndFinalCreateRequest,
     FullAndFinalFinalizeRequest,
     FullAndFinalPaymentConfirmRequest,
@@ -181,6 +182,18 @@ async def review_full_and_final(
         company_id=c_uuid,
     )
     return _ok(_fnf_dict(settlement), "Full and final settlement submitted for review")
+
+
+@router.post("/full-and-final/{fnfId}/authorize-gratuity", summary="Record independent gratuity entitlement approval")
+async def authorize_gratuity(fnfId: uuid.UUID, payload: FullAndFinalGratuityAuthorizeRequest,
+                             claims: Claims = None, db: AsyncSession = Depends(get_db_session)):
+    _require_payroll_permission(claims, PAYROLL_FNF_APPROVE)
+    from app.services.payroll.gratuity_authorization_service import authorize
+    data = await authorize(db, company_id=_require_tenant_id(claims), settlement_id=fnfId,
+                           actor_id=_uid(claims), approved_amount_paise=payload.approved_amount_paise,
+                           verified_wage_paise=payload.verified_wage_paise,
+                           evidence=payload.model_dump(exclude={"approved_amount_paise","verified_wage_paise"}))
+    return _ok(data, "Gratuity entitlement authorized; financial settlement and payment remain separate")
 
 
 @router.post("/full-and-final/{fnfId}/approve", summary="Approve full and final settlement")

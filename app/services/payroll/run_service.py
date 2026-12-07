@@ -2381,8 +2381,11 @@ class PayrollRunService:
         try:
             await SalaryOwnershipService.acquire(session, company_id=run.company_id,
                 start=period_start, end=period_end, labelled_month=labelled_month)
+            from app.services.payroll.legacy_salary_guard import guard_v2_against_legacy
+            await guard_v2_against_legacy(session, company_id=run.company_id,
+                start=period_start, end=period_end, labelled_month=labelled_month)
         except HTTPException as exc:
-            if isinstance(exc.detail, dict) and exc.detail.get("code") == "SALARY_OWNERSHIP_BUSY":
+            if isinstance(exc.detail, dict) and exc.detail.get("code") in {"SALARY_OWNERSHIP_BUSY", "LEGACY_SALARY_RECONCILIATION_REQUIRED"}:
                 await cls.mark_processing_failed(session, run_id, claim_token=token,
                     error_code=exc.detail["code"], detail=exc.detail["message"])
             raise
@@ -2659,6 +2662,13 @@ class PayrollRunService:
                     EmployeeInvestmentDeclaration.financial_year == fy_label,
                 )
                 for d_row in (await session.execute(decl_q)).scalars().all():
+                    # A legacy NULL tenant is retained for the scoped employee;
+                    # an explicitly foreign tenant is corrupt financial input.
+                    if d_row.company_id is not None and d_row.company_id != run.company_id:
+                        raise HTTPException(status_code=409, detail={
+                            "code": "TAX_DECLARATION_TENANT_MISMATCH",
+                            "message": "Tax declaration ownership requires reconciliation before payroll.",
+                        })
                     decl_by_emp[d_row.employee_id] = d_row
 
             if elapsed_pairs:

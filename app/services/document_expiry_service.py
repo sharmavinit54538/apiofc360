@@ -137,8 +137,11 @@ async def run_document_expiry_scheduler() -> None:
 
         while True:
             try:
-                async with AsyncSessionLocal() as session:
-                    await process_document_expiry_alerts(session)
+                from app.services.scheduled_job_guard import guarded_poll
+                async def execute():
+                    async with AsyncSessionLocal() as session:
+                        return await process_document_expiry_alerts(session)
+                await guarded_poll(AsyncSessionLocal, 'document_expiry', execute, 0)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

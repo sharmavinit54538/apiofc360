@@ -60,11 +60,9 @@ class PayrollProcessingService:
 
     async def trigger_run(self, body: dict, claims: Optional[dict] = None) -> dict:
         """Trigger salary processing run."""
-        company_id_raw = body.get("company_id")
-        if not company_id_raw and claims and claims.get("company_id"):
-            company_id_raw = claims.get("company_id")
-        
-        company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+        company_id = _require_tenant_id(claims)
+        if body.get("company_id") is not None and str(body["company_id"]) != str(company_id):
+            raise NotFoundException("Pay cycle not found.")
         
         now = datetime.now(timezone.utc)
         month = body.get("period_month") or body.get("month") or now.month
@@ -75,6 +73,8 @@ class PayrollProcessingService:
         actor_id = await self._resolve_actor_id(claims)
         actor_role = claims.get("role") if claims else None
 
+        from app.services.payroll.legacy_salary_guard import guard_legacy_period
+        await guard_legacy_period(self.db, company_id=company_id, year=year, month=month)
         # Resolve or create PayCycle
         cycle = await self.repo.get_cycle_by_period(company_id, month, year)
         if not cycle:
@@ -93,21 +93,8 @@ class PayrollProcessingService:
             raise BadRequestException(
                 f"Pay cycle for {month}/{year} is already '{cycle.status}' and cannot be re-run."
             )
-        else:
-            # Clean up previously generated payslips and installments for this period before recalculation
-            await self.db.execute(
-                delete(Payslip).where(
-                    Payslip.period_month == month,
-                    Payslip.period_year == year,
-                    *( [Payslip.company_id == company_id] if company_id else [] ),
-                )
-            )
-            await self.db.execute(
-                delete(AdvanceLoanInstallment).where(
-                    AdvanceLoanInstallment.pay_cycle_id == cycle.id
-                )
-            )
-            await self.db.flush()
+        # Never delete period-wide salary or loan evidence during recalculation.
+        await guard_legacy_period(self.db, company_id=company_id, year=year, month=month, cycle_id=cycle.id)
 
         # Ensure matching PayrollRun exists for foreign key integrity
         run_res = await self.db.execute(select(PayrollRun).where(PayrollRun.id == cycle.id))
@@ -285,9 +272,9 @@ class PayrollProcessingService:
     async def rollback_run(self, body: dict, claims: Optional[dict] = None) -> dict:
         """Rollback unapproved salary processing run and void generated payslips."""
         run_id_raw = body.get("run_id") or body.get("id") or body.get("cycle_id")
-        company_id = _require_tenant_id(claims) if claims and claims.get("company_id") else (
-            uuid.UUID(str(body["company_id"])) if body.get("company_id") else None
-        )
+        company_id = _require_tenant_id(claims)
+        if body.get("company_id") is not None and str(body["company_id"]) != str(company_id):
+            raise NotFoundException("Pay cycle not found.")
 
         if run_id_raw:
             cycle = await self.repo.get_cycle(uuid.UUID(str(run_id_raw)))
@@ -304,6 +291,9 @@ class PayrollProcessingService:
         }:
             raise BadRequestException(f"Cannot rollback pay cycle in immutable '{cycle.status}' status.")
 
+        from app.services.payroll.legacy_salary_guard import guard_legacy_period
+        await guard_legacy_period(self.db, company_id=company_id, year=cycle.period_year,
+            month=cycle.period_month, cycle_id=cycle.id)
         paid_slip = (
             await self.db.execute(
                 select(Payslip.id).where(
@@ -320,14 +310,7 @@ class PayrollProcessingService:
         now = datetime.now(timezone.utc)
         old_status = cycle.status
 
-        # Delete payslips for this cycle
-        await self.db.execute(
-            delete(Payslip).where(Payslip.payroll_run_id == cycle.id)
-        )
-        # Delete created loan installments
-        await self.db.execute(
-            delete(AdvanceLoanInstallment).where(AdvanceLoanInstallment.pay_cycle_id == cycle.id)
-        )
+        # The guard permits only an empty cycle. Preserve all historical evidence.
 
         cycle.status = "DRAFT"
         cycle.total_employees = 0
@@ -368,15 +351,16 @@ class PayrollProcessingService:
             "status": "ROLLED_BACK",
             "current_status": cycle.status,
             "rolled_back_at": now.isoformat(),
-            "message": "Salary processing run rolled back and payslips voided.",
+            "message": "Empty salary processing run reset. No financial records deleted.",
         }
 
     async def recalculate_employee_salary(
         self, employee_id: uuid.UUID, body: dict, claims: Optional[dict] = None
     ) -> dict:
         """Recalculate salary for a single employee in a pay cycle."""
-        company_id_raw = body.get("company_id") or (claims.get("company_id") if claims else None)
-        company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+        company_id = _require_tenant_id(claims)
+        if body.get("company_id") is not None and str(body["company_id"]) != str(company_id):
+            raise NotFoundException("Pay cycle not found.")
         m = body.get("period_month") or body.get("month") or datetime.now().month
         y = body.get("period_year") or body.get("year") or datetime.now().year
         m = int(m)
@@ -386,6 +370,9 @@ class PayrollProcessingService:
         if not cycle:
             raise NotFoundException(f"No pay cycle found for period {m}/{y}.")
 
+        if await self.db.scalar(select(Employee.id).where(Employee.id == employee_id,
+                Employee.company_id == company_id, Employee.is_deleted.is_(False))) is None:
+            raise NotFoundException("Employee not found.")
         # Re-run cycle computation which updates/recalculates all active structures
         await self.payroll_service._process_pay_cycle(cycle)
 
@@ -393,6 +380,7 @@ class PayrollProcessingService:
             select(Payslip)
             .where(
                 Payslip.employee_id == employee_id,
+                Payslip.company_id == company_id,
                 Payslip.period_month == m,
                 Payslip.period_year == y,
             )
@@ -681,16 +669,18 @@ class PayrollProcessingService:
     ) -> dict:
         """Batch recalculate salary for specified employee IDs."""
         ids = body.get("ids", [])
-        company_id_raw = body.get("company_id") or (claims.get("company_id") if claims else None)
-        company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+        company_id = _require_tenant_id(claims)
+        if body.get("company_id") is not None and str(body["company_id"]) != str(company_id):
+            raise NotFoundException("Pay cycle not found.")
         m = body.get("period_month") or body.get("month") or datetime.now().month
         y = body.get("period_year") or body.get("year") or datetime.now().year
         m = int(m)
         y = int(y)
 
         cycle = await self.repo.get_cycle_by_period(company_id, m, y)
-        if cycle:
-            await self.payroll_service._process_pay_cycle(cycle)
+        if not cycle:
+            raise NotFoundException("Pay cycle not found.")
+        await self.payroll_service._process_pay_cycle(cycle)
 
         return {
             "count": len(ids),

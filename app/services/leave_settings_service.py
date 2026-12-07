@@ -11,7 +11,9 @@ from typing import Any, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import BadRequestException, NotFoundException
+from app.core.exceptions import BadRequestException, NotFoundException, ConflictException
+from app.services.payroll.legacy_balance_guard import assert_leave_unowned
+from app.services.scheduled_job_guard import claim_cycle
 from app.models.company import Company
 from app.models.settings_models import LeaveSettings
 
@@ -130,7 +132,14 @@ class LeaveSettingsService:
         return True, None
 
 
-async def run_monthly_leave_accrual(session: AsyncSession) -> dict[str, Any]:
+async def _locked_job_balance(session, stmt, company_id):
+    rows = (await session.scalars(stmt.with_for_update().execution_options(populate_existing=True))).all()
+    if len(rows) > 1 or any(row.company_id != company_id for row in rows):
+        raise ConflictException(message="Ambiguous or unscoped leave ledger; reconcile before scheduled mutation.", code="LEAVE_JOB_SCOPE")
+    return rows[0] if rows else None
+
+
+async def run_monthly_leave_accrual(session: AsyncSession, *, company_id: uuid.UUID | None = None) -> dict[str, Any]:
     """Run monthly leave accrual for all active employees.
     
     This should be called by a Celery beat task on the 1st of each month.
@@ -138,11 +147,11 @@ async def run_monthly_leave_accrual(session: AsyncSession) -> dict[str, Any]:
     from app.models.employee import Employee
     from app.models.employee_leave_policy import EmployeeLeavePolicy
     from app.models.leave_balance import LeaveBalance
-    from app.services.leave_service import LeaveBalanceCalculator
 
     today = date.today()
     results = {
         "processed": 0,
+        "skipped": 0,
         "accrued": 0,
         "errors": [],
         "timestamp": datetime.utcnow().isoformat(),
@@ -153,68 +162,85 @@ async def run_monthly_leave_accrual(session: AsyncSession) -> dict[str, Any]:
         Employee.is_deleted == False,
         Employee.status == "ACTIVE",
     )
-    result = await session.execute(stmt)
-    employees = list(result.scalars().all())
+    if company_id is not None:
+        stmt = stmt.where(Employee.company_id == company_id)
+    result = await session.execute(stmt.order_by(Employee.id))
+    employees = [(emp.id, emp.company_id) for emp in result.scalars().all()]
 
-    for emp in employees:
+    for employee_id, employee_company_id in employees:
         try:
-            if not emp.company_id:
-                continue
-
-            # Get leave policies for this employee
-            policies_stmt = select(EmployeeLeavePolicy).where(
-                EmployeeLeavePolicy.employee_id == emp.id,
-            )
-            policies_result = await session.execute(policies_stmt)
-            policies = list(policies_result.scalars().all())
-
-            for policy in policies:
-                # Check if policy is effective for current month
-                if policy.effective_from and policy.effective_from > today:
+            changed = 0
+            async with session.begin_nested():
+                if not employee_company_id:
                     continue
-                if policy.effective_to and policy.effective_to < today:
+                if not await claim_cycle(session, "leave_monthly_accrual", f"{employee_company_id}:{employee_id}", today.strftime("%Y-%m")):
+                    results["skipped"] += 1
                     continue
+                await assert_leave_unowned(session, employee_company_id, employee_id)
 
-                # Calculate monthly accrual based on annual entitlement
-                if policy.total_days > 0:
-                    monthly_accrual = policy.total_days / Decimal("12")
+                # Get leave policies for this employee
+                policies_stmt = select(EmployeeLeavePolicy).where(
+                    EmployeeLeavePolicy.employee_id == employee_id,
+                )
+                policies_result = await session.execute(policies_stmt)
+                policies = list(policies_result.scalars().all())
+                policies = [p for p in policies if
+                            (p.effective_from is None or p.effective_from <= today) and
+                            (p.effective_to is None or p.effective_to >= today)]
+                if len({p.leave_type for p in policies}) != len(policies):
+                    raise ConflictException(message="Overlapping active leave policies; reconcile before scheduled mutation.", code="LEAVE_JOB_POLICY_AMBIGUOUS")
 
-                    # Get or create balance ledger for current year
-                    balance_stmt = select(LeaveBalance).where(
-                        LeaveBalance.employee_id == emp.id,
-                        LeaveBalance.leave_type == policy.leave_type,
-                        LeaveBalance.year == today.year,
-                    )
-                    balance_result = await session.execute(balance_stmt)
-                    balance = balance_result.scalars().first()
+                for policy in policies:
+                    # Check if policy is effective for current month
+                    if policy.effective_from and policy.effective_from > today:
+                        continue
+                    if policy.effective_to and policy.effective_to < today:
+                        continue
 
-                    if not balance:
-                        balance = LeaveBalance(
-                            employee_id=emp.id,
-                            leave_type=policy.leave_type,
-                            year=today.year,
-                            allocated_days=Decimal("0"),
-                            used_days=Decimal("0"),
-                            carried_forward_days=Decimal("0"),
+                    # Calculate monthly accrual based on annual entitlement
+                    if policy.total_days > 0:
+                        monthly_accrual = policy.total_days / Decimal("12")
+
+                        # Get or create balance ledger for current year
+                        balance_stmt = select(LeaveBalance).where(
+                            LeaveBalance.employee_id == employee_id,
+                            LeaveBalance.leave_type == policy.leave_type,
+                            LeaveBalance.year == today.year,
                         )
-                        session.add(balance)
-                        await session.flush()
+                        balance = await _locked_job_balance(session, balance_stmt, employee_company_id)
 
-                    # Add accrual to allocated days
-                    balance.allocated_days += monthly_accrual
-                    results["accrued"] += 1
+                        if not balance:
+                            balance = LeaveBalance(
+                                employee_id=employee_id,
+                                company_id=employee_company_id,
+                                leave_type=policy.leave_type,
+                                year=today.year,
+                                allocated_days=Decimal("0"),
+                                used_days=Decimal("0"),
+                                carried_forward_days=Decimal("0"),
+                            )
+                            session.add(balance)
+                            await session.flush()
 
+                        # Add accrual to allocated days
+                        balance.allocated_days += monthly_accrual
+                        if balance.balance_days is not None:
+                            balance.balance_days += monthly_accrual
+                        changed += 1
+
+                await session.flush()
+            results["accrued"] += changed
             results["processed"] += 1
 
         except Exception as e:
-            logger.error(f"Error accruing leave for employee {emp.id}: {e}")
-            results["errors"].append({"employee_id": str(emp.id), "error": str(e)})
+            logger.error(f"Error accruing leave for employee {employee_id}: {e}")
+            results["errors"].append({"employee_id": str(employee_id), "error": str(e)})
 
     await session.commit()
     return results
 
 
-async def run_annual_carry_forward(session: AsyncSession) -> dict[str, Any]:
+async def run_annual_carry_forward(session: AsyncSession, *, company_id: uuid.UUID | None = None) -> dict[str, Any]:
     """Run annual leave carry-forward for all employees.
     
     This should be called by a Celery beat task at the start of each leave year.
@@ -227,6 +253,7 @@ async def run_annual_carry_forward(session: AsyncSession) -> dict[str, Any]:
     today = date.today()
     results = {
         "processed": 0,
+        "skipped": 0,
         "carried_forward": 0,
         "expired": 0,
         "errors": [],
@@ -238,167 +265,114 @@ async def run_annual_carry_forward(session: AsyncSession) -> dict[str, Any]:
         Employee.is_deleted == False,
         Employee.status == "ACTIVE",
     )
-    result = await session.execute(stmt)
-    employees = list(result.scalars().all())
+    if company_id is not None:
+        stmt = stmt.where(Employee.company_id == company_id)
+    result = await session.execute(stmt.order_by(Employee.id))
+    employees = [(emp.id, emp.company_id) for emp in result.scalars().all()]
 
-    for emp in employees:
+    for employee_id, employee_company_id in employees:
         try:
-            if not emp.company_id:
-                continue
+            changed = 0
+            async with session.begin_nested():
+                if not employee_company_id:
+                    continue
+                if not await claim_cycle(session, "leave_annual_carry_forward", f"{employee_company_id}:{employee_id}", str(today.year)):
+                    results["skipped"] += 1
+                    continue
+                await assert_leave_unowned(session, employee_company_id, employee_id)
 
-            # Get company leave settings
-            settings_stmt = select(LeaveSettings).where(LeaveSettings.company_id == emp.company_id)
-            settings_result = await session.execute(settings_stmt)
-            settings = settings_result.scalars().first()
+                # Get company leave settings
+                settings_stmt = select(LeaveSettings).where(LeaveSettings.company_id == employee_company_id)
+                settings_result = await session.execute(settings_stmt)
+                settings = settings_result.scalars().first()
 
-            if not settings or not settings.carry_forward_enabled:
-                continue
-
-            # Get leave policies for this employee
-            policies_stmt = select(EmployeeLeavePolicy).where(
-                EmployeeLeavePolicy.employee_id == emp.id,
-            )
-            policies_result = await session.execute(policies_stmt)
-            policies = list(policies_result.scalars().all())
-
-            for policy in policies:
-                # Get previous year's balance
-                prev_year = today.year - 1
-                balance_stmt = select(LeaveBalance).where(
-                    LeaveBalance.employee_id == emp.id,
-                    LeaveBalance.leave_type == policy.leave_type,
-                    LeaveBalance.year == prev_year,
-                )
-                balance_result = await session.execute(balance_stmt)
-                balance = balance_result.scalars().first()
-
-                if not balance:
+                if not settings or not settings.carry_forward_enabled:
                     continue
 
-                # Calculate remaining balance from previous year
-                remaining = balance.balance_days or Decimal("0")
-                if remaining <= 0:
-                    continue
-
-                # Apply carry-forward limit
-                carry_forward_amount = min(remaining, Decimal(str(settings.carry_forward_limit)))
-
-                # Create/update current year's balance with carry-forward
-                current_balance_stmt = select(LeaveBalance).where(
-                    LeaveBalance.employee_id == emp.id,
-                    LeaveBalance.leave_type == policy.leave_type,
-                    LeaveBalance.year == today.year,
+                # Get leave policies for this employee
+                policies_stmt = select(EmployeeLeavePolicy).where(
+                    EmployeeLeavePolicy.employee_id == employee_id,
                 )
-                current_balance_result = await session.execute(current_balance_stmt)
-                current_balance = current_balance_result.scalars().first()
+                policies_result = await session.execute(policies_stmt)
+                policies = list(policies_result.scalars().all())
+                policies = [p for p in policies if
+                            (p.effective_from is None or p.effective_from <= today) and
+                            (p.effective_to is None or p.effective_to >= today)]
+                if len({p.leave_type for p in policies}) != len(policies):
+                    raise ConflictException(message="Overlapping active leave policies; reconcile before scheduled mutation.", code="LEAVE_JOB_POLICY_AMBIGUOUS")
 
-                if not current_balance:
-                    current_balance = LeaveBalance(
-                        employee_id=emp.id,
-                        leave_type=policy.leave_type,
-                        year=today.year,
-                        allocated_days=Decimal("0"),
-                        used_days=Decimal("0"),
-                        carried_forward_days=Decimal("0"),
+                for policy in policies:
+                    # Get previous year's balance
+                    prev_year = today.year - 1
+                    balance_stmt = select(LeaveBalance).where(
+                        LeaveBalance.employee_id == employee_id,
+                        LeaveBalance.leave_type == policy.leave_type,
+                        LeaveBalance.year == prev_year,
                     )
-                    session.add(current_balance)
-                    await session.flush()
+                    balance = await _locked_job_balance(session, balance_stmt, employee_company_id)
 
-                current_balance.carried_forward_days += carry_forward_amount
-                current_balance.balance_days = (current_balance.balance_days or Decimal("0")) + carry_forward_amount
-                results["carried_forward"] += 1
+                    if not balance:
+                        continue
 
-                # Mark previous year's balance as carried forward
-                balance.carried_forward_days = carry_forward_amount
+                    # Calculate remaining balance from previous year
+                    remaining = balance.balance_days or Decimal("0")
+                    if remaining <= 0:
+                        continue
 
+                    # Apply carry-forward limit
+                    carry_forward_amount = min(remaining, Decimal(str(settings.carry_forward_limit)))
+
+                    # Create/update current year's balance with carry-forward
+                    current_balance_stmt = select(LeaveBalance).where(
+                        LeaveBalance.employee_id == employee_id,
+                        LeaveBalance.leave_type == policy.leave_type,
+                        LeaveBalance.year == today.year,
+                    )
+                    current_balance = await _locked_job_balance(session, current_balance_stmt, employee_company_id)
+
+                    if not current_balance:
+                        current_balance = LeaveBalance(
+                            employee_id=employee_id,
+                            company_id=employee_company_id,
+                            leave_type=policy.leave_type,
+                            year=today.year,
+                            allocated_days=Decimal("0"),
+                            used_days=Decimal("0"),
+                            carried_forward_days=Decimal("0"),
+                        )
+                        session.add(current_balance)
+                        await session.flush()
+
+                    current_balance.carried_forward_days += carry_forward_amount
+                    current_balance.balance_days = (current_balance.balance_days or Decimal("0")) + carry_forward_amount
+                    changed += 1
+
+                    # Mark previous year's balance as carried forward
+                    balance.carried_forward_days = carry_forward_amount
+
+                await session.flush()
+            results["carried_forward"] += changed
             results["processed"] += 1
 
         except Exception as e:
-            logger.error(f"Error carrying forward leave for employee {emp.id}: {e}")
-            results["errors"].append({"employee_id": str(emp.id), "error": str(e)})
+            logger.error(f"Error carrying forward leave for employee {employee_id}: {e}")
+            results["errors"].append({"employee_id": str(employee_id), "error": str(e)})
 
     await session.commit()
     return results
 
 
 async def run_leave_encashment(session: AsyncSession) -> dict[str, Any]:
-    """Run leave encashment for eligible employees.
-    
-    This should be called by a Celery beat task at year-end or on termination.
-    """
-    from app.models.employee import Employee
-    from app.models.employee_leave_policy import EmployeeLeavePolicy
-    from app.models.leave_balance import LeaveBalance
-    from app.models.settings_models import LeaveSettings
+    """Do not debit leave in a scheduler without an approved financial posting.
 
-    today = date.today()
-    results = {
-        "processed": 0,
-        "encashed": 0,
-        "errors": [],
+    The previous implementation silently reduced balances without creating an
+    earning, source reservation or payment record. Use the reconciled payroll
+    or FnF workflow instead. Scheduled encashment is intentionally disabled
+    until that integration is implemented.
+    """
+    return {
+        "processed": 0, "encashed": 0,
+        "errors": [{"code": "LEAVE_ENCASHMENT_POSTING_REQUIRED",
+                    "error": "Scheduled encashment requires an approved payroll posting; no balances changed."}],
         "timestamp": datetime.utcnow().isoformat(),
     }
-
-    # Get all active employees
-    stmt = select(Employee).where(
-        Employee.is_deleted == False,
-        Employee.status == "ACTIVE",
-    )
-    result = await session.execute(stmt)
-    employees = list(result.scalars().all())
-
-    for emp in employees:
-        try:
-            if not emp.company_id:
-                continue
-
-            # Get company leave settings
-            settings_stmt = select(LeaveSettings).where(LeaveSettings.company_id == emp.company_id)
-            settings_result = await session.execute(settings_stmt)
-            settings = settings_result.scalars().first()
-
-            if not settings or not settings.leave_encashment_enabled:
-                continue
-
-            # Get leave policies for this employee
-            policies_stmt = select(EmployeeLeavePolicy).where(
-                EmployeeLeavePolicy.employee_id == emp.id,
-                EmployeeLeavePolicy.encashable == True,
-            )
-            policies_result = await session.execute(policies_stmt)
-            policies = list(policies_result.scalars().all())
-
-            for policy in policies:
-                # Get current year's balance
-                balance_stmt = select(LeaveBalance).where(
-                    LeaveBalance.employee_id == emp.id,
-                    LeaveBalance.leave_type == policy.leave_type,
-                    LeaveBalance.year == today.year,
-                )
-                balance_result = await session.execute(balance_stmt)
-                balance = balance_result.scalars().first()
-
-                if not balance:
-                    continue
-
-                # Check if balance exceeds encashable threshold
-                remaining = balance.balance_days or Decimal("0")
-                encashable_days = policy.encashable_days or Decimal("0")
-
-                if remaining > encashable_days:
-                    excess = remaining - encashable_days
-                    # Calculate encashment amount based on policy
-                    encashment_amount = excess * Decimal(str(policy.encashment_divisor or 30))
-                    # This would integrate with payroll for actual payment
-
-                    balance.balance_days -= excess
-                    results["encashed"] += 1
-
-            results["processed"] += 1
-
-        except Exception as e:
-            logger.error(f"Error encashing leave for employee {emp.id}: {e}")
-            results["errors"].append({"employee_id": str(emp.id), "error": str(e)})
-
-    await session.commit()
-    return results
