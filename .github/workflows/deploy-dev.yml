@@ -1,6 +1,9 @@
 name: Deploy Dev Server
 
 on:
+  push:
+    branches:
+      - dev
   workflow_dispatch:
     inputs:
       inspect_only:
