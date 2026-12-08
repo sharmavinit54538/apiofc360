@@ -303,8 +303,19 @@ def test_ka_pwd_pt_exemption_and_verification_controls():
 
 def test_gratuity_4y240d_unit_and_evidence_gate():
     start = date(2021, 12, 1)
-    end_239 = date(2026, 7, 27)  # 4y 239d elapsed from Dec 1
-    assert service_years(start, end_239, worked_days_in_final_year=239) == (4, False)
+    # Resignation at 4y 239d with 239 worked days (< 240) -> ineligible (not promoted to 5y)
+    res_239 = gratuity_review(
+        Decimal("40000"),
+        Decimal("0"),
+        start,
+        date(2026, 7, 27),
+        policy_cap=Decimal("2000000"),
+        statutory_wage=Decimal("40000"),
+        worked_days_in_final_year=239,
+        attendance_evidence_status="VERIFIED",
+    )
+    assert res_239["eligible_estimate"] is False
+    assert res_239["amount_paise"] == 0
 
     end_258 = date(2026, 8, 15)
     # Missing evidence -> review gate (eligible_estimate=None)

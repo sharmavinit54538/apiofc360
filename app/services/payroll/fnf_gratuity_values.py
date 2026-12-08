@@ -50,7 +50,7 @@ def service_years(
     if worked_days_in_final_year is not None:
         if years == 4 and int(worked_days_in_final_year) >= day_threshold:
             return 5, False
-        rounded = years >= 5 and (int(worked_days_in_final_year) >= day_threshold or bool(six_months and end > six_months))
+        rounded = (years >= 5 and int(worked_days_in_final_year) >= day_threshold) or bool(six_months and end > six_months)
         return years, rounded
     return years, bool(six_months and end > six_months)
 
