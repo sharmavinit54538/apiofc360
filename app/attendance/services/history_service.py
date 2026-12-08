@@ -167,7 +167,7 @@ class AttendanceHistoryService:
     ) -> Tuple[List[Attendance], int]:
         """Fetches check-in logs for direct reporting team members."""
         manager = await self.repo.get_employee_by_user_id(manager_user_id)
-        if not manager:
+        if not manager or manager.company_id != company_id:
             raise AppException("Manager employee record not found.", status_code=404)
 
         team = await self.repo.get_team_reporting_employees(manager.id, company_id)

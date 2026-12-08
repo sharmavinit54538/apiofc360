@@ -722,7 +722,7 @@ class TestAssetRequests:
         asset = await asset_service.create_asset(asset_payload, test_user.id, test_company.id)
         
         # Fulfill
-        result = await asset_service.fulfill_asset_request(request.id, asset.id, test_company.id)
+        result = await asset_service.fulfill_asset_request(request.id, asset.id, test_company.id, actor_user_id=test_user.id)
         
         assert result.status == "FULFILLED"
         assert result.assigned_asset_id == asset.id

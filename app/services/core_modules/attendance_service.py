@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException, Query
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
@@ -51,6 +51,8 @@ _ATTENDANCE_EMPLOYEE_COLUMNS = (
     Employee.is_active,
     Employee.status,
     Employee.employment_status,
+    Employee.joining_date,
+    Employee.deactivated_at,
 )
 
 
@@ -80,13 +82,28 @@ class AttendanceCoreService:
         return res.scalar_one_or_none()
 
     async def get_today_record(self, employee_id: uuid.UUID, target_date: date | None = None) -> Attendance | None:
-        t_date = target_date or date.today()
+        t_date = target_date or company_today(await get_company_tz(self.session, str(company_id)))
         stmt = select(Attendance).where(
             Attendance.employee_id == employee_id,
             Attendance.date == t_date,
         )
         res = await self.session.execute(stmt)
         return res.scalar_one_or_none()
+
+    async def _locked_employee(self, employee_id, company_id):
+        from app.attendance.repositories.attendance_repository import AttendanceRepository
+        emp = await AttendanceRepository(self.session).get_employee_by_id_for_update(employee_id, company_id)
+        if emp is None:
+            raise HTTPException(404, "Employee not found")
+        return emp
+
+    async def _verify_geofence(self, emp, company_id, payload):
+        from app.attendance.services.geofence_service import GeofenceService
+        result = await GeofenceService(self.session).verify_geofence(
+            emp, company_id, payload.latitude, payload.longitude, payload.accuracy, payload.work_mode
+        )
+        if not result.get("inside_geofence") or result.get("status") == "ACCURACY_LOW":
+            raise HTTPException(403, detail={"code": result.get("status"), "message": result.get("message")})
 
     async def check_in(
         self,
@@ -109,14 +126,18 @@ class AttendanceCoreService:
         from app.attendance.services.validation_service import AttendanceValidationService
         from app.attendance.services.policy_service import requires_daily_face
         from app.attendance.services.checkin_service import AttendanceCheckInService
-        AttendanceValidationService(self.session).validate_employee(emp, actual_company_id)
+        from app.attendance.repositories.attendance_repository import AttendanceRepository
+        validator = AttendanceValidationService(AttendanceRepository(self.session))
+        validator.validate_employee(emp, actual_company_id)
         face_required = await requires_daily_face(self.session, actual_company_id)
         if payload.image_base64:
             return await AttendanceCheckInService(self.session).check_in_with_face_base64(
                 user_id=emp.user_id, company_id=actual_company_id,
                 image_base64=payload.image_base64,
-                location={"latitude": payload.latitude, "longitude": payload.longitude},
+                location={"latitude": payload.latitude, "longitude": payload.longitude, "accuracy": payload.accuracy},
                 notes=payload.notes, device_info=payload.device_info, ip_address=payload.ip_address,
+                challenge_token=payload.challenge_token, require_challenge=True,
+                idempotency_key=payload.idempotency_key, work_mode=payload.work_mode,
             )
         if face_required:
             raise HTTPException(status_code=403, detail={
@@ -124,17 +145,23 @@ class AttendanceCoreService:
                 "message": "Verify your face for today's attendance before checking in.",
             })
         
+        emp = await self._locked_employee(employee_id, actual_company_id)
+        await self._verify_geofence(emp, actual_company_id, payload)
         # Use shift service for proper shift handling (including night shifts)
         shift_service = ShiftService(self.session)
         company_tz = await get_company_tz(self.session, str(actual_company_id))
         tz = await get_employee_tz(self.session, emp, fallback_company_tz=company_tz)
         resolved, business_date = await shift_service.resolve_for_timestamp(emp, now, tz)
+        await validator.validate_employment_eligibility(emp, actual_company_id, business_date)
+        await assert_attendance_period_editable(self.session, actual_company_id, business_date, action="check in")
+        active = await validator.repo.get_active_session(employee_id, company_id=actual_company_id, for_update=True)
+        if active:
+            raise HTTPException(409, detail={"code": "ALREADY_CHECKED_IN"})
         eval_result = shift_service.evaluate_checkin(resolved, now)
         
         # Check for existing record on business date
-        record = await self.get_today_record(employee_id, business_date)
-        if record:
-            return record
+        from app.attendance.services.leave_punch import half_day_placeholder, merge_half_day_punch
+        placeholder = await half_day_placeholder(self.session, employee_id, actual_company_id, business_date)
 
         record = Attendance(
             id=uuid.uuid4(),
@@ -164,6 +191,7 @@ class AttendanceCoreService:
             is_off_day_work=eval_result.is_off_day_work,
             is_holiday_work=eval_result.is_holiday_work,
         )
+        record = merge_half_day_punch(placeholder, record)
         self.session.add(record)
 
         if eval_result.is_late:
@@ -258,59 +286,33 @@ class AttendanceCoreService:
         if not actual_company_id:
             raise ValueError("Company context required")
         
-        # Find the active open session first (handles cross-midnight night shifts cleanly),
-        # then fall back to today or yesterday in the employee's resolved timezone.
+        from app.attendance.services.policy_service import requires_daily_face
+        from app.attendance.services.checkout_service import AttendanceCheckOutService
+        from app.attendance.services.validation_service import AttendanceValidationService
+        from app.attendance.repositories.attendance_repository import AttendanceRepository
+        validator = AttendanceValidationService(AttendanceRepository(self.session))
+        validator.validate_employee(emp, actual_company_id, allow_checkout_open_session=True)
+        if payload.image_base64:
+            return await AttendanceCheckOutService(self.session).check_out_with_face_base64(
+                user_id=emp.user_id, company_id=actual_company_id, image_base64=payload.image_base64,
+                location={"latitude": payload.latitude, "longitude": payload.longitude, "accuracy": payload.accuracy},
+                notes=payload.notes, device_info=payload.device_info, ip_address=payload.ip_address,
+                challenge_token=payload.challenge_token, require_challenge=True,
+                idempotency_key=payload.idempotency_key, work_mode=payload.work_mode,
+            )
+        if await requires_daily_face(self.session, actual_company_id):
+            raise HTTPException(403, detail={"code": "DAILY_FACE_VERIFICATION_REQUIRED"})
+        emp = await self._locked_employee(employee_id, actual_company_id)
+        await self._verify_geofence(emp, actual_company_id, payload)
         company_tz = await get_company_tz(self.session, str(actual_company_id))
         tz = await get_employee_tz(self.session, emp, fallback_company_tz=company_tz)
-        today = now.astimezone(tz).date()
-        yesterday = today - timedelta(days=1)
-
-        open_stmt = (
-            select(Attendance)
-            .where(Attendance.employee_id == employee_id, Attendance.check_out_time.is_(None))
-            .order_by(Attendance.check_in_time.desc())
-            .limit(1)
-        )
-        record = (await self.session.execute(open_stmt)).scalar_one_or_none()
-        if not record:
-            record = await self.get_today_record(employee_id, today)
-        if not record:
-            record = await self.get_today_record(employee_id, yesterday)
-        
-        # Use shift service for proper checkout evaluation
+        record = await validator.repo.get_active_session(employee_id, company_id=actual_company_id, for_update=True)
+        if not record or not record.check_in_time or record.check_out_time is not None:
+            raise HTTPException(409, detail={"code": "NO_ACTIVE_CHECKIN"})
+        await validator.validate_employment_eligibility(emp, actual_company_id, record.date, allow_checkout_open_session=True)
+        await assert_attendance_period_editable(self.session, actual_company_id, record.date, action="check out")
         shift_service = ShiftService(self.session)
-        
-        if not record:
-            # No check-in record - create one with check-in = check-out = now (0 hours)
-            resolved, business_date = await shift_service.resolve_for_timestamp(emp, now, tz)
-            record = Attendance(
-                id=uuid.uuid4(),
-                employee_id=employee_id,
-                company_id=actual_company_id,
-                date=business_date,
-                check_in_time=now,
-                check_out_time=now,
-                status="Present",
-                punch_type="OUT",
-                verified=False,
-                punch_verified_by="MANUAL",
-                attendance_state=AttendanceState.CHECKED_OUT,
-                latitude=payload.latitude,
-                longitude=payload.longitude,
-                ip_address=payload.ip_address,
-                device_info=payload.device_info,
-                notes=payload.notes,
-                working_hours=0.0,
-                shift_id=resolved.shift_id,
-                shift_name=resolved.shift_name,
-                shift_source=resolved.source,
-                scheduled_start=resolved.start_dt,
-                scheduled_end=resolved.end_dt,
-                is_off_day_work=resolved.is_off,
-                is_holiday_work=resolved.is_holiday,
-            )
-            self.session.add(record)
-        else:
+        if record:
             # Evaluate checkout using shift snapshot from check-in
             logged_break_hours = record.break_duration or 0.0
             if record.scheduled_start and record.scheduled_end:
@@ -351,6 +353,8 @@ class AttendanceCoreService:
             
             record.check_out_time = now
             record.punch_type = "OUT"
+            record.punch_verified_by = "MANUAL"
+            record.verified = False
             record.attendance_state = AttendanceState.CHECKED_OUT
             record.working_hours = eval_result.working_hours
             record.is_early_checkout = eval_result.is_early_checkout
@@ -379,6 +383,13 @@ class AttendanceCoreService:
 
         return record
 
+    @staticmethod
+    def _validate_times(start, end):
+        if any(t is not None and t.utcoffset() is None for t in (start, end)):
+            raise HTTPException(422, "Punch timestamps must include timezone offsets")
+        if start and end and end < start:
+            raise HTTPException(422, "Checkout cannot precede check-in")
+
     async def update_attendance(
         self,
         attendance_id: uuid.UUID,
@@ -386,80 +397,59 @@ class AttendanceCoreService:
         editor_id: uuid.UUID | None = None,
         requester_company_id: uuid.UUID | None = None,
     ) -> Attendance:
-        stmt = select(Attendance).where(Attendance.id == attendance_id)
+        stmt = select(Attendance).where(Attendance.id == attendance_id).with_for_update()
         res = await self.session.execute(stmt)
         record = res.scalar_one_or_none()
         if not record:
-            raise ValueError("Attendance record not found")
+            raise HTTPException(404, "Attendance record not found")
         
         # Validate company ownership
         if requester_company_id is not None and record.company_id != requester_company_id:
-            raise ValueError("Attendance record not found")
+            raise HTTPException(404, "Attendance record not found")
         
         await assert_attendance_period_editable(
             self.session, record.company_id, record.date, action="modify locked attendance"
         )
 
-        if payload.check_in_time is not None:
-            record.check_in_time = payload.check_in_time
-        if payload.check_out_time is not None:
-            record.check_out_time = payload.check_out_time
-            if record.check_in_time:
-                record.working_hours = round(
-                    (record.check_out_time - record.check_in_time).total_seconds() / 3600.0, 2
-                )
+        if record.leave_request_id:
+            raise HTTPException(409, "Reconcile leave-linked attendance through an approved workflow")
+        start = payload.check_in_time or record.check_in_time
+        end = payload.check_out_time or record.check_out_time
+        self._validate_times(start, end)
+        if payload.status is not None and payload.status.lower() not in {"present", "late", "absent", "half_day"}:
+            raise HTTPException(422, "Unsupported manual attendance status")
+        before = (record.check_in_time, record.check_out_time, record.status, record.working_hours)
+        record.check_in_time, record.check_out_time = start, end
+        if end:
+            from app.attendance.services.checkout_service import AttendanceCheckOutService
+            emp = await self._get_employee_non_pii(record.employee_id)
+            tz = await get_employee_tz(self.session, emp, fallback_company_tz=await get_company_tz(self.session, str(record.company_id)))
+            _, effective_date = await ShiftService(self.session).resolve_for_timestamp(emp, start, tz)
+            if effective_date != record.date:
+                raise HTTPException(422, "Punch falls outside the attendance business date")
+            shift = await AttendanceCheckOutService(self.session)._resolve_checkout_shift(record, emp, tz)
+            result = ShiftService(self.session).evaluate_checkout(shift, start, end, record.break_duration or 0.0)
+            record.working_hours = result.working_hours
+            record.overtime_hours = result.overtime_hours
+            record.is_early_checkout = result.is_early_checkout
+            record.early_minutes = result.early_minutes
+        else:
+            record.working_hours = 0.0
+            record.overtime_hours = 0.0
         if payload.status is not None:
             record.status = payload.status
-
-        record.notes = f"{record.notes or ''}; Edited by {editor_id or 'admin'}: {payload.audit_reason}"
+        record.attendance_state = AttendanceState.CORRECTED if end else AttendanceState.CHECKED_IN
+        record.verified = False
+        record.punch_verified_by = "MANUAL"
+        await write_audit_log(self.session, editor_id, "ATTENDANCE_UPDATE", None,
+            f"ID={attendance_id} Before={before} After={(start, end, record.status, record.working_hours)} Reason={payload.audit_reason[:350]}",
+            company_id=record.company_id, strict=True)
         await self.session.commit()
         await self.session.refresh(record)
-        
-        # Audit log
-        try:
-            await write_audit_log(
-                self.session, editor_id, "ATTENDANCE_UPDATE", None,
-                f"Attendance updated: ID={attendance_id} | Reason={payload.audit_reason}",
-                company_id=record.company_id
-            )
-        except Exception:
-            pass
-        
         return record
 
-    async def delete_attendance(
-        self, 
-        attendance_id: uuid.UUID, 
-        requester_company_id: uuid.UUID | None = None
-    ) -> bool:
-        stmt = select(Attendance).where(Attendance.id == attendance_id)
-        res = await self.session.execute(stmt)
-        record = res.scalar_one_or_none()
-        if not record:
-            return False
-        
-        # Validate company ownership
-        if requester_company_id is not None and record.company_id != requester_company_id:
-            return False
-        
-        await assert_attendance_period_editable(
-            self.session, record.company_id, record.date, action="delete locked attendance"
-        )
-        company_id = record.company_id
-        await self.session.delete(record)
-        await self.session.commit()
-        
-        # Audit log
-        try:
-            await write_audit_log(
-                self.session, None, "ATTENDANCE_DELETE", None,
-                f"Attendance deleted: ID={attendance_id}",
-                company_id=company_id
-            )
-        except Exception:
-            pass
-        
-        return True
+    async def delete_attendance(self, attendance_id, requester_company_id=None) -> bool:
+        raise HTTPException(409, "Historical attendance cannot be deleted; use an authorized correction")
 
     async def list_records(
         self,
@@ -470,6 +460,8 @@ class AttendanceCoreService:
         status: str | None = None,
         page: int = 1,
         limit: int = 20,
+        employee_ids: list[uuid.UUID] | None = None,
+        exception: str | None = None,
     ) -> dict[str, Any]:
         stmt = select(Attendance)
         if not company_id and not employee_id:
@@ -478,6 +470,16 @@ class AttendanceCoreService:
             stmt = stmt.where(Attendance.company_id == company_id)
         if employee_id:
             stmt = stmt.where(Attendance.employee_id == employee_id)
+        if employee_ids is not None:
+            stmt = stmt.where(Attendance.employee_id.in_(employee_ids))
+        if exception == "late":
+            stmt = stmt.where(or_(Attendance.is_late.is_(True), func.lower(Attendance.status) == "late"))
+        elif exception == "early":
+            stmt = stmt.where(Attendance.is_early_checkout.is_(True))
+        elif exception == "missing":
+            stmt = stmt.where(Attendance.check_out_time.is_(None), Attendance.scheduled_end < datetime.now(UTC))
+        elif exception == "overtime":
+            stmt = stmt.where(Attendance.overtime_hours > 0)
         if from_date:
             stmt = stmt.where(Attendance.date >= from_date)
         if to_date:
@@ -488,7 +490,7 @@ class AttendanceCoreService:
         total_col = func.count(Attendance.id).over().label("_total_count")
         paged_stmt = (
             stmt.add_columns(total_col)
-            .order_by(desc(Attendance.date))
+            .order_by(desc(Attendance.date), Attendance.id)
             .offset((page - 1) * limit)
             .limit(limit)
         )
@@ -552,7 +554,7 @@ class AttendanceCoreService:
         attendance_rate = round((present / total_active) * 100, 2) if total_active > 0 else 0.0
         
         # Calculate absent employees
-        absent = max(0, total_active - present)
+        absent = sum(1 for r in records if (r.status or "").lower() == "absent")
 
         return {
             "date": t_date.isoformat(),
@@ -571,12 +573,31 @@ class AttendanceCoreService:
         company_id: uuid.UUID | None,
         payload: AttendanceRegularizationCreateRequest,
     ) -> AttendanceRegularizationRequest:
+        await self._locked_employee(employee_id, company_id)
         await assert_attendance_period_editable(
             self.session, company_id, payload.request_date, action="submit attendance regularisation"
         )
+        target = (await self.session.execute(select(Attendance).where(
+            Attendance.employee_id == employee_id, Attendance.company_id == company_id,
+            Attendance.date == payload.request_date,
+        ).with_for_update())).scalar_one_or_none()
+        if payload.attendance_id and (target is None or target.id != payload.attendance_id):
+            raise HTTPException(404, "Attendance record not found")
+        pending = (await self.session.execute(select(AttendanceRegularizationRequest.id).where(
+            AttendanceRegularizationRequest.company_id == company_id,
+            AttendanceRegularizationRequest.employee_id == employee_id,
+            AttendanceRegularizationRequest.request_date == payload.request_date,
+            AttendanceRegularizationRequest.status == "PENDING",
+        ).limit(1))).scalar_one_or_none()
+        if pending:
+            raise HTTPException(409, "A pending correction already exists")
+        if not (payload.requested_check_in or payload.requested_check_out):
+            raise HTTPException(422, "At least one requested punch is required")
+        self._validate_times(payload.requested_check_in, payload.requested_check_out)
+
         req = AttendanceRegularizationRequest(
             id=uuid.uuid4(),
-            attendance_id=payload.attendance_id,
+            attendance_id=target.id if target else None,
             employee_id=employee_id,
             company_id=company_id,
             request_date=payload.request_date,
@@ -588,10 +609,7 @@ class AttendanceCoreService:
         self.session.add(req)
         
         # Update attendance record state to CORRECTION_PENDING
-        if payload.attendance_id:
-            record = await self.session.get(Attendance, payload.attendance_id)
-            if record is not None:
-                record.attendance_state = AttendanceState.CORRECTION_PENDING
+        # Pending correction is tracked by its own record; do not change punch state.
         
         await self.session.commit()
         await self.session.refresh(req)
@@ -609,53 +627,81 @@ class AttendanceCoreService:
         delta_days=1,
         amount_paise: int | None = None,
     ) -> AttendanceRegularizationRequest:
-        """Approve/reject a correction, creating arrears for a closed period."""
-        from app.models.payroll_models import PayrollPeriod
-        from app.services.payroll.arrear_service import ArrearService
-
-        req = await self.session.get(AttendanceRegularizationRequest, regularization_id)
+        """Review a pending correction. Closed periods require a separate authorized arrears workflow."""
+        from app.attendance.services.access_scope import HR_ROLES
+        if reviewer_role not in HR_ROLES | {"manager"} or not reviewer_id or not reviewer_company_id:
+            raise HTTPException(403, "Unauthorized attendance reviewer")
+        req = (await self.session.execute(select(AttendanceRegularizationRequest).where(
+            AttendanceRegularizationRequest.id == regularization_id,
+            AttendanceRegularizationRequest.company_id == reviewer_company_id,
+        ).with_for_update())).scalar_one_or_none()
         if req is None:
-            raise ValueError("Regularisation request not found")
-        if reviewer_company_id is not None and req.company_id != reviewer_company_id:
-            raise ValueError("Regularisation request not found")
+            raise HTTPException(404, "Regularization not found")
         if req.status != "PENDING":
-            raise ValueError("Regularisation request is not pending")
+            raise HTTPException(409, "Regularization already reviewed")
+        employee = await self._locked_employee(req.employee_id, reviewer_company_id)
+        reviewer = await self.get_employee_by_user_id(reviewer_id)
+        if employee.user_id == reviewer_id:
+            raise HTTPException(403, "Self-review is not permitted")
+        if reviewer_role == "manager" and (not reviewer or reviewer.company_id != reviewer_company_id or reviewer.id not in {employee.manager_id, employee.reporting_manager_id}):
+            raise HTTPException(403, "Employee outside reporting scope")
         decision = decision.upper()
         if decision not in {"APPROVED", "REJECTED"}:
-            raise ValueError("Decision must be APPROVED or REJECTED")
-        period = await assert_attendance_period_editable(
-            self.session, req.company_id, req.request_date,
-            action="review retroactive attendance regularisation",
-            allow_retroactive=True, actor_role=reviewer_role,
-        )
-        was_closed = attendance_period_block_reason(period) is not None
+            raise HTTPException(422, "Invalid decision")
+        await assert_attendance_period_editable(self.session, req.company_id, req.request_date, action="review attendance correction")
+        record = (await self.session.execute(select(Attendance).where(
+            Attendance.employee_id == req.employee_id, Attendance.company_id == req.company_id,
+            Attendance.date == req.request_date,
+        ).with_for_update())).scalar_one_or_none()
+        if req.attendance_id and (record is None or record.id != req.attendance_id):
+            raise HTTPException(409, "Correction target changed")
+        before = None if not record else (record.check_in_time, record.check_out_time, record.status, record.working_hours)
+        if decision == "APPROVED":
+            if record and record.leave_request_id:
+                raise HTTPException(409, "Leave-linked correction requires reconciliation")
+            start = req.requested_check_in or (record.check_in_time if record else None)
+            end = req.requested_check_out or (record.check_out_time if record else None)
+            if not start or not end:
+                raise HTTPException(422, "Both effective punch timestamps are required")
+            self._validate_times(start, end)
+            tz = await get_employee_tz(self.session, employee, fallback_company_tz=await get_company_tz(self.session, str(req.company_id)))
+            shift_service = ShiftService(self.session)
+            if record:
+                from app.attendance.services.checkout_service import AttendanceCheckOutService
+                shift = await AttendanceCheckOutService(self.session)._resolve_checkout_shift(record, employee, tz)
+            else:
+                shift = await shift_service.resolve_for_date(employee, req.request_date, tz)
+                record = Attendance(id=uuid.uuid4(), employee_id=req.employee_id, company_id=req.company_id,
+                    date=req.request_date, status="Present", check_in_time=start, check_out_time=end,
+                    shift_id=shift.shift_id, shift_name=shift.shift_name, shift_source=shift.source,
+                    scheduled_start=shift.start_dt, scheduled_end=shift.end_dt,
+                    scheduled_net_hours=shift.scheduled_net_hours, scheduled_break_minutes=shift.break_duration_mins)
+                self.session.add(record)
+            resolved, effective_date = await shift_service.resolve_for_timestamp(employee, start, tz)
+            if effective_date != req.request_date:
+                raise HTTPException(422, "Check-in does not belong to requested business date")
+            result = shift_service.evaluate_checkout(shift, start, end, record.break_duration or 0.0)
+            record.check_in_time, record.check_out_time = start, end
+            record.working_hours = result.working_hours
+            record.overtime_hours = result.overtime_hours
+            record.is_early_checkout, record.early_minutes = result.is_early_checkout, result.early_minutes
+            checkin = shift_service.evaluate_checkin(shift, start)
+            record.is_late, record.late_minutes = checkin.is_late, checkin.late_minutes
+            record.status = "Late" if checkin.is_late else "Present"
+            record.verified = False
+            record.punch_verified_by = "MANUAL"
+            record.punch_type = "OUT"
+            record.attendance_state = AttendanceState.CORRECTED
+            req.attendance_id = record.id
+        elif record and record.attendance_state == AttendanceState.CORRECTION_PENDING:
+            record.attendance_state = AttendanceState.CHECKED_OUT if record.check_out_time else AttendanceState.CHECKED_IN
         req.status = decision
         req.approver_id = reviewer_id
         req.approved_at = datetime.now(UTC)
         req.remarks = remarks
-        if decision == "APPROVED":
-            if req.attendance_id:
-                record = await self.session.get(Attendance, req.attendance_id)
-                if record is not None:
-                    if req.requested_check_in is not None:
-                        record.check_in_time = req.requested_check_in
-                    if req.requested_check_out is not None:
-                        record.check_out_time = req.requested_check_out
-                    # Update state to CORRECTED
-                    record.attendance_state = AttendanceState.CORRECTED
-                    # Recalculate working hours if both times present
-                    if record.check_in_time and record.check_out_time:
-                        delta = record.check_out_time - record.check_in_time
-                        record.working_hours = round(delta.total_seconds() / 3600.0, 2)
-            if was_closed:
-                source_id = period.id if isinstance(period, PayrollPeriod) else None
-                await ArrearService.create_arrear(
-                    self.session, employee_id=req.employee_id, company_id=req.company_id,
-                    source_period_id=source_id, arrear_type="ATTENDANCE_RETRO",
-                    delta_days=delta_days, amount_paise=amount_paise,
-                    calculation_json={"regularisation_id": str(req.id), "request_date": req.request_date.isoformat()},
-                    created_by=reviewer_id,
-                )
+        await write_audit_log(self.session, reviewer_id, "ATTENDANCE_CORRECTION_REVIEW", None,
+            f"Request={req.id} Decision={decision} Before={before} After={None if not record else (record.check_in_time, record.check_out_time, record.status, record.working_hours)}",
+            company_id=req.company_id, strict=True)
         await self.session.commit()
         await self.session.refresh(req)
         return req
@@ -667,8 +713,11 @@ class AttendanceCoreService:
         status: str | None = None,
         page: int = 1,
         limit: int = 20,
+        employee_ids: list[uuid.UUID] | None = None,
     ) -> dict[str, Any]:
         stmt = select(AttendanceRegularizationRequest)
+        if employee_ids is not None:
+            stmt = stmt.where(AttendanceRegularizationRequest.employee_id.in_(employee_ids))
         if company_id:
             stmt = stmt.where(AttendanceRegularizationRequest.company_id == company_id)
         if employee_id:

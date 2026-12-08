@@ -147,7 +147,7 @@ class AttendanceCheckInService:
         idempotency_key: Optional[str] = None,
         work_mode: Optional[str] = None,
         challenge_token: Optional[str] = None,
-        require_challenge: bool = False,
+        require_challenge: bool = True,
     ) -> Attendance:
         """Execute AI face verification check-in with row locking, shift snapshot, challenge, and idempotency."""
         from app.attendance.services.attendance_security_service import (
@@ -240,6 +240,8 @@ class AttendanceCheckInService:
                     employee, company_id, business_date=business_date
                 )
 
+            from app.attendance.services.validation_service import assert_attendance_period_editable
+            await assert_attendance_period_editable(self.db, company_id, business_date, action="face check in")
             company = await self.db.get(Company, company_id)
             company_settings = company.hr_settings if company else None
 
@@ -261,7 +263,8 @@ class AttendanceCheckInService:
                 )
 
             # 8. One attendance per business date rule
-            await self.validator.assert_no_duplicate_checkin(employee.id, business_date)
+            from app.attendance.services.leave_punch import half_day_placeholder, merge_half_day_punch
+            placeholder = await half_day_placeholder(self.db, employee.id, company_id, business_date)
 
             # 9. Non-blocking image decode, quality check, passive + neural liveness, and embedding extraction
             live_embedding, liveness_score = await FaceRecognitionService.decode_and_extract_async(
@@ -374,6 +377,7 @@ class AttendanceCheckInService:
                 device_info=device_info,
                 ip_address=ip_address,
             )
+            record = merge_half_day_punch(placeholder, record)
             self.db.add(record)
 
             try:
@@ -478,7 +482,7 @@ class AttendanceCheckInService:
         notes: Optional[str] = None,
         challenge_token: Optional[str] = None,
         idempotency_key: Optional[str] = None,
-        require_challenge: bool = False,
+        require_challenge: bool = True,
     ) -> Attendance:
         """Multipart check-in route with full face biometric verification."""
         self.validator.validate_image(file)

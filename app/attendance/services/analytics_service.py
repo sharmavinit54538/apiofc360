@@ -102,11 +102,12 @@ class AttendanceAnalyticsService:
             await self.db.execute(
                 select(
                     func.count(Attendance.id).label("total_marked"),
+                    func.coalesce(func.sum(case((func.lower(Attendance.status) == "absent", 1), else_=0)), 0).label("explicit_absent"),
                     func.coalesce(
-                        func.sum(case((func.lower(Attendance.status) != "absent", 1), else_=0)), 0
+                        func.sum(case((and_(func.lower(Attendance.status).in_(("present", "late", "half_day", "half day", "wfh", "remote", "auto-checked out")), Attendance.punch_type != "LEAVE"), 1), else_=0)), 0
                     ).label("present_count"),
                     func.coalesce(
-                        func.sum(case((Attendance.check_out_time.isnot(None), 1), else_=0)), 0
+                        func.sum(case((and_(Attendance.check_out_time.isnot(None), Attendance.punch_type != "LEAVE"), 1), else_=0)), 0
                     ).label("checked_out_count"),
                     func.coalesce(
                         func.sum(
@@ -124,7 +125,7 @@ class AttendanceAnalyticsService:
                 .where(
                     and_(
                         Attendance.date == today,
-                        (Attendance.company_id == company_id) | (Employee.company_id == company_id),
+                        Attendance.company_id == company_id, Employee.company_id == company_id,
                         Employee.is_deleted == False,  # noqa: E712
                     )
                 )
@@ -136,7 +137,7 @@ class AttendanceAnalyticsService:
         late = int(agg.late_count or 0)
         on_leave_clamped = min(on_leave, max(0, total_active - checked_in))
         is_working_day = today.weekday() < 5 and today not in holidays
-        absent = max(0, total_active - checked_in - on_leave_clamped) if is_working_day else 0
+        absent = int(agg.explicit_absent or 0)
         rate = round((checked_in / total_active) * 100.0, 2) if total_active > 0 else 0.0
         avg_hours = round(float(agg.avg_working_hours or 0.0), 2)
 
@@ -284,7 +285,7 @@ class AttendanceAnalyticsService:
                 Attendance.date,
                 func.count(Attendance.id).label("total_marked"),
                 func.coalesce(
-                    func.sum(case((func.lower(Attendance.status) != "absent", 1), else_=0)), 0
+                    func.sum(case((and_(func.lower(Attendance.status).in_(("present", "late", "half_day", "half day", "wfh", "remote", "auto-checked out")), Attendance.punch_type != "LEAVE"), 1), else_=0)), 0
                 ).label("present_count"),
                 func.coalesce(
                     func.sum(case((func.lower(Attendance.status) == "absent", 1), else_=0)), 0
@@ -317,13 +318,13 @@ class AttendanceAnalyticsService:
                     0,
                 ).label("wfh_count"),
                 func.coalesce(
-                    func.sum(case((Attendance.check_out_time.isnot(None), 1), else_=0)), 0
+                    func.sum(case((and_(Attendance.check_out_time.isnot(None), Attendance.punch_type != "LEAVE"), 1), else_=0)), 0
                 ).label("checked_out_count"),
                 func.coalesce(func.avg(Attendance.working_hours), 0.0).label("avg_working_hours"),
                 func.coalesce(
                     func.sum(
                         case(
-                            (Attendance.working_hours > 8.0, Attendance.working_hours - 8.0),
+                            (Attendance.overtime_hours > 0, Attendance.overtime_hours),
                             else_=0.0,
                         )
                     ),
@@ -377,7 +378,7 @@ class AttendanceAnalyticsService:
             countable = is_weekday and not is_holiday and not is_future
 
             if countable:
-                absent = max(explicit_absent, max(0, total_active - present - on_leave))
+                absent = explicit_absent
             else:
                 absent = explicit_absent
 

@@ -1,0 +1,8 @@
+{
+  "audited_git_head": "86eadde763f26ef9bd6fa53997e4f41ec8c435c7",
+  "source_path": "app/api/v1/visitors.py",
+  "source_sha256_at_head": "72fe0e96bdd57d551942f9f7cdc2376e791bb9a20b20441c5eb22469d21004ad",
+  "patch_sha256": "54005e0e39664acaf1bf08f8ed648c3507ce403caa7f83c1bb3db379762f2196",
+  "compatibility_check": "git apply --check --cached against index verified equal to exact audited HEAD source: PASS",
+  "note": "The package includes only visitor-specific changes; existing attendance changes are excluded."
+}

@@ -7,7 +7,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, UploadFile, File, status, Request
 
-from app.core.rbac import require_tenant_admin
+from app.core.rbac import require_tenant_admin, reject_super_admin_operational_access
 from app.middleware.auth import get_current_user_claims
 from app.schemas.auth import APIResponse
 from app.schemas.asset import (
@@ -29,13 +29,14 @@ from app.schemas.asset import (
     AssetDamageReportResponse,
     AssetLostRequest,
 )
-from app.repositories.employee_repository import EmployeeRepository
+from app.core.exceptions import NotFoundException
 from app.services.asset_service import AssetService, get_asset_service
 
 router = APIRouter(prefix="/assets", tags=["Asset Management"])
 
 
 def _get_cid(claims: dict) -> uuid.UUID:
+    reject_super_admin_operational_access(claims)
     cid = claims.get("company_id")
     if not cid:
         from app.core.exceptions import BadRequestException
@@ -102,9 +103,10 @@ async def list_my_assets(
     service: Annotated[AssetService, Depends(get_asset_service)],
 ) -> APIResponse[AssetListResponse]:
     company_id = _get_cid(claims)
-    employee = await EmployeeRepository(service.session).get_by_user_id(
-        uuid.UUID(str(claims["sub"])), company_id=company_id
-    )
+    try:
+        employee = await service.employee_for_user(uuid.UUID(str(claims["sub"])), company_id)
+    except NotFoundException:
+        employee = None
     if employee is None:
         result = AssetListResponse(items=[], total=0, page=1, limit=100)
     else:
@@ -154,6 +156,18 @@ async def get_filter_options(
         data=result,
         errors=None,
     )
+
+
+def _detect_asset_image_type(contents: bytes) -> str | None:
+    if contents.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if contents.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if contents.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(contents) >= 12 and contents[:4] == b"RIFF" and contents[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 @router.get(
@@ -210,7 +224,7 @@ async def upload_asset_image(
     api_secret = api_secret.strip('"').strip("'")
 
     # Validate Cloudinary is configured
-    if not cloud_name or cloud_name in ("your_cloud_name", ""):
+    if not cloud_name or cloud_name == "your_cloud_name" or not api_key or not api_secret:
         raise AppException(
             message="Cloudinary is not configured. Please set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in your .env file.",
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -225,33 +239,19 @@ async def upload_asset_image(
 
     # Validate file size (max 5MB)
     MAX_SIZE = 5 * 1024 * 1024  # 5 MB
-    contents = await file.read()
+    contents = await file.read(MAX_SIZE + 1)
     if len(contents) > MAX_SIZE:
         raise AppException(
             message="File size exceeds 5MB limit.",
             status_code=http_status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
         )
 
-    # Validate actual file content (magic bytes) to prevent malicious uploads
-    _MAGIC_BYTES = {
-        b"\xff\xd8\xff": "image/jpeg",
-        b"\x89PNG": "image/png",
-        b"RIFF": "image/webp",  # WebP starts with RIFF
-        b"GIF8": "image/gif",
-    }
-    header = contents[:4]
-    detected_type = None
-    for magic, mime in _MAGIC_BYTES.items():
-        if header.startswith(magic):
-            detected_type = mime
-            break
-    # Additional check for WebP: RIFF....WEBP
-    if header.startswith(b"RIFF") and len(contents) >= 12 and contents[8:12] == b"WEBP":
-        detected_type = "image/webp"
-    
-    if detected_type is None:
+    # Verify the declared MIME matches the actual supported signature.
+    detected_type = _detect_asset_image_type(contents)
+    declared_type = "image/jpeg" if file.content_type == "image/jpg" else file.content_type
+    if detected_type is None or detected_type != declared_type:
         raise AppException(
-            message="Unsupported image format. File content does not match a supported image type (JPEG, PNG, WebP, GIF).",
+            message="Image content does not match the declared supported image type.",
             status_code=http_status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
         )
 
@@ -280,9 +280,9 @@ async def upload_asset_image(
         public_id = upload_result.get("public_id")
     except Exception as exc:
         raise AppException(
-            message=f"Cloudinary upload failed: {str(exc)}",
+            message="Asset image upload failed.",
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
-        )
+        ) from exc
 
     return APIResponse[dict](
         success=True,
@@ -641,9 +641,9 @@ async def list_asset_requests(
 ) -> APIResponse[list[AssetRequestResponse]]:
     """List asset requests. Employees see own requests; admins see all."""
     cid = _get_cid(claims)
-    role = claims.get("role", "").lower()
+    role = reject_super_admin_operational_access(claims)
     employee_id = None
-    if role not in {"super_admin", "hr_admin", "it_admin"}:
+    if role not in {"hr_admin", "it_admin"}:
         employee_id = (await service.employee_for_user(uuid.UUID(claims["sub"]), cid)).id
     items, total = await service.list_asset_requests(cid, employee_id=employee_id, status=status_filter, page=page, limit=limit)
     return APIResponse[list[AssetRequestResponse]](
@@ -716,7 +716,7 @@ async def fulfill_asset_request(
 ) -> APIResponse[AssetRequestResponse]:
     """Fulfill an approved asset request by assigning a specific available asset (Admin/HR/IT only)."""
     cid = _get_cid(claims)
-    result = await service.fulfill_asset_request(request_id, asset_id, cid)
+    result = await service.fulfill_asset_request(request_id, asset_id, cid, actor_user_id=uuid.UUID(claims["sub"]))
     return APIResponse[AssetRequestResponse](
         success=True,
         message="Asset request fulfilled successfully.",

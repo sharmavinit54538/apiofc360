@@ -10,30 +10,39 @@ from pydantic import BaseModel, Field
 
 
 class AttendanceCheckInRequest(BaseModel):
+    challenge_token: Optional[str] = None
+    idempotency_key: Optional[str] = Field(None, max_length=128)
+    accuracy: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
+    work_mode: Optional[str] = None
     image_base64: Optional[str] = Field(None, description="Live face image required by tenant attendance policy")
     # inferred field — confirm with product/spec owner
-    latitude: Optional[float] = Field(None, description="GPS latitude for geofenced check-in")
+    latitude: Optional[float] = Field(None, ge=-90, le=90, allow_inf_nan=False, description="GPS latitude for geofenced check-in")
     # inferred field — confirm with product/spec owner
-    longitude: Optional[float] = Field(None, description="GPS longitude for geofenced check-in")
+    longitude: Optional[float] = Field(None, ge=-180, le=180, allow_inf_nan=False, description="GPS longitude for geofenced check-in")
     # inferred field — confirm with product/spec owner
     ip_address: Optional[str] = Field(None, description="Client IP address")
     # inferred field — confirm with product/spec owner
     device_info: Optional[str] = Field(None, description="User agent or device model")
     # inferred field — confirm with product/spec owner
-    notes: Optional[str] = Field(None, description="Optional check-in remark")
+    notes: Optional[str] = Field(None, max_length=500, description="Optional check-in remark")
 
 
 class AttendanceCheckOutRequest(BaseModel):
+    challenge_token: Optional[str] = None
+    idempotency_key: Optional[str] = Field(None, max_length=128)
+    accuracy: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
+    work_mode: Optional[str] = None
+    image_base64: Optional[str] = None
     # inferred field — confirm with product/spec owner
-    latitude: Optional[float] = Field(None, description="GPS latitude for geofenced check-out")
+    latitude: Optional[float] = Field(None, ge=-90, le=90, allow_inf_nan=False, description="GPS latitude for geofenced check-out")
     # inferred field — confirm with product/spec owner
-    longitude: Optional[float] = Field(None, description="GPS longitude for geofenced check-out")
+    longitude: Optional[float] = Field(None, ge=-180, le=180, allow_inf_nan=False, description="GPS longitude for geofenced check-out")
     # inferred field — confirm with product/spec owner
     ip_address: Optional[str] = Field(None, description="Client IP address")
     # inferred field — confirm with product/spec owner
     device_info: Optional[str] = Field(None, description="User agent or device model")
     # inferred field — confirm with product/spec owner
-    notes: Optional[str] = Field(None, description="Optional check-out remark")
+    notes: Optional[str] = Field(None, max_length=350, description="Optional check-out remark")
 
 
 class FaceCheckInRequest(BaseModel):
@@ -66,7 +75,7 @@ class AttendanceManualUpdateRequest(BaseModel):
     # inferred field — confirm with product/spec owner
     status: Optional[str] = Field(None, description="PRESENT, ABSENT, HALF_DAY, ON_LEAVE, LATE")
     # inferred field — confirm with product/spec owner
-    audit_reason: str = Field(..., description="Mandatory audit log rationale for manual edit")
+    audit_reason: str = Field(..., min_length=1, max_length=350, description="Mandatory audit log rationale for manual edit")
 
 
 class AttendanceRegularizationCreateRequest(BaseModel):
@@ -77,7 +86,7 @@ class AttendanceRegularizationCreateRequest(BaseModel):
     # inferred field — confirm with product/spec owner
     requested_check_out: Optional[datetime] = None
     # inferred field — confirm with product/spec owner
-    reason: str = Field(..., description="Reason for regularization request")
+    reason: str = Field(..., min_length=1, max_length=1000, description="Reason for regularization request")
     # inferred field — confirm with product/spec owner
     attendance_id: Optional[UUID] = None
 

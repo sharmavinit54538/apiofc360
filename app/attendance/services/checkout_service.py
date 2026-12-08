@@ -105,7 +105,7 @@ class AttendanceCheckOutService:
         work_mode: Optional[str] = None,
         challenge_token: Optional[str] = None,
         idempotency_key: Optional[str] = None,
-        require_challenge: bool = False,
+        require_challenge: bool = True,
     ) -> Attendance:
         """Execute AI face verification check-out with row lock, shift snapshot, and idempotency."""
         from app.attendance.services.attendance_security_service import (
@@ -183,6 +183,8 @@ class AttendanceCheckOutService:
                     },
                 )
 
+            from app.attendance.services.validation_service import assert_attendance_period_editable
+            await assert_attendance_period_editable(self.db, company_id, record.date, action="face check out")
             self.validator.validate_face_enrolled(employee)
             live_embedding, liveness_score = await FaceRecognitionService.decode_and_extract_async(
                 image_base64, enforce_liveness=True, for_enrollment=False

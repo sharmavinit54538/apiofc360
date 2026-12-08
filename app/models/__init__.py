@@ -807,9 +807,31 @@ from app.models.statutory_pf_profiles import (
     EmployeeInternationalWorkerProfile,
     PfHigherWageAuthorization,
 )
+from app.models.roster_domain import (
+    EmployeeWeeklyOffSchedule,
+    RosterAuditLog,
+    RosterNotificationOutbox,
+    RosterPolicy,
+    RosterStaffingRule,
+    RosterTemplate,
+    RosterTemplateVersion,
+    ShiftRotationAssignment,
+    ShiftRotationPattern,
+    ShiftSwapRequest,
+)
 __all__ += [
     'FnfGratuityAuthorization',
     'EmployeeForm11Declaration',
     'EmployeeInternationalWorkerProfile',
     'PfHigherWageAuthorization',
+    'RosterPolicy',
+    'EmployeeWeeklyOffSchedule',
+    'RosterStaffingRule',
+    'ShiftSwapRequest',
+    'ShiftRotationPattern',
+    'ShiftRotationAssignment',
+    'RosterTemplate',
+    'RosterTemplateVersion',
+    'RosterAuditLog',
+    'RosterNotificationOutbox',
 ]

@@ -391,14 +391,16 @@ class AssetRepository:
         self.session.add(report)
         return report
 
-    async def get_damage_report_by_id(self, report_id: uuid.UUID, company_id: uuid.UUID | None = None) -> AssetDamageReport | None:
+    async def get_damage_report_by_id(self, report_id: uuid.UUID, company_id: uuid.UUID | None = None, *, for_update: bool = False) -> AssetDamageReport | None:
         """Retrieve damage report by ID with relationships loaded."""
         stmt = select(AssetDamageReport).options(
             selectinload(AssetDamageReport.asset),
-            selectinload(AssetDamageReport.reported_by)
+            selectinload(AssetDamageReport.reported_by).load_only(*_ASSET_EMPLOYEE_COLUMNS)
         ).where(AssetDamageReport.id == report_id)
         if company_id is not None:
             stmt = stmt.where(AssetDamageReport.company_id == company_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         res = await self.session.execute(stmt)
         return res.scalar_one_or_none()
 
@@ -425,7 +427,10 @@ class AssetRepository:
         limit: int = 20,
     ) -> tuple[list[AssetDamageReport], int]:
         """List damage reports with filters."""
-        stmt = select(AssetDamageReport).where(AssetDamageReport.company_id == company_id)
+        stmt = select(AssetDamageReport).options(
+            selectinload(AssetDamageReport.asset),
+            selectinload(AssetDamageReport.reported_by).load_only(*_ASSET_EMPLOYEE_COLUMNS),
+        ).where(AssetDamageReport.company_id == company_id)
         count_stmt = select(func.count(AssetDamageReport.id)).where(AssetDamageReport.company_id == company_id)
 
         if asset_id:

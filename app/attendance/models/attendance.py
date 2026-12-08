@@ -38,6 +38,7 @@ class Attendance(Base):
     __tablename__ = "attendances"
     __table_args__ = (
         UniqueConstraint("employee_id", "date", name="uq_employee_date_attendance"),
+        CheckConstraint("check_out_time IS NULL OR check_out_time >= check_in_time", name="ck_attendance_punch_chronology"),
         # Partial unique index: prevent multiple active sessions (no check_out_time) per employee
         Index("uq_attendance_open_session", "employee_id", unique=True, 
               postgresql_where=text("check_out_time IS NULL")),

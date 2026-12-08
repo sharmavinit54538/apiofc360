@@ -374,7 +374,7 @@ async def get_payroll_period_for_attendance_date(
     )
     if company_id is not None:
         stmt = stmt.where(PayrollPeriod.company_id == company_id)
-    stmt = stmt.order_by(PayrollPeriod.period_year.desc(), PayrollPeriod.period_month.desc()).limit(1)
+    stmt = stmt.order_by(PayrollPeriod.period_year.desc(), PayrollPeriod.period_month.desc()).limit(1).with_for_update().execution_options(populate_existing=True)
     period = (await session.execute(stmt)).scalars().first()
     if period is not None:
         return period
@@ -392,7 +392,7 @@ async def get_payroll_period_for_attendance_date(
             (PayCycle.start_date.is_(None)) | (PayCycle.start_date <= attendance_date),
             (PayCycle.end_date.is_(None)) | (PayCycle.end_date >= attendance_date),
         )
-    legacy_stmt = legacy_stmt.order_by(PayCycle.created_at.desc()).limit(1)
+    legacy_stmt = legacy_stmt.order_by(PayCycle.created_at.desc()).limit(1).with_for_update().execution_options(populate_existing=True)
     return (await session.execute(legacy_stmt)).scalars().first()
 
 

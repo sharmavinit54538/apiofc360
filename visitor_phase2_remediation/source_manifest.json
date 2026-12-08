@@ -1,0 +1,14 @@
+{
+  "git_head": "86eadde763f26ef9bd6fa53997e4f41ec8c435c7",
+  "baseline_source_sha256": "72fe0e96bdd57d551942f9f7cdc2376e791bb9a20b20441c5eb22469d21004ad",
+  "patch_sha256": "65eb9af616de69ceb28084a1d7451a9c31d7b171cebdb011da90de75acb64e19",
+  "compatibility": "git apply --check --cached passed after index matched audited HEAD source",
+  "changed_source": [
+    "app/api/v1/visitors.py"
+  ],
+  "new_files": [
+    "tests/test_visitors_security.py",
+    "scripts/visitor_disposable_pg.py"
+  ],
+  "excluded": "Unrelated attendance, asset, payroll, environment and personal data files"
+}

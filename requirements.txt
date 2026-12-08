@@ -43,3 +43,6 @@ sqlglot>=2.5.1
 lxml>=5.3.0,<7.0.0
 cachetools>=5.3.3,<9.0.0
 pytesseract>=0.3.10,<1.0.0
+
+# Attendance neural presentation attack detection runtime; model must be provisioned separately.
+onnxruntime>=1.20,<2

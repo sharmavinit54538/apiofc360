@@ -165,6 +165,8 @@ class AttendanceRepository:
         if now_utc <= expiry_utc:
             return None
 
+        from app.attendance.services.validation_service import assert_attendance_period_editable
+        await assert_attendance_period_editable(self.db, active_session.company_id, active_session.date, action="auto close attendance")
         auto_close_time = min(now_utc, expiry_utc)
         if active_session.scheduled_end:
             scheduled_end_utc = (
@@ -215,6 +217,7 @@ class AttendanceRepository:
                     Employee.is_deleted == False,
                 )
             )
+            .options(load_only(*_ATTENDANCE_EMPLOYEE_COLUMNS))
             .with_for_update()
             .execution_options(populate_existing=True)
         )

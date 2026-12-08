@@ -1,0 +1,383 @@
+diff --git a/app/api/v1/visitors.py b/app/api/v1/visitors.py
+index 3a91762..430f8c4 100644
+--- a/app/api/v1/visitors.py
++++ b/app/api/v1/visitors.py
+@@ -3,17 +3,58 @@
+ from __future__ import annotations
+ 
+ import uuid
+-from datetime import datetime, timezone
+-from typing import Annotated, Optional
++from datetime import date, datetime, time, timedelta, timezone
++from typing import Annotated
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Query, status, Response
+ from pydantic import BaseModel, Field
+-from sqlalchemy import and_, desc, func, select
++from sqlalchemy import desc, func, select
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from app.db.database import get_db_session
+ from app.middleware.auth import get_current_user_claims
+ from app.schemas.auth import APIResponse
++from app.models.employee import Employee
++from app.models.visitor import Visitor
++
++
++ADMIN_ROLES = {"owner", "organization_owner", "company_owner", "hr_admin"}
++INACTIVE_HOST_STATES = {"DISABLED", "INACTIVE", "DEACTIVATED", "ARCHIVED", "TERMINATED", "EXITED", "DELETED"}
++VISIT_STATUSES = {"scheduled", "checked_in", "checked_out", "cancelled"}
++
++
++async def _visitor_access(claims: dict, db: AsyncSession, action: str) -> uuid.UUID | None:
++    """Resolve the actor's tenant employee scope; fail closed for unknown roles."""
++    role = str(claims.get("role") or "").strip().lower()
++    if claims.get("is_super_admin") or role in {"super_admin", "superadmin", "platform_admin"}:
++        raise HTTPException(status_code=403, detail="Visitor operations are tenant-only")
++    if role in ADMIN_ROLES:
++        return None
++    permissions = claims.get("permissions") or []
++    if isinstance(permissions, str):
++        permissions = [permissions]
++    if f"visitors:{action}" in permissions or "visitors:*" in permissions:
++        return None
++    if action in {"read", "create", "update", "cancel"} and role in {"employee", "manager"}:
++        company_id = await _get_company_id(claims)
++        user_id = await _get_user_id(claims)
++        employee_id = (await db.execute(select(Employee.id).where(
++            Employee.user_id == user_id, Employee.company_id == company_id,
++            Employee.is_deleted.is_(False), Employee.is_active.is_(True),
++        ))).scalar_one_or_none()
++        if employee_id:
++            return employee_id
++    raise HTTPException(status_code=403, detail="Visitor permission denied")
++
++
++async def _validate_host(db: AsyncSession, company_id: uuid.UUID, host_id: uuid.UUID) -> Employee:
++    host = (await db.execute(select(Employee).where(
++        Employee.id == host_id, Employee.company_id == company_id,
++        Employee.is_deleted.is_(False), Employee.is_active.is_(True),
++    ))).scalar_one_or_none()
++    if not host or str(host.status or "").upper() in INACTIVE_HOST_STATES or str(host.employment_status or "").upper() in INACTIVE_HOST_STATES:
++        raise HTTPException(status_code=404, detail="Eligible host employee not found")
++    return host
+ 
+ router = APIRouter(prefix="/visitors", tags=["Visitors Management"])
+ 
+@@ -24,7 +65,7 @@ class VisitorBase(BaseModel):
+ 
+ class VisitorCreate(VisitorBase):
+     name: str = Field(min_length=1, max_length=200)
+-    contact: str = Field(min_length=1, max_length=100)
++    contact: str = Field(min_length=3, max_length=30, pattern=r"^\+?[0-9 ()-]+$")
+     purpose: str = Field(min_length=1, max_length=1000)
+     host_employee_id: uuid.UUID
+     scheduled_at: datetime
+@@ -36,7 +77,7 @@ class VisitorCreate(VisitorBase):
+ 
+ class VisitorUpdate(VisitorBase):
+     name: str | None = Field(default=None, min_length=1, max_length=200)
+-    contact: str | None = Field(default=None, min_length=1, max_length=100)
++    contact: str | None = Field(default=None, min_length=3, max_length=30, pattern=r"^\+?[0-9 ()-]+$")
+     purpose: str | None = Field(default=None, min_length=1, max_length=1000)
+     host_employee_id: uuid.UUID | None = None
+     scheduled_at: datetime | None = None
+@@ -83,23 +124,27 @@ class VisitorCheckInResponse(VisitorBase):
+     visitor_name: str
+     checked_in_at: datetime
+     checked_in_by: uuid.UUID
+-    host_employee_name: str
++    host_employee_name: str | None
+ 
+ 
+ async def _get_company_id(claims: dict) -> uuid.UUID:
+     company_id_str = claims.get("company_id")
+     if not company_id_str:
+-        from fastapi import HTTPException
+         raise HTTPException(status_code=403, detail="Company context missing")
+-    return uuid.UUID(company_id_str)
++    try:
++        return uuid.UUID(str(company_id_str))
++    except ValueError:
++        raise HTTPException(status_code=403, detail="Invalid company context") from None
+ 
+ 
+ async def _get_user_id(claims: dict) -> uuid.UUID:
+     user_id_str = claims.get("sub")
+     if not user_id_str:
+-        from fastapi import HTTPException
+         raise HTTPException(status_code=401, detail="Invalid user claims")
+-    return uuid.UUID(user_id_str)
++    try:
++        return uuid.UUID(str(user_id_str))
++    except ValueError:
++        raise HTTPException(status_code=401, detail="Invalid user claims") from None
+ 
+ 
+ from app.models.visitor import Visitor
+@@ -118,29 +163,35 @@ async def list_visitors(
+     limit: int = Query(20, ge=1, le=100),
+     status_filter: str | None = Query(None, alias="status", description="Filter by status"),
+     host_employee_id: uuid.UUID | None = Query(None, description="Filter by host employee"),
+-    date_from: str | None = Query(None, description="Filter from date (YYYY-MM-DD)"),
+-    date_to: str | None = Query(None, description="Filter to date (YYYY-MM-DD)"),
+-    search: str | None = Query(None, description="Search in name, contact, purpose"),
++    date_from: date | None = Query(None, description="Filter from date (YYYY-MM-DD)"),
++    date_to: date | None = Query(None, description="Filter to date (YYYY-MM-DD)"),
++    search: str | None = Query(None, max_length=100, description="Search in name, contact, purpose"),
+     claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
+ ) -> APIResponse[VisitorPage]:
+     """List visitors with pagination and filters. Organization-scoped."""
+     company_id = await _get_company_id(claims)
++    scoped_host = await _visitor_access(claims, db, "read")
++    if status_filter and status_filter not in VISIT_STATUSES:
++        raise HTTPException(status_code=422, detail="Invalid visitor status")
++    if date_from and date_to and date_from > date_to:
++        raise HTTPException(status_code=422, detail="date_from must precede date_to")
+ 
+     stmt = select(Visitor).where(Visitor.company_id == company_id)
++    if scoped_host is not None:
++        stmt = stmt.where(Visitor.host_employee_id == scoped_host)
+ 
+     if status_filter:
+         stmt = stmt.where(Visitor.status == status_filter)
+     if host_employee_id:
+         stmt = stmt.where(Visitor.host_employee_id == host_employee_id)
+     if date_from:
+-        from datetime import date
+-        stmt = stmt.where(Visitor.scheduled_at >= date.fromisoformat(date_from))
++        stmt = stmt.where(Visitor.scheduled_at >= datetime.combine(date_from, time.min, tzinfo=timezone.utc))
+     if date_to:
+-        from datetime import date
+-        stmt = stmt.where(Visitor.scheduled_at <= date.fromisoformat(date_to))
++        stmt = stmt.where(Visitor.scheduled_at < datetime.combine(date_to + timedelta(days=1), time.min, tzinfo=timezone.utc))
+     if search:
+-        term = f"%{search}%"
++        escaped = search.replace("%", "\\%").replace("_", "\\_")
++        term = f"%{escaped}%"
+         stmt = stmt.where(
+             Visitor.name.ilike(term) |
+             Visitor.contact.ilike(term) |
+@@ -150,7 +201,7 @@ async def list_visitors(
+ 
+     total = (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
+ 
+-    stmt = stmt.order_by(desc(Visitor.scheduled_at)).offset((page - 1) * limit).limit(limit)
++    stmt = stmt.order_by(desc(Visitor.scheduled_at), desc(Visitor.id)).offset((page - 1) * limit).limit(limit)
+     result = await db.execute(stmt)
+     visitors = result.scalars().all()
+ 
+@@ -159,7 +210,7 @@ async def list_visitors(
+     host_names = {}
+     if host_ids:
+         from app.models.employee import Employee
+-        host_stmt = select(Employee).where(Employee.id.in_(host_ids))
++        host_stmt = select(Employee).where(Employee.id.in_(host_ids), Employee.company_id == company_id)
+         host_res = await db.execute(host_stmt)
+         for h in host_res.scalars().all():
+             host_names[h.id] = f"{h.first_name} {h.last_name}".strip()
+@@ -217,29 +268,16 @@ async def create_visitor(
+ ) -> APIResponse[VisitorResponse]:
+     """Register a new visitor. Requires host employee validation."""
+     company_id = await _get_company_id(claims)
+-    user_id = await _get_user_id(claims)
++    scoped_host = await _visitor_access(claims, db, "create")
++    if scoped_host is not None and payload.host_employee_id != scoped_host:
++        raise HTTPException(status_code=403, detail="Employees may register only their own visitors")
++    if payload.scheduled_at.tzinfo is None or payload.scheduled_at.utcoffset() is None:
++        raise HTTPException(status_code=422, detail="scheduled_at must include a timezone offset")
++    if payload.id_proof_type or payload.id_proof_number:
++        raise HTTPException(status_code=422, detail="Identity document collection is not enabled")
+ 
+     # Validate host employee exists and belongs to company
+-    from app.models.employee import Employee
+-    host_stmt = select(Employee).where(
+-        Employee.id == payload.host_employee_id,
+-        Employee.company_id == company_id,
+-        Employee.is_deleted == False,
+-    )
+-    host_res = await db.execute(host_stmt)
+-    host = host_res.scalar_one_or_none()
+-    if not host:
+-        raise HTTPException(status_code=404, detail="Host employee not found")
+-
+-    # Check for duplicate active check-in for same visitor
+-    existing_stmt = select(Visitor).where(
+-        Visitor.company_id == company_id,
+-        Visitor.contact == payload.contact,
+-        Visitor.status.in_(["scheduled", "checked_in"]),
+-    )
+-    existing_res = await db.execute(existing_stmt)
+-    if existing_res.scalars().first():
+-        raise HTTPException(status_code=409, detail="Visitor with this contact already has an active visit")
++    host = await _validate_host(db, company_id, payload.host_employee_id)
+ 
+     visitor = Visitor(
+         id=uuid.uuid4(),
+@@ -299,11 +337,14 @@ async def get_visitor(
+ ) -> APIResponse[VisitorResponse]:
+     """Get visitor details by ID."""
+     company_id = await _get_company_id(claims)
++    scoped_host = await _visitor_access(claims, db, "read")
+ 
+     stmt = select(Visitor).where(
+         Visitor.id == visitor_id,
+         Visitor.company_id == company_id,
+     )
++    if scoped_host is not None:
++        stmt = stmt.where(Visitor.host_employee_id == scoped_host)
+     result = await db.execute(stmt)
+     visitor = result.scalar_one_or_none()
+     if not visitor:
+@@ -311,7 +352,7 @@ async def get_visitor(
+ 
+     # Get host name
+     from app.models.employee import Employee
+-    host_stmt = select(Employee).where(Employee.id == visitor.host_employee_id)
++    host_stmt = select(Employee).where(Employee.id == visitor.host_employee_id, Employee.company_id == company_id)
+     host_res = await db.execute(host_stmt)
+     host = host_res.scalar_one_or_none()
+ 
+@@ -356,11 +397,14 @@ async def update_visitor(
+ ) -> APIResponse[VisitorResponse]:
+     """Update visitor details (only scheduled visitors can be updated)."""
+     company_id = await _get_company_id(claims)
++    scoped_host = await _visitor_access(claims, db, "update")
+ 
+     stmt = select(Visitor).where(
+         Visitor.id == visitor_id,
+         Visitor.company_id == company_id,
+-    )
++    ).with_for_update()
++    if scoped_host is not None:
++        stmt = stmt.where(Visitor.host_employee_id == scoped_host)
+     result = await db.execute(stmt)
+     visitor = result.scalar_one_or_none()
+     if not visitor:
+@@ -370,16 +414,14 @@ async def update_visitor(
+         raise HTTPException(status_code=409, detail="Only scheduled visitors can be updated")
+ 
+     changes = payload.model_dump(exclude_unset=True)
++    if changes.get("id_proof_type") or changes.get("id_proof_number"):
++        raise HTTPException(status_code=422, detail="Identity document collection is not enabled")
++    if "scheduled_at" in changes and (changes["scheduled_at"] is None or changes["scheduled_at"].tzinfo is None or changes["scheduled_at"].utcoffset() is None):
++        raise HTTPException(status_code=422, detail="scheduled_at must include a timezone offset")
++    if "host_employee_id" in changes and scoped_host is not None and changes["host_employee_id"] != scoped_host:
++        raise HTTPException(status_code=403, detail="Employees may update only their own visitors")
+     if "host_employee_id" in changes:
+-        from app.models.employee import Employee
+-        host_stmt = select(Employee).where(
+-            Employee.id == changes["host_employee_id"],
+-            Employee.company_id == company_id,
+-            Employee.is_deleted == False,
+-        )
+-        host_res = await db.execute(host_stmt)
+-        if not host_res.scalar_one_or_none():
+-            raise HTTPException(status_code=404, detail="Host employee not found")
++        await _validate_host(db, company_id, changes["host_employee_id"])
+ 
+     for key, value in changes.items():
+         setattr(visitor, key, value)
+@@ -390,7 +432,7 @@ async def update_visitor(
+ 
+     # Get host name
+     from app.models.employee import Employee
+-    host_stmt = select(Employee).where(Employee.id == visitor.host_employee_id)
++    host_stmt = select(Employee).where(Employee.id == visitor.host_employee_id, Employee.company_id == company_id)
+     host_res = await db.execute(host_stmt)
+     host = host_res.scalar_one_or_none()
+ 
+@@ -432,22 +474,26 @@ async def delete_visitor(
+     claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
+ ) -> Response:
+-    """Cancel a scheduled visitor or delete checked-out visitor."""
++    """Cancel a scheduled visitor without destroying visit history."""
+     company_id = await _get_company_id(claims)
++    scoped_host = await _visitor_access(claims, db, "cancel")
+ 
+     stmt = select(Visitor).where(
+         Visitor.id == visitor_id,
+         Visitor.company_id == company_id,
+-    )
++    ).with_for_update()
++    if scoped_host is not None:
++        stmt = stmt.where(Visitor.host_employee_id == scoped_host)
+     result = await db.execute(stmt)
+     visitor = result.scalar_one_or_none()
+     if not visitor:
+         raise HTTPException(status_code=404, detail="Visitor not found")
+ 
+-    if visitor.status == "checked_in":
+-        raise HTTPException(status_code=409, detail="Cannot delete checked-in visitor. Check out first.")
++    if visitor.status != "scheduled":
++        raise HTTPException(status_code=409, detail="Only scheduled visits can be cancelled")
+ 
+-    await db.delete(visitor)
++    visitor.status = "cancelled"
++    visitor.updated_at = datetime.now(timezone.utc)
+     await db.commit()
+     return Response(status_code=status.HTTP_204_NO_CONTENT)
+ 
+@@ -466,11 +512,12 @@ async def check_in_visitor(
+     """Check in a scheduled visitor."""
+     company_id = await _get_company_id(claims)
+     user_id = await _get_user_id(claims)
++    await _visitor_access(claims, db, "check_in")
+ 
+     stmt = select(Visitor).where(
+         Visitor.id == visitor_id,
+         Visitor.company_id == company_id,
+-    )
++    ).with_for_update()
+     result = await db.execute(stmt)
+     visitor = result.scalar_one_or_none()
+     if not visitor:
+@@ -478,6 +525,7 @@ async def check_in_visitor(
+ 
+     if visitor.status != "scheduled":
+         raise HTTPException(status_code=409, detail=f"Visitor cannot be checked in (current status: {visitor.status})")
++    await _validate_host(db, company_id, visitor.host_employee_id)
+ 
+     visitor.status = "checked_in"
+     visitor.checked_in_at = datetime.now(timezone.utc)
+@@ -488,7 +536,7 @@ async def check_in_visitor(
+ 
+     # Get host name
+     from app.models.employee import Employee
+-    host_stmt = select(Employee).where(Employee.id == visitor.host_employee_id)
++    host_stmt = select(Employee).where(Employee.id == visitor.host_employee_id, Employee.company_id == company_id)
+     host_res = await db.execute(host_stmt)
+     host = host_res.scalar_one_or_none()
+ 
+@@ -521,11 +569,12 @@ async def check_out_visitor(
+     """Check out a checked-in visitor."""
+     company_id = await _get_company_id(claims)
+     user_id = await _get_user_id(claims)
++    await _visitor_access(claims, db, "check_out")
+ 
+     stmt = select(Visitor).where(
+         Visitor.id == visitor_id,
+         Visitor.company_id == company_id,
+-    )
++    ).with_for_update()
+     result = await db.execute(stmt)
+     visitor = result.scalar_one_or_none()
+     if not visitor:
+@@ -543,7 +592,7 @@ async def check_out_visitor(
+ 
+     # Get host name
+     from app.models.employee import Employee
+-    host_stmt = select(Employee).where(Employee.id == visitor.host_employee_id)
++    host_stmt = select(Employee).where(Employee.id == visitor.host_employee_id, Employee.company_id == company_id)
+     host_res = await db.execute(host_stmt)
+     host = host_res.scalar_one_or_none()
+ 
+@@ -571,4 +620,4 @@ async def check_out_visitor(
+             updated_at=visitor.updated_at,
+         ),
+         errors=None,
+-    )
+\ No newline at end of file
++    )

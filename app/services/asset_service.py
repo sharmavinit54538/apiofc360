@@ -10,6 +10,7 @@ from typing import Annotated, Any
 from fastapi import Depends
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.core.exceptions import NotFoundException, BadRequestException
 from app.db.database import get_db_session
@@ -39,6 +40,14 @@ from app.schemas.asset import (
 
 logger = logging.getLogger(__name__)
 
+# Load only the identity and eligibility fields this module uses. In particular,
+# never decrypt unrelated employee PII during asset transactions.
+_ASSET_ELIGIBILITY_COLUMNS = (
+    Employee.id, Employee.company_id, Employee.user_id, Employee.first_name,
+    Employee.last_name, Employee.department, Employee.is_active,
+    Employee.status, Employee.employment_status, Employee.is_deleted,
+)
+
 
 class AssetService:
     """Service layer coordinating asset management business rules."""
@@ -48,7 +57,7 @@ class AssetService:
         self.repo = AssetRepository(session)
 
     async def _require_employee(self, employee_id: uuid.UUID, company_id: uuid.UUID) -> Employee:
-        employee = (await self.session.execute(select(Employee).where(
+        employee = (await self.session.execute(select(Employee).options(load_only(*_ASSET_ELIGIBILITY_COLUMNS)).where(
             Employee.id == employee_id, Employee.company_id == company_id,
             Employee.is_deleted.is_(False), Employee.is_active.is_(True),
         ))).scalar_one_or_none()
@@ -57,7 +66,7 @@ class AssetService:
         return employee
 
     async def employee_for_user(self, user_id: uuid.UUID, company_id: uuid.UUID) -> Employee:
-        employee = (await self.session.execute(select(Employee).where(
+        employee = (await self.session.execute(select(Employee).options(load_only(*_ASSET_ELIGIBILITY_COLUMNS)).where(
             Employee.user_id == user_id, Employee.company_id == company_id,
             Employee.is_deleted.is_(False), Employee.is_active.is_(True),
         ))).scalar_one_or_none()
@@ -246,7 +255,7 @@ class AssetService:
 
         # Find employee within the same company using immutable employee_id
         res = await self.session.execute(
-            select(Employee).where(
+            select(Employee).options(load_only(*_ASSET_ELIGIBILITY_COLUMNS)).where(
                 Employee.id == payload.employee_id,
                 Employee.company_id == company_id,
                 Employee.is_deleted == False
@@ -257,7 +266,7 @@ class AssetService:
             raise NotFoundException("Employee not found.")
         
         # Validate employee is active and eligible
-        if emp.is_deactivated:
+        if not emp.is_active or emp.is_deactivated:
             raise BadRequestException("Cannot assign asset to inactive or deactivated employee.")
 
         user_name = await self._get_user_name(user_id)
@@ -300,11 +309,6 @@ class AssetService:
         
         self.session.expire(asset, ["employee", "assignment_history", "maintenance_history"])
         full_asset = await self.repo.get_asset_by_id(asset.id, company_id=company_id)
-        # Ensure employee relationship is loaded for assignedTo field
-        if full_asset and full_asset.employee_id:
-            stmt = select(Employee).where(Employee.id == full_asset.employee_id)
-            res = await self.session.execute(stmt)
-            full_asset.employee = res.scalar_one_or_none()
         return AssetResponse.model_validate(full_asset)
 
     async def return_asset(self, asset_id: uuid.UUID, user_id: uuid.UUID, company_id: uuid.UUID) -> AssetResponse:
@@ -365,7 +369,7 @@ class AssetService:
 
         # Find target employee within the same company
         res = await self.session.execute(
-            select(Employee).where(
+            select(Employee).options(load_only(*_ASSET_ELIGIBILITY_COLUMNS)).where(
                 Employee.id == payload.target_employee_id,
                 Employee.company_id == company_id,
                 Employee.is_deleted == False
@@ -376,7 +380,7 @@ class AssetService:
             raise NotFoundException("Target employee not found.")
 
         # Validate target employee is active and eligible
-        if target_emp.is_deactivated:
+        if not target_emp.is_active or target_emp.is_deactivated:
             raise BadRequestException("Cannot transfer asset to inactive or deactivated employee.")
 
         # Validate source and target are not the same
@@ -427,11 +431,6 @@ class AssetService:
         
         self.session.expire(asset, ["employee", "assignment_history", "maintenance_history"])
         full_asset = await self.repo.get_asset_by_id(asset.id, company_id=company_id)
-        # Ensure employee relationship is loaded for assignedTo field
-        if full_asset and full_asset.employee_id:
-            stmt = select(Employee).where(Employee.id == full_asset.employee_id)
-            res = await self.session.execute(stmt)
-            full_asset.employee = res.scalar_one_or_none()
         return AssetResponse.model_validate(full_asset)
 
     async def mark_lost(self, asset_id: uuid.UUID, payload: AssetLostRequest, user_id: uuid.UUID, company_id: uuid.UUID) -> AssetResponse:
@@ -781,7 +780,7 @@ class AssetService:
         full_request = await self.repo.get_asset_request_by_id(request.id, company_id=company_id)
         return AssetRequestResponse.model_validate(full_request)
 
-    async def fulfill_asset_request(self, request_id: uuid.UUID, asset_id: uuid.UUID, company_id: uuid.UUID) -> AssetRequestResponse:
+    async def fulfill_asset_request(self, request_id: uuid.UUID, asset_id: uuid.UUID, company_id: uuid.UUID, *, actor_user_id: uuid.UUID) -> AssetRequestResponse:
         """Mark an asset request as fulfilled by assigning an asset."""
         request = await self.repo.get_asset_request_by_id(request_id, company_id=company_id, for_update=True)
         if not request:
@@ -790,25 +789,11 @@ class AssetService:
         if request.status != "APPROVED":
             raise BadRequestException(f"Request cannot be fulfilled: current status is '{request.status}'. Must be APPROVED first.")
 
-        # Do not lazy-load request.employee.user_id here: this is an async
-        # session, and a detached/deferred relationship can trigger
-        # MissingGreenlet during concurrent fulfillment. Resolve the actor's
-        # user id explicitly inside the current async transaction instead.
-        from app.models.employee import Employee
-        employee_user_id = await self.session.scalar(
-            select(Employee.user_id).where(
-                Employee.id == request.employee_id,
-                Employee.company_id == company_id,
-                Employee.is_deleted.is_(False),
-            )
-        )
-        if employee_user_id is None:
-            raise NotFoundException("Asset request employee not found.")
-
+        # Record the actual authenticated administrator, never the recipient, as actor.
         await self.assign_asset(
             asset_id,
             AssetAssignRequest(employee_id=request.employee_id),
-            employee_user_id,
+            actor_user_id,
             company_id,
             _commit=False,
         )
@@ -835,10 +820,10 @@ class AssetService:
         # Verify reporting employee belongs to company
         from app.models.employee import Employee
         res = await self.session.execute(
-            select(Employee).where(Employee.id == reported_by_id, Employee.company_id == company_id, Employee.is_deleted == False)
+            select(Employee).options(load_only(*_ASSET_ELIGIBILITY_COLUMNS)).where(Employee.id == reported_by_id, Employee.company_id == company_id, Employee.is_deleted == False)
         )
         reporter = res.scalars().first()
-        if not reporter:
+        if not reporter or reporter.is_deactivated:
             raise NotFoundException("Reporting employee not found.")
 
         if asset.employee_id != reporter.id:
@@ -888,12 +873,19 @@ class AssetService:
         self, report_id: uuid.UUID, status: str, resolution_notes: str | None, company_id: uuid.UUID
     ) -> AssetDamageReportResponse:
         """Update damage report status (e.g., to MAINTENANCE_SCHEDULED, REPAIRED, CLOSED)."""
-        report = await self.repo.get_damage_report_by_id(report_id, company_id=company_id)
+        report = await self.repo.get_damage_report_by_id(report_id, company_id=company_id, for_update=True)
         if not report:
             raise NotFoundException("Damage report not found.")
 
+        allowed = {"UNDER_REVIEW", "MAINTENANCE_SCHEDULED", "REPAIRED", "REPLACED", "CLOSED"}
+        if status not in allowed:
+            raise BadRequestException("Invalid damage report status.")
+        if report.status == "CLOSED":
+            raise BadRequestException("Closed damage reports cannot be modified.")
+        if report.status in {"REPAIRED", "REPLACED"} and status != "CLOSED":
+            raise BadRequestException("Resolved damage reports may only be closed.")
         update_data = {"status": status}
-        if status in ("REPAIRED", "CLOSED", "REPLACED"):
+        if status in ("REPAIRED", "CLOSED", "REPLACED") and report.resolved_at is None:
             update_data["resolved_at"] = datetime.now()
         if resolution_notes:
             update_data["resolution_notes"] = resolution_notes

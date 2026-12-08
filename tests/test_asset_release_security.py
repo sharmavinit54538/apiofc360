@@ -130,7 +130,7 @@ async def test_fulfillment_competition_assigns_only_one_asset(asset_service, tes
     async def fulfill(asset):
         async with AsyncSessionLocal() as session:
             try:
-                return await AssetService(session).fulfill_asset_request(request.id, asset.id, test_company.id)
+                return await AssetService(session).fulfill_asset_request(request.id, asset.id, test_company.id, actor_user_id=test_user.id)
             except BadRequestException as exc:
                 await session.rollback()
                 return exc
@@ -152,7 +152,7 @@ async def test_fulfillment_rolls_back_assignment_on_failure(asset_service, test_
             raise RuntimeError('Injected failure after assignment flush')
         monkeypatch.setattr(service.repo, 'update_asset_request', fail)
         with pytest.raises(RuntimeError, match='Injected'):
-            await service.fulfill_asset_request(request.id, asset.id, test_company.id)
+            await service.fulfill_asset_request(request.id, asset.id, test_company.id, actor_user_id=test_user.id)
         await session.rollback()
     async with AsyncSessionLocal() as session:
         stored = await AssetService(session).get_asset(asset.id, test_company.id)
@@ -160,3 +160,31 @@ async def test_fulfillment_rolls_back_assignment_on_failure(asset_service, test_
         assert stored.status == 'available' and stored.employee_id is None
         assert stored.assignmentHistory == []
         assert pending.status == 'APPROVED' and pending.assigned_asset_id is None
+
+
+@pytest.mark.parametrize('method,path,body', [
+    ('GET', '/assets/my', None),
+    ('GET', '/assets/requests', None),
+    ('POST', '/assets/requests', {'request_type': 'NEW_ASSET', 'category': 'laptop', 'justification': 'Work'}),
+    ('POST', '/assets/damage-reports', {'asset_id': '00000000-0000-0000-0000-000000000001', 'damage_type': 'SCREEN', 'severity': 'MINOR', 'description': 'Scratch'}),
+])
+async def test_super_admin_blocked_on_self_service_paths(api_client, method, path, body):
+    client, claims = api_client
+    claims['role'] = 'super_admin'
+    response = await client.request(method, path, json=body)
+    assert response.status_code == 403, response.text
+
+
+async def test_damage_list_and_invalid_status(api_client, asset_service, test_company, test_user, test_employee2):
+    from app.schemas.asset import AssetDamageReportCreate
+    asset = await asset_service.create_asset(AssetCreate(tag='DAMAGE-LIST', name='Laptop', category='laptop'), test_user.id, test_company.id)
+    await asset_service.assign_asset(asset.id, AssetAssignRequest(employee_id=test_employee2.id), test_user.id, test_company.id)
+    report = await asset_service.create_damage_report(AssetDamageReportCreate(asset_id=asset.id, damage_type='SCREEN', severity='MINOR', description='Scratch'), test_employee2.id, test_company.id)
+    client, _ = api_client
+    result = await client.get('/assets/damage-reports')
+    assert result.status_code == 200, result.text
+    assert any(row['id'] == str(report.id) and row['asset_tag'] == asset.tag for row in result.json()['data'])
+    path = f'/assets/damage-reports/{report.id}/status'
+    assert (await client.post(path, params={'status':'INVALID'})).status_code == 400
+    assert (await client.post(path, params={'status':'CLOSED'})).status_code == 200
+    assert (await client.post(path, params={'status':'UNDER_REVIEW'})).status_code == 400

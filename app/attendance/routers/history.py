@@ -59,17 +59,10 @@ async def get_attendance_history(
 
     # If employee_id is requested, verify the caller has permissions to view other employees
     if employee_id:
-        is_admin_or_mgr = any(r in user_role for r in ("ADMIN", "HR_ADMIN", "MANAGER"))
-        if not is_admin_or_mgr:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"code": "FORBIDDEN", "message": "You are not authorized to view other employees' attendance."},
-            )
-        if not company_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"code": "COMPANY_CONTEXT_MISSING", "message": "Company context is required."},
-            )
+        from app.attendance.services.access_scope import attendance_scope
+        scope = await attendance_scope(db, claims)
+        if scope is not None and employee_id not in scope:
+            raise HTTPException(403, "Employee outside attendance scope")
         items, total = await service.get_company_attendance(
             company_id=company_id,
             employee_id=employee_id,
@@ -88,6 +81,10 @@ async def get_attendance_history(
         )
 
     serialized = [AttendanceResponse.model_validate(item).model_dump(mode="json") for item in items]
+    if employee_id:
+        for item in serialized:
+            for field in ("face_image_url", "captured_face_url", "checkout_image_url", "face_distance", "liveness_score", "latitude", "longitude", "ip_address"):
+                item.pop(field, None)
     data = {
         "page": page,
         "limit": limit,

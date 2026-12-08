@@ -52,6 +52,7 @@ class AttendanceRegularizationRequest(Base):
         Index("ix_att_reg_emp_id", "employee_id"),
         Index("ix_att_reg_company_id", "company_id"),
         Index("ix_att_reg_status", "status"),
+        Index("uq_att_reg_pending_employee_day", "company_id", "employee_id", "request_date", unique=True, postgresql_where=text("status = 'PENDING'")), 
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
