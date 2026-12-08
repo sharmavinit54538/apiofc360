@@ -54,6 +54,10 @@ async def verify_migrated_schema_contract(
         ("state_statutory_rules", "source_reference"),
         ("state_statutory_rules", "verification_status"),
         ("state_statutory_rules", "rule_origin"),
+        ("financial_year_tax_rules", "rule_version"),
+        ("financial_year_tax_rules", "source_reference"),
+        ("financial_year_tax_rules", "verification_status"),
+        ("financial_year_tax_rules", "rule_origin"),
     }
     col_rows = (
         await connection_or_session.execute(
@@ -62,7 +66,7 @@ async def verify_migrated_schema_contract(
                 SELECT table_name, column_name
                   FROM information_schema.columns
                  WHERE table_schema = 'public'
-                   AND table_name IN ('employees', 'payslips', 'state_statutory_rules')
+                   AND table_name IN ('employees', 'payslips', 'state_statutory_rules', 'financial_year_tax_rules')
                 """
             )
         )

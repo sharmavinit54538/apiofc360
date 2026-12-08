@@ -269,8 +269,32 @@ def upgrade() -> None:
                 )
             )
 
+    # 4. Statutory governance metadata on financial_year_tax_rules
+    if table_exists("financial_year_tax_rules"):
+        safe_add_column(
+            "financial_year_tax_rules",
+            sa.Column("rule_version", sa.String(length=50), nullable=False, server_default=sa.text("'2026.1'")),
+        )
+        safe_add_column("financial_year_tax_rules", sa.Column("source_reference", sa.String(length=255), nullable=True))
+        safe_add_column(
+            "financial_year_tax_rules",
+            sa.Column(
+                "verification_status",
+                sa.String(length=40),
+                nullable=False,
+                server_default=sa.text("'PENDING_CA_REVIEW'"),
+            ),
+        )
+        safe_add_column(
+            "financial_year_tax_rules",
+            sa.Column("rule_origin", sa.String(length=30), nullable=False, server_default=sa.text("'TENANT_CONFIG'")),
+        )
+
 
 def downgrade() -> None:
+    if table_exists("financial_year_tax_rules"):
+        for col in ("rule_origin", "verification_status", "source_reference", "rule_version"):
+            safe_drop_column("financial_year_tax_rules", col)
     if table_exists("state_statutory_rules"):
         for col in ("rule_origin", "verification_status", "source_reference", "rule_version"):
             safe_drop_column("state_statutory_rules", col)

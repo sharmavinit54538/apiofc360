@@ -3509,10 +3509,14 @@ class StatutoryService:
         )
         declaration = (await session.execute(decl_stmt)).scalar_one_or_none()
         from app.models.employee_tax_info import EmployeeTaxInfo
-        tax_info_stmt = select(EmployeeTaxInfo).where(
-            EmployeeTaxInfo.employee_id == employee_id,
-        )
-        tax_info = (await session.execute(tax_info_stmt)).scalars().first()
+        from app.services.payroll.attendance_integration_service import _table_available
+
+        tax_info = None
+        if await _table_available(session, "employee_tax_info"):
+            tax_info_stmt = select(EmployeeTaxInfo).where(
+                EmployeeTaxInfo.employee_id == employee_id,
+            )
+            tax_info = (await session.execute(tax_info_stmt)).scalars().first()
         config_for_regime = await cls.get_config(session, company_id=company_id or emp.company_id)
         decl_data = declarations or {}
         if declaration:

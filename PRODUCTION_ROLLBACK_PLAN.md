@@ -1,5 +1,0 @@
-# Production rollback plan
-
-The workflow preserves the previous API image under `ofc360-app:rollback-<run-id>` before build and keeps data volumes untouched. It does **not** automatically downgrade or restore the database after migration. A failed migration stops before API replacement. A failed readiness check after migration leaves the new image and previous image available for operator investigation; automatic image rollback is unsafe until backward compatibility of the applied revisions is reviewed.
-
-For a failed post-migration release: inspect API/worker logs and exact schema drift, confirm the previous image accepts the migrated schema and that queued tasks are compatible, then manually retag the saved image and recreate API/workers, checking local and public readiness afterward. If incompatible, keep workers stopped and plan a forward fix. Database restoration requires explicit authorization, a verified backup or snapshot, and a recovery window. Never run an automatic destructive downgrade.

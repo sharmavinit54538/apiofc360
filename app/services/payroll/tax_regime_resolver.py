@@ -123,7 +123,7 @@ def resolve_tax_regime(
     distinct_explicit = {
         v for v in (decl_regime, tax_info_regime, emp_regime) if v is not None
     }
-    conflict_detected = len(distinct_elections) > 1 or bool(decl_ignored_reason)
+    conflict_detected = len(distinct_explicit) > 1 or bool(decl_ignored_reason)
     if sal_regime is not None and emp_regime is not None and sal_regime != emp_regime and decl_regime is None:
         # Note when salary_structure default differs from explicit Employee.tax_regime.
         explicit_elections.append(f"SALARY_STRUCTURE={sal_regime}")
@@ -132,7 +132,7 @@ def resolve_tax_regime(
     conflict_parts: list[str] = []
     if decl_ignored_reason:
         conflict_parts.append(decl_ignored_reason)
-    if len(distinct_elections) > 1 or (
+    if len(distinct_explicit) > 1 or (
         sal_regime is not None and emp_regime is not None and sal_regime != emp_regime and decl_regime is None
     ):
         conflict_parts.append(" / ".join(explicit_elections))

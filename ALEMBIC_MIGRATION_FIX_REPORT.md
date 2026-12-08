@@ -1,7 +1,0 @@
-# Alembic migration assessment
-
-`alembic heads` reports one new head: `20261205140000`. The configured local database remains at the preceding revision `20261205130000`; it was not mutated for this investigation. `alembic check` **fails** on the configured local database with extensive type, default, nullability, index and other differences, despite no missing ORM tables or columns. This wider drift needs separate review; blind autogeneration would risk data loss.
-
-The production error proves its database revision matched the deployment's then-current head: `check_schema` would otherwise raise a revision mismatch before reporting missing tables. Static AST analysis found a table-creation call for all 401 registered ORM tables in the migration chain. The new forward-only revision `20261205140000` repairs up to two physically absent registered tables at runtime, logging their exact names and creating only those tables with their ORM-defined constraints/indexes. It refuses a larger drift. Existing tables and rows are untouched. No prior revision was rewritten or stamped. The specific production names remain unverified until this diagnostic runs on production.
-
-The baseline `0001` is a placeholder; subsequent migrations create actual tables. The static model registry includes 401 tables. The configured local schema passes the repository's table and column readiness check. Fresh, previous-revision and sanitized production-like migrations remain unverified here because Docker is unavailable and no disposable PostgreSQL instance was provisioned.
