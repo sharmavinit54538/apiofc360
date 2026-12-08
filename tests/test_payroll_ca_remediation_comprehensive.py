@@ -502,6 +502,7 @@ async def _seed_remediation_company(
 async def test_postgres_tds_carryforward_unpaid_cancelled_and_same_month():
     async with migrated_session() as db:
         co, ent, br, cfg, actor_id, tag = await _seed_remediation_company(db, state_code="KA", headcount=60)
+        checker_id = await seed_payroll_actor(db, co.id)
         emp = Employee(
             id=uuid.uuid4(),
             company_id=co.id,
@@ -511,9 +512,11 @@ async def test_postgres_tds_carryforward_unpaid_cancelled_and_same_month():
             first_name="Asha",
             last_name="Rao",
             department="Engineering",
+            designation="Engineer",
             personal_email=f"asha_{tag}@test.local",
             phone=f"91{uuid.uuid4().int % 10**8:08d}",
             state_code="KA",
+            joining_date=date(2024, 1, 1),
             gender="FEMALE",
             tax_regime="OLD",
             pf_higher_wage_opted=True,
@@ -559,8 +562,8 @@ async def test_postgres_tds_carryforward_unpaid_cancelled_and_same_month():
         await PayrollRunService.validate_run(db, r_aug.id, company_id=co.id)
         await PayrollRunService.execute_run_calculation(db, r_aug.id, company_id=co.id, user_id=actor_id, user_role="hr_admin")
         await PayrollRunService.submit_for_approval(db, r_aug.id, company_id=co.id, user_id=actor_id, user_role="hr_admin")
-        await PayrollRunService.approve_run(db, r_aug.id, company_id=co.id, user_id=actor_id, user_role="finance_admin")
-        await PayrollRunService.finalize_run(db, r_aug.id, company_id=co.id, user_id=actor_id, user_role="finance_admin")
+        await PayrollRunService.approve_run(db, r_aug.id, company_id=co.id, user_id=checker_id, user_role="finance_admin")
+        await PayrollRunService.finalize_run(db, r_aug.id, company_id=co.id, user_id=checker_id, user_role="finance_admin")
 
         pre_aug = (await db.execute(select(PayrollRunEmployee).where(PayrollRunEmployee.run_id == r_aug.id))).scalar_one()
         assert pre_aug.deductions_breakup["tax_regime"] == "OLD"
@@ -593,9 +596,9 @@ async def test_postgres_ka_pwd_pt_lwf_threshold_esi_daily_and_ecr_admin():
         # Employee 1: KA PwD with VERIFIED 60% cert (gross Rs.25,000 -> PT=0, Dec LWF=Rs.50)
         e_pwd = Employee(
             id=uuid.uuid4(), company_id=co.id, legal_entity_id=ent.id, branch_id=br.id,
-            employee_id=f"PWD-{tag}", first_name="Jatin", last_name="Mehta", department="Engineering",
+            employee_id=f"PWD-{tag}", first_name="Jatin", last_name="Mehta", department="Engineering", designation="Engineer",
             personal_email=f"pwd_{tag}@test.local", phone=f"92{uuid.uuid4().int % 10**8:08d}",
-            state_code="KA", is_pwd=True, disability_percent=60,
+            state_code="KA", joining_date=date(2024, 1, 1), is_pwd=True, disability_percent=60,
             pwd_certificate_ref="UDID-KA-2026-0001", pwd_exemption_status="VERIFIED",
             pwd_exemption_valid_from=date(2026, 4, 1), pwd_verified_by=actor_id, pwd_verified_at=datetime.now(UTC),
             uan_number="108123456789", status="ACTIVE", is_active=True,
@@ -603,9 +606,9 @@ async def test_postgres_ka_pwd_pt_lwf_threshold_esi_daily_and_ecr_admin():
         # Employee 2: KA DAILY_RATED Rs.160/day (gross Rs.4,960 -> ESI EE=0, ER>0, Dec LWF=Rs.50 because branch headcount=35 >= 10)
         e_daily = Employee(
             id=uuid.uuid4(), company_id=co.id, legal_entity_id=ent.id, branch_id=br.id,
-            employee_id=f"DAY-{tag}", first_name="Raju", last_name="Gowda", department="Engineering",
+            employee_id=f"DAY-{tag}", first_name="Raju", last_name="Gowda", department="Engineering", designation="Engineer",
             personal_email=f"day_{tag}@test.local", phone=f"93{uuid.uuid4().int % 10**8:08d}",
-            state_code="KA", esi_wage_basis="DAILY_RATED", esi_daily_rate_paise=16_000,
+            state_code="KA", joining_date=date(2024, 1, 1), esi_wage_basis="DAILY_RATED", esi_daily_rate_paise=16_000,
             uan_number="107123456789", status="ACTIVE", is_active=True,
         )
         db.add_all([e_pwd, e_daily])
@@ -678,12 +681,14 @@ async def test_postgres_fnf_gratuity_4y240d_attendance_and_leave_evidence():
             eid = uuid.uuid4()
             e = Employee(
                 id=eid, company_id=co.id, legal_entity_id=ent.id, branch_id=br.id,
-                employee_id=f"G-{suffix}-{tag}", first_name="Grat", last_name=suffix, department="Engineering",
+                employee_id=f"G-{suffix}-{tag}", first_name="Grat", last_name=suffix, department="Engineering", designation="Engineer",
                 personal_email=f"g_{suffix}_{tag}@test.local", phone=f"94{uuid.uuid4().int % 10**8:08d}",
                 state_code="MH", joining_date=join_dt, employment_type="FULL_TIME", status="ACTIVE", is_active=True,
             )
             ex = EmployeeExit(
                 id=uuid.uuid4(), company_id=co.id, employee_id=eid, last_working_date=lwd,
+                personal_email=f"g_{suffix}_{tag}@test.local",
+                personal_phone=f"94{uuid.uuid4().int % 10**8:08d}",
                 reason="resignation", exit_type="resignation", status="HR_APPROVED",
             )
             c = Compensation(id=uuid.uuid4(), company_id=co.id, employee_id=eid, ctc_annual_paise=9_600_000, basic_monthly_paise=4_000_000, hra_monthly_paise=2_000_000, special_allowance_monthly_paise=2_000_000, effective_date=date(2021, 12, 1), status="ACTIVE")
@@ -699,7 +704,12 @@ async def test_postgres_fnf_gratuity_4y240d_attendance_and_leave_evidence():
         anniv_4 = date(2025, 12, 1)
         for offset in range(220):
             dt = anniv_4 + timedelta(days=offset)
-            db.add(Attendance(id=uuid.uuid4(), company_id=co.id, employee_id=e_ok.id, date=dt, status="Present"))
+            db.add(Attendance(
+                id=uuid.uuid4(), company_id=co.id, employee_id=e_ok.id, date=dt, status="Present",
+                attendance_state="CHECKED_OUT",
+                check_in_time=datetime(dt.year, dt.month, dt.day, 9, 0, tzinfo=UTC),
+                check_out_time=datetime(dt.year, dt.month, dt.day, 18, 0, tzinfo=UTC),
+            ))
         db.add(
             LeaveRequest(
                 id=uuid.uuid4(), employee_id=e_ok.id, leave_type="Maternity Leave",
@@ -710,20 +720,26 @@ async def test_postgres_fnf_gratuity_4y240d_attendance_and_leave_evidence():
         )
         # e_low: only 150 Attendance days (< 240)
         for offset in range(150):
-            db.add(Attendance(id=uuid.uuid4(), company_id=co.id, employee_id=e_low.id, date=anniv_4 + timedelta(days=offset), status="Present"))
+            dt_low = anniv_4 + timedelta(days=offset)
+            db.add(Attendance(
+                id=uuid.uuid4(), company_id=co.id, employee_id=e_low.id, date=dt_low, status="Present",
+                attendance_state="CHECKED_OUT",
+                check_in_time=datetime(dt_low.year, dt_low.month, dt_low.day, 9, 0, tzinfo=UTC),
+                check_out_time=datetime(dt_low.year, dt_low.month, dt_low.day, 18, 0, tzinfo=UTC),
+            ))
         await db.commit()
 
         calc = FnfCalculationService(db)
-        res_miss = await calc.calculate_fnf(employee_id=e_miss.id, company_id=co.id, last_working_date=lwd, resignation_date=date(2026, 7, 15))
+        res_miss = await calc.calculate_settlement_for_employee(employee_id=e_miss.id, last_working_date=lwd, resignation_date=date(2026, 7, 15), exit_obj=ex_miss)
         assert res_miss["gratuity_validation"]["eligible_estimate"] is None
         assert "GRATUITY_ATTENDANCE_EVIDENCE_REQUIRED" in res_miss["gratuity_validation"]["reason_codes"]
 
-        res_ok = await calc.calculate_fnf(employee_id=e_ok.id, company_id=co.id, last_working_date=lwd, resignation_date=date(2026, 7, 15))
+        res_ok = await calc.calculate_settlement_for_employee(employee_id=e_ok.id, last_working_date=lwd, resignation_date=date(2026, 7, 15), exit_obj=ex_ok)
         assert res_ok["gratuity_validation"]["eligible_estimate"] is True
         assert res_ok["gratuity_paise"] == 11_538_462
         assert "GRATUITY_4Y_240D_JUDICIAL_REVIEW_REQUIRED" in res_ok["gratuity_validation"]["reason_codes"]
 
-        res_low = await calc.calculate_fnf(employee_id=e_low.id, company_id=co.id, last_working_date=lwd, resignation_date=date(2026, 7, 15))
+        res_low = await calc.calculate_settlement_for_employee(employee_id=e_low.id, last_working_date=lwd, resignation_date=date(2026, 7, 15), exit_obj=ex_low)
         assert res_low["gratuity_validation"]["eligible_estimate"] is False
         assert res_low["gratuity_paise"] == 0
         assert "GRATUITY_MINIMUM_SERVICE_NOT_MET" in res_low["gratuity_validation"]["reason_codes"]
@@ -735,9 +751,9 @@ async def test_postgres_tax_regime_api_rbac_audit_and_pwd_privacy():
         co, ent, br, cfg, actor_id, tag = await _seed_remediation_company(db, state_code="KA", headcount=20)
         emp = Employee(
             id=uuid.uuid4(), company_id=co.id, legal_entity_id=ent.id, branch_id=br.id,
-            employee_id=f"API-{tag}", first_name="API", last_name="User", department="Engineering",
+            employee_id=f"API-{tag}", first_name="API", last_name="User", department="Engineering", designation="Engineer",
             personal_email=f"api_{tag}@test.local", phone=f"95{uuid.uuid4().int % 10**8:08d}",
-            state_code="KA", tax_regime="NEW", status="ACTIVE", is_active=True,
+            state_code="KA", joining_date=date(2024, 1, 1), tax_regime="NEW", status="ACTIVE", is_active=True,
         )
         db.add(emp)
         await db.commit()
@@ -775,8 +791,8 @@ async def test_postgres_tax_regime_api_rbac_audit_and_pwd_privacy():
                     )
                 ).scalars().all()
                 assert len(logs) == 1
-                assert logs[0].before_status == "NEW"
-                assert logs[0].after_status == "OLD"
+                assert logs[0].old_status == "NEW"
+                assert logs[0].new_status == "OLD"
 
                 # 3. PwD update rejects <40% verified and masks raw cert ref on response
                 claims_state["role"] = "hr_admin"
