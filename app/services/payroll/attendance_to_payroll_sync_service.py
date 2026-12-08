@@ -4,7 +4,7 @@ from __future__ import annotations
 import calendar
 import uuid
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP, ROUND_UP
 from typing import Any, Optional
 
 from sqlalchemy import select
@@ -14,10 +14,24 @@ from sqlalchemy.orm import load_only
 from app.attendance.models.attendance import Attendance, AttendanceState
 from app.models.employee import Employee
 from app.models.leave import CompOffLedger
-from app.models.payroll import OvertimeEntry, OvertimePolicy, SalaryStructure
+from app.models.payroll import OvertimeEntry, OvertimePolicy, PayrollRun, SalaryStructure
 from app.models.payroll_models import Compensation, PayrollPeriod, VariableInput
 from app.models.shift import Shift, ShiftAllowancePolicy, ShiftVersion
 from app.services.payroll.money import as_decimal, round_paise
+
+_ROUNDING_MAP = {
+    "HALF_UP": ROUND_HALF_UP,
+    "ROUND_HALF_UP": ROUND_HALF_UP,
+    "HALF_EVEN": ROUND_HALF_EVEN,
+    "ROUND_HALF_EVEN": ROUND_HALF_EVEN,
+    "FLOOR": ROUND_DOWN,
+    "ROUND_DOWN": ROUND_DOWN,
+    "ROUND_FLOOR": ROUND_DOWN,
+    "CEILING": ROUND_UP,
+    "ROUND_UP": ROUND_UP,
+    "ROUND_CEILING": ROUND_UP,
+}
+_FINALIZED_RUN_STATUSES = ("APPROVED", "FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID")
 
 
 class AttendanceToPayrollSyncService:
@@ -135,6 +149,26 @@ class AttendanceToPayrollSyncService:
         start_date, end_date = cls._period_bounds(period)
         now = datetime.now(timezone.utc)
         company_id = period.company_id
+        period_calendar_days = max(1, (end_date - start_date).days + 1)
+
+        # Protect finalized/approved/paid payroll runs from retrospective mutation (R21)
+        if company_id is not None:
+            finalized_run = (
+                await session.execute(
+                    select(PayrollRun.id)
+                    .where(
+                        PayrollRun.company_id == company_id,
+                        PayrollRun.period_year == period.period_year,
+                        PayrollRun.period_month == period.period_month,
+                        PayrollRun.status.in_(_FINALIZED_RUN_STATUSES),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if finalized_run is not None:
+                raise ValueError(
+                    "Cannot synchronize attendance variable inputs: payroll run is already approved, finalized, or paid."
+                )
 
         comp_rows = (await session.execute(
             select(Compensation).where(Compensation.status == "ACTIVE")
@@ -161,8 +195,59 @@ class AttendanceToPayrollSyncService:
         )).scalars().all()
         employee_ids = {e.employee_id for e in ot_entries}
         employees = {}
+        roster_policies = {}
+        emp_work_days_map: dict[uuid.UUID, int] = {}
+        emp_avg_hours_map: dict[uuid.UUID, Decimal] = {}
+        policy_default_work_days = Decimal(str(period_calendar_days))
+        policy_default_hours_per_day = cls.HOURS_PER_DAY
+        if company_id is not None:
+            try:
+                from app.attendance.services.roster_compliance_service import (
+                    get_effective_roster_policy,
+                    preload_roster_policies,
+                )
+
+                roster_policies = await preload_roster_policies(session, company_id)
+                org_rpol = await get_effective_roster_policy(session, company_id)
+                if org_rpol.default_weekly_off_days:
+                    off_set = set(org_rpol.default_weekly_off_days)
+                    cur_d = start_date
+                    wd_cnt = 0
+                    while cur_d <= end_date:
+                        if cur_d.weekday() not in off_set:
+                            wd_cnt += 1
+                        cur_d = date.fromordinal(cur_d.toordinal() + 1)
+                    if wd_cnt > 0:
+                        policy_default_work_days = Decimal(wd_cnt)
+                if org_rpol.max_daily_hours:
+                    policy_default_hours_per_day = as_decimal(org_rpol.max_daily_hours)
+            except Exception:
+                roster_policies = {}
+
         if employee_ids:
             employees = {e.id: e for e in (await session.execute(select(Employee).where(Employee.id.in_(employee_ids)))).scalars().all()}
+            if company_id is not None and employees:
+                try:
+                    from app.attendance.services.shift_service import ShiftService
+
+                    resolved_ot_map = await ShiftService(session).resolve_for_employees_range(
+                        company_id,
+                        list(employees.values()),
+                        start_date,
+                        end_date,
+                        respect_finalized_attendance=False,
+                    )
+                    for eid, rs_list in resolved_ot_map.items():
+                        work_list = [r for r in rs_list if not r.is_off and not r.is_holiday and not r.is_unassigned]
+                        if work_list:
+                            emp_work_days_map[eid] = len(work_list)
+                            tot_hrs = sum(Decimal(str(r.scheduled_net_hours or 0)) for r in work_list)
+                            if tot_hrs > Decimal("0"):
+                                emp_avg_hours_map[eid] = (tot_hrs / Decimal(len(work_list))).quantize(
+                                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                                )
+                except Exception:
+                    pass
 
         totals: dict[uuid.UUID, dict[str, Any]] = {}
         for entry in ot_entries:
@@ -188,14 +273,16 @@ class AttendanceToPayrollSyncService:
             rate_base = str(getattr(policy, "rate_base", "BASIC") or "BASIC").upper()
             use_gross = rate_base in {"GROSS", "GROSS_SALARY", "GROSS_MONTHLY"}
             hours = entry.adjusted_hours if entry.adjusted_hours is not None else entry.ot_hours
+            emp_w_days = getattr(policy, "working_days", None) or emp_work_days_map.get(entry.employee_id) or policy_default_work_days
+            emp_h_per_day = getattr(policy, "hours_per_day", None) or emp_avg_hours_map.get(entry.employee_id) or policy_default_hours_per_day
             amount = cls.calculate_overtime_paise(
                 basic_monthly_paise=basic,
                 gross_monthly_paise=gross,
                 ot_hours=hours or 0,
                 multiplier=multiplier,
                 use_gross=use_gross,
-                working_days=getattr(policy, "working_days", cls.STANDARD_DAYS) if policy else cls.STANDARD_DAYS,
-                hours_per_day=getattr(policy, "hours_per_day", cls.HOURS_PER_DAY) if policy else cls.HOURS_PER_DAY,
+                working_days=emp_w_days,
+                hours_per_day=emp_h_per_day,
             )
             bucket = totals.setdefault(entry.employee_id, {"OVERTIME": 0, "SHIFT_ALLOWANCE": 0, "COMP_OFF_ENCASHMENT": 0, "ot_hours": Decimal("0"), "shift_days": Decimal("0"), "comp_off_days": Decimal("0"), "ot_rate": 0})
             bucket["OVERTIME"] += amount
@@ -215,7 +302,9 @@ class AttendanceToPayrollSyncService:
                     Attendance.verified,
                     Attendance.attendance_state,
                     Attendance.shift_id,
+                    Attendance.shift_version_id,
                     Attendance.shift_name,
+                    Attendance.night_premium_percent,
                     Attendance.is_off_day_work,
                     Attendance.is_holiday_work,
                 )
@@ -233,6 +322,12 @@ class AttendanceToPayrollSyncService:
         shift_policies = (await session.execute(policy_stmt)).scalars().all()
         shift_cache: dict[uuid.UUID, Shift | None] = {}
         shift_versions_cache: dict[uuid.UUID, list[ShiftVersion]] = {}
+        shift_ver_by_id: dict[uuid.UUID, ShiftVersion] = {}
+        att_emp_ids = {a.employee_id for a in attendance_rows} - set(employees.keys())
+        if att_emp_ids:
+            extra_emps = (await session.execute(select(Employee).where(Employee.id.in_(att_emp_ids)))).scalars().all()
+            for ex in extra_emps:
+                employees[ex.id] = ex
         for attendance in attendance_rows:
             # Only count verified attendance for payroll
             if not attendance.verified:
@@ -243,7 +338,15 @@ class AttendanceToPayrollSyncService:
             if attendance.attendance_state in (AttendanceState.CORRECTION_PENDING,):
                 continue
             shift = None
+            matched_ver = None
             is_night_on_date = False
+            att_ver_id = getattr(attendance, "shift_version_id", None)
+            if att_ver_id:
+                if att_ver_id not in shift_ver_by_id:
+                    v_obj = await session.get(ShiftVersion, att_ver_id)
+                    if v_obj is not None and (company_id is None or v_obj.company_id == company_id):
+                        shift_ver_by_id[att_ver_id] = v_obj
+                matched_ver = shift_ver_by_id.get(att_ver_id)
             if attendance.shift_id:
                 if attendance.shift_id not in shift_cache:
                     s_obj = await session.get(Shift, attendance.shift_id)
@@ -268,17 +371,17 @@ class AttendanceToPayrollSyncService:
                             shift_versions_cache[attendance.shift_id] = []
                 shift = shift_cache[attendance.shift_id]
                 if shift is not None:
-                    # Prefer effective-dated ShiftVersion matching attendance.date so shift edits
-                    # never retroactively mutate historical payroll allowances.
+                    # Prefer explicit attendance.shift_version_id snapshot, then effective-dated ShiftVersion (R08/R21)
                     att_d = attendance.date
-                    matched_ver = next(
-                        (
-                            v
-                            for v in shift_versions_cache.get(shift.id, [])
-                            if v.effective_from <= att_d and (v.effective_to is None or v.effective_to >= att_d)
-                        ),
-                        None,
-                    )
+                    if matched_ver is None:
+                        matched_ver = next(
+                            (
+                                v
+                                for v in shift_versions_cache.get(shift.id, [])
+                                if v.effective_from <= att_d and (v.effective_to is None or v.effective_to >= att_d)
+                            ),
+                            None,
+                        )
                     is_night_on_date = bool(
                         matched_ver.is_night_shift if matched_ver is not None else shift.is_night_shift
                     )
@@ -301,14 +404,62 @@ class AttendanceToPayrollSyncService:
                     candidates.append(policy)
                 elif not policy.shift_id and str(policy.shift_type).upper() in names:
                     candidates.append(policy)
-            if not candidates:
-                continue
-            # A shift-specific rule wins over a general type rule; otherwise
-            # the first deterministic policy is the single daily allowance.
+            # A shift-specific rule wins over a general type rule; otherwise the first deterministic policy.
             candidates.sort(key=lambda p: (p.shift_id is None, str(p.id)))
-            policy = candidates[0]
+            policy = candidates[0] if candidates else None
+            allowance_paise = int(policy.allowance_paise or 0) if policy is not None else 0
+
+            # Compute Decimal night-shift premium from snapshot / shift version / shift (R12)
+            night_premium_paise = 0
+            emp_obj = employees.get(attendance.employee_id)
+            night_enabled = True
+            rounding_mode = ROUND_HALF_UP
+            if roster_policies and company_id is not None:
+                from app.attendance.services.roster_compliance_service import select_policy_for_employee
+
+                eff_rp = select_policy_for_employee(
+                    roster_policies,
+                    company_id,
+                    branch_id=getattr(emp_obj, "branch_id", None) if emp_obj else None,
+                    department_id=getattr(emp_obj, "department_id", None) if emp_obj else None,
+                )
+                night_enabled = bool(eff_rp.night_premium_enabled)
+                rounding_mode = _ROUNDING_MAP.get(str(eff_rp.night_premium_rounding or "").upper(), ROUND_HALF_UP)
+
+            raw_pct = getattr(attendance, "night_premium_percent", None)
+            if raw_pct is None and matched_ver is not None:
+                raw_pct = getattr(matched_ver, "night_premium_percent", None)
+            if raw_pct is None and shift is not None:
+                raw_pct = getattr(shift, "night_premium_percent", None)
+            pct_dec = Decimal(str(raw_pct or 0))
+            fixed_night = (
+                getattr(matched_ver, "night_premium_fixed_paise", None)
+                if matched_ver is not None
+                else None
+            )
+            if fixed_night is None and shift is not None:
+                fixed_night = getattr(shift, "night_premium_fixed_paise", None)
+
+            if night_enabled and (is_night_on_date or pct_dec > Decimal("0") or (fixed_night or 0) > 0):
+                if fixed_night:
+                    night_premium_paise += int(fixed_night)
+                if pct_dec > Decimal("0"):
+                    basic_m, _gross_m = cls._monthly_compensation(
+                        comp_by_employee.get(attendance.employee_id),
+                        salary_by_employee.get(attendance.employee_id),
+                    )
+                    if basic_m > 0:
+                        denom_days = Decimal(str(emp_work_days_map.get(attendance.employee_id) or policy_default_work_days))
+                        daily_basic = Decimal(basic_m) / max(Decimal("1"), denom_days)
+                        raw_paise = daily_basic * (pct_dec / Decimal("100"))
+                        night_premium_paise += int(raw_paise.quantize(Decimal("1"), rounding=rounding_mode))
+
+            total_day_shift_paise = allowance_paise + night_premium_paise
+            if total_day_shift_paise <= 0 and policy is None:
+                continue
+
             bucket = totals.setdefault(attendance.employee_id, {"OVERTIME": 0, "SHIFT_ALLOWANCE": 0, "COMP_OFF_ENCASHMENT": 0, "ot_hours": Decimal("0"), "shift_days": Decimal("0"), "comp_off_days": Decimal("0"), "ot_rate": 0})
-            bucket["SHIFT_ALLOWANCE"] += int(policy.allowance_paise or 0)
+            bucket["SHIFT_ALLOWANCE"] += total_day_shift_paise
             bucket["shift_days"] += Decimal("1")
 
         comp_stmt = select(CompOffLedger).where(CompOffLedger.status == "ENCASHED")
@@ -327,7 +478,8 @@ class AttendanceToPayrollSyncService:
                 _basic, gross = cls._monthly_compensation(
                     comp_by_employee.get(credit.employee_id), salary_by_employee.get(credit.employee_id)
                 )
-                encashment_paise = round_paise(Decimal(gross) / cls.STANDARD_DAYS * as_decimal(credit.credit_days or 0))
+                comp_days_denom = Decimal(str(emp_work_days_map.get(credit.employee_id) or policy_default_work_days or cls.STANDARD_DAYS))
+                encashment_paise = round_paise(Decimal(gross) / max(Decimal("1"), comp_days_denom) * as_decimal(credit.credit_days or 0))
             bucket["COMP_OFF_ENCASHMENT"] += encashment_paise
             bucket["comp_off_days"] += as_decimal(credit.credit_days or 0)
 

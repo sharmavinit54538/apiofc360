@@ -96,11 +96,14 @@ async def run_async_migrations() -> None:
     try:
         # Use a single connection for all migrations; transaction is managed by context.begin_transaction()
         async with engine.connect() as connection:
-            # Set PostgreSQL session timeouts for this connection
+            # Set PostgreSQL session timeouts for this connection, then end the
+            # setup transaction so Alembic owns the outer transaction cleanly
+            # (required by migrations that open autocommit_block()).
             await connection.execute(text("SET statement_timeout = '300s'"))
             await connection.execute(text("SET lock_timeout = '120s'"))
             await connection.execute(text("SET idle_in_transaction_session_timeout = '600s'"))
-            
+            await connection.commit()
+
             # Run migrations on this connection
             await connection.run_sync(do_run_migrations)
             await connection.commit()

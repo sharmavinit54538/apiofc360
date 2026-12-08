@@ -16,6 +16,7 @@ from sqlalchemy.orm import load_only
 from app.attendance.models.attendance import Attendance
 from app.models.calendar.holiday import HolidayCalendar
 from app.models.core_modules import AttendanceRegularizationRequest, Holiday
+from app.models.employee import Employee
 from app.models.leave import CompOffLedger, LeaveRequest
 from app.models.payroll import OvertimeEntry, PayrollAttendanceInput, StatutoryComplianceConfig
 from app.services.payroll.bulk_membership import bulk_membership
@@ -219,6 +220,40 @@ class AttendanceIntegrationService:
                     comp_off_days_by_emp.get(row.employee_id, Decimal("0")) + as_decimal(row.credit_days or 0)
                 )
 
+        # Preload roster policies + per-employee ShiftService schedule resolution (R01/R23/R24)
+        resolved_shifts_by_emp: dict[uuid.UUID, dict[date, Any]] = {}
+        period_default_weekoffs: set[int] = set(weekoff_weekdays)
+        if company_id is not None and employee_ids:
+            try:
+                from app.attendance.services.roster_compliance_service import get_effective_roster_policy
+                from app.attendance.services.shift_service import ShiftService
+
+                org_policy = await get_effective_roster_policy(session, company_id)
+                if org_policy.default_weekly_off_days:
+                    period_default_weekoffs = set(org_policy.default_weekly_off_days)
+                    if not isinstance(raw_weekoffs, (list, tuple)) or not raw_weekoffs:
+                        weekoff_weekdays = set(org_policy.default_weekly_off_days)
+
+                emp_stmt = select(Employee).where(
+                    bulk_membership(session, Employee.id, employee_ids),
+                    Employee.company_id == company_id,
+                )
+                loaded_employees = list((await session.execute(emp_stmt)).scalars().all())
+                if loaded_employees and await _table_available(session, "shifts"):
+                    raw_resolved = await ShiftService(session).resolve_for_employees_range(
+                        company_id=company_id,
+                        employees=loaded_employees,
+                        start_date=period_start,
+                        end_date=period_end,
+                        respect_finalized_attendance=False,
+                    )
+                    resolved_shifts_by_emp = {
+                        eid: {rs.business_date: rs for rs in rs_list}
+                        for eid, rs_list in raw_resolved.items()
+                    }
+            except Exception as roster_exc:
+                logger.debug("AttendanceIntegrationService roster resolution fallback: %s", roster_exc)
+
         late_deduction_enabled = bool(hr_cfg.get("late_deduction_enabled", False))
         late_grace_count = int(hr_cfg.get("late_grace_count", 3) or 0)
         lates_per_half_day = int(hr_cfg.get("lates_per_half_day", 3) or 3)
@@ -241,6 +276,7 @@ class AttendanceIntegrationService:
             j_date = joining_dates.get(emp_id)
             e_date = exit_dates.get(emp_id)
             is_suspended = bool(suspension_flags.get(emp_id, False))
+            resolved_by_date = resolved_shifts_by_emp.get(emp_id) or {}
 
             eff_start = max(period_start, j_date) if j_date and j_date > period_start else period_start
             eff_end = min(period_end, e_date) if e_date and e_date < period_end else period_end
@@ -251,6 +287,27 @@ class AttendanceIntegrationService:
 
             # Non-employed proration LOP (before joining or after exit)
             outside_employment_days = max(0, period_days - eligible_calendar_days)
+
+            if resolved_by_date:
+                emp_scheduled_working_days = sum(
+                    1
+                    for d in _date_range(period_start, period_end)
+                    if resolved_by_date.get(d) is not None
+                    and not resolved_by_date[d].is_holiday
+                    and not (
+                        resolved_by_date[d].is_off
+                        and resolved_by_date[d].off_reason in {"WEEKLY_OFF", "OFF", "PRE_JOINING", "POST_EXIT", "INACTIVE"}
+                    )
+                )
+            else:
+                emp_scheduled_working_days = scheduled_working_days
+
+            if lop_basis == "FIXED_30":
+                emp_basis_days = 30
+            elif lop_basis == "SCHEDULED_WORKING_DAYS" and emp_scheduled_working_days > 0:
+                emp_basis_days = emp_scheduled_working_days
+            else:
+                emp_basis_days = basis_days
 
             explicit_input = att_inputs_by_emp.get(emp_id)
             daily_map = att_by_emp.get(emp_id, {})
@@ -279,18 +336,30 @@ class AttendanceIntegrationService:
             absent_days = Decimal("0")
             weekly_off_days = Decimal("0")
             holiday_days = Decimal("0")
+            scheduled_night_days = 0
             missing_attendance_days = 0
             late_days = 0
             early_checkout_days = 0
 
             if eff_end >= eff_start:
                 for d in _date_range(eff_start, eff_end):
-                    if d in holiday_dates:
-                        holiday_days += Decimal("1")
-                        continue
-                    if d.weekday() in weekoff_weekdays:
-                        weekly_off_days += Decimal("1")
-                        continue
+                    r_shift = resolved_by_date.get(d)
+                    if r_shift is not None:
+                        if r_shift.night_shift:
+                            scheduled_night_days += 1
+                        if r_shift.is_holiday and not r_shift.is_holiday_work_override:
+                            holiday_days += Decimal("1")
+                            continue
+                        if r_shift.is_off and r_shift.off_reason in {"WEEKLY_OFF", "OFF"}:
+                            weekly_off_days += Decimal("1")
+                            continue
+                    else:
+                        if d in holiday_dates:
+                            holiday_days += Decimal("1")
+                            continue
+                        if d.weekday() in period_default_weekoffs:
+                            weekly_off_days += Decimal("1")
+                            continue
 
                     lv_kind = leave_day_kind.get(d)
                     if lv_kind == "PAID_LEAVE":
@@ -360,7 +429,7 @@ class AttendanceIntegrationService:
                     raw_lop = Decimal("0")
                 # Respect policy basis exactly as PayrollRunService historically expects
                 # while keeping eligible-period mid-month join/exit bounds.
-                max_period_basis = Decimal(str(basis_days))
+                max_period_basis = Decimal(str(emp_basis_days))
                 if explicit_input.paid_days is not None and raw_lop == Decimal("0") and outside_employment_days == 0:
                     paid_days = min(max_period_basis, max(Decimal("0"), as_decimal(explicit_input.paid_days)))
                     lop_days = max(Decimal("0"), max_period_basis - paid_days)
@@ -373,7 +442,7 @@ class AttendanceIntegrationService:
             elif has_daily_or_leave:
                 source = "DAILY_ATTENDANCE_AND_LEAVE"
                 has_attendance_data = True
-                max_period_basis = Decimal(str(basis_days))
+                max_period_basis = Decimal(str(emp_basis_days))
                 raw_lop = unpaid_leave_days + absent_days + late_early_deduction_days + Decimal(outside_employment_days)
                 if is_suspended and bool(hr_cfg.get("unpaid_suspension_policy", True)):
                     raw_lop = max_period_basis
@@ -384,7 +453,7 @@ class AttendanceIntegrationService:
             else:
                 source = "NO_ATTENDANCE_DATA"
                 has_attendance_data = False
-                max_period_basis = Decimal(str(basis_days))
+                max_period_basis = Decimal(str(emp_basis_days))
                 if is_suspended and bool(hr_cfg.get("unpaid_suspension_policy", True)):
                     lop_days = max_period_basis
                     paid_days = Decimal("0")
@@ -401,7 +470,9 @@ class AttendanceIntegrationService:
                 "has_attendance_data": has_attendance_data,
                 "lop_basis": lop_basis,
                 "period_days": period_days,
-                "basis_days": basis_days,
+                "basis_days": emp_basis_days,
+                "scheduled_working_days": emp_scheduled_working_days,
+                "scheduled_night_days": scheduled_night_days,
                 "eligible_calendar_days": eligible_calendar_days,
                 "outside_employment_days": outside_employment_days,
                 "present_days": float(present_days),

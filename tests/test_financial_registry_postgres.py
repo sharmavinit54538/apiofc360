@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from app.models.payroll_models import PayrollFinancialSource, PayrollFinancialReservation
 from app.services.payroll.financial_reconciliation_service import FinancialReconciliationService
 from app.services.payroll.run_service import PayrollRunService
-from payroll_migrated_db import migrated_session
+from payroll_migrated_db import migrated_session, verify_migrated_schema_contract
 from test_payroll_lock_arrears_ot_parallel import _seed_calculated_run, _seed_net_edge_run
 
 
@@ -20,10 +20,10 @@ async def registry_session():
     url = make_url(os.environ['PAYROLL_POSTGRES_TEST_URL'])
     assert os.environ.get('PAYROLL_TEST_DISPOSABLE') == '1'
     assert url.host in {'localhost', '127.0.0.1', '::1'}
-    assert url.database == 'payroll_verify_f0d28ca51a70'
+    assert (url.database or '').startswith('payroll_verify_')
     async with migrated_session() as session:
         assert await session.scalar(text('SELECT current_database()')) == url.database
-        assert await session.scalar(text('SELECT version_num FROM alembic_version')) in {'20261206110000', '20261206120000', '20261206130000', '20261207100000', '20261207100001', '20261207100002'}
+        await verify_migrated_schema_contract(session)
         yield session
 
 

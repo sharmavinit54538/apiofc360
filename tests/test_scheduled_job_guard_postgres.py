@@ -8,20 +8,21 @@ from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy.pool import NullPool
 from app.services.scheduled_job_guard import claim_cycle
 from app.models.scheduled_job_execution import ScheduledJobExecution
+from payroll_migrated_db import verify_migrated_schema_contract
 
 
 @pytest.mark.asyncio
 async def test_overlap_commit_repeat_and_failed_retry():
     url = make_url(os.environ['PAYROLL_POSTGRES_TEST_URL'])
     assert os.environ['PAYROLL_TEST_DISPOSABLE'] == '1'
-    assert url.host in {'localhost','127.0.0.1','::1'} and url.database == 'payroll_verify_f0d28ca51a70'
+    assert url.host in {'localhost', '127.0.0.1', '::1'} and (url.database or '').startswith('payroll_verify_')
     engine = create_async_engine(url, poolclass=NullPool)
     scope = f'test:{uuid4()}'
     factory = async_sessionmaker(engine)
     try:
         async with factory() as a, factory() as b:
             assert await a.scalar(text('SELECT current_database()')) == url.database
-            assert await a.scalar(text('SELECT version_num FROM alembic_version')) in {'20261206120000', '20261206130000'}
+            await verify_migrated_schema_contract(a)
             assert await claim_cycle(a,'test_accrual',scope,'2026-12')
             assert not await claim_cycle(b,'test_accrual',scope,'2026-12')
             await b.rollback()

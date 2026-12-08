@@ -61,6 +61,7 @@ try:
             "app.workers.payroll_tasks",
             "app.workers.jd_generation_tasks",
             "app.workers.announcement_tasks",
+            "app.workers.roster_tasks",
         ],
     )
 
@@ -144,6 +145,14 @@ try:
             "process-scheduled-announcements": {
                 "task": "app.workers.announcement_tasks.process_scheduled_announcements",
                 "schedule": 30.0,
+            },
+            "drain-roster-notification-outbox": {
+                "task": "app.workers.roster_tasks.drain_outbox",
+                "schedule": 20.0,
+            },
+            "dispatch-upcoming-shift-reminders": {
+                "task": "app.workers.roster_tasks.dispatch_shift_reminders",
+                "schedule": 300.0,
             },
         },
     )

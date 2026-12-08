@@ -113,7 +113,7 @@ def upgrade() -> None:
             "TS": "2026-03-31",
             "DL": "2026-03-31",
             "GJ": "2026-03-31",
-            "MP": "2026-03-31",
+            "MP": "2024-12-31",
             "RJ": "2026-03-31",
             "UP": "2026-03-31",
         }
@@ -201,6 +201,8 @@ def upgrade() -> None:
             ("HR", "Haryana", "2024-01-01", "2024-12-31", 3100, 6200, "MONTHLY", list(range(1, 13)), [], "2024.1", "Haryana LWF CPI Revision 2024 (0.2% cap Rs.31/62)"),
             ("HR", "Haryana", "2025-01-01", "2025-12-31", 3400, 6800, "MONTHLY", list(range(1, 13)), [], "2025.1", "Haryana LWF CPI Revision 2025 (0.2% cap Rs.34/68)"),
             ("HR", "Haryana", "2026-01-01", None, 3500, 7000, "MONTHLY", list(range(1, 13)), [], "2026.1", "HLWB/REV/2026/3436 eff. 2026-01-01 (0.2% cap Rs.35/70)"),
+            # Madhya Pradesh LWF revision
+            ("MP", "Madhya Pradesh", "2025-01-01", None, 1000, 5000, "SEMI_ANNUAL", [6, 12], [], "2025.1", "MP Shram Kalyan Nidhi Adhiniyam revision: Rs.10/50 semi-annual (employer min Rs.2500 floor)"),
             # Telangana, Tamil Nadu, Delhi, Gujarat, Andhra Pradesh, Chhattisgarh, Goa, Chandigarh, Odisha PT repeal
             (
                 "TN", "Tamil Nadu", "2026-04-01", None,

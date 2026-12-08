@@ -150,10 +150,18 @@ def test_lwf_exemptions_for_role_apprentice_supervisory_threshold_and_stale_seed
 
 
 def test_establishment_threshold_variants_ka_and_od():
-    ka_below = S.calculate_lwf(3_000_000, "KA", 12, effective_date=date(2026, 12, 1), establishment_employee_count=49)
-    assert (ka_below["employee_lwf_paise"], ka_below["employer_lwf_paise"], ka_below["exempt_reason"]) == (0, 0, "ESTABLISHMENT_BELOW_50_EMPLOYEES")
-    ka_above = S.calculate_lwf(3_000_000, "KA", 12, effective_date=date(2026, 12, 1), establishment_employee_count=50)
-    assert (ka_above["employee_lwf_paise"], ka_above["employer_lwf_paise"]) == (5000, 10000)
+    # Pre-2026-01-07 (Karnataka Act 05/2025): threshold is 50 employees
+    ka_pre_below = S.calculate_lwf(3_000_000, "KA", 12, effective_date=date(2025, 12, 1), establishment_employee_count=49)
+    assert (ka_pre_below["employee_lwf_paise"], ka_pre_below["employer_lwf_paise"], ka_pre_below["exempt_reason"]) == (0, 0, "ESTABLISHMENT_BELOW_50_EMPLOYEES")
+    ka_pre_above = S.calculate_lwf(3_000_000, "KA", 12, effective_date=date(2025, 12, 1), establishment_employee_count=50)
+    assert (ka_pre_above["employee_lwf_paise"], ka_pre_above["employer_lwf_paise"]) == (5000, 10000)
+
+    # Post-2026-01-07 (Karnataka Act 05/2026): threshold lowered to 10 employees
+    ka_post_below = S.calculate_lwf(3_000_000, "KA", 12, effective_date=date(2026, 12, 1), establishment_employee_count=9)
+    assert (ka_post_below["employee_lwf_paise"], ka_post_below["employer_lwf_paise"], ka_post_below["exempt_reason"]) == (0, 0, "ESTABLISHMENT_BELOW_10_EMPLOYEES")
+    for count in (10, 35, 49, 50):
+        ka_post_liable = S.calculate_lwf(3_000_000, "KA", 12, effective_date=date(2026, 12, 1), establishment_employee_count=count)
+        assert (ka_post_liable["employee_lwf_paise"], ka_post_liable["employer_lwf_paise"], ka_post_liable["exempt_reason"]) == (5000, 10000, None)
 
     kl_comm = S.calculate_lwf(3_000_000, "KL", 8, effective_date=date(2026, 8, 1), establishment_type="COMMERCIAL")
     assert (kl_comm["employee_lwf_paise"], kl_comm["employer_lwf_paise"], kl_comm["frequency"]) == (5000, 5000, "MONTHLY")

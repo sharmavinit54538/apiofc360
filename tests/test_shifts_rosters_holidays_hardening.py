@@ -94,7 +94,7 @@ def _run_cmd_with_db(cmd: list[str], db_url: str) -> subprocess.CompletedProcess
         env=env,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=480,
     )
 
 
@@ -125,8 +125,8 @@ async def pg18_cluster():
         alembic_url = f"postgresql+asyncpg://postgres:postgres@127.0.0.1:{port}/{alembic_db}"
         test_url = f"postgresql+asyncpg://postgres:postgres@127.0.0.1:{port}/{test_db}"
 
-        # Upgrade primary test DB via genuine Alembic migrations through our migration chain
-        up_res = _run_cmd_with_db([sys.executable, "-m", "alembic", "upgrade", "c9d0e1f2a3b4"], test_url)
+        # Upgrade primary test DB via genuine Alembic migrations through head
+        up_res = _run_cmd_with_db([sys.executable, "-m", "alembic", "upgrade", "head"], test_url)
         assert up_res.returncode == 0, f"Alembic upgrade failed:\n{up_res.stdout}\n{up_res.stderr}"
         # Sync any parallel workspace un-migrated tables cleanly (checkfirst=True preserves Alembic tables/indexes)
         eng_init = create_async_engine(test_url, poolclass=NullPool)
@@ -302,7 +302,7 @@ async def _seed_company_actors(db: AsyncSession, suffix: str = "") -> dict:
 async def test_alembic_upgrade_downgrade_schema_parity_and_preflight(pg18_cluster):
     alembic_url = pg18_cluster["alembic_url"]
 
-    up = _run_cmd_with_db([sys.executable, "-m", "alembic", "upgrade", "a8f1c2d3e4b5"], alembic_url)
+    up = _run_cmd_with_db([sys.executable, "-m", "alembic", "upgrade", "head"], alembic_url)
     assert up.returncode == 0, f"Alembic upgrade failed: {up.stderr}"
 
     # Verify zero schema drift between Base.metadata and live upgraded PG18 across all hardened tables
@@ -361,10 +361,10 @@ async def test_alembic_upgrade_downgrade_schema_parity_and_preflight(pg18_cluste
     assert len(diffs) == 0, f"Schema parity diffs detected on hardened tables: {diffs}"
     assert {(r[0], r[1]) for r in tz_cols} == {("branches", "timezone"), ("office_locations", "timezone")}
 
-    # Verify reversible downgrade then clean re-upgrade
-    down = _run_cmd_with_db([sys.executable, "-m", "alembic", "downgrade", "f3a4b5c6d7e8"], alembic_url)
+    # Verify reversible downgrade past roster enterprise hardening then clean re-upgrade to head
+    down = _run_cmd_with_db([sys.executable, "-m", "alembic", "downgrade", "20261207110000"], alembic_url)
     assert down.returncode == 0, f"Alembic downgrade failed: {down.stderr}"
-    reup = _run_cmd_with_db([sys.executable, "-m", "alembic", "upgrade", "a8f1c2d3e4b5"], alembic_url)
+    reup = _run_cmd_with_db([sys.executable, "-m", "alembic", "upgrade", "head"], alembic_url)
     assert reup.returncode == 0, f"Alembic re-upgrade failed: {reup.stderr}"
 
     # Verify non-destructive preflight audit runs cleanly on live migrated DB

@@ -1159,7 +1159,7 @@ class StatutoryService:
         if lwf_er is not None and int(lwf_er) < 0:
             raise HTTPException(status_code=422, detail="lwf_employer_paise cannot be negative.")
         lwf_freq = payload.get("lwf_frequency", payload.get("lwfFrequency"))
-        if lwf_freq is not None and str(lwf_freq).upper() not in {"MONTHLY", "HALF_YEARLY", "ANNUAL", "NONE", "EXEMPT"}:
+        if lwf_freq is not None and str(lwf_freq).upper() not in {"MONTHLY", "SEMI_ANNUAL", "HALF_YEARLY", "QUARTERLY", "ANNUAL", "NONE", "EXEMPT"}:
             raise HTTPException(status_code=422, detail=f"Invalid lwf_frequency: {lwf_freq}")
         lwf_months = payload.get("lwf_applicable_months", payload.get("lwfApplicableMonths"))
         if lwf_months is not None:
