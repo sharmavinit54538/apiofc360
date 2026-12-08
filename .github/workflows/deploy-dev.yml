@@ -68,11 +68,13 @@ jobs:
             fi
             if [ "$status" = "unhealthy" ]; then
               echo "Container is unhealthy" >&2
+              docker compose logs --tail=60 api >&2 || true
               exit 1
             fi
             sleep 5
           done
           echo "Health check timed out" >&2
+          docker compose logs --tail=60 api >&2 || true
           exit 1
 
       - name: Rollback on failure
