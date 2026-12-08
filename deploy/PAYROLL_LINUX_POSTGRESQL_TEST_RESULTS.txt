@@ -1,0 +1,49 @@
+OFC360 PAYROLL — LINUX POSTGRESQL TEST RESULTS
+================================================
+Git Branch: dev
+Git Commit: ff8a1556cf59c68bebddc1ac6866b1b7aa58ba2d
+PostgreSQL: 18.7 (127.0.0.1:55432, DB: payroll_verify_f0d28ca51a70)
+Redis: 7.4.12 (127.0.0.1:56379)
+
+1. Phase 4 — PostgreSQL Financial Integration Suites (19 files)
+----------------------------------------------------------------
+Command:
+  pytest tests/test_payroll_postgres_concurrency.py tests/test_payroll_worker_recovery.py \
+    tests/test_financial_registry_postgres.py tests/test_payroll_closeout_postgres.py \
+    tests/test_immutability_and_fnf_e2e.py tests/test_payment_reconciliation_recovery.py \
+    tests/test_payroll_payment_batches_e2e.py tests/test_payroll_lock_arrears_ot_parallel.py \
+    tests/test_fnf_historical_finalization_postgres.py tests/test_fnf_registry_preview_postgres.py \
+    tests/test_fnf_remaining_posting_postgres.py tests/test_fnf_remaining_source_postgres.py \
+    tests/test_fnf_source_posting_postgres.py tests/test_gratuity_authorization_postgres.py \
+    tests/test_consolidated_payroll_postgres.py tests/test_payroll_bulk_membership_postgres.py \
+    tests/test_salary_ownership_postgres.py tests/test_scheduled_job_guard_postgres.py \
+    tests/test_remaining_legacy_writers_postgres.py -q --tb=short
+
+Result: 110 passed, 1 failed (73.14s)
+Failure:
+  - tests/test_scheduled_job_guard_postgres.py::test_overlap_commit_repeat_and_failed_retry
+    AssertionError: assert '20261207100002' in {'20261206120000', '20261206130000'}
+    (Outdated test fixture assertion checking old Alembic head revisions.)
+
+2. Phase 5 — Payroll & Statutory Regression Suites (19 files)
+-------------------------------------------------------------
+Command:
+  pytest tests/test_payroll_full_suite.py tests/test_payroll_phases_1_and_2.py \
+    tests/test_payroll_repaired_modules.py tests/test_payroll_remediation_comprehensive.py \
+    tests/test_payroll_security_and_monitoring.py tests/test_payroll_compliance_and_leave_fixes.py \
+    tests/test_payroll_bulk_membership.py tests/test_payroll_reaudit_unit.py \
+    tests/test_payroll_disposable_guard_unit.py tests/test_fnf_and_gratuity.py \
+    tests/test_statutory_pf_eps_esi_tds_closeout.py tests/test_statutory_pf_esi_pt_lwf_tds_form138_130.py \
+    tests/test_statutory_phase1_tasks_05_to_10.py tests/test_statutory_ka_effective_dates.py \
+    tests/test_statutory_lwf_all_india.py tests/test_statutory_pt_state_closeout.py \
+    tests/test_statutory_pt_tn_mp_all_india.py tests/test_statutory_returns_task11.py \
+    tests/test_ca_signoff_workflow.py -q --tb=short
+
+Result: 360 passed, 15 failed (77.33s)
+Failures (all 15 in the 5 legacy suites):
+  - tests/test_payroll_full_suite.py (3): test_v1_payroll_run_lifecycle, test_v2_full_and_final_lifecycle, test_v2_payment_batches_and_idempotency
+  - tests/test_payroll_phases_1_and_2.py (3): test_tds_calculation_new_regime_high_earner, test_pt_calculation_states, test_end_to_end_payroll_run
+  - tests/test_payroll_repaired_modules.py (3): test_bonus_service_validation_and_lifecycle, test_advance_service_exact_employee_lookup_and_emi, test_reimbursement_service_exact_employee_and_bulk_approve
+  - tests/test_payroll_remediation_comprehensive.py (5): test_p01_p02_..., test_p04_p05_..., test_p06_p07_..., test_p11_..., test_p12_...
+  - tests/test_fnf_and_gratuity.py (1): test_end_to_end_fnf_preview_and_submission
+
