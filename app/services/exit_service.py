@@ -883,6 +883,19 @@ class ExitService:
                 comments=remarks or "Approved during HR exit approval",
             )
 
+            exit_cutoff = getattr(exit_obj, "effective_date", None) or getattr(exit_obj, "last_working_date", None)
+            if exit_cutoff is not None:
+                from app.attendance.services.roster_integration_hooks import cleanup_employee_future_rosters
+
+                await cleanup_employee_future_rosters(
+                    self.session,
+                    company_id=exit_obj.company_id,
+                    employee_id=exit_obj.employee_id,
+                    cutoff_date=exit_cutoff,
+                    reason=remarks or "Approved during HR exit approval",
+                    actor_user_id=actor_user_id,
+                )
+
             await self.session.commit()
             full_exit = await self.repo.get_exit_by_id(exit_uuid)
             return ExitResponse.model_validate(full_exit)
@@ -2041,6 +2054,23 @@ class ExitService:
                         sa_update(Manager).where(Manager.user_id == employee_user_id).values(status="ARCHIVED")
                     )
                     await self.auth_repo.revoke_all_user_refresh_tokens(employee_user_id)
+
+                from app.attendance.services.roster_integration_hooks import cleanup_employee_future_rosters
+                from app.attendance.utils.timezone import company_today, get_company_tz
+
+                exit_cutoff = (
+                    getattr(exit_obj, "effective_date", None)
+                    or getattr(exit_obj, "last_working_date", None)
+                    or company_today(await get_company_tz(self.session, str(exit_obj.company_id)))
+                )
+                await cleanup_employee_future_rosters(
+                    self.session,
+                    company_id=exit_obj.company_id,
+                    employee_id=exit_obj.employee_id,
+                    cutoff_date=exit_cutoff,
+                    reason="Employment exit completed",
+                    actor_user_id=actor_user_id,
+                )
 
                 await self.session.commit()
 

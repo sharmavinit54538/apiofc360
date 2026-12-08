@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 from fastapi import HTTPException, Query
@@ -15,6 +16,7 @@ from sqlalchemy.orm import load_only
 from app.attendance.models.attendance import Attendance, AttendanceState
 from app.models.core_modules import AttendanceRegularizationRequest
 from app.models.employee import Employee
+from app.attendance.services.roster_compliance_service import get_effective_roster_policy
 from app.attendance.services.shift_service import ShiftService
 from app.attendance.services.validation_service import (
     assert_attendance_period_editable, attendance_period_block_reason,
@@ -82,7 +84,12 @@ class AttendanceCoreService:
         return res.scalar_one_or_none()
 
     async def get_today_record(self, employee_id: uuid.UUID, target_date: date | None = None) -> Attendance | None:
-        t_date = target_date or company_today(await get_company_tz(self.session, str(company_id)))
+        if target_date is not None:
+            t_date = target_date
+        else:
+            emp = await self._get_employee_non_pii(employee_id)
+            tz = await get_employee_tz(self.session, emp) if emp else await get_company_tz(self.session, "")
+            t_date = company_today(tz)
         stmt = select(Attendance).where(
             Attendance.employee_id == employee_id,
             Attendance.date == t_date,
@@ -182,12 +189,14 @@ class AttendanceCoreService:
             is_late=eval_result.is_late,
             late_minutes=eval_result.late_minutes,
             shift_id=resolved.shift_id,
+            shift_version_id=resolved.shift_version_id,
             shift_name=resolved.shift_name,
             shift_source=resolved.source,
             scheduled_start=resolved.start_dt,
             scheduled_end=resolved.end_dt,
             scheduled_break_minutes=resolved.break_duration_mins,
             scheduled_net_hours=resolved.scheduled_net_hours,
+            night_premium_percent=resolved.night_premium_percent,
             is_off_day_work=eval_result.is_off_day_work,
             is_holiday_work=eval_result.is_holiday_work,
         )
@@ -317,8 +326,10 @@ class AttendanceCoreService:
             logged_break_hours = record.break_duration or 0.0
             if record.scheduled_start and record.scheduled_end:
                 from app.attendance.services.shift_service import ResolvedShift
+                snap_pct = getattr(record, "night_premium_percent", None)
                 resolved = ResolvedShift(
                     shift_id=record.shift_id,
+                    shift_version_id=getattr(record, "shift_version_id", None),
                     shift_name=record.shift_name or "Unknown",
                     source=record.shift_source or "unknown",
                     business_date=record.date,
@@ -341,16 +352,28 @@ class AttendanceCoreService:
                     off_reason=None,
                     is_holiday=record.is_holiday_work,
                     holiday_name=None,
-                    night_shift=False,
-                    night_premium_percent=0.0,
+                    night_shift=record.scheduled_end.date() > record.scheduled_start.date(),
+                    night_premium_percent=Decimal(str(snap_pct)) if snap_pct is not None else Decimal("0.00"),
                     working_days=[],
                 )
             else:
                 # Re-resolve if no snapshot
                 resolved, _ = await shift_service.resolve_for_timestamp(emp, record.check_in_time, tz)
-            
-            eval_result = shift_service.evaluate_checkout(resolved, record.check_in_time, now, logged_break_hours)
-            
+
+            eff_policy = (
+                await get_effective_roster_policy(
+                    self.session,
+                    actual_company_id,
+                    branch_id=getattr(emp, "branch_id", None),
+                    department_id=getattr(emp, "department_id", None),
+                )
+                if actual_company_id
+                else None
+            )
+            eval_result = shift_service.evaluate_checkout(
+                resolved, record.check_in_time, now, logged_break_hours, policy=eff_policy
+            )
+
             record.check_out_time = now
             record.punch_type = "OUT"
             record.punch_verified_by = "MANUAL"
@@ -360,6 +383,7 @@ class AttendanceCoreService:
             record.is_early_checkout = eval_result.is_early_checkout
             record.early_minutes = eval_result.early_minutes
             record.overtime_hours = eval_result.overtime_hours
+            record.computed_overtime_hours = Decimal(str(eval_result.computed_overtime_hours or 0.0)).quantize(Decimal("0.01"))
             if payload.latitude is not None:
                 record.latitude = payload.latitude
             if payload.longitude is not None:
@@ -528,7 +552,7 @@ class AttendanceCoreService:
         }
 
     async def get_analytics(self, company_id: uuid.UUID | None, target_date: date | None = None) -> dict[str, Any]:
-        t_date = target_date or date.today()
+        t_date = target_date or company_today(await get_company_tz(self.session, str(company_id or "")))
         
         # Get total active employees for the company
         from app.models.employee import Employee

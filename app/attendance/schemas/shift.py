@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Dict, List, Literal, Optional
 import uuid
 
@@ -70,7 +71,12 @@ class ShiftBase(BaseModel):
     grace_period_minutes: int = Field(15, ge=0, le=120)
     break_duration_minutes: int = Field(60, ge=0, le=180)
     is_night_shift: bool = False
-    night_premium_percent: float = Field(0.0, ge=0, le=100)
+    night_premium_percent: Decimal = Field(Decimal("0.00"), ge=Decimal("0"), le=Decimal("100"))
+    night_premium_fixed_paise: Optional[int] = Field(None, ge=0)
+    split_shift_allowed: bool = False
+    department: Optional[str] = Field(None, max_length=100)
+    department_id: Optional[uuid.UUID] = None
+    branch_id: Optional[uuid.UUID] = None
     working_days: List[str] = Field(default_factory=lambda: ["Mon", "Tue", "Wed", "Thu", "Fri"])
     is_active: bool = True
     is_default: bool = False
@@ -115,10 +121,11 @@ class ShiftBase(BaseModel):
 
     @field_validator("night_premium_percent")
     @classmethod
-    def validate_night_premium(cls, v: float, info) -> float:
-        if info.data.get("is_night_shift") is False and v > 0:
-            return 0.0
-        return v
+    def validate_night_premium(cls, v: Decimal, info) -> Decimal:
+        dec = Decimal(str(v or "0.00")).quantize(Decimal("0.01"))
+        if info.data.get("is_night_shift") is False and dec > 0:
+            return Decimal("0.00")
+        return dec
 
     @model_validator(mode="after")
     def validate_shift_times(self) -> "ShiftBase":
@@ -156,7 +163,12 @@ class ShiftUpdate(BaseModel):
     grace_period_minutes: Optional[int] = Field(None, ge=0, le=120)
     break_duration_minutes: Optional[int] = Field(None, ge=0, le=180)
     is_night_shift: Optional[bool] = None
-    night_premium_percent: Optional[float] = Field(None, ge=0, le=100)
+    night_premium_percent: Optional[Decimal] = Field(None, ge=Decimal("0"), le=Decimal("100"))
+    night_premium_fixed_paise: Optional[int] = Field(None, ge=0)
+    split_shift_allowed: Optional[bool] = None
+    department: Optional[str] = Field(None, max_length=100)
+    department_id: Optional[uuid.UUID] = None
+    branch_id: Optional[uuid.UUID] = None
     working_days: Optional[List[str]] = None
     is_active: Optional[bool] = None
     is_default: Optional[bool] = None
@@ -213,10 +225,13 @@ class ShiftUpdate(BaseModel):
 
     @field_validator("night_premium_percent")
     @classmethod
-    def validate_night_premium(cls, v: Optional[float], info) -> Optional[float]:
-        if v is not None and info.data.get("is_night_shift") is False and v > 0:
-            return 0.0
-        return v
+    def validate_night_premium(cls, v: Optional[Decimal], info) -> Optional[Decimal]:
+        if v is None:
+            return None
+        dec = Decimal(str(v)).quantize(Decimal("0.01"))
+        if info.data.get("is_night_shift") is False and dec > 0:
+            return Decimal("0.00")
+        return dec
 
     @model_validator(mode="after")
     def validate_update_pairings(self) -> "ShiftUpdate":
@@ -322,6 +337,8 @@ class ShiftAssignRequest(BaseModel):
     employee_ids: List[uuid.UUID] = Field(..., min_length=1, max_length=500)
     effective_date: date
     effective_to: Optional[date] = None
+    is_temporary: bool = False
+    reason: Optional[str] = Field(None, max_length=500)
     notes: Optional[str] = Field(None, max_length=500)
     strict_conflicts: bool = Field(
         False,
@@ -332,6 +349,8 @@ class ShiftAssignRequest(BaseModel):
     def validate_dates_and_ids(self) -> "ShiftAssignRequest":
         if self.effective_to is not None and self.effective_to < self.effective_date:
             raise ValueError("effective_to must be greater than or equal to effective_date.")
+        if self.is_temporary and self.effective_to is None:
+            raise ValueError("Temporary shift assignment requires an effective_to end date.")
         self.employee_ids = list(dict.fromkeys(self.employee_ids))
         return self
 
@@ -798,23 +817,50 @@ class ScheduleShiftInfo(BaseModel):
     id: Optional[uuid.UUID] = None
     name: str
     code: Optional[str] = None
-    start_time: str
-    end_time: str
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
     is_overnight: bool
-    source: Literal["roster", "assignment", "company_shifts", "company_default", "fallback", "historical_attendance"]
+    is_unassigned: bool = False
+    shift_version: Optional[int] = None
+    source: Literal[
+        "roster",
+        "temporary_assignment",
+        "assignment",
+        "company_shifts",
+        "department_default",
+        "location_default",
+        "company_default",
+        "company_settings",
+        "unassigned",
+        "historical_attendance",
+    ]
 
 
 class ScheduleToday(BaseModel):
     date: date
     day: str
     shift_name: str
-    start_time: str
-    end_time: str
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
     is_overnight: bool
     is_off: bool
     is_holiday: bool
+    is_unassigned: bool = False
     holiday_name: Optional[str] = None
-    source: Literal["roster", "assignment", "company_shifts", "company_default", "fallback", "historical_attendance"]
+    leave_duration_type: Optional[str] = None
+    shift_version: Optional[int] = None
+    source: Literal[
+        "roster",
+        "temporary_assignment",
+        "assignment",
+        "company_shifts",
+        "department_default",
+        "location_default",
+        "company_default",
+        "company_settings",
+        "unassigned",
+        "historical_attendance",
+    ]
     checked_in: bool
     checked_out: bool
     check_in_time: Optional[datetime] = None
@@ -828,13 +874,27 @@ class ScheduleUpcoming(BaseModel):
     date: date
     day: str
     shift_name: str
-    start_time: str
-    end_time: str
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
     is_overnight: bool
     is_off: bool
     is_holiday: bool
+    is_unassigned: bool = False
     holiday_name: Optional[str] = None
-    source: Literal["roster", "assignment", "company_shifts", "company_default", "fallback", "historical_attendance"]
+    leave_duration_type: Optional[str] = None
+    shift_version: Optional[int] = None
+    source: Literal[
+        "roster",
+        "temporary_assignment",
+        "assignment",
+        "company_shifts",
+        "department_default",
+        "location_default",
+        "company_default",
+        "company_settings",
+        "unassigned",
+        "historical_attendance",
+    ]
     working_hours: float
 
 
@@ -865,3 +925,194 @@ class SelfScheduleResponse(BaseModel):
     today: Optional[ScheduleToday] = None
     upcoming: List[ScheduleUpcoming] = []
     history: List[ScheduleHistory] = []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Enterprise Roster Domain Schemas (R09, R10, R20, R23, R25, R30, R32, R34, R35)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class ShiftDeactivateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: Optional[str] = Field(None, max_length=500)
+
+
+class ShiftReassignRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_shift_id: uuid.UUID
+    effective_date: Optional[date] = None
+    deactivate_source: bool = False
+
+
+class RosterPlanLifecycleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_version: Optional[int] = Field(None, ge=1)
+    reason: Optional[str] = Field(None, max_length=1000)
+
+
+class RosterPlanLifecycleReasonRequiredRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_version: Optional[int] = Field(None, ge=1)
+    reason: str = Field(..., min_length=3, max_length=1000)
+
+
+class RosterPolicyUpsertRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    branch_id: Optional[uuid.UUID] = None
+    department_id: Optional[uuid.UUID] = None
+    policy_name: str = Field("Default Roster Policy", min_length=2, max_length=120)
+    shift_resolution_precedence: Optional[List[str]] = None
+    default_weekly_off_days: List[int] = Field(default_factory=lambda: [5, 6])
+    weekly_off_mode: Literal["FIXED", "ROTATING", "EMPLOYEE_SPECIFIC"] = "FIXED"
+    allow_split_shifts: bool = False
+    min_split_gap_minutes: int = Field(60, ge=0, le=720)
+    leave_conflict_mode: Literal["BLOCK", "AUTO_REPLACE", "FLAG_FOR_REVIEW"] = "BLOCK"
+    post_publish_leave_action: Literal["MARK_ON_LEAVE", "REVOKE_ROSTER_ENTRY", "FLAG_CONFLICT"] = "MARK_ON_LEAVE"
+    holiday_work_policy: Literal["BLOCK", "COMP_OFF", "OVERTIME", "ALLOW_WITH_PREMIUM"] = "COMP_OFF"
+    allow_shift_swaps: bool = True
+    swap_requires_peer_consent: bool = True
+    swap_requires_manager_approval: bool = True
+    min_rest_hours_between_shifts: Optional[Decimal] = Field(None, ge=Decimal("0"), le=Decimal("48"))
+    max_daily_hours: Optional[Decimal] = Field(None, gt=Decimal("0"), le=Decimal("24"))
+    max_weekly_hours: Optional[Decimal] = Field(None, gt=Decimal("0"), le=Decimal("168"))
+    max_consecutive_working_days: Optional[int] = Field(None, ge=1, le=31)
+    allow_compliance_exception_override: bool = True
+    enforce_min_staffing_on_publish: bool = False
+    eligible_employment_types: Optional[List[str]] = None
+    ot_calculation_mode: Literal["NET_HOURS", "GROSS_HOURS"] = "NET_HOURS"
+    require_ot_approval_for_payroll: bool = True
+    weekend_ot_multiplier: Optional[Decimal] = Field(None, ge=Decimal("1"), le=Decimal("5"))
+    holiday_ot_multiplier: Optional[Decimal] = Field(None, ge=Decimal("1"), le=Decimal("5"))
+    night_premium_enabled: bool = True
+    night_premium_calculation: Literal["PERCENT_OF_BASIC", "FIXED_PAISE", "HOURLY_RATE"] = "PERCENT_OF_BASIC"
+    night_premium_rounding: Literal["HALF_UP", "DOWN", "UP"] = "HALF_UP"
+
+
+class WeeklyOffScheduleCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    employee_id: uuid.UUID
+    effective_from: date
+    effective_to: Optional[date] = None
+    pattern_type: Literal["FIXED", "ALTERNATING_WEEKS", "ROTATING_CYCLE"] = "FIXED"
+    weekly_off_days: List[int] = Field(default_factory=list)
+    cycle_weeks: int = Field(1, ge=1, le=52)
+    rotation_config: Optional[Dict[str, Any]] = None
+    reason: Optional[str] = Field(None, max_length=500)
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "WeeklyOffScheduleCreateRequest":
+        if self.effective_to is not None and self.effective_to < self.effective_from:
+            raise ValueError("effective_to must be >= effective_from.")
+        for d in self.weekly_off_days:
+            if d < 0 or d > 6:
+                raise ValueError("weekly_off_days values must be 0..6 (Mon..Sun).")
+        return self
+
+
+class StaffingRuleCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    department: Optional[str] = Field(None, max_length=100)
+    department_id: Optional[uuid.UUID] = None
+    branch_id: Optional[uuid.UUID] = None
+    designation: Optional[str] = Field(None, max_length=100)
+    shift_id: Optional[uuid.UUID] = None
+    day_of_week: Optional[int] = Field(None, ge=0, le=6)
+    min_staff: int = Field(1, ge=0)
+    max_staff: Optional[int] = Field(None, ge=0)
+    target_staff: Optional[int] = Field(None, ge=0)
+    block_on_breach: bool = False
+
+    @model_validator(mode="after")
+    def validate_counts(self) -> "StaffingRuleCreateRequest":
+        if self.max_staff is not None and self.max_staff < self.min_staff:
+            raise ValueError("max_staff must be >= min_staff.")
+        return self
+
+
+class StaffingEvaluateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start_date: date
+    end_date: date
+    plan_id: Optional[uuid.UUID] = None
+
+
+class ShiftSwapCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    requester_entry_id: uuid.UUID
+    target_employee_id: uuid.UUID
+    target_entry_id: uuid.UUID
+    reason: str = Field(..., min_length=3, max_length=1000)
+    idempotency_key: Optional[str] = Field(None, max_length=128)
+
+
+class ShiftSwapPeerConsentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    accept: bool
+    note: Optional[str] = Field(None, max_length=500)
+
+
+class ShiftSwapDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: Optional[str] = Field(None, max_length=500)
+
+
+class ShiftSwapRejectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(..., min_length=3, max_length=500)
+
+
+class ShiftRotationPatternCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=2, max_length=120)
+    code: str = Field(..., min_length=2, max_length=40)
+    rotation_type: Literal["DAILY", "WEEKLY", "CUSTOM"] = "WEEKLY"
+    cycle_length_days: int = Field(..., ge=1, le=365)
+    sequence: List[Dict[str, Any]] = Field(..., min_length=1)
+
+
+class ShiftRotationAssignRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    employee_ids: List[uuid.UUID] = Field(..., min_length=1, max_length=500)
+    start_date: date
+    end_date: Optional[date] = None
+    offset_days: int = Field(0, ge=0, le=365)
+
+
+class ShiftRotationGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start_date: date
+    end_date: date
+    plan_id: Optional[uuid.UUID] = None
+    employee_ids: Optional[List[uuid.UUID]] = None
+
+
+class RosterTemplateCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=2, max_length=120)
+    code: str = Field(..., min_length=2, max_length=40)
+    department: Optional[str] = Field(None, max_length=100)
+    branch_id: Optional[uuid.UUID] = None
+    recurrence_type: Literal["WEEKLY", "BIWEEKLY", "MONTHLY", "CUSTOM"] = "WEEKLY"
+    effective_from: date
+    effective_to: Optional[date] = None
+    pattern: Dict[str, Any]
+    exceptions: Optional[List[Dict[str, Any]]] = None
+    respect_holidays: bool = True
+    respect_weekly_offs: bool = True
+
+
+class RosterTemplateGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start_date: date
+    end_date: date
+    employee_ids: List[uuid.UUID] = Field(..., min_length=1, max_length=500)
+    plan_id: Optional[uuid.UUID] = None
+
+
+class RosterPermissionsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role_permissions: Dict[str, Dict[str, List[str]]]

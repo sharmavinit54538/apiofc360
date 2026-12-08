@@ -6,18 +6,31 @@ import logging
 import re
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance.models.attendance import Attendance
+from app.attendance.services.roster_compliance_service import (
+    enqueue_roster_notification,
+    evaluate_employee_eligibility,
+    get_effective_roster_policy,
+    load_active_exit_map,
+    record_roster_audit,
+)
+from app.attendance.services.roster_rbac import (
+    assert_manager_team_scope,
+    get_authorized_manager_employee_ids,
+)
 from app.attendance.services.validation_service import assert_attendance_period_editable
 from app.attendance.utils.time_parse import parse_time_str
 from app.attendance.utils.timezone import company_today, get_company_tz
 from app.core.cache_layer import invalidate_shifts_cache
 from app.core.exceptions import AppException
+from app.middleware.request_id import get_current_correlation_id, get_current_request_id
 from app.models.audit_log import create_audit_entry
 from app.models.employee import Employee
 from app.models.shift import (
@@ -34,6 +47,7 @@ from app.models.shift_plan import (
     ShiftPlanStatus,
     ShiftType,
 )
+from app.models.user.role import RoleEnum
 
 logger = logging.getLogger(__name__)
 
@@ -86,12 +100,18 @@ class ShiftManagementService:
         grace_period_minutes: int = 15,
         break_duration_minutes: int = 60,
         is_night_shift: bool = False,
-        night_premium_percent: float = 0.0,
+        night_premium_percent: float | Decimal = Decimal("0.00"),
         working_days: Optional[List[str]] = None,
         is_active: bool = True,
         is_default: bool = False,
         color: Optional[str] = None,
         description: Optional[str] = None,
+        *,
+        department: Optional[str] = None,
+        department_id: Optional[uuid.UUID] = None,
+        branch_id: Optional[uuid.UUID] = None,
+        split_shift_allowed: bool = False,
+        night_premium_fixed_paise: Optional[int] = None,
     ) -> Shift:
         """Create a new shift and seed its initial ShiftVersion snapshot."""
         clean_name = (name or "").strip()
@@ -111,10 +131,19 @@ class ShiftManagementService:
         await self._check_duplicate_shift(company_id, clean_name, norm_code)
 
         if is_default:
-            await self._unset_current_default(company_id)
+            await self._unset_current_default(
+                company_id,
+                department_id=department_id,
+                branch_id=branch_id,
+            )
 
         eff_night = bool(is_night_shift)
-        eff_premium = float(night_premium_percent or 0.0) if eff_night else 0.0
+        eff_premium = (
+            Decimal(str(night_premium_percent or "0.00")).quantize(Decimal("0.01"))
+            if eff_night
+            else Decimal("0.00")
+        )
+        eff_fixed_paise = int(night_premium_fixed_paise) if (eff_night and night_premium_fixed_paise is not None) else None
         eff_days = list(working_days) if working_days else ["Mon", "Tue", "Wed", "Thu", "Fri"]
 
         shift = Shift(
@@ -130,6 +159,11 @@ class ShiftManagementService:
             work_hours=work_hours,
             is_night_shift=eff_night,
             night_premium_percent=eff_premium,
+            night_premium_fixed_paise=eff_fixed_paise,
+            split_shift_allowed=bool(split_shift_allowed),
+            department=department,
+            department_id=department_id,
+            branch_id=branch_id,
             working_days=eff_days,
             is_active=is_active,
             is_default=is_default,
@@ -166,6 +200,8 @@ class ShiftManagementService:
             work_hours=shift.work_hours,
             is_night_shift=shift.is_night_shift,
             night_premium_percent=shift.night_premium_percent,
+            night_premium_fixed_paise=eff_fixed_paise,
+            split_shift_allowed=bool(split_shift_allowed),
             working_days=list(shift.working_days),
             is_active=shift.is_active,
             created_by=created_by,
@@ -181,6 +217,37 @@ class ShiftManagementService:
                 entity_id=str(shift.id),
                 details=f"Created shift '{shift.name}' ({shift.code}) {start.strftime('%H:%M')}-{end.strftime('%H:%M')}",
             )
+        )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=created_by,
+            entity_type="shift",
+            entity_id=str(shift.id),
+            action="SHIFT_CREATED",
+            new_values={
+                "name": shift.name,
+                "code": shift.code,
+                "night_premium_percent": str(eff_premium),
+                "night_premium_fixed_paise": eff_fixed_paise,
+                "split_shift_allowed": bool(split_shift_allowed),
+            },
+        )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=updated_by,
+            entity_type="shift",
+            entity_id=str(shift.id),
+            action="SHIFT_UPDATED",
+            new_values={
+                "version": shift.version,
+                "effective_from": eff_from.isoformat(),
+                "start_time": new_start.strftime("%H:%M"),
+                "end_time": new_end.strftime("%H:%M"),
+                "night_premium_percent": str(new_premium),
+            },
+            reason=change_reason,
         )
         try:
             await self.db.commit()
@@ -234,6 +301,9 @@ class ShiftManagementService:
 
         new_is_default = updates.get("is_default") if updates.get("is_default") is not None else shift.is_default
         new_is_active = updates.get("is_active") if updates.get("is_active") is not None else shift.is_active
+        new_dept_id = updates["department_id"] if "department_id" in updates else getattr(shift, "department_id", None)
+        new_branch_id = updates["branch_id"] if "branch_id" in updates else getattr(shift, "branch_id", None)
+        new_dept = updates["department"] if "department" in updates else getattr(shift, "department", None)
         if new_is_default and not new_is_active:
             raise AppException(
                 message="Cannot deactivate the default shift. Assign another default shift first.",
@@ -241,7 +311,9 @@ class ShiftManagementService:
             )
 
         if updates.get("is_default") is True and not shift.is_default:
-            await self._unset_current_default(company_id, exclude_id=shift_id)
+            await self._unset_current_default(
+                company_id, exclude_id=shift_id, department_id=new_dept_id, branch_id=new_branch_id
+            )
 
         new_start = _to_time_obj(updates["start_time"]) if updates.get("start_time") is not None else _to_time_obj(shift.start_time)
         new_end = _to_time_obj(updates["end_time"]) if updates.get("end_time") is not None else _to_time_obj(shift.end_time)
@@ -264,12 +336,28 @@ class ShiftManagementService:
             if updates.get("is_night_shift") is not None
             else bool(shift.is_night_shift)
         )
+        old_premium = Decimal(str(shift.night_premium_percent or "0.00")).quantize(Decimal("0.01"))
         if updates.get("is_night_shift") is False:
-            new_premium = 0.0
+            new_premium = Decimal("0.00")
         elif updates.get("night_premium_percent") is not None:
-            new_premium = float(updates["night_premium_percent"]) if new_is_night else 0.0
+            new_premium = (
+                Decimal(str(updates["night_premium_percent"])).quantize(Decimal("0.01"))
+                if new_is_night
+                else Decimal("0.00")
+            )
         else:
-            new_premium = float(shift.night_premium_percent or 0.0) if new_is_night else 0.0
+            new_premium = old_premium if new_is_night else Decimal("0.00")
+
+        new_fixed_paise = (
+            int(updates["night_premium_fixed_paise"])
+            if updates.get("night_premium_fixed_paise") is not None and new_is_night
+            else (getattr(shift, "night_premium_fixed_paise", None) if new_is_night else None)
+        )
+        new_split_allowed = (
+            bool(updates["split_shift_allowed"])
+            if updates.get("split_shift_allowed") is not None
+            else bool(getattr(shift, "split_shift_allowed", False))
+        )
 
         new_working_days = (
             list(updates["working_days"])
@@ -284,7 +372,9 @@ class ShiftManagementService:
             or new_grace != int(shift.grace_period_minutes or 0)
             or new_working_days != list(shift.working_days or [])
             or new_is_night != bool(shift.is_night_shift)
-            or abs(new_premium - float(shift.night_premium_percent or 0.0)) > 1e-6
+            or new_premium != old_premium
+            or new_fixed_paise != getattr(shift, "night_premium_fixed_paise", None)
+            or new_split_allowed != bool(getattr(shift, "split_shift_allowed", False))
             or new_name != old_name
         )
 
@@ -351,7 +441,9 @@ class ShiftManagementService:
                     grace_period_minutes=int(shift.grace_period_minutes or 0),
                     work_hours=float(shift.work_hours or 0.0),
                     is_night_shift=bool(shift.is_night_shift),
-                    night_premium_percent=float(shift.night_premium_percent or 0.0),
+                    night_premium_percent=old_premium,
+                    night_premium_fixed_paise=getattr(shift, "night_premium_fixed_paise", None),
+                    split_shift_allowed=bool(getattr(shift, "split_shift_allowed", False)),
                     working_days=list(shift.working_days or ["Mon", "Tue", "Wed", "Thu", "Fri"]),
                     is_active=bool(shift.is_active),
                     created_by=updated_by,
@@ -375,6 +467,8 @@ class ShiftManagementService:
                 same_day_ver.work_hours = new_work_hours
                 same_day_ver.is_night_shift = new_is_night
                 same_day_ver.night_premium_percent = new_premium
+                same_day_ver.night_premium_fixed_paise = new_fixed_paise
+                same_day_ver.split_shift_allowed = new_split_allowed
                 same_day_ver.working_days = new_working_days
                 same_day_ver.is_active = new_is_active
                 if change_reason:
@@ -403,6 +497,8 @@ class ShiftManagementService:
                     work_hours=new_work_hours,
                     is_night_shift=new_is_night,
                     night_premium_percent=new_premium,
+                    night_premium_fixed_paise=new_fixed_paise,
+                    split_shift_allowed=new_split_allowed,
                     working_days=new_working_days,
                     is_active=new_is_active,
                     created_by=updated_by,
@@ -423,6 +519,11 @@ class ShiftManagementService:
         shift.work_hours = new_work_hours
         shift.is_night_shift = new_is_night
         shift.night_premium_percent = new_premium
+        shift.night_premium_fixed_paise = new_fixed_paise
+        shift.split_shift_allowed = new_split_allowed
+        shift.department = new_dept
+        shift.department_id = new_dept_id
+        shift.branch_id = new_branch_id
         shift.working_days = new_working_days
         shift.is_active = new_is_active
         shift.is_default = new_is_default
@@ -461,6 +562,22 @@ class ShiftManagementService:
                     + (f" reason={change_reason}" if change_reason else "")
                 ),
             )
+        )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=updated_by,
+            entity_type="shift",
+            entity_id=str(shift.id),
+            action="SHIFT_UPDATED",
+            new_values={
+                "version": shift.version,
+                "effective_from": eff_from.isoformat(),
+                "start_time": new_start.strftime("%H:%M"),
+                "end_time": new_end.strftime("%H:%M"),
+                "night_premium_percent": str(new_premium),
+            },
+            reason=change_reason,
         )
         try:
             await self.db.commit()
@@ -664,19 +781,37 @@ class ShiftManagementService:
         has_refs = bool(
             affected_emp_ids or future_roster_entries or pending_requests or active_policies
         )
+        hist_att_count = (
+            await self.db.execute(
+                select(func.count(Attendance.id)).where(
+                    Attendance.company_id == company_id,
+                    Attendance.shift_id == shift_id,
+                )
+            )
+        ).scalar() or 0
+        hist_roster_count = (
+            await self.db.execute(
+                select(func.count(ShiftPlanEntry.id)).where(
+                    ShiftPlanEntry.company_id == company_id,
+                    ShiftPlanEntry.shift_id == shift_id,
+                )
+            )
+        ).scalar() or 0
 
-        if has_refs and not reassign_to:
+        if (has_refs or hist_att_count > 0 or hist_roster_count > 0) and not reassign_to:
             raise AppException(
                 message=(
-                    f"Shift has active references (employees={len(affected_emp_ids)}, "
+                    f"Shift has active or historical references (employees={len(affected_emp_ids)}, "
                     f"assignments={len(active_assignments)}, future_rosters={len(future_roster_entries)}, "
+                    f"historical_rosters={hist_roster_count}, historical_attendance={hist_att_count}, "
                     f"pending_requests={len(pending_requests)}, allowance_policies={len(active_policies)}). "
-                    "Reassign them using reassign_to or archive the shift instead."
+                    "Reassign them using reassign_to or deactivate/archive the shift instead."
                 ),
                 status_code=409,
             )
 
         reassigned_count = 0
+        reassigned_draft_rosters = 0
         if reassign_to:
             if reassign_to == shift_id:
                 raise AppException(message="Cannot reassign to the same shift.", status_code=400)
@@ -715,7 +850,10 @@ class ShiftManagementService:
                         shift_id=reassign_to,
                         effective_from=today,
                         effective_to=old_eff_to,
+                        is_temporary=bool(getattr(a, "is_temporary", False)),
+                        created_by=deleted_by or a.assigned_by,
                         assigned_by=deleted_by or a.assigned_by,
+                        reason=f"Reassigned from deleted shift {shift.name}",
                         notes=f"Reassigned from deleted shift {shift.name}",
                     )
                     self.db.add(new_assign)
@@ -724,11 +862,29 @@ class ShiftManagementService:
                 emp.shift_id = reassign_to
                 emp.shift = target_shift.name
 
-            for entry in future_roster_entries:
-                entry.shift_id = reassign_to
-                entry.start_time = target_shift.start_time
-                entry.end_time = target_shift.end_time
-                entry.updated_at = datetime.now(timezone.utc)
+            # Reassign ONLY unpublished/draft future roster entries; NEVER rewrite locked/published snapshots
+            if future_roster_entries:
+                plan_status_map = {
+                    pid: st
+                    for pid, st in (
+                        await self.db.execute(
+                            select(ShiftPlan.id, cast(ShiftPlan.status, String)).where(
+                                ShiftPlan.company_id == company_id,
+                                ShiftPlan.id.in_(list({e.plan_id for e in future_roster_entries})),
+                            )
+                        )
+                    ).all()
+                }
+                for entry in future_roster_entries:
+                    if plan_status_map.get(entry.plan_id) == ShiftPlanStatus.DRAFT.value and not entry.is_published_active:
+                        entry.shift_id = reassign_to
+                        entry.shift_code = target_shift.code
+                        entry.shift_name = target_shift.name
+                        entry.start_time = target_shift.start_time
+                        entry.end_time = target_shift.end_time
+                        entry.updated_by = deleted_by
+                        entry.updated_at = datetime.now(timezone.utc)
+                        reassigned_draft_rosters += 1
 
             for req in pending_requests:
                 req.status = "REJECTED"
@@ -756,13 +912,159 @@ class ShiftManagementService:
                 details=f"Soft-deleted shift '{shift.name}' (reassigned_count={reassigned_count})",
             )
         )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=deleted_by,
+            entity_type="shift",
+            entity_id=str(shift.id),
+            action="SHIFT_DELETED",
+            new_values={"reassign_to": str(reassign_to) if reassign_to else None, "reassigned_count": reassigned_count},
+        )
         await self.db.commit()
         await self._invalidate_cache_safe(company_id)
 
         return {
             "deleted": True,
             "reassigned_count": reassigned_count,
-            "reassigned_rosters": len(future_roster_entries) if reassign_to else 0,
+            "reassigned_rosters": reassigned_draft_rosters,
+        }
+
+    async def deactivate_shift(
+        self,
+        shift_id: uuid.UUID,
+        company_id: uuid.UUID,
+        *,
+        actor_id: Optional[uuid.UUID] = None,
+        reason: Optional[str] = None,
+    ) -> Shift:
+        """Safely deactivate a shift preserving all historical snapshots and versions (R09)."""
+        shift = await self.archive_shift(shift_id, company_id, actor_id=actor_id)
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=actor_id,
+            entity_type="shift",
+            entity_id=str(shift.id),
+            action="SHIFT_DEACTIVATED",
+            reason=reason,
+        )
+        await self.db.commit()
+        return shift
+
+    async def reassign_shift(
+        self,
+        source_shift_id: uuid.UUID,
+        target_shift_id: uuid.UUID,
+        company_id: uuid.UUID,
+        *,
+        actor_id: Optional[uuid.UUID] = None,
+        effective_date: Optional[date] = None,
+        deactivate_source: bool = False,
+    ) -> Dict[str, Any]:
+        """Reassign active employee assignments and draft rosters from one shift to another (R09)."""
+        if source_shift_id == target_shift_id:
+            raise AppException(message="Source and target shifts must differ.", status_code=400)
+        src = (
+            await self.db.execute(
+                select(Shift)
+                .where(Shift.id == source_shift_id, Shift.company_id == company_id, Shift.deleted_at.is_(None))
+                .with_for_update()
+            )
+        ).scalars().first()
+        tgt = (
+            await self.db.execute(
+                select(Shift)
+                .where(
+                    Shift.id == target_shift_id,
+                    Shift.company_id == company_id,
+                    Shift.deleted_at.is_(None),
+                    Shift.is_active == True,  # noqa: E712
+                )
+                .with_for_update()
+            )
+        ).scalars().first()
+        if not src:
+            raise AppException(message="Source shift not found.", status_code=404)
+        if not tgt:
+            raise AppException(message="Target replacement shift not found or inactive.", status_code=404)
+
+        tz = await get_company_tz(self.db, str(company_id))
+        eff = effective_date or company_today(tz)
+        active_assigns = list(
+            (
+                await self.db.execute(
+                    select(EmployeeShiftAssignment)
+                    .where(
+                        EmployeeShiftAssignment.company_id == company_id,
+                        EmployeeShiftAssignment.shift_id == source_shift_id,
+                        or_(EmployeeShiftAssignment.effective_to.is_(None), EmployeeShiftAssignment.effective_to >= eff),
+                    )
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        direct_emps = list(
+            (
+                await self.db.execute(
+                    select(Employee)
+                    .where(Employee.company_id == company_id, Employee.shift_id == source_shift_id, Employee.is_deleted == False)
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for a in active_assigns:
+            if a.effective_from >= eff:
+                a.shift_id = target_shift_id
+                a.updated_at = datetime.now(timezone.utc)
+            else:
+                old_to = a.effective_to
+                a.effective_to = eff - timedelta(days=1)
+                self.db.add(
+                    EmployeeShiftAssignment(
+                        company_id=company_id,
+                        employee_id=a.employee_id,
+                        shift_id=target_shift_id,
+                        effective_from=eff,
+                        effective_to=old_to,
+                        is_temporary=bool(getattr(a, "is_temporary", False)),
+                        created_by=actor_id,
+                        assigned_by=actor_id,
+                        reason=f"Reassigned from {src.name} to {tgt.name}",
+                    )
+                )
+        for e in direct_emps:
+            e.shift_id = target_shift_id
+            e.shift = tgt.name
+        if deactivate_source and not src.is_default:
+            src.is_active = False
+            src.updated_by = actor_id
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=actor_id,
+            entity_type="shift",
+            entity_id=str(source_shift_id),
+            action="SHIFT_REASSIGNED",
+            new_values={
+                "target_shift_id": str(target_shift_id),
+                "reassigned_assignments": len(active_assigns),
+                "reassigned_employees": len(direct_emps),
+                "deactivated_source": bool(deactivate_source and not src.is_default),
+            },
+        )
+        await self.db.commit()
+        await self._invalidate_cache_safe(company_id)
+        return {
+            "source_shift_id": str(source_shift_id),
+            "target_shift_id": str(target_shift_id),
+            "reassigned_assignments": len(active_assigns),
+            "reassigned_employees": len(direct_emps),
+            "effective_date": eff.isoformat(),
         }
 
     async def get_shift(self, shift_id: uuid.UUID, company_id: uuid.UUID) -> Optional[Shift]:
@@ -898,12 +1200,19 @@ class ShiftManagementService:
         notes: Optional[str] = None,
         *,
         effective_to: Optional[date] = None,
+        is_temporary: bool = False,
+        reason: Optional[str] = None,
         strict_conflicts: bool = False,
         commit: bool = True,
     ) -> Dict[str, Any]:
-        """Assign an active shift to employees with interval overlap and cross-midnight double-booking guards."""
+        """Assign a shift (permanent or bounded temporary override) with overlap and eligibility guards."""
         if effective_to is not None and effective_to < effective_date:
             raise AppException(message="effective_to must be on or after effective_date.", status_code=400)
+        if is_temporary and effective_to is None:
+            raise AppException(
+                message="Temporary shift assignments require an explicit effective_to end date.",
+                status_code=400,
+            )
 
         shift = (
             await self.db.execute(
@@ -924,9 +1233,23 @@ class ShiftManagementService:
 
         tz = await get_company_tz(self.db, str(company_id))
         today = company_today(tz)
-        unique_emp_ids = list(dict.fromkeys(employee_ids))
+        unique_emp_ids = sorted(set(employee_ids))
 
-        # Lock target Employee rows inside company boundary to prevent concurrent double-booking
+        # Determine active ShiftVersion on effective_date for snapshot traceability (R08)
+        eff_ver = (
+            await self.db.execute(
+                select(ShiftVersion)
+                .where(
+                    ShiftVersion.company_id == company_id,
+                    ShiftVersion.shift_id == shift_id,
+                    ShiftVersion.effective_from <= effective_date,
+                    or_(ShiftVersion.effective_to.is_(None), ShiftVersion.effective_to >= effective_date),
+                )
+                .order_by(ShiftVersion.effective_from.desc(), ShiftVersion.version_number.desc())
+            )
+        ).scalars().first()
+
+        # Lock target Employee rows in deterministic UUID order to prevent deadlocks (R19)
         valid_employees = list(
             (
                 await self.db.execute(
@@ -936,15 +1259,17 @@ class ShiftManagementService:
                             Employee.id.in_(unique_emp_ids),
                             Employee.company_id == company_id,
                             Employee.is_deleted == False,
-                            Employee.is_active == True,
                         )
                     )
+                    .order_by(Employee.id.asc())
                     .with_for_update()
                 )
             ).scalars().all()
         )
         emp_by_id = {e.id: e for e in valid_employees}
         valid_id_list = list(emp_by_id.keys())
+        exit_map = await load_active_exit_map(self.db, company_id, valid_id_list)
+        org_policy = await get_effective_roster_policy(self.db, company_id)
 
         # Batch fetch existing assignments & nearby rosters for all target employees
         existing_assigns_by_emp: Dict[uuid.UUID, List[EmployeeShiftAssignment]] = {eid: [] for eid in valid_id_list}
@@ -1012,15 +1337,23 @@ class ShiftManagementService:
             emp = emp_by_id.get(emp_id)
             if emp is None:
                 skipped.append(
-                    {"employee_id": emp_id, "reason": "INVALID_EMPLOYEE", "detail": "Employee not found or inactive in this company."}
+                    {"employee_id": emp_id, "reason": "INVALID_EMPLOYEE", "detail": "Employee not found in this company."}
                 )
                 continue
 
-            emp_assigns = existing_assigns_by_emp.get(emp_id, [])
+            elig_ok, elig_msg = evaluate_employee_eligibility(
+                emp, effective_date, policy=org_policy, exit_record=exit_map.get(emp_id)
+            )
+            if not elig_ok:
+                skipped.append({"employee_id": emp_id, "reason": "INELIGIBLE_EMPLOYEE", "detail": elig_msg})
+                continue
 
-            # Check for exact/covering duplicate
+            emp_assigns = existing_assigns_by_emp.get(emp_id, [])
+            same_tier_assigns = [a for a in emp_assigns if bool(getattr(a, "is_temporary", False)) == bool(is_temporary)]
+
+            # Check for exact/covering duplicate within same tier (permanent vs temporary)
             covering = [
-                a for a in emp_assigns
+                a for a in same_tier_assigns
                 if a.effective_from <= effective_date and (a.effective_to is None or a.effective_to >= (effective_to or effective_date))
             ]
             if any(a.shift_id == shift_id for a in covering):
@@ -1029,16 +1362,15 @@ class ShiftManagementService:
                 )
                 continue
 
-            # Detect interval intersections
+            # Detect interval intersections ONLY within same tier so temporary overrides preserve underlying permanent shift (R06)
             overlapping = [
-                a for a in emp_assigns if _ranges_overlap(a.effective_from, a.effective_to, effective_date, effective_to)
+                a for a in same_tier_assigns if _ranges_overlap(a.effective_from, a.effective_to, effective_date, effective_to)
             ]
 
-            # Only allow closing an older open-ended assignment when there is a single open handover
             handover_to_close: Optional[EmployeeShiftAssignment] = None
             if len(overlapping) == 1:
                 only = overlapping[0]
-                if effective_to is None and only.effective_to is None and only.effective_from < effective_date:
+                if not is_temporary and effective_to is None and only.effective_to is None and only.effective_from < effective_date:
                     handover_to_close = only
                 else:
                     skipped.append(
@@ -1046,7 +1378,8 @@ class ShiftManagementService:
                             "employee_id": emp_id,
                             "reason": "OVERLAPPING_ASSIGNMENT",
                             "detail": (
-                                f"Overlaps existing assignment ({only.effective_from.isoformat()} to "
+                                f"Overlaps existing {'temporary' if is_temporary else 'permanent'} assignment "
+                                f"({only.effective_from.isoformat()} to "
                                 f"{only.effective_to.isoformat() if only.effective_to else 'open'})."
                             ),
                         }
@@ -1061,6 +1394,19 @@ class ShiftManagementService:
                     }
                 )
                 continue
+
+            prior_perm_id: Optional[uuid.UUID] = None
+            if is_temporary:
+                perm_match = next(
+                    (
+                        a for a in emp_assigns
+                        if not getattr(a, "is_temporary", False)
+                        and a.effective_from <= effective_date
+                        and (a.effective_to is None or a.effective_to >= effective_date)
+                    ),
+                    None,
+                )
+                prior_perm_id = perm_match.id if perm_match else None
 
             # Check cross-midnight boundary double-booking with previous day (effective_date - 1)
             prev_day = effective_date - timedelta(days=1)
@@ -1104,15 +1450,20 @@ class ShiftManagementService:
                 company_id=company_id,
                 employee_id=emp_id,
                 shift_id=shift_id,
+                shift_version_id=eff_ver.id if eff_ver else None,
                 effective_from=effective_date,
                 effective_to=effective_to,
+                is_temporary=bool(is_temporary),
+                prior_assignment_id=prior_perm_id,
+                reason=reason or notes,
+                created_by=assigned_by,
                 assigned_by=assigned_by,
                 notes=notes,
             )
             self.db.add(assignment)
             created_assignments.append(assignment)
 
-            if effective_date <= today and (effective_to is None or effective_to >= today):
+            if not is_temporary and effective_date <= today and (effective_to is None or effective_to >= today):
                 emp.shift_id = shift_id
                 emp.shift = shift.name
 
@@ -1135,9 +1486,41 @@ class ShiftManagementService:
                     user_id=assigned_by,
                     entity_type="shift",
                     entity_id=str(shift_id),
-                    details=f"Assigned shift '{shift.name}' to {len(created_assignments)} employee(s) effective {effective_date.isoformat()}",
+                    details=f"Assigned shift '{shift.name}' ({'temporary' if is_temporary else 'permanent'}) to {len(created_assignments)} employee(s) effective {effective_date.isoformat()}",
                 )
             )
+            record_roster_audit(
+                self.db,
+                company_id=company_id,
+                actor_id=assigned_by,
+                entity_type="shift_assignment",
+                entity_id=str(shift_id),
+                action="TEMP_SHIFT_ASSIGNED" if is_temporary else "SHIFT_ASSIGNED",
+                new_values={
+                    "employee_ids": [str(a.employee_id) for a in created_assignments],
+                    "effective_from": effective_date.isoformat(),
+                    "effective_to": effective_to.isoformat() if effective_to else None,
+                    "is_temporary": bool(is_temporary),
+                },
+                reason=reason or notes,
+            )
+            if notifiable_user_ids:
+                await enqueue_roster_notification(
+                    self.db,
+                    company_id=company_id,
+                    event_type="roster.shift.assigned",
+                    dedupe_key=f"shift_assign:{shift_id}:{effective_date}:{effective_to or 'open'}:{','.join(str(a.id) for a in created_assignments)}",
+                    recipient_user_ids=notifiable_user_ids,
+                    title=f"{'Temporary ' if is_temporary else ''}Shift Assigned: {shift.name}",
+                    body=(
+                        f"You have been assigned to '{shift.name}' effective {effective_date.isoformat()}"
+                        + (f" until {effective_to.isoformat()}." if effective_to else ".")
+                    ),
+                    link="/attendance/shifts",
+                    entity_type="shift",
+                    entity_id=str(shift_id),
+                    actor_id=assigned_by,
+                )
             try:
                 from app.services import notification_service
                 await notification_service.notify(
@@ -1474,6 +1857,8 @@ class ShiftManagementService:
             target_roster_entry_id=target_roster_entry_id,
             reason=reason.strip(),
             status="PENDING",
+            request_id=get_current_request_id(),
+            correlation_id=get_current_correlation_id(),
         )
         self.db.add(req)
         self.db.add(
@@ -1485,6 +1870,21 @@ class ShiftManagementService:
                 entity_id=str(req.id),
                 details=f"Employee {emp.id} requested '{shift.name}' effective {effective_date.isoformat()}",
             )
+        )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=actor_user_id or emp.user_id,
+            employee_id=emp.id,
+            entity_type="shift_change_request",
+            entity_id=str(req.id),
+            action="SHIFT_CHANGE_REQUESTED",
+            new_values={
+                "requested_shift_id": str(requested_shift_id),
+                "effective_date": effective_date.isoformat(),
+                "end_date": end_date.isoformat() if end_date else None,
+            },
+            reason=reason.strip(),
         )
         await self.db.commit()
         await self.db.refresh(req)
@@ -1544,64 +1944,40 @@ class ShiftManagementService:
             action="approve shift change request",
         )
 
-        # Apply without corrupting any open/bounded intervals:
-        # Case A: temporary change covering [effective_date, end_date] -> split open assignment cleanly
-        # Case B: permanent change (end_date is None) -> standard handover / assignment
+        # Validate eligibility and conflicts cleanly before approval (R07, R29)
+        exit_map = await load_active_exit_map(self.db, company_id, [emp.id])
+        elig_ok, elig_msg = evaluate_employee_eligibility(emp, req.effective_date, exit_record=exit_map.get(emp.id))
+        if not elig_ok:
+            raise AppException(message=elig_msg or "Employee ineligible for approved shift change.", status_code=422)
+
+        # Case A: bounded date range [effective_date, end_date] -> temporary override preserving underlying permanent assignment (R06, R07)
+        # Case B: open-ended change (end_date is None) -> standard permanent handover / assignment
         applied_assign_id: Optional[uuid.UUID] = None
         if req.end_date is not None:
-            # Close existing open assignment cleanly at effective_date - 1 and restore from end_date + 1
-            open_assign = (
-                await self.db.execute(
-                    select(EmployeeShiftAssignment)
-                    .where(
-                        EmployeeShiftAssignment.company_id == company_id,
-                        EmployeeShiftAssignment.employee_id == emp.id,
-                        EmployeeShiftAssignment.effective_to.is_(None),
-                    )
-                    .with_for_update()
-                )
-            ).scalars().first()
-            restore_shift_id: Optional[uuid.UUID] = None
-            if open_assign and open_assign.effective_from < req.effective_date:
-                restore_shift_id = open_assign.shift_id
-                open_assign.effective_to = req.effective_date - timedelta(days=1)
-                open_assign.updated_at = datetime.now(timezone.utc)
-                await self.db.flush()
-
             res_temp = await self.assign_shift(
                 company_id=company_id,
                 shift_id=req.requested_shift_id,
                 employee_ids=[emp.id],
                 effective_date=req.effective_date,
                 effective_to=req.end_date,
+                is_temporary=True,
                 assigned_by=reviewed_by,
+                reason=f"Approved change request {req.id}",
                 notes=f"Approved change request {req.id}: {note or ''}".strip(),
                 strict_conflicts=True,
                 commit=False,
             )
             if res_temp["assignments"]:
                 applied_assign_id = res_temp["assignments"][0].id
-
-            if restore_shift_id and restore_shift_id != req.requested_shift_id:
-                restore_date = req.end_date + timedelta(days=1)
-                await self.assign_shift(
-                    company_id=company_id,
-                    shift_id=restore_shift_id,
-                    employee_ids=[emp.id],
-                    effective_date=restore_date,
-                    effective_to=None,
-                    assigned_by=reviewed_by,
-                    notes=f"Restored prior shift after temporary change request {req.id}",
-                    strict_conflicts=False,
-                    commit=False,
-                )
         else:
             res_perm = await self.assign_shift(
                 company_id=company_id,
                 shift_id=req.requested_shift_id,
                 employee_ids=[emp.id],
                 effective_date=req.effective_date,
+                is_temporary=False,
                 assigned_by=reviewed_by,
+                reason=f"Approved change request {req.id}",
                 notes=f"Approved change request {req.id}: {note or ''}".strip(),
                 strict_conflicts=True,
                 commit=False,
@@ -1614,6 +1990,7 @@ class ShiftManagementService:
         req.reviewed_at = datetime.now(timezone.utc)
         req.review_note = note
         req.applied_assignment_id = applied_assign_id
+        req.version = int(getattr(req, "version", 1) or 1) + 1
 
         self.db.add(
             create_audit_entry(
@@ -1625,7 +2002,32 @@ class ShiftManagementService:
                 details=f"Approved shift change for employee {emp.id} -> '{req_shift.name}'",
             )
         )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=reviewed_by,
+            employee_id=emp.id,
+            entity_type="shift_change_request",
+            entity_id=str(req.id),
+            action="SHIFT_CHANGE_APPROVED",
+            new_values={"status": "APPROVED", "applied_assignment_id": str(applied_assign_id) if applied_assign_id else None},
+            reason=note,
+        )
         if emp.user_id:
+            await enqueue_roster_notification(
+                self.db,
+                company_id=company_id,
+                event_type="roster.shift_change.approved",
+                dedupe_key=f"shift_chg_approved:{req.id}",
+                recipient_user_ids=[emp.user_id],
+                title="Shift Change Request Approved",
+                body=f"Your request to move to '{req_shift.name}' effective {req.effective_date.isoformat()} has been approved.",
+                link="/attendance/shifts/change-requests",
+                category="approvals",
+                entity_type="shift_change_request",
+                entity_id=str(req.id),
+                actor_id=reviewed_by,
+            )
             try:
                 from app.services import notification_service
                 await notification_service.notify(
@@ -1724,6 +2126,10 @@ class ShiftManagementService:
         request_id: uuid.UUID,
         employee_id: uuid.UUID,
         company_id: Optional[uuid.UUID] = None,
+        *,
+        cancelled_by: Optional[uuid.UUID] = None,
+        reason: Optional[str] = None,
+        withdraw: bool = False,
     ) -> ShiftChangeRequest:
         conds = [
             ShiftChangeRequest.id == request_id,
@@ -1736,14 +2142,46 @@ class ShiftManagementService:
             raise AppException(message="Change request not found.", status_code=404)
         if req.status != "PENDING":
             raise AppException(
-                message=f"Change request is already {req.status} and cannot be cancelled.",
+                message=f"Change request is already {req.status} and cannot be {'withdrawn' if withdraw else 'cancelled'}.",
                 status_code=409,
             )
 
-        req.status = "CANCELLED"
+        req.status = "WITHDRAWN" if withdraw else "CANCELLED"
+        req.cancelled_by = cancelled_by
+        req.cancelled_at = datetime.now(timezone.utc)
+        req.cancellation_reason = reason
+        req.version = int(getattr(req, "version", 1) or 1) + 1
+        record_roster_audit(
+            self.db,
+            company_id=req.company_id,
+            actor_id=cancelled_by,
+            employee_id=employee_id,
+            entity_type="shift_change_request",
+            entity_id=str(req.id),
+            action=f"SHIFT_CHANGE_{req.status}",
+            reason=reason,
+        )
         await self.db.commit()
         await self.db.refresh(req)
         return req
+
+    async def withdraw_change_request(
+        self,
+        request_id: uuid.UUID,
+        employee_id: uuid.UUID,
+        company_id: uuid.UUID,
+        *,
+        actor_user_id: Optional[uuid.UUID] = None,
+        reason: Optional[str] = None,
+    ) -> ShiftChangeRequest:
+        return await self.cancel_change_request(
+            request_id=request_id,
+            employee_id=employee_id,
+            company_id=company_id,
+            cancelled_by=actor_user_id,
+            reason=reason,
+            withdraw=True,
+        )
 
     async def list_change_requests(
         self,
@@ -1762,23 +2200,10 @@ class ShiftManagementService:
         if status:
             stmt = stmt.where(ShiftChangeRequest.status == status.upper())
         if manager_user_id is not None:
-            mgr_emp = (
-                await self.db.execute(
-                    select(Employee.id).where(
-                        Employee.user_id == manager_user_id,
-                        Employee.company_id == company_id,
-                        Employee.is_deleted == False,
-                    )
-                )
-            ).scalar_one_or_none()
-            if mgr_emp is None:
+            allowed_ids = await get_authorized_manager_employee_ids(self.db, company_id, manager_user_id)
+            if not allowed_ids:
                 return [], 0
-            stmt = stmt.where(
-                or_(
-                    Employee.reporting_manager_id == mgr_emp,
-                    Employee.manager_id == mgr_emp,
-                )
-            )
+            stmt = stmt.where(Employee.id.in_(list(allowed_ids)))
         stmt = stmt.order_by(ShiftChangeRequest.created_at.desc())
 
         total = (await self.db.execute(select(func.count()).select_from(stmt.subquery()))).scalar() or 0
@@ -1959,11 +2384,23 @@ class ShiftManagementService:
             raise AppException(message="A shift with this code already exists.", status_code=409)
 
     async def _unset_current_default(
-        self, company_id: uuid.UUID, exclude_id: Optional[uuid.UUID] = None
+        self,
+        company_id: uuid.UUID,
+        exclude_id: Optional[uuid.UUID] = None,
+        *,
+        department_id: Optional[uuid.UUID] = None,
+        branch_id: Optional[uuid.UUID] = None,
     ) -> None:
-        stmt = select(Shift).where(
-            and_(Shift.company_id == company_id, Shift.is_default.is_(True), Shift.deleted_at.is_(None))
-        )
+        conds = [Shift.company_id == company_id, Shift.is_default.is_(True), Shift.deleted_at.is_(None)]
+        if department_id is not None:
+            conds.append(Shift.department_id == department_id)
+        else:
+            conds.append(Shift.department_id.is_(None))
+        if branch_id is not None:
+            conds.append(Shift.branch_id == branch_id)
+        else:
+            conds.append(Shift.branch_id.is_(None))
+        stmt = select(Shift).where(and_(*conds))
         if exclude_id:
             stmt = stmt.where(Shift.id != exclude_id)
         rows = (await self.db.execute(stmt.with_for_update())).scalars().all()
@@ -1996,22 +2433,12 @@ class ShiftManagementService:
     async def _assert_manager_owns_employee(
         self, company_id: uuid.UUID, manager_user_id: uuid.UUID, target_emp: Employee
     ) -> None:
-        mgr_emp_id = (
-            await self.db.execute(
-                select(Employee.id).where(
-                    Employee.user_id == manager_user_id,
-                    Employee.company_id == company_id,
-                    Employee.is_deleted == False,
-                )
-            )
-        ).scalar_one_or_none()
-        if mgr_emp_id is None or (
-            target_emp.reporting_manager_id != mgr_emp_id and target_emp.manager_id != mgr_emp_id
-        ):
-            raise AppException(
-                message="Managers may only review shift requests for their direct reports.",
-                status_code=403,
-            )
+        await assert_manager_team_scope(
+            self.db,
+            company_id,
+            {"sub": str(manager_user_id), "role": RoleEnum.MANAGER.value},
+            target_emp.id,
+        )
 
     async def _invalidate_cache_safe(self, company_id: uuid.UUID) -> None:
         try:

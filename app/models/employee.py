@@ -184,6 +184,17 @@ class Employee(Base):
     eps_higher_wage_opted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     vpf_rate: Mapped[Decimal] = mapped_column(Numeric(7, 6), nullable=False, default=Decimal("0"), server_default=text("0"))
     is_pwd: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    disability_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pwd_certificate_ref: Mapped[str | None] = mapped_column(EncryptedString(), nullable=True)
+    pwd_exemption_status: Mapped[str] = mapped_column(String(30), nullable=False, default="NONE", server_default=text("'NONE'"))
+    pwd_exemption_valid_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    pwd_exemption_valid_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    pwd_verified_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+    pwd_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    esi_wage_basis: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    esi_daily_rate_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     state_code: Mapped[str | None] = mapped_column(String(2), nullable=True)
     municipality_code: Mapped[str | None] = mapped_column(String(60), nullable=True)
     employee_lwf_category: Mapped[str | None] = mapped_column(String(30), nullable=True)

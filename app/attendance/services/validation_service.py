@@ -340,7 +340,7 @@ class AttendanceValidationService:
 # Payroll attendance cut-off guards (Step 3)
 # ---------------------------------------------------------------------------
 
-RETROACTIVE_ATTENDANCE_ROLES = frozenset({"admin", "hr_admin", "super_admin", "cfo", "ceo"})
+RETROACTIVE_ATTENDANCE_ROLES = frozenset({"org_owner", "admin", "company_admin", "hr_admin", "cfo", "ceo"})
 
 
 def _utc_now() -> datetime:

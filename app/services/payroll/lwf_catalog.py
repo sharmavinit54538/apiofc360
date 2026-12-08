@@ -98,11 +98,36 @@ class LWFRateVersion:
     employer_multiplier: int = 2
     employer_cap_paise: Optional[int] = None
     min_establishment_employer_paise: int = 0
+    establishment_threshold_employees: Optional[int] = None
     notification: str = ""
     payment_due_rule: str = ""
     return_form: str = ""
     return_due_rule: str = ""
     note: str = ""
+
+
+_LEGACY_907A_LWF_SIGNATURES: frozenset[tuple[str, int, int, str, tuple[int, ...]]] = frozenset({
+    ("TN", 0, 0, "ANNUAL", (12,)),
+    ("TS", 0, 0, "ANNUAL", (12,)),
+    ("WB", 0, 0, "HALF_YEARLY", (6, 12)),
+    ("DL", 100, 300, "HALF_YEARLY", (6, 12)),
+    ("GJ", 600, 1200, "HALF_YEARLY", (6, 12)),
+    ("KA", 2000, 4000, "ANNUAL", (12,)),
+    ("MH", 1200, 3600, "HALF_YEARLY", (6, 12)),
+    ("HR", 2500, 5000, "MONTHLY", tuple(range(1, 13))),
+    ("MP", 0, 0, "HALF_YEARLY", (6, 12)),
+})
+
+
+_EXEMPT_ESTABLISHMENT_TYPES: frozenset[str] = frozenset({
+    "EXEMPT",
+    "GOVERNMENT",
+    "GOVT",
+    "LOCAL_BODY",
+    "CHARITABLE",
+    "NON_PROFIT_EXEMPT",
+    "EXEMPT_ESTABLISHMENT",
+})
 
 
 @dataclass(frozen=True)
@@ -379,17 +404,40 @@ LWF_CATALOG: dict[str, LWFJurisdictionSpec] = {
         state_code="KA",
         state_name="Karnataka",
         is_applicable=True,
-        governing_act="Karnataka Labour Welfare Fund Act, 1965 & (Amendment) Act, 2025 (Karnataka Act 05/2025)",
+        governing_act=(
+            "Karnataka Labour Welfare Fund Act, 1965 & (Amendment) Acts, 2025 "
+            "(Karnataka Act 05/2025 & Act 05/2026)"
+        ),
         establishment_threshold_employees=50,
         exempt_categories=("MANAGERIAL", "ADMINISTRATIVE", "APPRENTICE"),
-        applicable_establishments="Factories and shops/commercial establishments (>= 50 employees under Sec 2(4))",
+        applicable_establishments=(
+            "Factories and shops/commercial establishments (>= 50 employees before 2026-01-07; "
+            ">= 10 employees eff. 2026-01-07 under Karnataka Act 05/2026 Sec 2(4))"
+        ),
         versions=(
+            LWFRateVersion(
+                effective_from=date(2026, 1, 7),
+                employee_paise=5000,
+                employer_paise=10000,
+                frequency="ANNUAL",
+                applicable_months=(12,),
+                establishment_threshold_employees=10,
+                notification=(
+                    "Karnataka Labour Welfare Fund (Amendment) Act, 2025 (Karnataka Act No. 05 of 2026, "
+                    "pub. 2026-01-07): Sec 2(4) threshold lowered from 50 to 10 or more employees; "
+                    "₹50 employee / ₹100 employer annual Dec"
+                ),
+                payment_due_rule="On or before January 15 following December",
+                return_form="Form D (KLWB)",
+                return_due_rule="January 15",
+            ),
             LWFRateVersion(
                 effective_from=date(2025, 1, 10),
                 employee_paise=5000,
                 employer_paise=10000,
                 frequency="ANNUAL",
                 applicable_months=(12,),
+                establishment_threshold_employees=50,
                 notification="Karnataka Act 05/2025 Sec 7A(2) (eff. 2025-01-10): ₹50 employee / ₹100 employer annual Dec",
                 payment_due_rule="On or before January 15 following December",
                 return_form="Form D (KLWB)",
@@ -401,6 +449,7 @@ LWF_CATALOG: dict[str, LWFJurisdictionSpec] = {
                 employer_paise=4000,
                 frequency="ANNUAL",
                 applicable_months=(12,),
+                establishment_threshold_employees=50,
                 notification="Karnataka LWF (Amendment) Act 2017: ₹20 employee / ₹40 employer annual Dec",
                 payment_due_rule="January 15",
                 return_form="Form D (KLWB)",
@@ -842,9 +891,16 @@ def evaluate_lwf_from_spec(
         raise ValueError("LWF month must be between 1 and 12.")
 
     gross = max(0, int(gross_monthly_paise or 0))
+    if establishment_employee_count is not None and int(establishment_employee_count) < 0:
+        raise ValueError("establishment_employee_count cannot be negative.")
     spec = LWF_CATALOG.get(code)
     if spec is None and selected_rule is None:
         raise ValueError(f"LWF rules missing for jurisdiction {code}; statutory review required.")
+
+    rule_origin = str(rule_value_fn(selected_rule, "rule_origin", default="") or "").upper()
+    rule_company_id = rule_value_fn(selected_rule, "company_id", default=None)
+    rule_version = rule_value_fn(selected_rule, "rule_version", default=None)
+    rule_source_ref = rule_value_fn(selected_rule, "source_reference", default=None)
 
     inferred_sub = sub_territory
     if code == "DH" and not inferred_sub and raw_state:
@@ -899,11 +955,24 @@ def evaluate_lwf_from_spec(
     if employer is None:
         employer = version.employer_paise if version else 0
 
-    # Auto-upgrade obsolete default seeds only when the DB row exactly matches
-    # an older bundled statutory seed and no custom tenant override exists.
+    # Auto-upgrade obsolete default seeds only when the DB row is marked as legacy
+    # seed data or exactly matches an older bundled statutory / 907a migration seed.
     corrected_seed = False
     if selected_rule is not None and spec is not None and version is not None:
         row_date = rule_value_fn(selected_rule, "effective_from")
+        months_tuple = tuple(sorted({int(m) for m in months}))
+        emp_int = int(amount_paise_fn(employee, paise=True))
+        er_int = int(amount_paise_fn(employer, paise=True))
+        is_legacy_907a = (
+            rule_origin == "LEGACY_2020_SEED"
+            or (
+                rule_company_id is None
+                and isinstance(row_date, date)
+                and row_date <= date(2020, 1, 1) <= version.effective_from <= on_date
+                and (code, emp_int, er_int, frequency, months_tuple) in _LEGACY_907A_LWF_SIGNATURES
+            )
+        )
+        matches_prev_version = False
         if isinstance(row_date, date) and row_date < version.effective_from <= on_date:
             _, prev_version = resolve_lwf_version(
                 code, row_date,
@@ -911,19 +980,21 @@ def evaluate_lwf_from_spec(
                 sub_territory=inferred_sub or "DNH",
             )
             if prev_version != version and (
-                int(employee), int(employer), frequency, sorted({int(m) for m in months}),
+                emp_int, er_int, frequency, list(months_tuple),
             ) == (
                 prev_version.employee_paise,
                 prev_version.employer_paise,
                 prev_version.frequency,
                 sorted(prev_version.applicable_months),
             ):
-                employee = version.employee_paise
-                employer = version.employer_paise
-                frequency = version.frequency
-                months = list(version.applicable_months)
-                applicable_month = int(month) in {int(m) for m in months}
-                corrected_seed = True
+                matches_prev_version = True
+        if is_legacy_907a or matches_prev_version:
+            employee = version.employee_paise
+            employer = version.employer_paise
+            frequency = version.frequency
+            months = list(version.applicable_months)
+            applicable_month = int(month) in {int(m) for m in months}
+            corrected_seed = True
 
     employee_paise = amount_paise_fn(employee, paise=True)
     employer_paise = amount_paise_fn(employer, paise=True)
@@ -982,19 +1053,45 @@ def evaluate_lwf_from_spec(
         elif spec and spec.supervisory_wage_limit_paise is not None and gross > spec.supervisory_wage_limit_paise:
             exempt_reason = f"SUPERVISORY_ABOVE_{spec.supervisory_wage_limit_paise}_PAISE"
 
+    effective_threshold: Optional[int] = None
+    if version is not None and version.establishment_threshold_employees is not None:
+        effective_threshold = version.establishment_threshold_employees
+    elif spec is not None:
+        effective_threshold = spec.establishment_threshold_employees
+
+    est_norm = (establishment_type or "").strip().upper()
+    if est_norm in _EXEMPT_ESTABLISHMENT_TYPES:
+        exempt_reason = "EXEMPT_ESTABLISHMENT_CATEGORY"
+
+    is_statutory_rule_source = (
+        selected_rule is None
+        or corrected_seed
+        or rule_origin in {"LEGACY_2020_SEED", "STATUTORY_CATALOG_SEED"}
+        or (rule_company_id is None and bool(rule_value_fn(selected_rule, "needs_ca_validation", default=True)))
+    )
+    matches_catalog_amounts = (
+        version is not None
+        and employee_paise == version.employee_paise
+        and employer_paise == version.employer_paise
+        and frequency == version.frequency
+    )
     if (
-        spec is not None
+        exempt_reason is None
+        and spec is not None
         and establishment_employee_count is not None
-        and spec.establishment_threshold_employees is not None
-        and int(establishment_employee_count) < spec.establishment_threshold_employees
-        and selected_rule is None
+        and effective_threshold is not None
+        and int(establishment_employee_count) < effective_threshold
+        and (is_statutory_rule_source or matches_catalog_amounts)
     ):
-        exempt_reason = f"ESTABLISHMENT_BELOW_{spec.establishment_threshold_employees}_EMPLOYEES"
+        exempt_reason = f"ESTABLISHMENT_BELOW_{effective_threshold}_EMPLOYEES"
 
     if gross <= 0 or not applicable_month or exempt_reason is not None:
         employee_paise = 0
         employer_paise = 0
 
+    catalog_rule_version = (
+        f"{code}-LWF-{version.effective_from.isoformat()}" if version is not None else f"{code}-LWF-CUSTOM"
+    )
     return {
         "employee_lwf_paise": employee_paise,
         "employer_lwf_paise": employer_paise,
@@ -1007,6 +1104,10 @@ def evaluate_lwf_from_spec(
         "frequency": frequency,
         "applicable_months": sorted({int(m) for m in months}),
         "exempt_reason": exempt_reason,
+        "establishment_threshold_employees": effective_threshold,
+        "rule_version": str(rule_version) if rule_version else catalog_rule_version,
+        "source_reference": str(rule_source_ref) if rule_source_ref else (version.notification if version else None),
+        "rule_origin": rule_origin or ("STATUTORY_CATALOG_SEED" if selected_rule is None else "CUSTOM_OVERRIDE"),
         "notification": version.notification if version else None,
         "governing_act": spec.governing_act if spec is not None else None,
         "payment_due_rule": version.payment_due_rule if version else None,

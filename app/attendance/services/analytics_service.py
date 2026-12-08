@@ -11,6 +11,7 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance.models.attendance import Attendance
+from app.attendance.services.shift_service import ShiftService
 from app.attendance.utils.timezone import company_today, get_company_tz
 from app.models.calendar.holiday import HolidayCalendar
 from app.models.core_modules import Holiday
@@ -136,7 +137,6 @@ class AttendanceAnalyticsService:
         checked_out = int(agg.checked_out_count or 0)
         late = int(agg.late_count or 0)
         on_leave_clamped = min(on_leave, max(0, total_active - checked_in))
-        is_working_day = today.weekday() < 5 and today not in holidays
         absent = int(agg.explicit_absent or 0)
         rate = round((checked_in / total_active) * 100.0, 2) if total_active > 0 else 0.0
         avg_hours = round(float(agg.avg_working_hours or 0.0), 2)
@@ -179,8 +179,8 @@ class AttendanceAnalyticsService:
         view_mode: str,
         today: date | None = None,
     ) -> tuple[date, date]:
-        """Resolve date range with defaults based on view_mode."""
-        today = today or date.today()
+        """Resolve date range with defaults based on view_mode and company TZ."""
+        today = today or datetime.now().date()
         if start_date and end_date:
             if start_date > end_date:
                 start_date, end_date = end_date, start_date
@@ -357,6 +357,24 @@ class AttendanceAnalyticsService:
         daily_data = []
         tz = await get_company_tz(self.db, str(company_id))
         today = company_today(tz)
+
+        # Resolve canonical employee working days & weekly offs across cohort via ShiftService (R01)
+        emp_conds = self._employee_filter_conditions(company_id, department_id, shift_id, location_id)
+        cohort_emps = list((await self.db.execute(select(Employee).where(and_(*emp_conds)))).scalars().all())
+        resolved_by_emp = (
+            await ShiftService(self.db).resolve_for_employees_range(company_id, cohort_emps, start_date, end_date)
+            if cohort_emps
+            else {}
+        )
+        working_emps_by_date: dict[date, int] = defaultdict(int)
+        weekly_off_emps_by_date: dict[date, int] = defaultdict(int)
+        for emp_schedule in resolved_by_emp.values():
+            for rs in emp_schedule:
+                if not rs.is_off and not rs.is_holiday and not rs.is_unassigned:
+                    working_emps_by_date[rs.business_date] += 1
+                elif rs.off_reason == "weekly_off":
+                    weekly_off_emps_by_date[rs.business_date] += 1
+
         cur = start_date
         while cur <= end_date:
             row = rows.get(cur)
@@ -372,15 +390,17 @@ class AttendanceAnalyticsService:
             raw_leave = leave_counts.get(cur, 0)
             on_leave = min(raw_leave, max(0, total_active - present)) if total_active > 0 else raw_leave
 
-            is_weekday = cur.weekday() < 5
             is_holiday = cur in holidays
             is_future = cur > today
-            countable = is_weekday and not is_holiday and not is_future
-
-            if countable:
-                absent = explicit_absent
+            if resolved_by_emp:
+                is_working_day = working_emps_by_date.get(cur, 0) > 0
+                is_weekly_off_day = (not is_working_day) and (weekly_off_emps_by_date.get(cur, 0) > 0) and not is_holiday
             else:
-                absent = explicit_absent
+                is_working_day = not is_holiday
+                is_weekly_off_day = False
+            countable = is_working_day and not is_holiday and not is_future
+
+            absent = explicit_absent
 
             daily_data.append({
                 "date": cur,
@@ -394,7 +414,7 @@ class AttendanceAnalyticsService:
                 "avg_working_hours": round(avg_hours, 2),
                 "overtime_hours": round(overtime_hours, 2),
                 "is_holiday": is_holiday,
-                "is_weekend": not is_weekday,
+                "is_weekend": is_weekly_off_day,
                 "is_countable": countable,
                 "total": max(total_active, present + absent + on_leave),
             })

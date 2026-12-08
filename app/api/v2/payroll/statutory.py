@@ -417,11 +417,19 @@ async def update_employee_pf_settings(
 ):
     _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_SALARY_MANAGE)
     c_uuid = _require_tenant_id(claims)
+    actor_id = None
+    if claims and (claims.get("user_id") or claims.get("sub")):
+        try:
+            actor_id = uuid.UUID(str(claims.get("user_id") or claims.get("sub")))
+        except (ValueError, TypeError):
+            actor_id = None
     result = await StatutoryService.update_employee_pf_settings(
         session=db,
         employee_id=employee_id,
         payload=payload.model_dump(exclude_unset=True),
         company_id=c_uuid,
+        actor_id=actor_id,
+        actor_role=(claims.get("role") if claims else None),
     )
     return _ok(result, "Employee PF compliance settings updated successfully")
 

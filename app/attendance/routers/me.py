@@ -12,7 +12,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import String, and_, cast, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.rbac import require_tenant_employee_or_above
+from app.attendance.services.roster_rbac import (
+    ROSTER_CHANGE_SELF,
+    ROSTER_SCHEDULE_SELF,
+    extract_verified_tenant_context,
+    require_roster_permission,
+)
 from app.db.database import get_db_session
 from app.db.base import Base
 from app.middleware.auth import get_current_user_claims
@@ -34,24 +39,18 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+require_schedule_self = require_roster_permission(ROSTER_SCHEDULE_SELF)
+require_change_self = require_roster_permission(ROSTER_CHANGE_SELF)
+
+
 def _get_user_id(claims: dict) -> uuid.UUID:
-    sub = claims.get("sub")
-    if not sub:
-        raise HTTPException(status_code=403, detail="User ID missing from claims")
-    try:
-        return uuid.UUID(str(sub))
-    except ValueError:
-        raise HTTPException(status_code=403, detail="Invalid user ID in claims")
+    uid, _, _ = extract_verified_tenant_context(claims)
+    return uid
 
 
 def _get_company_id(claims: dict) -> uuid.UUID:
-    company_id_str = claims.get("company_id")
-    if not company_id_str:
-        raise HTTPException(status_code=403, detail="Company context missing")
-    try:
-        return uuid.UUID(str(company_id_str))
-    except ValueError:
-        raise HTTPException(status_code=403, detail="Invalid company ID in claims")
+    _, co_id, _ = extract_verified_tenant_context(claims)
+    return co_id
 
 
 def _to_time(val: object) -> Optional[time]:
@@ -89,19 +88,33 @@ def _format_time(time_obj: object) -> Optional[str]:
 
 class ShiftScheduleItem(BaseModel):
     date: date
+    shift_id: Optional[uuid.UUID] = None
+    shift_code: Optional[str] = None
     shift_name: str
     shift_type: str
-    start_time: Optional[str]
-    end_time: Optional[str]
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
     is_off: bool
+    is_holiday: bool = False
+    holiday_name: Optional[str] = None
     is_overnight: bool
+    is_unassigned: bool = False
+    source: str
+    shift_version: Optional[int] = None
+    night_premium_percent: str = "0.00"
+    leave_duration_type: Optional[str] = None
     duration_hours: float
 
 
 class ShiftScheduleResponse(BaseModel):
     employee_id: uuid.UUID
     employee_name: str
-    current_shift: Optional[str]
+    timezone: str
+    has_assigned_shift: bool
+    current_shift: Optional[str] = None
+    total: int
+    page: int = 1
+    limit: int = 31
     schedule: list[ShiftScheduleItem]
 
 
@@ -110,25 +123,26 @@ class ShiftScheduleResponse(BaseModel):
     status_code=status.HTTP_200_OK,
     response_model=dict,
     summary="Get authenticated employee's shift schedule",
+    dependencies=[Depends(require_schedule_self)],
 )
 async def get_my_shift_schedule(
-    start_date: Optional[date] = Query(None, description="Start date (defaults to today)"),
+    start_date: Optional[date] = Query(None, description="Start date (defaults to today in employee timezone)"),
     end_date: Optional[date] = Query(None, description="End date (defaults to start_date + 30 days)"),
-    claims: Annotated[dict, Depends(require_tenant_employee_or_above)] = None,
+    page: int = Query(1, ge=1),
+    limit: Optional[int] = Query(None, ge=1, le=90),
+    claims: Annotated[dict, Depends(require_schedule_self)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> dict:
-    """Get shift schedule for the authenticated employee with shift details."""
+    """Get shift schedule for the authenticated employee (R02, R04, R05, R08, R10)."""
     user_id = _get_user_id(claims)
     company_id = _get_company_id(claims)
 
-    # Get employee
     emp_stmt = select(Employee).where(
         Employee.user_id == user_id,
         Employee.company_id == company_id,
         Employee.is_deleted == False,
     )
-    emp_res = await db.execute(emp_stmt)
-    employee = emp_res.scalars().first()
+    employee = (await db.execute(emp_stmt)).scalars().first()
     if not employee:
         raise HTTPException(status_code=404, detail="Employee not found")
 
@@ -138,46 +152,85 @@ async def get_my_shift_schedule(
     comp_tz = await get_company_tz(db, str(company_id))
     tz = await get_employee_tz(db, employee, fallback_company_tz=comp_tz)
     today = company_today(tz)
-    if start_date is None:
-        start_date = today
-    if end_date is None:
-        end_date = start_date + timedelta(days=30)
+    s_date = start_date or today
+    e_date = end_date or (s_date + timedelta(days=30))
 
-    if start_date > end_date:
-        start_date, end_date = end_date, start_date
+    if s_date > e_date:
+        s_date, e_date = e_date, s_date
+    if (e_date - s_date).days > 366:
+        raise HTTPException(status_code=400, detail="Schedule query range cannot exceed 366 days.")
 
-    resolved_days = await ShiftService(db).resolve_range(employee, start_date, end_date, tz=tz)
-    schedule = []
+    resolved_days = await ShiftService(db).resolve_range(employee, s_date, e_date, tz=tz)
+    schedule_all: list[ShiftScheduleItem] = []
+    has_assigned_shift = False
+    active_shift_name: Optional[str] = None
     for rs in resolved_days:
         local_start = rs.start_dt.astimezone(tz)
         local_end = rs.end_dt.astimezone(tz)
-        shift_type_val = "HOLIDAY" if rs.is_holiday else ("OFF" if rs.is_off else ("NIGHT" if rs.night_shift else "DAY"))
-        start_str = None if (rs.is_off or rs.is_holiday) else local_start.strftime("%H:%M")
-        end_str = None if (rs.is_off or rs.is_holiday) else local_end.strftime("%H:%M")
-        schedule.append(ShiftScheduleItem(
-            date=rs.business_date,
-            shift_name=rs.holiday_name if rs.is_holiday and rs.holiday_name else rs.shift_name,
-            shift_type=shift_type_val,
-            start_time=start_str,
-            end_time=end_str,
-            is_off=rs.is_off,
-            is_overnight=rs.is_overnight,
-            duration_hours=0.0 if (rs.is_off or rs.is_holiday) else rs.scheduled_gross_hours,
-        ))
+        if not rs.is_unassigned:
+            has_assigned_shift = True
+            if rs.business_date == today and not rs.is_off and not rs.is_holiday:
+                active_shift_name = rs.shift_name
+        if rs.is_holiday:
+            shift_type_val = "HOLIDAY"
+        elif rs.is_off:
+            shift_type_val = "LEAVE" if rs.off_reason == "leave" else "OFF"
+        elif rs.is_unassigned:
+            shift_type_val = "UNASSIGNED"
+        elif rs.night_shift:
+            shift_type_val = "NIGHT"
+        else:
+            shift_type_val = "DAY"
+        no_window = rs.is_off or rs.is_holiday or rs.is_unassigned
+        start_str = None if no_window else local_start.strftime("%H:%M")
+        end_str = None if no_window else local_end.strftime("%H:%M")
+        schedule_all.append(
+            ShiftScheduleItem(
+                date=rs.business_date,
+                shift_id=rs.shift_id,
+                shift_code=rs.shift_code,
+                shift_name=rs.holiday_name if rs.is_holiday and rs.holiday_name else rs.shift_name,
+                shift_type=shift_type_val,
+                start_time=start_str,
+                end_time=end_str,
+                is_off=rs.is_off,
+                is_holiday=rs.is_holiday,
+                holiday_name=rs.holiday_name,
+                is_overnight=rs.is_overnight,
+                is_unassigned=rs.is_unassigned,
+                source=rs.source,
+                shift_version=rs.shift_version,
+                night_premium_percent=str(rs.night_premium_percent),
+                leave_duration_type=rs.leave_duration_type,
+                duration_hours=0.0 if no_window else rs.scheduled_gross_hours,
+            )
+        )
 
-    current_shift = employee.shift
+    eff_limit = limit or max(1, len(schedule_all))
+    offset = (page - 1) * eff_limit
+    paged_schedule = schedule_all[offset : offset + eff_limit] if limit is not None else schedule_all
+
     first_name = employee.first_name or ""
     last_name = employee.last_name or ""
     employee_name = f"{first_name} {last_name}".strip()
 
     return {
         "success": True,
-        "message": "Shift schedule retrieved successfully.",
+        "message": (
+            "Shift schedule retrieved successfully."
+            if has_assigned_shift
+            else "No shift currently assigned."
+        ),
         "data": ShiftScheduleResponse(
             employee_id=employee.id,
             employee_name=employee_name,
-            current_shift=current_shift,
-            schedule=schedule,
+            timezone=tz.key,
+            has_assigned_shift=has_assigned_shift,
+            current_shift=active_shift_name or (employee.shift if has_assigned_shift else None),
+            total=len(schedule_all),
+            page=page,
+            limit=eff_limit,
+            schedule=paged_schedule,
         ).model_dump(mode="json"),
         "error": None,
     }
@@ -188,11 +241,11 @@ async def get_my_shift_schedule(
 from app.attendance.schemas.shift import ShiftChangeRequestCreate as HardenedShiftChangeRequestCreate
 
 
-@router.get("/shifts/change-requests/my", response_model=dict)
+@router.get("/shifts/change-requests/my", response_model=dict, dependencies=[Depends(require_change_self)])
 async def list_my_shift_change_requests(
     page: int = Query(1, ge=1),
     limit: int = Query(50, ge=1, le=100),
-    claims: Annotated[dict, Depends(require_tenant_employee_or_above)] = None,
+    claims: Annotated[dict, Depends(require_change_self)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> dict:
     """Return only shift change requests created by the signed-in employee."""
@@ -228,10 +281,11 @@ async def list_my_shift_change_requests(
     status_code=status.HTTP_201_CREATED,
     response_model=dict,
     summary="Submit shift change request (stored separately until approved)",
+    dependencies=[Depends(require_change_self)],
 )
 async def create_shift_change_request(
     payload: HardenedShiftChangeRequestCreate,
-    claims: Annotated[dict, Depends(require_tenant_employee_or_above)] = None,
+    claims: Annotated[dict, Depends(require_change_self)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> dict:
     """Submit a pending shift change request without modifying existing approved rosters."""
@@ -300,9 +354,10 @@ async def create_shift_change_request(
     "/face/me",
     status_code=status.HTTP_200_OK,
     summary="Get today's real attendance, shift, break, and biometric status for current employee",
+    dependencies=[Depends(require_schedule_self)],
 )
 async def get_today_punch_state(
-    claims: Annotated[dict, Depends(require_tenant_employee_or_above)],
+    claims: Annotated[dict, Depends(require_schedule_self)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict:
     """Retrieve verified attendance, shift timings, break sessions, and face enrollment state."""

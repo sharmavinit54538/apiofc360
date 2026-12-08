@@ -181,6 +181,13 @@ class EmployeePfUpdateRequest(PayrollBaseModel):
     eps_higher_wage_opted: Optional[bool] = Field(None, alias="epsHigherWageOpted")
     vpf_rate: Optional[float] = Field(None, alias="vpfRate")
     is_pwd: Optional[bool] = Field(None, alias="isPwd")
+    disability_percent: Optional[int] = Field(None, alias="disabilityPercent", ge=0, le=100)
+    pwd_certificate_ref: Optional[str] = Field(None, alias="pwdCertificateRef", max_length=255)
+    pwd_exemption_status: Optional[str] = Field(None, alias="pwdExemptionStatus", max_length=30)
+    pwd_exemption_valid_from: Optional[str] = Field(None, alias="pwdExemptionValidFrom")
+    pwd_exemption_valid_to: Optional[str] = Field(None, alias="pwdExemptionValidTo")
+    esi_wage_basis: Optional[str] = Field(None, alias="esiWageBasis", max_length=30)
+    esi_daily_rate_paise: Optional[int] = Field(None, alias="esiDailyRatePaise", ge=0)
     state_code: Optional[str] = Field(None, alias="stateCode")
 
 

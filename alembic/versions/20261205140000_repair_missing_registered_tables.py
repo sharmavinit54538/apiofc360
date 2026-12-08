@@ -29,6 +29,20 @@ logger = logging.getLogger("alembic.repair_missing_registered_tables")
 # Tables introduced in revisions after 20261205140000 must not be treated as
 # missing at this historical revision.
 _POST_20261205140000_TABLES = {
+    # Created by 20261207100002. They must not count as drift at this revision.
+    "payout_webhook_events",
+    "statutory_compliance_signoffs",
+    # Created by 20261208100000. The ORM registry includes these future tables.
+    "roster_policies",
+    "employee_weekly_off_schedules",
+    "roster_staffing_rules",
+    "shift_rotation_patterns",
+    "shift_rotation_assignments",
+    "roster_templates",
+    "roster_template_versions",
+    "shift_swap_requests",
+    "roster_audit_logs",
+    "roster_notification_outbox",
     "scheduled_job_executions",
     "fnf_gratuity_authorizations",
     "employee_form11_declarations",

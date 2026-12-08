@@ -130,7 +130,7 @@ PT_JURISDICTION_META: dict[str, PTJurisdictionMeta] = {
     "HR": PTJurisdictionMeta("HR", "Haryana", False, "NONE", return_form="N/A", payment_due_rule="N/A", governing_act="No PT levied"),
     "HP": PTJurisdictionMeta("HP", "Himachal Pradesh", False, "NONE", return_form="N/A", payment_due_rule="N/A", governing_act="No PT levied"),
     "JH": PTJurisdictionMeta("JH", "Jharkhand", True, "ANNUAL", senior_exempt_age=65, return_form="Form JPT-03 (Quarterly)", payment_due_rule="15th following quarter", governing_act="Jharkhand Tax on Professions Act, 2011"),
-    "KA": PTJurisdictionMeta("KA", "Karnataka", True, "MONTHLY", senior_exempt_age=60, return_form="Form 5-A (Kar e-Prerana)", payment_due_rule="20th of succeeding month", governing_act="Karnataka Tax on Professions Act, 1976 & Acts 14/2023, 33/2025"),
+    "KA": PTJurisdictionMeta("KA", "Karnataka", True, "MONTHLY", senior_exempt_age=60, pwd_exempt=True, return_form="Form 5-A (Kar e-Prerana)", payment_due_rule="20th of succeeding month", governing_act="Karnataka Tax on Professions Act, 1976 & Acts 14/2023, 33/2025; Notification No. PT/CR./09/2025-26"),
     "KL": PTJurisdictionMeta("KL", "Kerala", True, "HALF_YEARLY", deduction_months=(8, 2), return_form="LSGD Half-Yearly PT Return", payment_due_rule="Aug 31 (H1) and Feb 28 (H2)", governing_act="Kerala Municipality / Panchayat Raj Acts & G.O. (Sadha) 1149/2024/LSGD"),
     "MP": PTJurisdictionMeta("MP", "Madhya Pradesh", True, "ANNUAL", senior_exempt_age=None, return_form="Form 10 (MPCTD)", payment_due_rule="10th of succeeding month", governing_act="MP Vritti Kar Adhiniyam, 1995"),
     "MH": PTJurisdictionMeta("MH", "Maharashtra", True, "MONTHLY", senior_exempt_age=65, return_form="Form III-B (Mahagst)", payment_due_rule="End of month", governing_act="Maharashtra State Tax on Professions Act, 1975"),
@@ -207,6 +207,84 @@ def compute_age_years(dob: Optional[date], as_of: date) -> Optional[int]:
     return max(0, years)
 
 
+_VERIFIED_PWD_STATUSES: frozenset[str] = frozenset({"VERIFIED", "APPROVED"})
+
+
+def evaluate_pt_exemption_status(
+    code: str,
+    on_date: date,
+    *,
+    age: Optional[int] = None,
+    date_of_birth: Optional[date] = None,
+    is_pwd: bool = False,
+    disability_percent: Optional[int] = None,
+    pwd_certificate_ref: Optional[str] = None,
+    pwd_exemption_status: Optional[str] = None,
+    pwd_exemption_valid_from: Optional[date] = None,
+    pwd_exemption_valid_to: Optional[date] = None,
+    require_verified_pwd: bool = False,
+    is_armed_forces_exempt: bool = False,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Evaluate statutory PT exemption along with PwD verification status.
+
+    Returns ``(exempt_reason, pwd_validation_status, pwd_validation_issue)``.
+    Medical condition details and certificate reference strings are never emitted
+    in returned status codes or issues.
+    """
+    meta = PT_JURISDICTION_META.get(code)
+    if meta is None:
+        return None, None, None
+    if is_armed_forces_exempt and meta.armed_forces_exempt:
+        return "ARMED_FORCES_EXEMPT", None, None
+
+    pwd_status: Optional[str] = None
+    pwd_issue: Optional[str] = None
+    has_verification_metadata = (
+        require_verified_pwd
+        or pwd_exemption_status is not None
+        or pwd_exemption_valid_from is not None
+        or pwd_exemption_valid_to is not None
+    )
+    if is_pwd and meta.pwd_exempt:
+        pct_ok = disability_percent is not None and int(disability_percent) >= 40
+        if not has_verification_metadata:
+            if disability_percent is None or int(disability_percent) >= 40:
+                return "PWD_DISABILITY_EXEMPT", "LEGACY_FLAG_EXEMPT", None
+            pwd_status = "REJECTED_BELOW_THRESHOLD"
+            pwd_issue = "PWD_DISABILITY_BELOW_40_PERCENT"
+        else:
+            status_norm = str(pwd_exemption_status or "PENDING").strip().upper()
+            cert_present = bool(pwd_certificate_ref and str(pwd_certificate_ref).strip())
+            if not pct_ok:
+                pwd_status = "UNVERIFIED_OR_BELOW_40"
+                pwd_issue = (
+                    "PWD_DISABILITY_PERCENT_MISSING"
+                    if disability_percent is None
+                    else "PWD_DISABILITY_BELOW_40_PERCENT"
+                )
+            elif status_norm not in _VERIFIED_PWD_STATUSES:
+                pwd_status = status_norm
+                pwd_issue = "PWD_EXEMPTION_NOT_VERIFIED"
+            elif not cert_present:
+                pwd_status = "CERTIFICATE_MISSING"
+                pwd_issue = "PWD_CERTIFICATE_REF_MISSING"
+            elif pwd_exemption_valid_from is not None and on_date < pwd_exemption_valid_from:
+                pwd_status = "NOT_YET_EFFECTIVE"
+                pwd_issue = "PWD_EXEMPTION_NOT_YET_EFFECTIVE"
+            elif pwd_exemption_valid_to is not None and on_date > pwd_exemption_valid_to:
+                pwd_status = "EXPIRED"
+                pwd_issue = "PWD_EXEMPTION_EXPIRED"
+            else:
+                return "PWD_DISABILITY_EXEMPT", "VERIFIED", None
+    elif is_pwd and not meta.pwd_exempt:
+        pwd_status = "NOT_APPLICABLE_IN_STATE"
+
+    resolved_age = age if age is not None else compute_age_years(date_of_birth, on_date)
+    if resolved_age is not None and meta.senior_exempt_age is not None and resolved_age >= meta.senior_exempt_age:
+        return f"SENIOR_CITIZEN_AGE_{meta.senior_exempt_age}_EXEMPT", pwd_status, pwd_issue
+    return None, pwd_status, pwd_issue
+
+
 def check_pt_exemption(
     code: str,
     on_date: date,
@@ -215,21 +293,29 @@ def check_pt_exemption(
     date_of_birth: Optional[date] = None,
     is_pwd: bool = False,
     disability_percent: Optional[int] = None,
+    pwd_certificate_ref: Optional[str] = None,
+    pwd_exemption_status: Optional[str] = None,
+    pwd_exemption_valid_from: Optional[date] = None,
+    pwd_exemption_valid_to: Optional[date] = None,
+    require_verified_pwd: bool = False,
     is_armed_forces_exempt: bool = False,
 ) -> Optional[str]:
     """Return statutory exemption reason string if employee is exempt from PT."""
-    meta = PT_JURISDICTION_META.get(code)
-    if meta is None:
-        return None
-    if is_armed_forces_exempt and meta.armed_forces_exempt:
-        return "ARMED_FORCES_EXEMPT"
-    # Disability exemption applies when >=40% (Rights of Persons with Disabilities benchmark) or is_pwd=True.
-    if is_pwd and meta.pwd_exempt and (disability_percent is None or int(disability_percent) >= 40):
-        return "PWD_DISABILITY_EXEMPT"
-    resolved_age = age if age is not None else compute_age_years(date_of_birth, on_date)
-    if resolved_age is not None and meta.senior_exempt_age is not None and resolved_age >= meta.senior_exempt_age:
-        return f"SENIOR_CITIZEN_AGE_{meta.senior_exempt_age}_EXEMPT"
-    return None
+    exempt_reason, _, _ = evaluate_pt_exemption_status(
+        code,
+        on_date,
+        age=age,
+        date_of_birth=date_of_birth,
+        is_pwd=is_pwd,
+        disability_percent=disability_percent,
+        pwd_certificate_ref=pwd_certificate_ref,
+        pwd_exemption_status=pwd_exemption_status,
+        pwd_exemption_valid_from=pwd_exemption_valid_from,
+        pwd_exemption_valid_to=pwd_exemption_valid_to,
+        require_verified_pwd=require_verified_pwd,
+        is_armed_forces_exempt=is_armed_forces_exempt,
+    )
+    return exempt_reason
 
 
 def evaluate_tn_municipality_pt(

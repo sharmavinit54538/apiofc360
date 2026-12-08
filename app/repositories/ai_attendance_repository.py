@@ -28,6 +28,12 @@ class AIAttendanceRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
+    async def _company_today(self, company_id: Optional[uuid.UUID]) -> date:
+        if company_id is not None:
+            tz = await get_company_tz(self.session, str(company_id))
+            return company_today(tz)
+        return datetime.now(timezone.utc).date()
+
     async def get_total_active_employees(
         self, company_id: Optional[uuid.UUID] = None, department_id: Optional[uuid.UUID] = None
     ) -> int:
@@ -51,9 +57,10 @@ class AIAttendanceRepository:
     ) -> Dict[str, Any]:
         """Compute real dynamic attendance dashboard KPIs."""
         total_active = await self.get_total_active_employees(company_id, department_id)
-        target_date = end_date or date.today()
+        biz_today = await self._company_today(company_id)
+        target_date = end_date or biz_today
 
-        # Query today's attendance records
+        # Query target date's attendance records
         stmt = select(Attendance).join(Employee, Attendance.employee_id == Employee.id).where(
             Attendance.date == target_date
         )
@@ -69,13 +76,47 @@ class AIAttendanceRepository:
         absent = max(0, total_active - checked_in)
         att_rate = round((checked_in / total_active * 100.0), 1) if total_active > 0 else 0.0
 
-        # Late check-ins - use the is_late field set during check-in based on shift schedule
+        # Late check-ins & shift-derived overtime
         late_count = sum(1 for r in today_records if r.is_late)
-        total_ot_hours = sum(max(0, r.working_hours - 8.0) for r in today_records if r.working_hours)
+        total_ot_hours = 0.0
+        expected_shift_hours = 0.0
+        missing_emp_ids: list[uuid.UUID] = []
+        for r in today_records:
+            ot_val = (
+                r.approved_overtime_hours
+                if getattr(r, "approved_overtime_hours", None) is not None
+                else (
+                    r.computed_overtime_hours
+                    if getattr(r, "computed_overtime_hours", None) is not None
+                    else getattr(r, "overtime_hours", None)
+                )
+            )
+            if ot_val is not None:
+                total_ot_hours += max(0.0, float(ot_val))
+            sched_net = getattr(r, "scheduled_net_hours", None)
+            if sched_net is not None and float(sched_net) > 0:
+                expected_shift_hours += float(sched_net)
+            else:
+                missing_emp_ids.append(r.employee_id)
 
-        # Count total anomalies across database
+        if missing_emp_ids and company_id is not None:
+            emps = (
+                await self.session.execute(
+                    select(Employee).where(Employee.id.in_(missing_emp_ids), Employee.company_id == company_id)
+                )
+            ).scalars().all()
+            if emps:
+                resolved_map = await ShiftService(self.session).resolve_for_employees_date(
+                    company_id, list(emps), target_date
+                )
+                for r_emp_id in missing_emp_ids:
+                    rs = resolved_map.get(r_emp_id)
+                    if rs and rs.scheduled_net_hours > 0:
+                        expected_shift_hours += float(rs.scheduled_net_hours)
+
+        # Count total anomalies across database using company business date
         missing_checkout_stmt = select(func.count(Attendance.id)).where(
-            and_(Attendance.date < date.today(), Attendance.check_out_time.is_(None))
+            and_(Attendance.date < biz_today, Attendance.check_out_time.is_(None))
         )
         if company_id:
             missing_checkout_stmt = missing_checkout_stmt.where(Attendance.company_id == company_id)
@@ -84,7 +125,7 @@ class AIAttendanceRepository:
         anomalies_count = missing_checkout_count + (late_count * 2)
 
         # Composite Attendance Health Score (0-100)
-        # Health = Attendance Rate (60%) + (100 - Late Rate) (20%) + (100 - Anomaly Penalty) (20%)
+        # Health = Attendance Rate (60%) + (100 - Late Rate) (25%) + (100 - Anomaly Penalty) (15%)
         late_rate = (late_count / checked_in * 100.0) if checked_in > 0 else 0.0
         health_score = round(
             (att_rate * 0.6) + (max(0.0, 100.0 - late_rate) * 0.25) + (max(0.0, 100.0 - (anomalies_count * 2.0)) * 0.15),
@@ -97,6 +138,7 @@ class AIAttendanceRepository:
             "total_anomalies": anomalies_count,
             "late_arrivals": late_count,
             "overtime_hours": round(total_ot_hours, 1),
+            "expected_shift_hours": round(expected_shift_hours, 2),
             "today_present_employees": checked_in,
             "today_absent_employees": absent,
         }
@@ -111,7 +153,7 @@ class AIAttendanceRepository:
     ) -> List[Dict[str, Any]]:
         """Compute attendance percentage trend grouped by daily, weekly, monthly, or department."""
         total_active = await self.get_total_active_employees(company_id, department_id)
-        end_d = end_date or date.today()
+        end_d = end_date or await self._company_today(company_id)
         start_d = start_date or (end_d - timedelta(days=7))
 
         if group_by == "department":
@@ -174,7 +216,7 @@ class AIAttendanceRepository:
         end_date: Optional[date] = None,
     ) -> List[Dict[str, Any]]:
         """Fetch late arrival records and delays using shift schedules."""
-        target_date = end_date or date.today()
+        target_date = end_date or await self._company_today(company_id)
         stmt = (
             select(Attendance, Employee, Department)
             .join(Employee, Attendance.employee_id == Employee.id)
@@ -232,15 +274,20 @@ class AIAttendanceRepository:
 
         res = (await self.session.execute(stmt)).all()
 
+        today_by_company: dict[Optional[uuid.UUID], date] = {}
         anomalies = []
         for att, emp, dept in res:
             emp_name = f"{emp.first_name} {emp.last_name}".strip()
             dept_name = dept.department_name if dept else "General"
             date_str = att.date.strftime("%Y-%m-%d")
             shift_name = att.shift_name or "Unknown Shift"
+            cid_key = company_id or getattr(emp, "company_id", None)
+            if cid_key not in today_by_company:
+                today_by_company[cid_key] = await self._company_today(cid_key)
+            ref_today = today_by_company[cid_key]
 
             # Check 1: Missing Check-Out
-            if att.check_out_time is None and att.date < date.today():
+            if att.check_out_time is None and att.date < ref_today:
                 anomalies.append({
                     "id": att.id,
                     "employee_id": emp.id,
@@ -327,39 +374,83 @@ class AIAttendanceRepository:
         company_id: Optional[uuid.UUID] = None,
         department_id: Optional[uuid.UUID] = None,
     ) -> Dict[str, Any]:
-        """Compute overtime tracking metrics from real database records."""
-        ot_calc = func.sum(Attendance.working_hours - 8.0)
-        stmt = (
-            select(ot_calc)
+        """Compute shift-aware overtime tracking metrics from real database records."""
+        biz_today = await self._company_today(company_id)
+        start_30d = biz_today - timedelta(days=29)
+        start_7d = biz_today - timedelta(days=6)
+
+        ot_expr = func.coalesce(
+            Attendance.approved_overtime_hours,
+            Attendance.computed_overtime_hours,
+            Attendance.overtime_hours,
+            0.0,
+        )
+        base_filter = [
+            Attendance.date >= start_30d,
+            Attendance.date <= biz_today,
+            ot_expr > 0.0,
+        ]
+        if company_id:
+            base_filter.append(Attendance.company_id == company_id)
+        if department_id:
+            base_filter.append(Employee.department_id == department_id)
+
+        monthly_stmt = (
+            select(
+                func.coalesce(func.sum(ot_expr), 0.0),
+                func.coalesce(
+                    func.sum(case((Attendance.date >= start_7d, ot_expr), else_=0.0)),
+                    0.0,
+                ),
+            )
             .join(Employee, Attendance.employee_id == Employee.id)
-            .where(and_(Attendance.working_hours.is_not(None), Attendance.working_hours > 8.0))
+            .where(and_(*base_filter))
+        )
+        m_row = (await self.session.execute(monthly_stmt)).first()
+        monthly_ot = round(float((m_row[0] if m_row else 0.0) or 0.0), 1)
+        weekly_ot = round(float((m_row[1] if m_row else 0.0) or 0.0), 1)
+
+        # Average OT per actual working day (count of distinct dates with OT or scheduled working attendance)
+        active_day_stmt = (
+            select(func.count(func.distinct(Attendance.date)))
+            .join(Employee, Attendance.employee_id == Employee.id)
+            .where(
+                Attendance.date >= start_30d,
+                Attendance.date <= biz_today,
+                *([Attendance.company_id == company_id] if company_id else []),
+                *([Employee.department_id == department_id] if department_id else []),
+            )
+        )
+        active_days = int((await self.session.execute(active_day_stmt)).scalar() or 0)
+        daily_ot = round(monthly_ot / active_days, 1) if (monthly_ot > 0 and active_days > 0) else 0.0
+
+        # Real payroll overtime budget impact from OvertimeEntry for the current business month
+        from app.models.payroll import OvertimeEntry
+
+        ot_budget_stmt = select(func.coalesce(func.sum(OvertimeEntry.ot_amount), 0)).join(
+            Employee, OvertimeEntry.employee_id == Employee.id
+        ).where(
+            OvertimeEntry.period_month == biz_today.month,
+            OvertimeEntry.period_year == biz_today.year,
         )
         if company_id:
-            stmt = stmt.where(Attendance.company_id == company_id)
+            ot_budget_stmt = ot_budget_stmt.where(OvertimeEntry.company_id == company_id)
         if department_id:
-            stmt = stmt.where(Employee.department_id == department_id)
-
-        res = await self.session.execute(stmt)
-        total_ot = float(res.scalar() or 0.0)
-
-        daily_ot = round(total_ot / 30.0, 1) if total_ot > 0 else 0.0
-        weekly_ot = round(daily_ot * 5.0, 1)
-        monthly_ot = round(daily_ot * 22.0, 1)
-        budget_impact = round(monthly_ot * 450.0, 2)
+            ot_budget_stmt = ot_budget_stmt.where(Employee.department_id == department_id)
+        budget_impact = round(float((await self.session.execute(ot_budget_stmt)).scalar() or 0.0), 2)
 
         # Real department-wise OT query
         dept_stmt = (
             select(
                 func.coalesce(Department.department_name, Employee.department).label("dept_name"),
-                func.sum(Attendance.working_hours - 8.0).label("dept_ot"),
+                func.sum(ot_expr).label("dept_ot"),
             )
             .join(Employee, Attendance.employee_id == Employee.id)
             .join(Department, Employee.department_id == Department.id, isouter=True)
-            .where(and_(Attendance.working_hours.is_not(None), Attendance.working_hours > 8.0))
+            .where(and_(*base_filter))
+            .group_by(func.coalesce(Department.department_name, Employee.department))
+            .limit(10)
         )
-        if company_id:
-            dept_stmt = dept_stmt.where(Attendance.company_id == company_id)
-        dept_stmt = dept_stmt.group_by(func.coalesce(Department.department_name, Employee.department)).limit(10)
         dept_res = await self.session.execute(dept_stmt)
         dept_ot_list = [
             {"department": r[0] or "General", "ot_hours": round(float(r[1] or 0.0), 1)}
@@ -371,16 +462,14 @@ class AIAttendanceRepository:
             select(
                 Employee.first_name,
                 Employee.last_name,
-                func.sum(Attendance.working_hours - 8.0).label("emp_ot"),
+                func.sum(ot_expr).label("emp_ot"),
             )
             .join(Employee, Attendance.employee_id == Employee.id)
-            .where(and_(Attendance.working_hours.is_not(None), Attendance.working_hours > 8.0))
+            .where(and_(*base_filter))
+            .group_by(Employee.id, Employee.first_name, Employee.last_name)
+            .order_by(func.sum(ot_expr).desc())
+            .limit(10)
         )
-        if company_id:
-            emp_stmt = emp_stmt.where(Attendance.company_id == company_id)
-        if department_id:
-            emp_stmt = emp_stmt.where(Employee.department_id == department_id)
-        emp_stmt = emp_stmt.group_by(Employee.id, Employee.first_name, Employee.last_name).order_by(func.sum(Attendance.working_hours - 8.0).desc()).limit(10)
         emp_res = await self.session.execute(emp_stmt)
         emp_ot_list = [
             {"employee_name": f"{r[0]} {r[1]}".strip(), "ot_hours": round(float(r[2] or 0.0), 1)}
@@ -417,7 +506,7 @@ class AIAttendanceRepository:
 
         watchlist = []
         comp_tz = await get_company_tz(self.session, str(company_id)) if company_id else None
-        today_ref = company_today(comp_tz) if comp_tz else date.today()
+        today_ref = company_today(comp_tz) if comp_tz else datetime.now(timezone.utc).date()
         # Target period = last 30 days
         start_30d = today_ref - timedelta(days=30)
         end_30d = today_ref
@@ -462,17 +551,15 @@ class AIAttendanceRepository:
             )
             late_cnt = (await self.session.execute(late_cnt_stmt)).scalar() or 0
 
-            # Calculate expected working days from authoritative shift engine
+            # Calculate expected working days from authoritative shift & roster engine
             shift_service = ShiftService(self.session)
-            if emp_tz:
-                shifts = await shift_service.resolve_range(emp, emp_start_30d, emp_end_30d, emp_tz)
-                expected_work_days = sum(1 for s in shifts if not s.is_off and not s.is_holiday)
-            else:
-                expected_work_days = sum(
-                    1 for i in range((emp_end_30d - emp_start_30d).days + 1)
-                    if (emp_start_30d + timedelta(days=i)).weekday() < 5
-                    and (emp_start_30d + timedelta(days=i)) not in holiday_dates
-                )
+            resolved_tz = emp_tz or (
+                await get_company_tz(self.session, str(emp.company_id))
+                if getattr(emp, "company_id", None) is not None
+                else timezone.utc
+            )
+            shifts = await shift_service.resolve_range(emp, emp_start_30d, emp_end_30d, resolved_tz)
+            expected_work_days = sum(1 for s in shifts if not s.is_off and not s.is_holiday)
             
             absent_days = max(0, expected_work_days - att_cnt)
 

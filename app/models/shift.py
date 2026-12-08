@@ -37,12 +37,30 @@ class Shift(Base):
                         name="ck_shifts_break_range"),
         CheckConstraint("night_premium_percent >= 0 AND night_premium_percent <= 100",
                         name="ck_shifts_night_premium_range"),
+        CheckConstraint("night_premium_fixed_paise IS NULL OR night_premium_fixed_paise >= 0",
+                        name="ck_shifts_night_premium_fixed_nonneg"),
         Index(
             "uq_shifts_one_active_default",
             "company_id",
             unique=True,
-            postgresql_where=text("is_default = true AND is_active = true AND deleted_at IS NULL"),
-            sqlite_where=text("is_default = 1 AND is_active = 1 AND deleted_at IS NULL"),
+            postgresql_where=text("is_default = true AND is_active = true AND deleted_at IS NULL AND department_id IS NULL AND branch_id IS NULL AND department IS NULL"),
+            sqlite_where=text("is_default = 1 AND is_active = 1 AND deleted_at IS NULL AND department_id IS NULL AND branch_id IS NULL AND department IS NULL"),
+        ),
+        Index(
+            "uq_shifts_dept_default",
+            "company_id",
+            "department_id",
+            unique=True,
+            postgresql_where=text("is_default = true AND is_active = true AND deleted_at IS NULL AND department_id IS NOT NULL AND branch_id IS NULL"),
+            sqlite_where=text("is_default = 1 AND is_active = 1 AND deleted_at IS NULL AND department_id IS NOT NULL AND branch_id IS NULL"),
+        ),
+        Index(
+            "uq_shifts_branch_default",
+            "company_id",
+            "branch_id",
+            unique=True,
+            postgresql_where=text("is_default = true AND is_active = true AND deleted_at IS NULL AND branch_id IS NOT NULL AND department_id IS NULL"),
+            sqlite_where=text("is_default = 1 AND is_active = 1 AND deleted_at IS NULL AND branch_id IS NOT NULL AND department_id IS NULL"),
         ),
     )
 
@@ -67,6 +85,11 @@ class Shift(Base):
     work_hours: Mapped[float] = mapped_column(Numeric(4, 2), nullable=False, default=0.0)
     is_night_shift: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     night_premium_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False, default=0)
+    night_premium_fixed_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    split_shift_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    department: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    department_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("departments.id", ondelete="SET NULL"), nullable=True)
+    branch_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("branches.id", ondelete="SET NULL"), nullable=True)
     working_days: Mapped[list[str]] = mapped_column(JSON, nullable=False,
         default=_default_working_days)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
@@ -131,6 +154,8 @@ class ShiftVersion(Base):
     work_hours: Mapped[float] = mapped_column(Numeric(4, 2), nullable=False, default=0.0)
     is_night_shift: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     night_premium_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False, default=0)
+    night_premium_fixed_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    split_shift_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     working_days: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=_default_working_days)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     change_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -151,13 +176,14 @@ class EmployeeShiftAssignment(Base):
             "company_id",
             "employee_id",
             unique=True,
-            postgresql_where=text("effective_to IS NULL"),
-            sqlite_where=text("effective_to IS NULL"),
+            postgresql_where=text("effective_to IS NULL AND is_temporary = false"),
+            sqlite_where=text("effective_to IS NULL AND is_temporary = 0"),
         ),
         Index("ix_emp_shift_assign_employee", "employee_id"),
         Index("ix_emp_shift_assign_shift", "shift_id"),
         Index("ix_emp_shift_assign_company", "company_id"),
         Index("ix_emp_shift_assign_effective", "employee_id", "effective_from"),
+        Index("ix_emp_shift_assign_temp", "company_id", "employee_id", "is_temporary", "effective_from", "effective_to"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -180,8 +206,27 @@ class EmployeeShiftAssignment(Base):
         ForeignKey("shifts.id", ondelete="RESTRICT"),
         nullable=False,
     )
+    shift_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("shift_versions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     effective_from: Mapped[date] = mapped_column(Date, nullable=False)
     effective_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    is_temporary: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    prior_assignment_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("employee_shift_assignments.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     assigned_by: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
@@ -209,6 +254,15 @@ class ShiftChangeRequest(Base):
         Index("ix_shift_change_company_status", "company_id", "status"),
         Index("ix_shift_change_employee_created", "employee_id", "created_at"),
         Index("ix_shift_change_status", "status"),
+        Index(
+            "uq_shift_change_pending_emp_date",
+            "company_id",
+            "employee_id",
+            "effective_date",
+            unique=True,
+            postgresql_where=text("status = 'PENDING'"),
+            sqlite_where=text("status = 'PENDING'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -257,6 +311,14 @@ class ShiftChangeRequest(Base):
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancelled_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancellation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    correlation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default=text("1"))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

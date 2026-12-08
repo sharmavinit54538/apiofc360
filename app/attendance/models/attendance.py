@@ -5,10 +5,11 @@ from __future__ import annotations
 import enum
 import uuid
 from datetime import date, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
-    Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, UniqueConstraint, func, text, CheckConstraint,
+    Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, Numeric, String, UniqueConstraint, func, text, CheckConstraint,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -100,6 +101,9 @@ class Attendance(Base):
     shift_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("shifts.id", ondelete="SET NULL"), nullable=True
     )
+    shift_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("shift_versions.id", ondelete="SET NULL"), nullable=True
+    )
     shift_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     shift_source: Mapped[str | None] = mapped_column(String(30), nullable=True)
 
@@ -107,10 +111,13 @@ class Attendance(Base):
     scheduled_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     scheduled_break_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     scheduled_net_hours: Mapped[float | None] = mapped_column(Float, nullable=True)
+    night_premium_percent: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
 
     is_early_checkout: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     early_minutes: Mapped[int] = mapped_column(nullable=False, default=0, server_default=text("0"))
     overtime_hours: Mapped[float] = mapped_column(nullable=False, default=0.0, server_default=text("0.0"))
+    computed_overtime_hours: Mapped[Decimal | None] = mapped_column(Numeric(6, 2), nullable=True)
+    approved_overtime_hours: Mapped[Decimal | None] = mapped_column(Numeric(6, 2), nullable=True)
 
     is_off_day_work: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     is_holiday_work: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))

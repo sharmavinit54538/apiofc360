@@ -172,6 +172,7 @@ def gratuity_review(
     statutory_wage=None,
     fixed_term_pro_rata=True,
     worked_days_in_final_year: Optional[int] = None,
+    attendance_evidence_status: Optional[str] = None,
     is_five_day_week: bool = False,
     is_mine_below_ground: bool = False,
     is_seasonal: bool = False,
@@ -197,7 +198,10 @@ def gratuity_review(
               'configured_policy_cap_paise': None, 'ex_gratia_review_required': False,
               'wage_basis_paise': None, 'basic_paise': None, 'da_paise': None,
               'exit_event': str(exit_type or '').strip().upper(),
-              'service_years': None, 'reason_codes': reasons,
+              'service_years': None,
+              'worked_days_in_final_year': worked_days_in_final_year,
+              'attendance_evidence_status': attendance_evidence_status,
+              'reason_codes': reasons,
               'exempt_gratuity_paise': 0, 'taxable_gratuity_paise': 0,
               'forfeited_paise': 0, 'payment_due_date': None,
               'interest_due_paise': 0, 'overdue_days': 0,
@@ -254,6 +258,23 @@ def gratuity_review(
             reasons.append('GRATUITY_FIXED_TERM_EXIT_EVENT_REQUIRES_REVIEW')
     if end==start:
         reasons.append('GRATUITY_SERVICE_HISTORY_REQUIRED');return result
+    raw_years, _ = service_years(
+        start,
+        end,
+        worked_days_in_final_year=None,
+        is_five_day_week=is_five_day_week,
+        is_mine_below_ground=is_mine_below_ground,
+    )
+    day_threshold = 190 if (is_five_day_week or is_mine_below_ground) else 240
+    if not exception and not pro_rata and raw_years == 4:
+        anniv_4 = add_months(start, 48)
+        cal_days_in_5th = ((end - anniv_4).days + 1) if anniv_4 and end >= anniv_4 else 0
+        if cal_days_in_5th >= day_threshold and str(attendance_evidence_status or '').upper() in {'MISSING', 'PARTIAL'} and worked_days_in_final_year is None:
+            result['eligible_estimate'] = None
+            reasons.extend(['GRATUITY_ATTENDANCE_EVIDENCE_REQUIRED', 'GRATUITY_4Y_240D_JUDICIAL_REVIEW_REQUIRED'])
+            return result
+        if worked_days_in_final_year is not None and int(worked_days_in_final_year) >= day_threshold:
+            reasons.append('GRATUITY_4Y_240D_JUDICIAL_REVIEW_REQUIRED')
     if not exception and years < (1 if pro_rata and end>=CODE_START else 5):
         result['eligible_estimate']=False
         reasons.extend(['GRATUITY_MINIMUM_SERVICE_NOT_MET', 'INELIGIBLE_TENURE'])

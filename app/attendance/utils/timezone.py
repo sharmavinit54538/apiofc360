@@ -75,10 +75,17 @@ async def get_employee_tz(
     """Resolve authoritative IANA timezone for an employee.
 
     Precedence:
-    1. Active `OfficeLocation.timezone` matching `employee.work_location` (company-scoped).
-    2. Active `Branch.timezone` matching `employee.branch_id` or `employee.branch` (company-scoped).
-    3. Organization timezone (`CompanySettings.timezone` -> `Company.timezone` -> default).
+    1. Explicit `Employee.timezone` override.
+    2. Active `OfficeLocation.timezone` matching `employee.work_location` (company-scoped).
+    3. Active `Branch.timezone` matching `employee.branch_id` or `employee.branch` (company-scoped).
+    4. Organization timezone (`CompanySettings.timezone` -> `Company.timezone` -> default).
     """
+    emp_tz_str = (getattr(employee, "timezone", None) or "").strip()
+    if emp_tz_str:
+        parsed_emp_tz = _safe_zoneinfo(emp_tz_str, label=f"employee '{getattr(employee, 'id', '')}'")
+        if parsed_emp_tz is not None:
+            return parsed_emp_tz
+
     company_id = getattr(employee, "company_id", None)
     work_location = (getattr(employee, "work_location", None) or "").strip()
     branch_id = getattr(employee, "branch_id", None)

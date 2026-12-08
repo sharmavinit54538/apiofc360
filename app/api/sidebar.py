@@ -17,27 +17,19 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
     role_lower = (role or "employee").lower().strip()
 
     if role_lower in {"super_admin"}:
+        # Platform Super Admin has platform-level analytics/control center ONLY, zero tenant operational HR/roster CRUD.
         perms = [
-            "all",
-            "dashboard:read",
-            "employees:read", "employees:write", "employees:create", "employees:delete",
-            "departments:read", "departments:write", "departments:create", "departments:delete",
-            "managers:read", "managers:write", "managers:create", "managers:delete",
-            "attendance:read", "attendance:write",
-            "leaves:read", "leaves:write", "leaves:approve",
-            "payroll:read", "payroll:write",
-            "recruitment:read", "recruitment:write",
-            "documents:read", "documents:write",
-            "announcements.read", "announcements.acknowledge",
-            "settings:read", "settings:write",
-            "reports:read", "exports:read",
-            "analytics:read",
+            "platform:metrics.read",
+            "platform:tenants.read",
+            "platform:settings.read",
+            "platform:settings.write",
         ]
         modules = {
-            "dashboard": True, "employees": True, "departments": True,
-            "managers": True, "recruitment": True, "attendance": True,
-            "leaves": True, "payroll": True, "documents": True,
-            "settings": True, "exports": True, "analytics": True,
+            "dashboard": True, "employees": False, "departments": False,
+            "managers": False, "recruitment": False, "attendance": False,
+            "rosters": False,
+            "leaves": False, "payroll": False, "documents": False,
+            "settings": True, "exports": False, "analytics": True,
             "announcements": False,
         }
     elif role_lower in {"it_admin", "admin", "system_admin", "sysadmin"}:

@@ -376,6 +376,8 @@ class Payslip(Base):
     payment_status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING", server_default=text("'PENDING'"))  # PENDING/PAID/HOLD/FAILED
     payment_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     payment_reference: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    tax_regime: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    tax_regime_source: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
     pdf_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

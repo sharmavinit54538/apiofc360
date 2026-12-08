@@ -10,7 +10,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.rbac import require_admin_or_manager
+from app.core.rbac import reject_super_admin_operational_access, require_tenant_admin_or_manager
+from app.attendance.services.roster_rbac import (
+    ROSTER_PLAN_CREATE,
+    require_roster_permission,
+)
 from app.db.database import get_db_session
 from app.schemas.auth import APIResponse
 from app.services.org_intelligence_services import (
@@ -25,12 +29,12 @@ from app.services.org_intelligence_services import (
 org_map_router = APIRouter(
     prefix="/org-map",
     tags=["AI Org Intelligence Map v2"],
-    dependencies=[Depends(require_admin_or_manager)],
+    dependencies=[Depends(require_tenant_admin_or_manager)],
 )
 
 
 class OrgMapRequest(BaseModel):
-    company_id: uuid.UUID
+    company_id: Optional[uuid.UUID] = None
     company_data: str = Field(..., description="Serialized company structure data")
     model: Optional[str] = None
 
@@ -43,10 +47,14 @@ class OrgMapRequest(BaseModel):
 )
 async def generate_org_map(
     body: OrgMapRequest,
-    claims: Annotated[dict, Depends(require_admin_or_manager)],
+    claims: Annotated[dict, Depends(require_tenant_admin_or_manager)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
-    snap = await OrgMapService(db).generate_org_map(body.company_id, body.company_data, body.model)
+    reject_super_admin_operational_access(claims)
+    claims_company_id = uuid.UUID(str(claims["company_id"]))
+    if body.company_id is not None and body.company_id != claims_company_id:
+        raise HTTPException(status_code=403, detail="Cannot generate org map for another company.")
+    snap = await OrgMapService(db).generate_org_map(claims_company_id, body.company_data, body.model)
     return APIResponse[dict](
         success=True,
         message="Org map generated.",
@@ -59,12 +67,12 @@ async def generate_org_map(
 skill_gap_router = APIRouter(
     prefix="/skill-gap",
     tags=["AI Skill Gap Analysis v2"],
-    dependencies=[Depends(require_admin_or_manager)],
+    dependencies=[Depends(require_tenant_admin_or_manager)],
 )
 
 
 class SkillGapRequest(BaseModel):
-    company_id: uuid.UUID
+    company_id: Optional[uuid.UUID] = None
     employee_id: uuid.UUID
     target_role: str
     current_skills: list[str]
@@ -80,11 +88,15 @@ class SkillGapRequest(BaseModel):
 )
 async def analyze_skill_gap(
     body: SkillGapRequest,
-    claims: Annotated[dict, Depends(require_admin_or_manager)],
+    claims: Annotated[dict, Depends(require_tenant_admin_or_manager)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
+    reject_super_admin_operational_access(claims)
+    claims_company_id = uuid.UUID(str(claims["company_id"]))
+    if body.company_id is not None and body.company_id != claims_company_id:
+        raise HTTPException(status_code=403, detail="Cannot analyze skill gap for another company.")
     rec = await SkillGapService(db).analyze_skill_gap(
-        body.company_id,
+        claims_company_id,
         body.employee_id,
         body.target_role,
         body.current_skills,
@@ -107,7 +119,7 @@ async def analyze_skill_gap(
 shift_router = APIRouter(
     prefix="/shifts",
     tags=["AI Shift Planner v2"],
-    dependencies=[Depends(require_admin_or_manager)],
+    dependencies=[Depends(require_tenant_admin_or_manager)],
 )
 
 
@@ -118,7 +130,7 @@ class ShiftPlanRequest(BaseModel):
     period_start: date
     period_end: date
     employee_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=500)
-    constraints: str = "Standard 8-hour shifts, no overtime without approval."
+    constraints: str = "Standard shift rules"
     model: Optional[str] = None
 
 
@@ -130,9 +142,10 @@ class ShiftPlanRequest(BaseModel):
 )
 async def create_shift_plan(
     body: ShiftPlanRequest,
-    claims: Annotated[dict, Depends(require_admin_or_manager)],
+    claims: Annotated[dict, Depends(require_roster_permission(ROSTER_PLAN_CREATE))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
+    reject_super_admin_operational_access(claims)
     claims_cid_str = claims.get("company_id")
     if not claims_cid_str:
         raise HTTPException(status_code=403, detail="Company context missing in claims.")
@@ -149,6 +162,7 @@ async def create_shift_plan(
         [str(e) for e in body.employee_ids],
         body.constraints,
         body.model,
+        actor_claims=claims,
     )
     return APIResponse[dict](
         success=True,
@@ -167,12 +181,12 @@ async def create_shift_plan(
 digital_twin_router = APIRouter(
     prefix="/digital-twin",
     tags=["AI Employee Digital Twin v2"],
-    dependencies=[Depends(require_admin_or_manager)],
+    dependencies=[Depends(require_tenant_admin_or_manager)],
 )
 
 
 class DigitalTwinRequest(BaseModel):
-    company_id: uuid.UUID
+    company_id: Optional[uuid.UUID] = None
     employee_id: uuid.UUID
     employee_data: dict[str, Any]
     model: Optional[str] = None
@@ -186,11 +200,15 @@ class DigitalTwinRequest(BaseModel):
 )
 async def sync_digital_twin(
     body: DigitalTwinRequest,
-    claims: Annotated[dict, Depends(require_admin_or_manager)],
+    claims: Annotated[dict, Depends(require_tenant_admin_or_manager)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
+    reject_super_admin_operational_access(claims)
+    claims_company_id = uuid.UUID(str(claims["company_id"]))
+    if body.company_id is not None and body.company_id != claims_company_id:
+        raise HTTPException(status_code=403, detail="Cannot sync digital twin for another company.")
     twin = await DigitalTwinService(db).generate_or_update_twin(
-        body.company_id, body.employee_id, body.employee_data, body.model
+        claims_company_id, body.employee_id, body.employee_data, body.model
     )
     return APIResponse[dict](
         success=True,
@@ -207,7 +225,7 @@ async def sync_digital_twin(
 org_twin_router = APIRouter(
     prefix="/org-twin",
     tags=["Organization Digital Twin v2"],
-    dependencies=[Depends(require_admin_or_manager)],
+    dependencies=[Depends(require_tenant_admin_or_manager)],
 )
 
 
@@ -220,7 +238,7 @@ class OrgTwinSimulationRequest(BaseModel):
 @org_twin_router.post("/simulate", response_model=APIResponse[dict], status_code=status.HTTP_201_CREATED)
 async def simulate_org_twin(
     body: OrgTwinSimulationRequest,
-    claims: Annotated[dict, Depends(require_admin_or_manager)],
+    claims: Annotated[dict, Depends(require_tenant_admin_or_manager)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
     from app.api.v2.enterprise_dependencies import company_id
@@ -244,7 +262,7 @@ async def simulate_org_twin(
 @org_twin_router.get("/simulations/{simulation_id}", response_model=APIResponse[dict])
 async def get_org_twin_simulation(
     simulation_id: uuid.UUID,
-    claims: Annotated[dict, Depends(require_admin_or_manager)],
+    claims: Annotated[dict, Depends(require_tenant_admin_or_manager)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
     from app.api.v2.enterprise_dependencies import company_id

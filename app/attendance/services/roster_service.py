@@ -7,6 +7,7 @@ import io
 import logging
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from fastapi import UploadFile
@@ -15,22 +16,36 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance.models.attendance import Attendance
+from app.attendance.services.roster_compliance_service import (
+    RosterComplianceEngine,
+    enqueue_roster_notification,
+    evaluate_employee_eligibility,
+    evaluate_weekly_off_schedule,
+    get_effective_roster_policy,
+    load_active_exit_map,
+    preload_roster_policies,
+    record_roster_audit,
+    select_policy_for_employee,
+)
+from app.attendance.services.roster_rbac import assert_manager_team_scope, canonical_roster_role
 from app.attendance.services.validation_service import (
     assert_attendance_period_editable,
     attendance_period_block_reason,
     get_payroll_period_for_attendance_date,
 )
 from app.attendance.utils.time_parse import InvalidTimeFormatError, parse_time_str
-from app.attendance.utils.timezone import company_today, get_company_tz
+from app.attendance.utils.timezone import company_today, get_company_tz, get_employee_tz
 from app.core.cache_layer import invalidate_shifts_cache
 from app.core.exceptions import AppException
+from app.middleware.request_id import get_current_correlation_id, get_current_request_id
 from app.models.audit_log import create_audit_entry
 from app.models.calendar.holiday import HolidayCalendar
 from app.models.core_modules import Holiday
 from app.models.employee import Employee
 from app.models.leave import LeaveRequest
 from app.models.onboarding import CompanySettings
-from app.models.shift import EmployeeShiftAssignment, Shift
+from app.models.roster_domain import EmployeeWeeklyOffSchedule, ShiftSwapRequest
+from app.models.shift import EmployeeShiftAssignment, Shift, ShiftChangeRequest, ShiftVersion
 from app.models.shift_plan import (
     EntryApprovalStatus,
     ShiftPlan,
@@ -40,6 +55,7 @@ from app.models.shift_plan import (
     ShiftPlanStatus,
     ShiftType,
 )
+from app.models.user.role import RoleEnum
 from app.services.calendar_service import _is_holiday_applicable_to_employee, project_holiday_date
 
 logger = logging.getLogger(__name__)
@@ -67,9 +83,13 @@ _WEEKDAY_MAP = {
 _HARD_CONFLICT_CODES = {
     "DUPLICATE_ROSTER_ENTRY",
     "INTRA_DAY_TIME_OVERLAP",
+    "SPLIT_SHIFT_NOT_ALLOWED",
+    "SPLIT_SHIFT_GAP_TOO_SMALL",
     "OVERNIGHT_OVERLAP_CONFLICT",
     "ATTENDANCE_PERIOD_LOCKED",
     "HISTORICAL_ATTENDANCE_LOCKED",
+    "INELIGIBLE_EMPLOYEE",
+    "PLAN_LOCKED",
 }
 
 
@@ -181,7 +201,7 @@ class RosterService:
         )
         self.db.add(plan)
         await self.db.flush()
-        self._add_revision(
+        await self._add_revision_async(
             company_id=company_id,
             plan_id=plan.id,
             action="PLAN_CREATED",
@@ -192,6 +212,15 @@ class RosterService:
                 "period_end": period_end.isoformat(),
                 "allow_split_shifts": allow_split_shifts,
             },
+        )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=created_by,
+            entity_type="shift_plan",
+            entity_id=str(plan.id),
+            action="PLAN_CREATED",
+            new_values={"period_start": period_start.isoformat(), "period_end": period_end.isoformat()},
         )
         await self.db.commit()
         await self.db.refresh(plan)
@@ -297,14 +326,19 @@ class RosterService:
                 message=f"Stale plan version (expected {expected_version}, current {plan.version}). Reload and retry.",
                 status_code=409,
             )
-        if plan.status == ShiftPlanStatus.ARCHIVED:
-            raise AppException(message="Archived roster plans cannot be published.", status_code=409)
+        if plan.status in (ShiftPlanStatus.ARCHIVED, ShiftPlanStatus.LOCKED):
+            raise AppException(message=f"Plan in status {plan.status.value} cannot be published directly.", status_code=409)
 
         entries = list(
             (
                 await self.db.execute(
                     select(ShiftPlanEntry)
-                    .where(ShiftPlanEntry.plan_id == plan.id, ShiftPlanEntry.company_id == company_id)
+                    .where(
+                        ShiftPlanEntry.plan_id == plan.id,
+                        ShiftPlanEntry.company_id == company_id,
+                        ShiftPlanEntry.cancelled_at.is_(None),
+                    )
+                    .order_by(ShiftPlanEntry.employee_id.asc(), ShiftPlanEntry.shift_date.asc(), ShiftPlanEntry.split_index.asc())
                     .with_for_update()
                 )
             ).scalars().all()
@@ -324,12 +358,40 @@ class RosterService:
                 status_code=409,
             )
 
-        # Pre-check collisions & locks before activating published entries
-        emp_ids = list({e.employee_id for e in target_entries})
+        # Lock target employees deterministically & pre-check conflicts/staffing/compliance
+        emp_ids = sorted({e.employee_id for e in target_entries})
+        if emp_ids:
+            await self.db.execute(
+                select(Employee.id)
+                .where(Employee.company_id == company_id, Employee.id.in_(emp_ids))
+                .order_by(Employee.id.asc())
+                .with_for_update()
+            )
         dates = [e.shift_date for e in target_entries]
         ctx = await self._load_validation_context(company_id, emp_ids, min(dates), max(dates))
+        org_policy = await get_effective_roster_policy(
+            self.db, company_id, branch_id=getattr(plan, "branch_id", None), department_id=getattr(plan, "department_id", None)
+        )
 
+        # R30 Staffing evaluation on publish
+        staffing_report = await RosterComplianceEngine(self.db).evaluate_staffing_requirements(
+            company_id,
+            start_date=plan.period_start,
+            end_date=plan.period_end,
+            plan_id=plan.id,
+            extra_entries=target_entries,
+        )
+        plan.validation_report = staffing_report
+        if org_policy.enforce_min_staffing_on_publish and staffing_report.get("blocking_breaches", 0) > 0:
+            raise AppException(
+                message=f"Publish blocked by {staffing_report['blocking_breaches']} staffing requirement breach(es).",
+                status_code=409,
+                errors=staffing_report.get("breaches"),
+            )
+
+        comp_tz = await get_company_tz(self.db, str(company_id))
         published_user_ids: set[uuid.UUID] = set()
+        now = datetime.now(timezone.utc)
         for entry in target_entries:
             emp = ctx["employees"].get(entry.employee_id)
             if not emp:
@@ -363,30 +425,53 @@ class RosterService:
             if entry.approval_status == EntryApprovalStatus.PENDING and auto_approve_pending:
                 entry.approval_status = EntryApprovalStatus.APPROVED
                 entry.approved_by = actor_id
-                entry.approved_at = datetime.now(timezone.utc)
-            if not plan.allow_split_shifts:
-                entry.is_published_active = True
+                entry.approved_at = now
+            # Capture immutable shift snapshot on entry before publishing (R08, R20, R21)
+            sh_obj = ctx["shifts_by_id"].get(entry.shift_id) if entry.shift_id else None
+            emp_tz = await get_employee_tz(self.db, emp, fallback_company_tz=comp_tz)
+            self._apply_entry_snapshot_metadata(entry, sh_obj, emp_tz, ctx["versions_by_shift"].get(entry.shift_id, []) if entry.shift_id else [])
+            entry.is_published_active = True
             entry.updated_by = actor_id
-            entry.updated_at = datetime.now(timezone.utc)
+            entry.updated_at = now
             if emp.user_id:
                 published_user_ids.add(emp.user_id)
 
         old_status = plan.status.value if isinstance(plan.status, ShiftPlanStatus) else str(plan.status)
         plan.status = ShiftPlanStatus.PUBLISHED
         plan.published_by = actor_id
-        plan.published_at = datetime.now(timezone.utc)
+        plan.published_at = now
+        plan.published_snapshot_json = {
+            "published_at": now.isoformat(),
+            "published_by": str(actor_id),
+            "entry_count": len(target_entries),
+            "entries": [self._entry_snapshot(e) for e in target_entries[:500]],
+        }
         plan.version = int(plan.version or 1) + 1
         plan.updated_by = actor_id
-        plan.updated_at = datetime.now(timezone.utc)
+        plan.updated_at = now
 
-        self._add_revision(
+        await self._add_revision_async(
             company_id=company_id,
             plan_id=plan.id,
             action="PLAN_PUBLISHED",
             actor_id=actor_id,
+            approval_by=actor_id,
+            approved_at=now,
+            affected_employee_ids=[str(eid) for eid in emp_ids],
             reason=reason,
             previous_state={"status": old_status},
             new_state={"status": ShiftPlanStatus.PUBLISHED.value, "activated_entries": len(target_entries)},
+        )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=actor_id,
+            entity_type="shift_plan",
+            entity_id=str(plan.id),
+            action="PLAN_PUBLISHED",
+            previous_values={"status": old_status},
+            new_values={"status": ShiftPlanStatus.PUBLISHED.value, "activated_entries": len(target_entries)},
+            reason=reason,
         )
         self.db.add(
             create_audit_entry(
@@ -406,6 +491,9 @@ class RosterService:
                 notif_type="ROSTER_PUBLISHED",
                 title="Work Roster Published",
                 body=f"Your work schedule for {plan.period_start.isoformat()} to {plan.period_end.isoformat()} has been published.",
+                dedupe_key=f"plan_pub:{plan.id}:v{plan.version}",
+                entity_type="shift_plan",
+                entity_id=str(plan.id),
             )
 
         try:
@@ -419,6 +507,197 @@ class RosterService:
         await self.db.refresh(plan)
         await self._invalidate_cache_safe(company_id)
         return await self.get_plan(plan.id, company_id)
+
+    async def submit_plan(
+        self,
+        plan_id: uuid.UUID,
+        company_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        *,
+        expected_version: Optional[int] = None,
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        plan = await self._lock_plan(plan_id, company_id, expected_version=expected_version)
+        if plan.status not in (ShiftPlanStatus.DRAFT, ShiftPlanStatus.REVISED):
+            raise AppException(message=f"Only DRAFT or REVISED plans can be submitted (current: {plan.status.value}).", status_code=409)
+        old_st = plan.status.value
+        now = datetime.now(timezone.utc)
+        plan.status = ShiftPlanStatus.SUBMITTED
+        plan.submitted_by = actor_id
+        plan.submitted_at = now
+        plan.version = int(plan.version or 1) + 1
+        plan.updated_by = actor_id
+        plan.updated_at = now
+        await self._add_revision_async(
+            company_id=company_id, plan_id=plan.id, action="PLAN_SUBMITTED", actor_id=actor_id, reason=reason,
+            previous_state={"status": old_st}, new_state={"status": ShiftPlanStatus.SUBMITTED.value},
+        )
+        record_roster_audit(self.db, company_id=company_id, actor_id=actor_id, entity_type="shift_plan", entity_id=str(plan.id), action="PLAN_SUBMITTED", reason=reason)
+        await self.db.commit()
+        return await self.get_plan(plan.id, company_id)
+
+    async def approve_plan(
+        self,
+        plan_id: uuid.UUID,
+        company_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        *,
+        expected_version: Optional[int] = None,
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        plan = await self._lock_plan(plan_id, company_id, expected_version=expected_version)
+        if plan.status not in (ShiftPlanStatus.DRAFT, ShiftPlanStatus.SUBMITTED, ShiftPlanStatus.REVISED):
+            raise AppException(message=f"Plan in status {plan.status.value} cannot be approved.", status_code=409)
+        old_st = plan.status.value
+        now = datetime.now(timezone.utc)
+        plan.status = ShiftPlanStatus.APPROVED
+        plan.approved_by = actor_id
+        plan.approved_at = now
+        plan.version = int(plan.version or 1) + 1
+        plan.updated_by = actor_id
+        plan.updated_at = now
+        await self._add_revision_async(
+            company_id=company_id, plan_id=plan.id, action="PLAN_APPROVED", actor_id=actor_id, approval_by=actor_id, approved_at=now,
+            reason=reason, previous_state={"status": old_st}, new_state={"status": ShiftPlanStatus.APPROVED.value},
+        )
+        record_roster_audit(self.db, company_id=company_id, actor_id=actor_id, entity_type="shift_plan", entity_id=str(plan.id), action="PLAN_APPROVED", reason=reason)
+        await self.db.commit()
+        return await self.get_plan(plan.id, company_id)
+
+    async def reject_plan(
+        self,
+        plan_id: uuid.UUID,
+        company_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        *,
+        reason: str,
+        expected_version: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        if not (reason and reason.strip()):
+            raise AppException(message="Rejection reason is required.", status_code=400)
+        plan = await self._lock_plan(plan_id, company_id, expected_version=expected_version)
+        if plan.status not in (ShiftPlanStatus.SUBMITTED, ShiftPlanStatus.APPROVED):
+            raise AppException(message=f"Plan in status {plan.status.value} cannot be rejected back to DRAFT.", status_code=409)
+        old_st = plan.status.value
+        now = datetime.now(timezone.utc)
+        plan.status = ShiftPlanStatus.DRAFT
+        plan.rejected_by = actor_id
+        plan.rejected_at = now
+        plan.rejection_reason = reason.strip()
+        plan.version = int(plan.version or 1) + 1
+        plan.updated_by = actor_id
+        plan.updated_at = now
+        await self._add_revision_async(
+            company_id=company_id, plan_id=plan.id, action="PLAN_REJECTED", actor_id=actor_id, reason=reason.strip(),
+            previous_state={"status": old_st}, new_state={"status": ShiftPlanStatus.DRAFT.value},
+        )
+        record_roster_audit(self.db, company_id=company_id, actor_id=actor_id, entity_type="shift_plan", entity_id=str(plan.id), action="PLAN_REJECTED", reason=reason.strip())
+        await self.db.commit()
+        return await self.get_plan(plan.id, company_id)
+
+    async def lock_plan(
+        self,
+        plan_id: uuid.UUID,
+        company_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        *,
+        reason: Optional[str] = None,
+        expected_version: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        plan = await self._lock_plan(plan_id, company_id, expected_version=expected_version)
+        if plan.status not in (ShiftPlanStatus.PUBLISHED, ShiftPlanStatus.APPROVED, ShiftPlanStatus.REVISED):
+            raise AppException(message=f"Only PUBLISHED/APPROVED plans can be locked (current: {plan.status.value}).", status_code=409)
+        old_st = plan.status.value
+        now = datetime.now(timezone.utc)
+        plan.status = ShiftPlanStatus.LOCKED
+        plan.locked_by = actor_id
+        plan.locked_at = now
+        plan.lock_reason = (reason or "Locked after publication").strip()
+        plan.version = int(plan.version or 1) + 1
+        plan.updated_by = actor_id
+        plan.updated_at = now
+        await self._add_revision_async(
+            company_id=company_id, plan_id=plan.id, action="PLAN_LOCKED", actor_id=actor_id, reason=plan.lock_reason,
+            previous_state={"status": old_st}, new_state={"status": ShiftPlanStatus.LOCKED.value},
+        )
+        record_roster_audit(self.db, company_id=company_id, actor_id=actor_id, entity_type="shift_plan", entity_id=str(plan.id), action="PLAN_LOCKED", reason=plan.lock_reason)
+        await self.db.commit()
+        return await self.get_plan(plan.id, company_id)
+
+    async def unlock_plan(
+        self,
+        plan_id: uuid.UUID,
+        company_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        *,
+        reason: str,
+        expected_version: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        if not (reason and reason.strip()):
+            raise AppException(message="Explicit reason is required to unlock a locked roster plan (R20/R32).", status_code=400)
+        plan = await self._lock_plan(plan_id, company_id, expected_version=expected_version)
+        if plan.status != ShiftPlanStatus.LOCKED:
+            raise AppException(message="Only LOCKED plans can be unlocked.", status_code=409)
+        now = datetime.now(timezone.utc)
+        plan.status = ShiftPlanStatus.PUBLISHED
+        plan.unlocked_by = actor_id
+        plan.unlocked_at = now
+        plan.unlock_reason = reason.strip()
+        plan.version = int(plan.version or 1) + 1
+        plan.updated_by = actor_id
+        plan.updated_at = now
+        await self._add_revision_async(
+            company_id=company_id, plan_id=plan.id, action="PLAN_UNLOCKED", actor_id=actor_id, reason=reason.strip(),
+            previous_state={"status": ShiftPlanStatus.LOCKED.value}, new_state={"status": ShiftPlanStatus.PUBLISHED.value},
+        )
+        record_roster_audit(self.db, company_id=company_id, actor_id=actor_id, entity_type="shift_plan", entity_id=str(plan.id), action="PLAN_UNLOCKED", reason=reason.strip())
+        await self.db.commit()
+        return await self.get_plan(plan.id, company_id)
+
+    async def revise_plan(
+        self,
+        plan_id: uuid.UUID,
+        company_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        *,
+        reason: str,
+        expected_version: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        if not (reason and reason.strip()):
+            raise AppException(message="Revision reason is required to revise a published roster plan (R20).", status_code=400)
+        plan = await self._lock_plan(plan_id, company_id, expected_version=expected_version)
+        if plan.status != ShiftPlanStatus.PUBLISHED:
+            raise AppException(message=f"Only PUBLISHED plans can be transitioned to REVISED (current: {plan.status.value}).", status_code=409)
+        now = datetime.now(timezone.utc)
+        plan.status = ShiftPlanStatus.REVISED
+        plan.version = int(plan.version or 1) + 1
+        plan.updated_by = actor_id
+        plan.updated_at = now
+        await self._add_revision_async(
+            company_id=company_id, plan_id=plan.id, action="PLAN_REVISED", actor_id=actor_id, reason=reason.strip(),
+            previous_state={"status": ShiftPlanStatus.PUBLISHED.value, "snapshot": plan.published_snapshot_json},
+            new_state={"status": ShiftPlanStatus.REVISED.value},
+        )
+        record_roster_audit(self.db, company_id=company_id, actor_id=actor_id, entity_type="shift_plan", entity_id=str(plan.id), action="PLAN_REVISED", reason=reason.strip())
+        await self.db.commit()
+        return await self.get_plan(plan.id, company_id)
+
+    async def _lock_plan(
+        self, plan_id: uuid.UUID, company_id: uuid.UUID, *, expected_version: Optional[int] = None
+    ) -> ShiftPlan:
+        plan = (
+            await self.db.execute(
+                select(ShiftPlan).where(ShiftPlan.id == plan_id, ShiftPlan.company_id == company_id).with_for_update()
+            )
+        ).scalars().first()
+        if not plan:
+            raise AppException(message="Roster plan not found.", status_code=404)
+        if expected_version is not None and int(plan.version or 1) != expected_version:
+            raise AppException(
+                message=f"Stale plan version (expected {expected_version}, current {plan.version}). Reload and retry.",
+                status_code=409,
+            )
+        return plan
 
     async def archive_plan(
         self,
@@ -469,7 +748,7 @@ class RosterService:
         plan.updated_by = actor_id
         plan.updated_at = datetime.now(timezone.utc)
 
-        self._add_revision(
+        await self._add_revision_async(
             company_id=company_id,
             plan_id=plan.id,
             action="PLAN_ARCHIVED",
@@ -477,6 +756,17 @@ class RosterService:
             reason=reason,
             previous_state={"status": old_status},
             new_state={"status": ShiftPlanStatus.ARCHIVED.value},
+        )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=actor_id,
+            entity_type="shift_plan",
+            entity_id=str(plan.id),
+            action="PLAN_ARCHIVED",
+            previous_values={"status": old_status},
+            new_values={"status": ShiftPlanStatus.ARCHIVED.value},
+            reason=reason,
         )
         self.db.add(
             create_audit_entry(
@@ -587,7 +877,11 @@ class RosterService:
             shift_obj, shift_type, start_time, end_time, break_duration_minutes
         )
 
-        if publish_immediately and (actor_role or "").lower() not in {"super_admin", "owner", "admin", "company_admin", "hr_admin"}:
+        if publish_immediately and canonical_roster_role({"role": actor_role}) not in {
+            RoleEnum.ORG_OWNER.value,
+            RoleEnum.HR_ADMIN.value,
+            RoleEnum.IT_ADMIN.value,
+        }:
             raise AppException(message="Only administrators may publish roster entries immediately.", status_code=403)
 
         plan = await self._resolve_target_plan(
@@ -599,11 +893,12 @@ class RosterService:
         )
 
         ctx = await self._load_validation_context(company_id, [employee_id], shift_date, shift_date)
-        existing_same_plan = next(
-            (e for e in ctx["existing_by_emp_date"].get((employee_id, shift_date), []) if e.plan_id == plan.id),
-            None,
-        )
-        if existing_same_plan and not replace_existing:
+        same_plan_entries = [
+            e for e in ctx["existing_by_emp_date"].get((employee_id, shift_date), []) if e.plan_id == plan.id and e.cancelled_at is None
+        ]
+        existing_same_plan = same_plan_entries[0] if same_plan_entries else None
+        allow_split = bool(plan.allow_split_shifts or getattr(shift_obj, "split_shift_allowed", False))
+        if existing_same_plan and not replace_existing and not allow_split:
             raise AppException(
                 message="Roster entry already exists for this employee on this date. Use PUT /rosters/{id} or set replace_existing=true.",
                 status_code=409,
@@ -624,8 +919,29 @@ class RosterService:
         )
         self._enforce_conflicts(conflicts, override_conflict=override_conflict)
 
+        # R26/R27/R28 Compliance validation when RosterPolicy defines limits
+        comp_tz = await get_company_tz(self.db, str(company_id))
+        emp_tz = await get_employee_tz(self.db, emp, fallback_company_tz=comp_tz)
+        emp_pol = select_policy_for_employee(ctx["policy_map"], company_id, branch_id=emp.branch_id, department_id=emp.department_id)
+        await RosterComplianceEngine(self.db).validate_employee_day_compliance(
+            company_id=company_id,
+            employee=emp,
+            shift_date=shift_date,
+            start_t=s_time,
+            end_t=e_time,
+            break_minutes=int(brk_mins or 0),
+            shift_type=st_enum,
+            policy=emp_pol,
+            tz=emp_tz,
+            exclude_entry_id=existing_same_plan.id if existing_same_plan and replace_existing else None,
+            allow_override=override_conflict,
+            override_reason=override_reason,
+            actor_claims={"role": actor_role} if actor_role else None,
+            actor_id=actor_id,
+        )
+
         approval = EntryApprovalStatus.APPROVED if publish_immediately else EntryApprovalStatus.PENDING
-        pub_active = bool(publish_immediately and plan.status == ShiftPlanStatus.PUBLISHED and not plan.allow_split_shifts)
+        pub_active = bool(publish_immediately and plan.status == ShiftPlanStatus.PUBLISHED)
 
         if existing_same_plan and replace_existing:
             prev_snap = self._entry_snapshot(existing_same_plan)
@@ -645,12 +961,16 @@ class RosterService:
             existing_same_plan.version = int(existing_same_plan.version or 1) + 1
             existing_same_plan.updated_by = actor_id
             existing_same_plan.updated_at = datetime.now(timezone.utc)
+            self._apply_entry_snapshot_metadata(
+                existing_same_plan, shift_obj, emp_tz, ctx["versions_by_shift"].get(shift_id, []) if shift_id else []
+            )
             entry = existing_same_plan
             action_label = "ENTRY_REPLACED"
-            self._add_revision(
+            await self._add_revision_async(
                 company_id=company_id,
                 plan_id=plan.id,
                 entry_id=entry.id,
+                employee_id=emp.id,
                 action=action_label,
                 actor_id=actor_id,
                 reason=override_reason,
@@ -658,11 +978,13 @@ class RosterService:
                 new_state=self._entry_snapshot(entry),
             )
         else:
+            next_split_idx = (max((e.split_index for e in same_plan_entries), default=0) + 1) if (allow_split and same_plan_entries) else 1
             entry = ShiftPlanEntry(
                 plan_id=plan.id,
                 company_id=company_id,
                 employee_id=employee_id,
                 shift_date=shift_date,
+                split_index=next_split_idx,
                 shift_type=st_enum,
                 shift_id=shift_id,
                 start_time=s_time,
@@ -676,21 +998,38 @@ class RosterService:
                 override_reason=override_reason if override_conflict else None,
                 approved_by=actor_id if publish_immediately else None,
                 approved_at=datetime.now(timezone.utc) if publish_immediately else None,
+                source="MANUAL",
                 version=1,
                 created_by=actor_id,
                 updated_by=actor_id,
             )
+            self._apply_entry_snapshot_metadata(
+                entry, shift_obj, emp_tz, ctx["versions_by_shift"].get(shift_id, []) if shift_id else []
+            )
             self.db.add(entry)
             await self.db.flush()
-            self._add_revision(
+            await self._add_revision_async(
                 company_id=company_id,
                 plan_id=plan.id,
                 entry_id=entry.id,
+                employee_id=emp.id,
                 action="ENTRY_CREATED",
                 actor_id=actor_id,
                 reason=override_reason,
                 new_state=self._entry_snapshot(entry),
             )
+
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=actor_id,
+            employee_id=emp.id,
+            entity_type="shift_plan_entry",
+            entity_id=str(entry.id),
+            action="ENTRY_REPLACED" if (existing_same_plan and replace_existing) else "ENTRY_CREATED",
+            new_values=self._entry_snapshot(entry),
+            reason=override_reason,
+        )
 
         if pub_active and emp.user_id:
             await self._notify_roster_users(
@@ -700,6 +1039,9 @@ class RosterService:
                 notif_type="ROSTER_UPDATED",
                 title="Shift Roster Updated",
                 body=f"A {st_enum.value} shift has been published for you on {shift_date.isoformat()}.",
+                dedupe_key=f"entry:{entry.id}:v{entry.version}",
+                entity_type="shift_plan_entry",
+                entity_id=str(entry.id),
             )
 
         try:
@@ -747,8 +1089,13 @@ class RosterService:
             raise AppException(message="Roster entry not found.", status_code=404)
         entry, plan = row
 
-        if plan.status == ShiftPlanStatus.ARCHIVED:
-            raise AppException(message="Cannot modify entries inside an archived roster plan.", status_code=409)
+        if plan.status in (ShiftPlanStatus.ARCHIVED, ShiftPlanStatus.LOCKED):
+            raise AppException(message=f"Cannot modify entries inside a {plan.status.value.lower()} roster plan (R20).", status_code=409)
+        if plan.status == ShiftPlanStatus.PUBLISHED and not ((reason and reason.strip()) or (override_reason and override_reason.strip())):
+            raise AppException(
+                message="Published roster modifications require an explicit revision reason (R20).",
+                status_code=400,
+            )
         if expected_version is not None and int(entry.version or 1) != expected_version:
             raise AppException(
                 message=f"Stale roster entry version (expected {expected_version}, current {entry.version}).",
@@ -826,16 +1173,34 @@ class RosterService:
         entry.version = int(entry.version or 1) + 1
         entry.updated_by = actor_id
         entry.updated_at = datetime.now(timezone.utc)
+        comp_tz = await get_company_tz(self.db, str(company_id))
+        emp_tz = await get_employee_tz(self.db, emp, fallback_company_tz=comp_tz)
+        self._apply_entry_snapshot_metadata(
+            entry, shift_obj, emp_tz, ctx["versions_by_shift"].get(target_shift_id, []) if target_shift_id else []
+        )
 
-        self._add_revision(
+        await self._add_revision_async(
             company_id=company_id,
             plan_id=plan.id,
             entry_id=entry.id,
+            employee_id=emp.id,
             action="ENTRY_UPDATED",
             actor_id=actor_id,
             reason=override_reason or reason,
             previous_state=prev_snap,
             new_state=self._entry_snapshot(entry),
+        )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=actor_id,
+            employee_id=emp.id,
+            entity_type="shift_plan_entry",
+            entity_id=str(entry.id),
+            action="ENTRY_UPDATED",
+            previous_values=prev_snap,
+            new_values=self._entry_snapshot(entry),
+            reason=override_reason or reason,
         )
         if entry.is_published_active and emp.user_id:
             await self._notify_roster_users(
@@ -845,6 +1210,9 @@ class RosterService:
                 notif_type="ROSTER_UPDATED",
                 title="Published Roster Entry Updated",
                 body=f"Your roster entry for {entry.shift_date.isoformat()} was updated ({st_enum.value}).",
+                dedupe_key=f"entry_upd:{entry.id}:v{entry.version}",
+                entity_type="shift_plan_entry",
+                entity_id=str(entry.id),
             )
 
         try:
@@ -926,7 +1294,7 @@ class RosterService:
         if override_conflict:
             entry.is_override = True
             entry.override_reason = override_reason
-        if plan.status == ShiftPlanStatus.PUBLISHED and not plan.allow_split_shifts:
+        if plan.status == ShiftPlanStatus.PUBLISHED:
             entry.is_published_active = True
         if note:
             entry.notes = f"{entry.notes} | Approved: {note}".strip(" |") if entry.notes else note
@@ -934,15 +1302,30 @@ class RosterService:
         entry.updated_by = reviewer_id
         entry.updated_at = datetime.now(timezone.utc)
 
-        self._add_revision(
+        await self._add_revision_async(
             company_id=company_id,
             plan_id=plan.id,
             entry_id=entry.id,
+            employee_id=emp.id,
             action="ENTRY_APPROVED",
             actor_id=reviewer_id,
+            approval_by=reviewer_id,
+            approved_at=entry.approved_at,
             reason=override_reason or note,
             previous_state=prev_snap,
             new_state=self._entry_snapshot(entry),
+        )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=reviewer_id,
+            employee_id=emp.id,
+            entity_type="shift_plan_entry",
+            entity_id=str(entry.id),
+            action="ENTRY_APPROVED",
+            previous_values=prev_snap,
+            new_values=self._entry_snapshot(entry),
+            reason=override_reason or note,
         )
         if plan.status == ShiftPlanStatus.PUBLISHED and emp.user_id:
             await self._notify_roster_users(
@@ -952,6 +1335,9 @@ class RosterService:
                 notif_type="ROSTER_APPROVED",
                 title="Roster Schedule Approved",
                 body=f"Your roster assignment for {entry.shift_date.isoformat()} is now approved and active.",
+                dedupe_key=f"entry_app:{entry.id}:v{entry.version}",
+                entity_type="shift_plan_entry",
+                entity_id=str(entry.id),
             )
 
         try:
@@ -1012,15 +1398,28 @@ class RosterService:
         entry.updated_by = reviewer_id
         entry.updated_at = datetime.now(timezone.utc)
 
-        self._add_revision(
+        await self._add_revision_async(
             company_id=company_id,
             plan_id=plan.id,
             entry_id=entry.id,
+            employee_id=entry.employee_id,
             action="ENTRY_REJECTED",
             actor_id=reviewer_id,
             reason=reason,
             previous_state=prev_snap,
             new_state=self._entry_snapshot(entry),
+        )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=reviewer_id,
+            employee_id=entry.employee_id,
+            entity_type="shift_plan_entry",
+            entity_id=str(entry.id),
+            action="ENTRY_REJECTED",
+            previous_values=prev_snap,
+            new_values=self._entry_snapshot(entry),
+            reason=reason,
         )
         if emp and emp.user_id:
             await self._notify_roster_users(
@@ -1030,6 +1429,9 @@ class RosterService:
                 notif_type="ROSTER_REJECTED",
                 title="Roster Entry Rejected",
                 body=f"Your roster entry for {entry.shift_date.isoformat()} was rejected: {reason}",
+                dedupe_key=f"entry_rej:{entry.id}:v{entry.version}",
+                entity_type="shift_plan_entry",
+                entity_id=str(entry.id),
             )
 
         await self.db.commit()
@@ -1055,8 +1457,8 @@ class RosterService:
         if not row:
             raise AppException(message="Roster entry not found.", status_code=404)
         entry, plan = row
-        if plan.status == ShiftPlanStatus.ARCHIVED:
-            raise AppException(message="Cannot delete entries from an archived roster plan.", status_code=409)
+        if plan.status in (ShiftPlanStatus.ARCHIVED, ShiftPlanStatus.LOCKED):
+            raise AppException(message=f"Cannot delete entries from a {plan.status.value.lower()} roster plan (R20).", status_code=409)
 
         await assert_attendance_period_editable(self.db, company_id, entry.shift_date, action="delete roster entry")
 
@@ -1076,13 +1478,24 @@ class RosterService:
                 status_code=409,
             )
 
-        self._add_revision(
+        await self._add_revision_async(
             company_id=company_id,
             plan_id=plan.id,
             entry_id=None,
+            employee_id=entry.employee_id,
             action="ENTRY_DELETED",
             actor_id=actor_id,
             previous_state=self._entry_snapshot(entry),
+        )
+        record_roster_audit(
+            self.db,
+            company_id=company_id,
+            actor_id=actor_id,
+            employee_id=entry.employee_id,
+            entity_type="shift_plan_entry",
+            entity_id=str(entry.id),
+            action="ENTRY_DELETED",
+            previous_values=self._entry_snapshot(entry),
         )
         await self.db.delete(entry)
         await self.db.commit()
@@ -1117,7 +1530,11 @@ class RosterService:
         partial_mode: bool = False,
         actor_role: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if publish_immediately and (actor_role or "").lower() not in {"super_admin", "owner", "admin", "company_admin", "hr_admin"}:
+        if publish_immediately and canonical_roster_role({"role": actor_role}) not in {
+            RoleEnum.ORG_OWNER.value,
+            RoleEnum.HR_ADMIN.value,
+            RoleEnum.IT_ADMIN.value,
+        }:
             raise AppException(message="Only administrators may publish bulk rosters immediately.", status_code=403)
 
         if dates:
@@ -1179,7 +1596,11 @@ class RosterService:
         partial_mode: bool = False,
         actor_role: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if publish_immediately and (actor_role or "").lower() not in {"super_admin", "owner", "admin", "company_admin", "hr_admin"}:
+        if publish_immediately and canonical_roster_role({"role": actor_role}) not in {
+            RoleEnum.ORG_OWNER.value,
+            RoleEnum.HR_ADMIN.value,
+            RoleEnum.IT_ADMIN.value,
+        }:
             raise AppException(message="Only administrators may publish imported rosters immediately.", status_code=403)
 
         filename = (file.filename or "").lower()
@@ -1415,17 +1836,17 @@ class RosterService:
         dates = [r["shift_date"] for r in rows]
         min_d, max_d = min(dates), max(dates)
 
-        # Lock target employees and load validation context in fixed queries (zero N+1)
+        # Lock target employees in deterministic UUID order (R19) and load validation context
         emp_rows = list(
             (
                 await self.db.execute(
                     select(Employee)
                     .where(
-                        Employee.id.in_(emp_ids),
+                        Employee.id.in_(sorted(set(emp_ids))),
                         Employee.company_id == company_id,
                         Employee.is_deleted == False,
-                        Employee.is_active == True,
                     )
+                    .order_by(Employee.id.asc())
                     .with_for_update()
                 )
             ).scalars().all()
@@ -1553,12 +1974,18 @@ class RosterService:
 
         approval = EntryApprovalStatus.APPROVED if publish_immediately else EntryApprovalStatus.PENDING
         now = datetime.now(timezone.utc)
+        comp_tz = await get_company_tz(self.db, str(company_id))
+        tz_cache: Dict[uuid.UUID, Any] = {}
         for r, target_plan, existing_same_plan, emp in accepted_rows:
             affected_plan_ids.add(target_plan.id)
+            if emp.id not in tz_cache:
+                tz_cache[emp.id] = await get_employee_tz(self.db, emp, fallback_company_tz=comp_tz)
+            emp_tz = tz_cache[emp.id]
+            sh_obj = ctx["shifts_by_id"].get(r["shift_id"]) if r["shift_id"] else None
+            ver_list = ctx["versions_by_shift"].get(r["shift_id"], []) if r["shift_id"] else []
             pub_active = bool(
                 publish_immediately
                 and target_plan.status == ShiftPlanStatus.PUBLISHED
-                and not target_plan.allow_split_shifts
             )
             if existing_same_plan is not None and replace_existing:
                 existing_same_plan.shift_type = r["shift_type"]
@@ -1577,6 +2004,7 @@ class RosterService:
                 existing_same_plan.version = int(existing_same_plan.version or 1) + 1
                 existing_same_plan.updated_by = actor_id
                 existing_same_plan.updated_at = now
+                self._apply_entry_snapshot_metadata(existing_same_plan, sh_obj, emp_tz, ver_list)
                 updated += 1
             else:
                 entry = ShiftPlanEntry(
@@ -1597,10 +2025,12 @@ class RosterService:
                     override_reason=r["override_reason"] if r["override_conflict"] else None,
                     approved_by=actor_id if publish_immediately else None,
                     approved_at=now if publish_immediately else None,
+                    source="BULK_IMPORT",
                     version=1,
                     created_by=actor_id,
                     updated_by=actor_id,
                 )
+                self._apply_entry_snapshot_metadata(entry, sh_obj, emp_tz, ver_list)
                 self.db.add(entry)
                 created += 1
 
@@ -1609,13 +2039,23 @@ class RosterService:
 
         if created or updated:
             for pid in affected_plan_ids:
-                self._add_revision(
+                await self._add_revision_async(
                     company_id=company_id,
                     plan_id=pid,
                     action="BULK_IMPORT",
                     actor_id=actor_id,
+                    affected_employee_ids=[str(eid) for eid in emp_by_id.keys()],
                     new_state={"created": created, "updated": updated, "publish_immediately": publish_immediately},
                 )
+            record_roster_audit(
+                self.db,
+                company_id=company_id,
+                actor_id=actor_id,
+                entity_type="shift_plan",
+                entity_id=str(next(iter(affected_plan_ids))),
+                action="ROSTER_BULK_SAVED",
+                new_values={"created": created, "updated": updated, "failed": len(errors_list)},
+            )
             self.db.add(
                 create_audit_entry(
                     action="ROSTER_BULK_SAVED",
@@ -1634,6 +2074,9 @@ class RosterService:
                     notif_type="ROSTER_PUBLISHED",
                     title="Work Schedule Updated",
                     body=f"Your roster between {min_d.isoformat()} and {max_d.isoformat()} has been updated.",
+                    dedupe_key=f"bulk_pub:{next(iter(affected_plan_ids))}:{min_d}:{max_d}:{now.timestamp():.0f}",
+                    entity_type="shift_plan",
+                    entity_id=str(next(iter(affected_plan_ids))),
                 )
 
         try:
@@ -1674,8 +2117,12 @@ class RosterService:
         include_drafts: bool = False,
         page: int = 1,
         limit: int = 50,
+        *,
+        allowed_employee_ids: Optional[set[uuid.UUID]] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        """List roster entries using batch Shift + Manager lookups (zero N+1)."""
+        """List roster entries using batch Shift + Manager lookups (zero N+1) with optional team scope."""
+        if allowed_employee_ids is not None and not allowed_employee_ids:
+            return [], 0
         stmt = (
             select(ShiftPlanEntry, Employee, ShiftPlan)
             .join(Employee, ShiftPlanEntry.employee_id == Employee.id)
@@ -1683,8 +2130,11 @@ class RosterService:
             .where(
                 ShiftPlanEntry.company_id == company_id,
                 Employee.company_id == company_id,
+                ShiftPlanEntry.cancelled_at.is_(None),
             )
         )
+        if allowed_employee_ids is not None:
+            stmt = stmt.where(ShiftPlanEntry.employee_id.in_(list(allowed_employee_ids)))
         if date_from:
             stmt = stmt.where(ShiftPlanEntry.shift_date >= date_from)
         if date_to:
@@ -1889,8 +2339,8 @@ class RosterService:
             ).scalars().first()
             if not plan:
                 raise AppException(message="Roster plan not found.", status_code=404)
-            if plan.status == ShiftPlanStatus.ARCHIVED:
-                raise AppException(message="Cannot add entries to an archived roster plan.", status_code=409)
+            if plan.status in (ShiftPlanStatus.ARCHIVED, ShiftPlanStatus.LOCKED):
+                raise AppException(message=f"Cannot add entries to a {plan.status.value.lower()} roster plan.", status_code=409)
             if not (plan.period_start <= shift_date <= plan.period_end):
                 raise AppException(
                     message=f"Date {shift_date.isoformat()} falls outside plan window ({plan.period_start.isoformat()}..{plan.period_end.isoformat()}).",
@@ -2009,13 +2459,41 @@ class RosterService:
             ).scalars().all()
         }
         default_shift = next((s for s in shifts_by_id.values() if s.is_default), None)
+        versions_by_shift: Dict[uuid.UUID, List[ShiftVersion]] = {}
+        if shifts_by_id:
+            for v in (
+                await self.db.execute(
+                    select(ShiftVersion)
+                    .where(ShiftVersion.company_id == company_id, ShiftVersion.shift_id.in_(list(shifts_by_id.keys())))
+                    .order_by(ShiftVersion.effective_from.desc(), ShiftVersion.version_number.desc())
+                )
+            ).scalars().all():
+                versions_by_shift.setdefault(v.shift_id, []).append(v)
+
+        policy_map = await preload_roster_policies(self.db, company_id)
+        exit_map = await load_active_exit_map(self.db, company_id, emp_ids)
+        weekly_off_map: Dict[uuid.UUID, List[EmployeeWeeklyOffSchedule]] = {}
+        if emp_ids:
+            for ws in (
+                await self.db.execute(
+                    select(EmployeeWeeklyOffSchedule).where(
+                        EmployeeWeeklyOffSchedule.company_id == company_id,
+                        EmployeeWeeklyOffSchedule.employee_id.in_(emp_ids),
+                        EmployeeWeeklyOffSchedule.is_active == True,  # noqa: E712
+                        EmployeeWeeklyOffSchedule.effective_from <= win_end,
+                        or_(EmployeeWeeklyOffSchedule.effective_to.is_(None), EmployeeWeeklyOffSchedule.effective_to >= win_start),
+                    )
+                    .order_by(EmployeeWeeklyOffSchedule.effective_from.desc())
+                )
+            ).scalars().all():
+                weekly_off_map.setdefault(ws.employee_id, []).append(ws)
 
         cs_wd = (
             await self.db.execute(
                 select(CompanySettings.working_days).where(CompanySettings.company_id == company_id)
             )
         ).scalar_one_or_none()
-        company_working_days = _normalize_working_days(cs_wd)
+        company_working_days = _normalize_working_days(cs_wd) if cs_wd else None
 
         # Mandatory non-archived holidays (plus legacy Holiday table scoped strictly by company_id)
         hc_rows = list(
@@ -2040,15 +2518,16 @@ class RosterService:
         ).scalars().all()
         legacy_hols_by_date: Dict[date, str] = {h.holiday_date: h.name for h in legacy_h_rows if h.holiday_date}
 
-        # Approved LeaveRequests overlapping [start_d, end_d]
-        leaves_by_emp: Dict[uuid.UUID, List[Tuple[date, date, str]]] = {}
-        for lid, ls, le, lt in (
+        # Approved LeaveRequests overlapping [start_d, end_d] (incl. HALF_DAY / FIRST_HALF / SECOND_HALF)
+        leaves_by_emp: Dict[uuid.UUID, List[Tuple[date, date, str, str]]] = {}
+        for lid, ls, le, lt, dur in (
             await self.db.execute(
                 select(
                     LeaveRequest.employee_id,
                     LeaveRequest.start_date,
                     LeaveRequest.end_date,
                     LeaveRequest.leave_type,
+                    LeaveRequest.duration_type,
                 ).where(
                     LeaveRequest.employee_id.in_(emp_ids),
                     func.upper(LeaveRequest.status) == "APPROVED",
@@ -2057,7 +2536,7 @@ class RosterService:
                 )
             )
         ).all():
-            leaves_by_emp.setdefault(lid, []).append((ls, le, lt or "Approved Leave"))
+            leaves_by_emp.setdefault(lid, []).append((ls, le, lt or "Approved Leave", (dur or "FULL_DAY").upper()))
 
         # Finalized / verified Attendance rows on [start_d, end_d]
         locked_att: set[Tuple[uuid.UUID, date]] = set(
@@ -2088,7 +2567,11 @@ class RosterService:
             "plan_by_id": plan_by_id,
             "assigns_by_emp": assigns_by_emp,
             "shifts_by_id": shifts_by_id,
+            "versions_by_shift": versions_by_shift,
             "default_shift": default_shift,
+            "policy_map": policy_map,
+            "exit_map": exit_map,
+            "weekly_off_map": weekly_off_map,
             "company_working_days": company_working_days,
             "hc_rows": hc_rows,
             "legacy_hols_by_date": legacy_hols_by_date,
@@ -2115,6 +2598,16 @@ class RosterService:
     ) -> List[Dict[str, Any]]:
         conflicts: List[Dict[str, Any]] = []
         is_working = shift_type_val not in {t.value for t in _OFF_SHIFT_TYPES}
+        pol = select_policy_for_employee(
+            ctx["policy_map"], company_id, branch_id=getattr(emp, "branch_id", None), department_id=getattr(emp, "department_id", None)
+        )
+
+        # 0) Employee scheduling eligibility (inactive, suspended, pre-joining, exited R29/R36)
+        elig_ok, elig_msg = evaluate_employee_eligibility(
+            emp, shift_date, policy=pol, exit_record=ctx["exit_map"].get(emp.id)
+        )
+        if not elig_ok:
+            conflicts.append({"code": "INELIGIBLE_EMPLOYEE", "hard_block": True, "message": elig_msg or "Employee ineligible for scheduling."})
 
         # 1) Payroll cutoff lock (hard block)
         lock_reason = ctx["period_cache"].get(shift_date)
@@ -2140,12 +2633,17 @@ class RosterService:
             if e.id != exclude_entry_id
             and (e.approval_status != EntryApprovalStatus.REJECTED)
         ]
-        allow_split = bool(plan and plan.allow_split_shifts)
+        allow_split = bool((plan and plan.allow_split_shifts) or pol.allow_split_shifts)
+        target_sh_obj = ctx["shifts_by_id"].get(shift_id) if shift_id else None
+        if allow_split and target_sh_obj is not None and not getattr(target_sh_obj, "split_shift_allowed", False) and not (plan and plan.allow_split_shifts):
+            allow_split = False
         for ex in same_day_entries:
+            if ex.cancelled_at is not None:
+                continue
             ex_plan = ctx["plan_by_id"].get(ex.plan_id)
             is_authoritative_other = (
                 ex_plan is not None
-                and ex_plan.status == ShiftPlanStatus.PUBLISHED
+                and ex_plan.status in (ShiftPlanStatus.PUBLISHED, ShiftPlanStatus.LOCKED)
                 and ex.approval_status == EntryApprovalStatus.APPROVED
             )
             if not allow_split and not ignore_duplicate:
@@ -2164,6 +2662,20 @@ class RosterService:
                         "message": f"Split-shift window overlaps existing entry ({ex.start_time.strftime('%H:%M')}-{ex.end_time.strftime('%H:%M')}).",
                     })
                     break
+                # Check minimum gap between split shifts if configured
+                gap_req = int(pol.min_split_gap_minutes or 0)
+                if gap_req > 0:
+                    s1_m, e1_m = start_t.hour * 60 + start_t.minute, end_t.hour * 60 + end_t.minute
+                    s2_m, e2_m = ex.start_time.hour * 60 + ex.start_time.minute, ex.end_time.hour * 60 + ex.end_time.minute
+                    if e1_m > s1_m and e2_m > s2_m:
+                        gap = (s1_m - e2_m) if s1_m >= e2_m else (s2_m - e1_m)
+                        if gap < gap_req:
+                            conflicts.append({
+                                "code": "SPLIT_SHIFT_GAP_TOO_SMALL",
+                                "hard_block": True,
+                                "message": f"Split shift gap ({gap}m) is below required minimum {gap_req}m.",
+                            })
+                            break
 
         # 4) Cross-midnight overlap with previous day (shift_date - 1) & next day (shift_date + 1)
         if is_working and start_t and end_t:
@@ -2282,12 +2794,14 @@ class RosterService:
                     "message": f"{shift_date.isoformat()} is mandatory holiday '{hol_hit}'. Pass override_conflict=true with override_reason to schedule holiday work.",
                 })
 
-            for ls, le, ltype in ctx["leaves_by_emp"].get(emp.id, []):
+            for ls, le, ltype, dur in ctx["leaves_by_emp"].get(emp.id, []):
                 if ls <= shift_date <= le:
+                    is_half = dur in {"HALF_DAY", "FIRST_HALF", "SECOND_HALF"}
+                    # Half-day leave allows partial afternoon/morning shift scheduling only when non-overlapping!
                     conflicts.append({
-                        "code": "APPROVED_LEAVE_CONFLICT",
-                        "hard_block": False,
-                        "message": f"Employee has approved leave ({ltype}) on {shift_date.isoformat()}.",
+                        "code": "APPROVED_HALF_DAY_LEAVE_CONFLICT" if is_half else "APPROVED_LEAVE_CONFLICT",
+                        "hard_block": bool(pol.leave_conflict_mode == "BLOCK" and not is_half and not ignore_duplicate),
+                        "message": f"Employee has approved {dur.lower().replace('_', ' ')} leave ({ltype}) on {shift_date.isoformat()}.",
                     })
                     break
 
@@ -2305,8 +2819,20 @@ class RosterService:
                     if eff_assign
                     else (ctx["shifts_by_id"].get(emp.shift_id) if emp.shift_id else ctx["default_shift"])
                 )
-            eff_wd = _normalize_working_days(target_shift.working_days) if target_shift else ctx["company_working_days"]
-            if shift_date.strftime("%a") not in eff_wd:
+            ws_list = ctx["weekly_off_map"].get(emp.id, [])
+            is_wo_day = False
+            for ws in ws_list:
+                if ws.effective_from <= shift_date and (ws.effective_to is None or ws.effective_to >= shift_date):
+                    is_wo_day = evaluate_weekly_off_schedule(ws, shift_date)
+                    break
+            else:
+                if pol.policy_id is not None and pol.default_weekly_off_days is not None:
+                    is_wo_day = shift_date.weekday() in pol.default_weekly_off_days
+                elif target_shift is not None and target_shift.working_days:
+                    is_wo_day = shift_date.strftime("%a") not in _normalize_working_days(target_shift.working_days)
+                elif ctx["company_working_days"]:
+                    is_wo_day = shift_date.strftime("%a") not in ctx["company_working_days"]
+            if is_wo_day:
                 conflicts.append({
                     "code": "WEEKLY_OFF_CONFLICT",
                     "hard_block": False,
@@ -2315,12 +2841,183 @@ class RosterService:
 
         return conflicts
 
+    async def get_dashboard_summary(
+        self,
+        company_id: uuid.UUID,
+        *,
+        target_date: Optional[date] = None,
+        allowed_employee_ids: Optional[set[uuid.UUID]] = None,
+    ) -> Dict[str, Any]:
+        """Compute aggregate roster dashboard metrics directly from DB independent of pagination (R11)."""
+        tz = await get_company_tz(self.db, str(company_id))
+        ref_date = target_date or company_today(tz)
+        if allowed_employee_ids is not None and not allowed_employee_ids:
+            return {
+                "date": ref_date.isoformat(),
+                "total_employees": 0,
+                "assigned_employees": 0,
+                "unassigned_employees": 0,
+                "published_schedules": 0,
+                "draft_plans": 0,
+                "pending_changes": 0,
+                "pending_swaps": 0,
+                "pending_roster_entries": 0,
+            }
+
+        emp_conds = [
+            Employee.company_id == company_id,
+            Employee.is_deleted == False,
+            Employee.is_active == True,
+            Employee.joining_date <= ref_date,
+        ]
+        if allowed_employee_ids is not None:
+            emp_conds.append(Employee.id.in_(list(allowed_employee_ids)))
+        emp_rows = list((await self.db.execute(select(Employee).where(and_(*emp_conds)))).scalars().all())
+        exit_map = await load_active_exit_map(self.db, company_id, [e.id for e in emp_rows])
+        eligible_emps = [e for e in emp_rows if evaluate_employee_eligibility(e, ref_date, exit_record=exit_map.get(e.id))[0]]
+        total_employees = len(eligible_emps)
+        eligible_ids = [e.id for e in eligible_emps]
+
+        assigned_set: set[uuid.UUID] = set()
+        if eligible_ids:
+            from app.attendance.services.shift_service import ShiftService
+            resolved = await ShiftService(self.db).resolve_for_employees_date(company_id, eligible_emps, ref_date)
+            for eid, rs in resolved.items():
+                if not getattr(rs, "is_unassigned", False) and rs.source != "unassigned":
+                    assigned_set.add(eid)
+
+        published_plans = (
+            await self.db.execute(
+                select(func.count(ShiftPlan.id)).where(
+                    ShiftPlan.company_id == company_id,
+                    cast(ShiftPlan.status, String).in_([ShiftPlanStatus.PUBLISHED.value, ShiftPlanStatus.LOCKED.value]),
+                )
+            )
+        ).scalar() or 0
+        draft_plans = (
+            await self.db.execute(
+                select(func.count(ShiftPlan.id)).where(
+                    ShiftPlan.company_id == company_id,
+                    cast(ShiftPlan.status, String).in_([ShiftPlanStatus.DRAFT.value, ShiftPlanStatus.SUBMITTED.value, ShiftPlanStatus.REVISED.value]),
+                )
+            )
+        ).scalar() or 0
+
+        chg_conds = [ShiftChangeRequest.company_id == company_id, ShiftChangeRequest.status == "PENDING"]
+        swap_conds = [ShiftSwapRequest.company_id == company_id, ShiftSwapRequest.status.in_(["PENDING_PEER", "PENDING_APPROVAL"])]
+        entry_pend_conds = [
+            ShiftPlanEntry.company_id == company_id,
+            ShiftPlanEntry.cancelled_at.is_(None),
+            cast(ShiftPlanEntry.approval_status, String) == EntryApprovalStatus.PENDING.value,
+        ]
+        if allowed_employee_ids is not None:
+            id_list = list(allowed_employee_ids)
+            chg_conds.append(ShiftChangeRequest.employee_id.in_(id_list))
+            swap_conds.append(or_(ShiftSwapRequest.requester_employee_id.in_(id_list), ShiftSwapRequest.target_employee_id.in_(id_list)))
+            entry_pend_conds.append(ShiftPlanEntry.employee_id.in_(id_list))
+
+        pending_changes = (await self.db.execute(select(func.count(ShiftChangeRequest.id)).where(and_(*chg_conds)))).scalar() or 0
+        pending_swaps = (await self.db.execute(select(func.count(ShiftSwapRequest.id)).where(and_(*swap_conds)))).scalar() or 0
+        pending_entries = (await self.db.execute(select(func.count(ShiftPlanEntry.id)).where(and_(*entry_pend_conds)))).scalar() or 0
+
+        return {
+            "date": ref_date.isoformat(),
+            "total_employees": total_employees,
+            "assigned_employees": len(assigned_set),
+            "unassigned_employees": max(0, total_employees - len(assigned_set)),
+            "published_schedules": int(published_plans),
+            "draft_plans": int(draft_plans),
+            "pending_changes": int(pending_changes),
+            "pending_swaps": int(pending_swaps),
+            "pending_roster_entries": int(pending_entries),
+            "pending_total": int(pending_changes) + int(pending_swaps) + int(pending_entries),
+        }
+
     def _enforce_conflicts(self, conflicts: List[Dict[str, Any]], *, override_conflict: bool) -> None:
         if not conflicts:
             return
         blocking = [c for c in conflicts if c["hard_block"] or not override_conflict]
         if blocking:
             raise AppException(message=blocking[0]["message"], status_code=409)
+
+    def _apply_entry_snapshot_metadata(
+        self,
+        entry: ShiftPlanEntry,
+        shift_obj: Optional[Shift],
+        tz: Any,
+        versions: List[ShiftVersion],
+    ) -> None:
+        chosen_ver: Optional[ShiftVersion] = None
+        for v in versions:
+            if v.effective_from <= entry.shift_date and (v.effective_to is None or v.effective_to >= entry.shift_date):
+                chosen_ver = v
+                break
+        if chosen_ver is not None:
+            entry.shift_version_id = chosen_ver.id
+            entry.shift_code = chosen_ver.code
+            entry.shift_name = chosen_ver.name
+            entry.night_premium_percent = chosen_ver.night_premium_percent
+        elif shift_obj is not None:
+            entry.shift_code = shift_obj.code
+            entry.shift_name = shift_obj.name
+            entry.night_premium_percent = shift_obj.night_premium_percent
+
+        if entry.shift_type not in _OFF_SHIFT_TYPES and entry.start_time and entry.end_time:
+            s_u, e_u, gross_m, is_on = RosterComplianceEngine.compute_interval_utc(
+                entry.shift_date, entry.start_time, entry.end_time, tz
+            )
+            entry.effective_start_utc = s_u
+            entry.effective_end_utc = e_u
+            entry.is_overnight = is_on
+            entry.scheduled_gross_minutes = gross_m
+            entry.scheduled_net_minutes = max(0, gross_m - int(entry.break_duration_minutes or 0))
+        entry.is_weekly_off = entry.shift_type in (ShiftType.OFF, ShiftType.WEEKLY_OFF)
+        entry.is_holiday = entry.shift_type == ShiftType.HOLIDAY
+
+    async def _add_revision_async(
+        self,
+        *,
+        company_id: uuid.UUID,
+        plan_id: uuid.UUID,
+        action: str,
+        actor_id: Optional[uuid.UUID],
+        entry_id: Optional[uuid.UUID] = None,
+        employee_id: Optional[uuid.UUID] = None,
+        affected_employee_ids: Optional[List[str]] = None,
+        approval_by: Optional[uuid.UUID] = None,
+        approved_at: Optional[datetime] = None,
+        reason: Optional[str] = None,
+        previous_state: Optional[Dict[str, Any]] = None,
+        new_state: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        max_rev = (
+            await self.db.execute(
+                select(func.coalesce(func.max(ShiftPlanRevision.revision_number), 0)).where(
+                    ShiftPlanRevision.company_id == company_id,
+                    ShiftPlanRevision.plan_id == plan_id,
+                )
+            )
+        ).scalar() or 0
+        next_rev = int(max_rev) + 1
+        self.db.add(
+            ShiftPlanRevision(
+                company_id=company_id,
+                plan_id=plan_id,
+                entry_id=entry_id,
+                employee_id=employee_id,
+                affected_employee_ids=affected_employee_ids,
+                revision_number=next_rev,
+                action=action,
+                actor_id=actor_id,
+                approval_by=approval_by,
+                approved_at=approved_at,
+                correlation_id=get_current_correlation_id(),
+                request_id=get_current_request_id(),
+                reason=reason,
+                previous_data=previous_state,
+                new_data=new_state,
+            )
+        )
 
     def _add_revision(
         self,
@@ -2330,18 +3027,23 @@ class RosterService:
         action: str,
         actor_id: Optional[uuid.UUID],
         entry_id: Optional[uuid.UUID] = None,
+        employee_id: Optional[uuid.UUID] = None,
         reason: Optional[str] = None,
         previous_state: Optional[Dict[str, Any]] = None,
         new_state: Optional[Dict[str, Any]] = None,
+        revision_number: int = 1,
     ) -> None:
         self.db.add(
             ShiftPlanRevision(
                 company_id=company_id,
                 plan_id=plan_id,
                 entry_id=entry_id,
-                revision_number=1,
+                employee_id=employee_id,
+                revision_number=revision_number,
                 action=action,
                 actor_id=actor_id,
+                correlation_id=get_current_correlation_id(),
+                request_id=get_current_request_id(),
                 reason=reason,
                 previous_data=previous_state,
                 new_data=new_state,
@@ -2444,22 +3146,12 @@ class RosterService:
     async def _assert_manager_owns_employee(
         self, company_id: uuid.UUID, manager_user_id: uuid.UUID, target_emp: Employee
     ) -> None:
-        mgr_emp_id = (
-            await self.db.execute(
-                select(Employee.id).where(
-                    Employee.user_id == manager_user_id,
-                    Employee.company_id == company_id,
-                    Employee.is_deleted == False,
-                )
-            )
-        ).scalar_one_or_none()
-        if mgr_emp_id is None or (
-            target_emp.reporting_manager_id != mgr_emp_id and target_emp.manager_id != mgr_emp_id
-        ):
-            raise AppException(
-                message="Managers may only review roster entries for their direct reports.",
-                status_code=403,
-            )
+        await assert_manager_team_scope(
+            self.db,
+            company_id,
+            {"sub": str(manager_user_id), "role": RoleEnum.MANAGER.value},
+            target_emp.id,
+        )
 
     async def _notify_roster_users(
         self,
@@ -2470,8 +3162,26 @@ class RosterService:
         notif_type: str,
         title: str,
         body: str,
+        dedupe_key: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        entity_id: Optional[str] = None,
     ) -> None:
         try:
+            if dedupe_key:
+                await enqueue_roster_notification(
+                    self.db,
+                    company_id=company_id,
+                    event_type=notif_type,
+                    dedupe_key=dedupe_key,
+                    recipient_user_ids=recipient_ids,
+                    title=title,
+                    body=body,
+                    link="/attendance/rosters",
+                    category="attendance",
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    actor_id=actor_id,
+                )
             from app.services import notification_service
             await notification_service.notify(
                 self.db,
@@ -2484,6 +3194,7 @@ class RosterService:
                 body=body,
                 link="/attendance/rosters",
                 actor_id=actor_id,
+                dedupe_key=dedupe_key,
             )
         except Exception as exc:
             logger.warning("Roster notification skipped: %s", exc)

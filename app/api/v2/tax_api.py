@@ -23,6 +23,12 @@ from app.models.payroll import (
 from app.models.employee_tax_info import EmployeeTaxInfo
 from app.services.storage_service import StorageService
 from app.services.payroll.statutory_service import StatutoryService
+from app.services.payroll.tax_regime_resolver import (
+    normalize_tax_regime,
+    record_tax_regime_change_audit,
+    require_tax_election_authorization,
+    resolve_tax_regime,
+)
 
 router = APIRouter(prefix="/tax", tags=["Tax Management"])
 
@@ -88,7 +94,18 @@ async def get_employee_tax_profile(
     hra = float(sal.hra_monthly * 12) if sal and sal.hra_monthly else (float(emp.hra * 12) if emp.hra else 0.0)
     special_allowance = float(sal.special_allowance_monthly * 12) if sal and sal.special_allowance_monthly else max(0.0, annual_ctc - basic - hra)
 
-    selected_regime = (decl.tax_regime if decl and decl.tax_regime else (sal.tax_regime if sal and sal.tax_regime else (emp.tax_regime or "NEW"))).upper()
+    tax_info_res = await db.execute(
+        select(EmployeeTaxInfo).where(EmployeeTaxInfo.employee_id == employee_id)
+    )
+    tax_info = tax_info_res.scalars().first()
+    regime_res = resolve_tax_regime(
+        declaration=decl,
+        tax_info=tax_info,
+        employee=emp,
+        salary_structure=sal,
+        financial_year=fy,
+    )
+    selected_regime = regime_res.regime
     decl_status = (decl.status if decl and decl.status else "PENDING").upper()
 
     sec_80c = float(decl.section_80c) if decl and decl.section_80c else 0.0
@@ -268,11 +285,32 @@ async def run_tax_calculation(
         decl = decl_res.scalars().first()
 
         if not decl:
+            tax_info_e = (
+                await db.execute(
+                    select(EmployeeTaxInfo).where(EmployeeTaxInfo.employee_id == emp.id)
+                )
+            ).scalars().first()
+            sal_e = (
+                await db.execute(
+                    select(SalaryStructure).where(
+                        and_(
+                            SalaryStructure.employee_id == emp.id,
+                            SalaryStructure.is_active == True,
+                        )
+                    )
+                )
+            ).scalars().first()
+            resolved_regime = resolve_tax_regime(
+                tax_info=tax_info_e,
+                employee=emp,
+                salary_structure=sal_e,
+                financial_year=fy,
+            ).regime
             decl = EmployeeInvestmentDeclaration(
                 employee_id=emp.id,
                 company_id=emp.company_id,
                 financial_year=fy,
-                tax_regime=emp.tax_regime or "NEW",
+                tax_regime=resolved_regime,
                 status="PENDING",
             )
             db.add(decl)
@@ -522,7 +560,46 @@ async def upsert_tax_declaration(
         declaration = EmployeeInvestmentDeclaration(employee_id=employee_id, financial_year=fy)
         db.add(declaration)
     declaration.company_id = employee.company_id
-    for key in ("tax_regime", "section_80c", "section_80d", "section_80ccd1b_nps", "home_loan_interest_24b", "section_80g", "hra_claimed", "lta_claimed", "other_deductions", "proof_cutoff_date", "previous_employer_income_paise", "previous_employer_tds_paise", "ytd_tds_paise", "one_time_bonus_paise", "variable_pay_paise"):
+    actor_uuid = None
+    actor_emp_id = None
+    if claims:
+        for ck in ("user_id", "sub"):
+            if claims.get(ck):
+                try:
+                    actor_uuid = uuid.UUID(str(claims[ck]))
+                    break
+                except (ValueError, TypeError):
+                    pass
+        if claims.get("employee_id"):
+            try:
+                actor_emp_id = uuid.UUID(str(claims["employee_id"]))
+            except (ValueError, TypeError):
+                pass
+    old_regime = getattr(declaration, "tax_regime", None) or getattr(employee, "tax_regime", None)
+    requested_regime_raw = body.get("tax_regime", body.get("taxRegime"))
+    if requested_regime_raw is not None:
+        require_tax_election_authorization(
+            actor_role=claims.get("role") if claims else None,
+            actor_employee_id=actor_emp_id,
+            target_employee_id=employee_id,
+        )
+        normalized_regime = normalize_tax_regime(requested_regime_raw)
+        if normalized_regime is None:
+            raise BadRequestException("tax_regime must be 'NEW' or 'OLD'.")
+        declaration.tax_regime = normalized_regime
+        employee.tax_regime = normalized_regime
+        await record_tax_regime_change_audit(
+            db,
+            company_id=employee.company_id,
+            employee_id=employee_id,
+            actor_id=actor_uuid,
+            actor_role=claims.get("role") if claims else None,
+            old_regime=old_regime,
+            new_regime=normalized_regime,
+            financial_year=fy,
+            reason=str(body.get("reason") or "Tax declaration election updated"),
+        )
+    for key in ("section_80c", "section_80d", "section_80ccd1b_nps", "home_loan_interest_24b", "section_80g", "hra_claimed", "lta_claimed", "other_deductions", "proof_cutoff_date", "previous_employer_income_paise", "previous_employer_tds_paise", "ytd_tds_paise", "one_time_bonus_paise", "variable_pay_paise"):
         camel = key.split("_")[0] + "".join(part.title() for part in key.split("_")[1:])
         value = body.get(key, body.get(camel))
         if value is not None and hasattr(declaration, key):
@@ -595,3 +672,104 @@ async def submit_tax_declaration(declaration_id: uuid.UUID, claims: Claims, db: 
     declaration.proof_submitted_at = datetime.now(timezone.utc)
     await db.commit()
     return APIResponse[dict](success=True, message="Declaration submitted for verification.", data={"id": str(declaration.id), "status": declaration.status}, errors=None)
+
+
+@router.put("/regime/{employee_id}", response_model=APIResponse[dict], summary="Update employee tax regime election with RBAC and audit logging")
+@router.post("/regime/{employee_id}", response_model=APIResponse[dict], include_in_schema=False)
+async def update_employee_tax_regime(
+    employee_id: uuid.UUID,
+    claims: Claims,
+    db: DB,
+    body: dict = Body(default={}),
+) -> APIResponse[dict]:
+    company_id = _tenant_company(claims)
+    actor_uuid = None
+    actor_emp_id = None
+    if claims:
+        for ck in ("user_id", "sub"):
+            if claims.get(ck):
+                try:
+                    actor_uuid = uuid.UUID(str(claims[ck]))
+                    break
+                except (ValueError, TypeError):
+                    pass
+        if claims.get("employee_id"):
+            try:
+                actor_emp_id = uuid.UUID(str(claims["employee_id"]))
+            except (ValueError, TypeError):
+                pass
+    require_tax_election_authorization(
+        actor_role=claims.get("role") if claims else None,
+        actor_employee_id=actor_emp_id,
+        target_employee_id=employee_id,
+    )
+    emp_stmt = select(Employee).where(Employee.id == employee_id)
+    if company_id:
+        emp_stmt = emp_stmt.where(Employee.company_id == company_id)
+    employee = (await db.execute(emp_stmt)).scalar_one_or_none()
+    if not employee:
+        raise NotFoundException("Employee not found.")
+
+    raw_regime = body.get("tax_regime", body.get("taxRegime"))
+    try:
+        new_regime = normalize_tax_regime(raw_regime)
+    except ValueError as exc:
+        raise BadRequestException(str(exc)) from exc
+    if new_regime is None:
+        raise BadRequestException("tax_regime must be 'NEW' or 'OLD'.")
+
+    fy = str(body.get("financial_year") or body.get("financialYear") or "2026-2027")
+    tax_info = (
+        await db.execute(select(EmployeeTaxInfo).where(EmployeeTaxInfo.employee_id == employee_id))
+    ).scalars().first()
+    decl = (
+        await db.execute(
+            select(EmployeeInvestmentDeclaration).where(
+                EmployeeInvestmentDeclaration.employee_id == employee_id,
+                EmployeeInvestmentDeclaration.financial_year == fy,
+            )
+        )
+    ).scalar_one_or_none()
+
+    old_regime = resolve_tax_regime(
+        declaration=decl, tax_info=tax_info, employee=employee, financial_year=fy
+    ).regime
+
+    employee.tax_regime = new_regime
+    if tax_info is not None:
+        tax_info.tax_regime = new_regime
+    if decl is not None:
+        decl.tax_regime = new_regime
+    else:
+        decl = EmployeeInvestmentDeclaration(
+            employee_id=employee_id,
+            company_id=employee.company_id,
+            financial_year=fy,
+            tax_regime=new_regime,
+            status="PENDING",
+        )
+        db.add(decl)
+
+    await record_tax_regime_change_audit(
+        db,
+        company_id=employee.company_id,
+        employee_id=employee_id,
+        actor_id=actor_uuid,
+        actor_role=claims.get("role") if claims else None,
+        old_regime=old_regime,
+        new_regime=new_regime,
+        financial_year=fy,
+        reason=str(body.get("reason") or "Tax regime election updated via API"),
+    )
+    await db.commit()
+    return APIResponse[dict](
+        success=True,
+        message=f"Tax regime updated to {new_regime}.",
+        data={
+            "employee_id": str(employee_id),
+            "financial_year": fy,
+            "previous_regime": old_regime,
+            "tax_regime": new_regime,
+        },
+        errors=None,
+    )

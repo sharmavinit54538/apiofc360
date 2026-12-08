@@ -190,7 +190,8 @@ class AIAttendanceService:
         late_rate = round((late_cnt / pres_cnt * 100.0), 1) if pres_cnt > 0 else 0.0
         leave_rate = round(max(0.0, 100.0 - att_rate), 1) if att_rate > 0 else 0.0
         ot_hours = float(kpis.get("overtime_hours", 0.0))
-        ot_rate = round((ot_hours / max(1.0, pres_cnt * 8.0) * 100.0), 1) if pres_cnt > 0 else 0.0
+        expected_shift_hours = float(kpis.get("expected_shift_hours", 0.0))
+        ot_rate = round((ot_hours / expected_shift_hours * 100.0), 1) if (pres_cnt > 0 and expected_shift_hours > 0.0) else 0.0
         shift_compliance = round(max(0.0, 100.0 - (late_rate * 0.8)), 1) if pres_cnt > 0 else 100.0
         policy_violations = int(kpis.get("total_anomalies", 0))
 

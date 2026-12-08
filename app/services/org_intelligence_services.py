@@ -68,13 +68,25 @@ class ShiftPlannerService:
         employees: list,
         constraints: str,
         model: Optional[str] = None,
+        actor_claims: Optional[dict] = None,
     ):
         from fastapi import HTTPException
+        from app.attendance.services.roster_rbac import (
+            assert_manager_team_scope,
+            extract_verified_tenant_context,
+            is_org_wide_roster_operator,
+        )
         from app.models.employee import Employee
         from app.models.shift_plan import EntryApprovalStatus, ShiftPlanSource, ShiftPlanStatus, ShiftType
 
         if period_end < period_start:
             raise HTTPException(status_code=400, detail="period_end must be >= period_start.")
+
+        actor_user_id: Optional[uuid.UUID] = None
+        if actor_claims is not None:
+            actor_user_id, claim_company_id, _ = extract_verified_tenant_context(actor_claims)
+            if claim_company_id != company_id:
+                raise HTTPException(status_code=403, detail="Cross-tenant shift planning is forbidden.")
 
         parsed_emp_ids: list[uuid.UUID] = []
         for raw_id in employees:
@@ -83,19 +95,35 @@ class ShiftPlannerService:
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid employee_id: {raw_id}") from exc
 
-        valid_emp_ids = set(
-            (
-                await self.db.execute(
-                    select(Employee.id).where(
-                        Employee.company_id == company_id,
-                        Employee.id.in_(parsed_emp_ids),
-                        Employee.is_deleted == False,
-                    )
+        emp_rows = (
+            await self.db.execute(
+                select(Employee).where(
+                    Employee.company_id == company_id,
+                    Employee.id.in_(parsed_emp_ids),
+                    Employee.is_deleted == False,
                 )
-            ).scalars().all()
-        )
-        if len(valid_emp_ids) != len(set(parsed_emp_ids)):
+            )
+        ).scalars().all()
+        emp_map = {emp.id: emp for emp in emp_rows}
+        if len(emp_map) != len(set(parsed_emp_ids)):
             raise HTTPException(status_code=404, detail="One or more employees do not belong to this company.")
+
+        ineligible_statuses = {"INACTIVE", "SUSPENDED", "TERMINATED", "RESIGNED", "SEPARATED", "EXITED", "ABSCONDED"}
+        for emp_id, emp in emp_map.items():
+            if not emp.is_active or (emp.employment_status or "").strip().upper() in ineligible_statuses:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Employee {emp_id} is not active/eligible for shift planning ({emp.employment_status}).",
+                )
+            if emp.joining_date and emp.joining_date > period_end:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Employee {emp_id} joining_date ({emp.joining_date}) is after period_end ({period_end}).",
+                )
+            if actor_claims is not None and not is_org_wide_roster_operator(actor_claims):
+                await assert_manager_team_scope(self.db, company_id, actor_claims, emp_id)
+
+        valid_emp_ids = set(emp_map.keys())
 
         period_str = f"{period_start} to {period_end}"
         try:
@@ -115,6 +143,7 @@ class ShiftPlannerService:
             source=ShiftPlanSource.AI,
             status=ShiftPlanStatus.DRAFT,
             version=1,
+            created_by=actor_user_id,
             ai_optimization_notes=data.get("ai_optimization_notes"),
         )
         self.db.add(plan)
@@ -134,6 +163,9 @@ class ShiftPlannerService:
             except ValueError:
                 continue
             if not (period_start <= s_date <= period_end):
+                continue
+            emp_obj = emp_map[emp_id]
+            if emp_obj.joining_date and s_date < emp_obj.joining_date:
                 continue
             if (emp_id, s_date) in seen_pairs:
                 continue

@@ -106,15 +106,27 @@ async def calculate_overtime(
 ) -> APIResponse[dict]:
     _require_payroll_permission(claims, PAYROLL_CALCULATE, PAYROLL_READ)
     co_id = _require_tenant_id(claims)
-    result = await OvertimeSettingService.calculate_overtime_pay(
-        db=db,
-        basic_salary=payload.basic_salary,
-        overtime_hours=payload.overtime_hours,
-        company_id=co_id,
-        ot_type=payload.ot_type,
-        working_days=payload.working_days_in_month or 26,
-        hours_per_day=payload.working_hours_per_day or 8
-    )
+    emp_uuid: Optional[uuid.UUID] = None
+    if payload.employee_id:
+        try:
+            emp_uuid = uuid.UUID(str(payload.employee_id))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid employee_id.") from exc
+    try:
+        result = await OvertimeSettingService.calculate_overtime_pay(
+            db=db,
+            basic_salary=payload.basic_salary,
+            overtime_hours=payload.overtime_hours,
+            company_id=co_id,
+            ot_type=payload.ot_type,
+            working_days=payload.working_days_in_month,
+            hours_per_day=payload.working_hours_per_day,
+            employee_id=emp_uuid,
+            period_month=payload.period_month,
+            period_year=payload.period_year,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return success_response(result, "Overtime payout calculated successfully.")
 
 

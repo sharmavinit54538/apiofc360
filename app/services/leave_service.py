@@ -154,46 +154,36 @@ async def is_working_day(
     check_date: date,
     leave_type: str,
 ) -> bool:
-    """Determine if a date is a working day for the employee considering shift, holidays, and leave policy."""
-    # Get employee's shift
-    shift = await get_employee_shift_calendar(session, employee_id, check_date)
+    """Determine if a date is a working day using the canonical roster & shift resolution service."""
+    from app.attendance.services.shift_service import ShiftService
 
-    # Check if date falls on employee's working days
-    if shift:
-        weekday_abbr = check_date.strftime("%a")[:3]  # Mon, Tue, etc.
-        working_days = shift.working_days or ["Mon", "Tue", "Wed", "Thu", "Fri"]
-        if weekday_abbr not in working_days:
-            return False
-
-    # Check company holidays
-    holiday_stmt = select(HolidayCalendar).where(
-        HolidayCalendar.company_id == company_id,
-        HolidayCalendar.holiday_date == check_date,
-        HolidayCalendar.is_archived.is_(False),
-        or_(
-            HolidayCalendar.branch_id.is_(None),
-            HolidayCalendar.branch_id == select(Employee.branch_id).where(Employee.id == employee_id).scalar_subquery(),
-        ),
-        or_(
-            HolidayCalendar.department.is_(None),
-            HolidayCalendar.department == select(Employee.department).where(Employee.id == employee_id).scalar_subquery(),
-        ),
-    )
-    holiday_result = await session.execute(holiday_stmt.limit(1))
-    if holiday_result.scalars().first():
-        # Check if this leave type counts holidays as working days
-        policy_stmt = select(EmployeeLeavePolicy).where(
-            EmployeeLeavePolicy.employee_id == employee_id,
-            EmployeeLeavePolicy.leave_type == leave_type,
-            or_(EmployeeLeavePolicy.effective_from.is_(None), EmployeeLeavePolicy.effective_from <= check_date),
-            or_(EmployeeLeavePolicy.effective_to.is_(None), EmployeeLeavePolicy.effective_to >= check_date),
+    emp = await session.get(Employee, employee_id)
+    if emp is not None and emp.company_id == company_id:
+        resolved = await ShiftService(session).resolve_for_date(
+            emp,
+            check_date,
+            respect_finalized_attendance=False,
         )
-        policy_result = await session.execute(policy_stmt.limit(1))
-        policy = policy_result.scalars().first()
-        if not policy or not policy.sandwich_rule_enabled:
+        # Outside joining / exit eligibility boundaries is not a working day
+        if resolved.off_reason in {"PRE_JOINING", "POST_EXIT", "INACTIVE", "NO_SHIFT"}:
             return False
 
-    return True
+        if resolved.is_holiday and not resolved.is_holiday_work_override:
+            policy_stmt = select(EmployeeLeavePolicy).where(
+                EmployeeLeavePolicy.employee_id == employee_id,
+                EmployeeLeavePolicy.leave_type == leave_type,
+                or_(EmployeeLeavePolicy.effective_from.is_(None), EmployeeLeavePolicy.effective_from <= check_date),
+                or_(EmployeeLeavePolicy.effective_to.is_(None), EmployeeLeavePolicy.effective_to >= check_date),
+            )
+            policy = (await session.execute(policy_stmt.limit(1))).scalars().first()
+            return bool(policy and policy.sandwich_rule_enabled)
+
+        if resolved.is_off:
+            return False
+
+        return True
+
+    return False
 
 
 async def calculate_leave_duration(
@@ -266,6 +256,174 @@ async def calculate_leave_duration(
         current_date += timedelta(days=1)
 
     return total_days
+
+
+async def _reconcile_published_roster_for_approved_leave(
+    session: AsyncSession,
+    *,
+    leave: LeaveRequest,
+    employee: Optional[Employee],
+    company_id: uuid.UUID,
+    actor_user_id: Optional[uuid.UUID],
+) -> None:
+    """Reconcile active published roster entries when leave is approved post-publication (R15)."""
+    from app.models.shift_plan import ShiftPlanEntry, ShiftPlanRevision, ShiftType
+    from app.attendance.services.roster_compliance_service import (
+        enqueue_roster_notification,
+        get_effective_roster_policy,
+        record_roster_audit,
+    )
+
+    emp_obj = employee or await session.get(Employee, leave.employee_id)
+    if emp_obj is None:
+        return
+
+    policy = await get_effective_roster_policy(
+        session,
+        company_id,
+        branch_id=getattr(emp_obj, "branch_id", None),
+        department_id=getattr(emp_obj, "department_id", None),
+    )
+    action = str(policy.post_publish_leave_action or "MARK_ON_LEAVE").upper()
+
+    entries = list(
+        (
+            await session.execute(
+                select(ShiftPlanEntry)
+                .where(
+                    ShiftPlanEntry.company_id == company_id,
+                    ShiftPlanEntry.employee_id == leave.employee_id,
+                    ShiftPlanEntry.shift_date >= leave.start_date,
+                    ShiftPlanEntry.shift_date <= leave.end_date,
+                    ShiftPlanEntry.is_published_active == True,  # noqa: E712
+                )
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not entries:
+        return
+
+    half_dates: set[date] = set()
+    for raw_d in (getattr(leave, "half_day_dates", None) or []):
+        if isinstance(raw_d, date):
+            half_dates.add(raw_d)
+        elif isinstance(raw_d, str):
+            try:
+                half_dates.add(date.fromisoformat(raw_d[:10]))
+            except ValueError:
+                pass
+    dur_type = str(getattr(leave, "duration_type", None) or "FULL_DAY").upper()
+    is_single_half = (
+        leave.start_date == leave.end_date
+        and (
+            dur_type in {"HALF_DAY", "FIRST_HALF", "SECOND_HALF", "PARTIAL_DAY"}
+            or Decimal(str(getattr(leave, "total_days", 0) or 0)) == Decimal("0.5")
+        )
+    )
+
+    rev_res = await session.execute(
+        select(func.coalesce(func.max(ShiftPlanRevision.revision_number), 0)).where(
+            ShiftPlanRevision.plan_id.in_(list({e.plan_id for e in entries}))
+        )
+    )
+    next_rev = int(rev_res.scalar() or 0)
+
+    affected_dates: list[str] = []
+    for entry in entries:
+        is_partial = (entry.shift_date in half_dates) or is_single_half
+        prev_val = {
+            "shift_type": entry.shift_type.value if hasattr(entry.shift_type, "value") else str(entry.shift_type),
+            "is_published_active": bool(entry.is_published_active),
+            "shift_id": str(entry.shift_id) if entry.shift_id else None,
+        }
+        if is_partial:
+            if action == "REVOKE_ROSTER_ENTRY":
+                entry.is_published_active = False
+            tag = "[HALF_DAY_LEAVE]"
+            entry.notes = f"{entry.notes} | {tag}".strip(" |") if entry.notes else tag
+        else:
+            if action == "MARK_ON_LEAVE":
+                entry.shift_type = ShiftType.LEAVE
+                entry.is_published_active = False
+                entry.notes = (
+                    f"{entry.notes} | [LEAVE_APPROVED:{leave.leave_type}]".strip(" |")
+                    if entry.notes
+                    else f"[LEAVE_APPROVED:{leave.leave_type}]"
+                )
+            elif action == "REVOKE_ROSTER_ENTRY":
+                entry.is_published_active = False
+                entry.notes = (
+                    f"{entry.notes} | [ROSTER_REVOKED_ON_LEAVE:{leave.leave_type}]".strip(" |")
+                    if entry.notes
+                    else f"[ROSTER_REVOKED_ON_LEAVE:{leave.leave_type}]"
+                )
+            else:
+                tag = f"[LEAVE_CONFLICT:{leave.leave_type}]"
+                entry.notes = f"{entry.notes} | {tag}".strip(" |") if entry.notes else tag
+
+        next_rev += 1
+        session.add(
+            ShiftPlanRevision(
+                id=uuid.uuid4(),
+                plan_id=entry.plan_id,
+                entry_id=entry.id,
+                company_id=company_id,
+                revision_number=next_rev,
+                action="LEAVE_POST_PUBLISH_RECONCILIATION",
+                changed_by=actor_user_id,
+                reason=f"Leave {leave.id} approved ({action}; partial={is_partial})",
+                previous_value=prev_val,
+                new_value={
+                    "shift_type": entry.shift_type.value if hasattr(entry.shift_type, "value") else str(entry.shift_type),
+                    "is_published_active": bool(entry.is_published_active),
+                    "policy_action": action,
+                    "partial_day": is_partial,
+                },
+            )
+        )
+        affected_dates.append(entry.shift_date.isoformat())
+
+    record_roster_audit(
+        session,
+        company_id=company_id,
+        actor_id=actor_user_id,
+        entity_type="leave_roster_reconciliation",
+        entity_id=str(leave.id),
+        action="LEAVE_POST_PUBLISH_RECONCILIATION",
+        new_values={
+            "employee_id": str(leave.employee_id),
+            "policy_action": action,
+            "affected_dates": affected_dates,
+        },
+        reason="Post-publication approved leave conflict resolution",
+    )
+
+    recipient_ids: list[uuid.UUID] = []
+    if getattr(emp_obj, "user_id", None):
+        recipient_ids.append(emp_obj.user_id)
+    if getattr(emp_obj, "manager_id", None):
+        mgr = await session.get(Employee, emp_obj.manager_id)
+        if mgr and getattr(mgr, "user_id", None):
+            recipient_ids.append(mgr.user_id)
+    if recipient_ids:
+        await enqueue_roster_notification(
+            session,
+            company_id=company_id,
+            recipient_user_ids=recipient_ids,
+            event_type="ROSTER_LEAVE_CONFLICT_RECONCILED",
+            title="Published roster updated due to approved leave",
+            body=f"Roster entries on {', '.join(affected_dates)} reconciled per {action} policy.",
+            payload={
+                "leave_id": str(leave.id),
+                "employee_id": str(leave.employee_id),
+                "policy_action": action,
+                "affected_dates": affected_dates,
+            },
+            dedupe_key=f"leave-roster:{leave.id}:{action}",
+        )
 
 
 def calculate_leave_days(start_date: date, end_date: date) -> Decimal:
@@ -978,6 +1136,14 @@ class LeaveService:
             # Create attendance records for approved leave
             await self._sync_attendance_for_approved_leave(leave)
 
+            # Reconcile published roster entries overlapping approved leave per org policy (R15)
+            await self._reconcile_roster_on_approved_leave(
+                leave=leave,
+                employee=emp,
+                company_id=reviewer_company_id,
+                actor_user_id=reviewer_user_id,
+            )
+
             if retroactive:
                 from app.models.payroll_models import PayrollPeriod
                 from app.services.payroll.arrear_service import ArrearService
@@ -1142,6 +1308,30 @@ class LeaveService:
 
             current_date += timedelta(days=1)
 
+    async def _reconcile_roster_on_approved_leave(
+        self,
+        *,
+        leave: LeaveRequest,
+        employee: Employee,
+        company_id: uuid.UUID,
+        actor_user_id: uuid.UUID | None,
+    ) -> None:
+        """Reconcile any overlapping planned/published roster entries on leave approval (R15)."""
+        from app.attendance.services.roster_integration_hooks import reconcile_post_publish_leave
+
+        await reconcile_post_publish_leave(
+            self.session,
+            company_id=company_id,
+            employee_id=leave.employee_id,
+            start_date=leave.start_date,
+            end_date=leave.end_date,
+            leave_request_id=leave.id,
+            leave_type=leave.leave_type,
+            duration_type=getattr(leave, "duration_type", None) or "FULL_DAY",
+            half_day_dates=getattr(leave, "half_day_dates", None),
+            actor_user_id=actor_user_id,
+        )
+
     async def cancel_leave(
         self,
         leave_id: uuid.UUID,
@@ -1186,7 +1376,9 @@ class LeaveService:
             leave.status = "CANCELLED"
             # No balance change needed for pending leaves
         elif leave.status == "APPROVED":
-            today = date.today()
+            from app.attendance.utils.timezone import company_today, get_company_tz
+
+            today = company_today(await get_company_tz(self.session, str(caller_company_id)))
             if leave.start_date <= today:
                 raise BadRequestException(message="Cannot cancel an approved leave that has already started or passed.")
 

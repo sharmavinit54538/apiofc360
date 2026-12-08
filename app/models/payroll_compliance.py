@@ -82,6 +82,10 @@ class StateStatutoryRule(Base):
     lwf_applicable_months: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     needs_ca_validation: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    rule_version: Mapped[str] = mapped_column(String(50), nullable=False, default="2026.1", server_default=text("'2026.1'"))
+    source_reference: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    verification_status: Mapped[str] = mapped_column(String(40), nullable=False, default="PENDING_CA_REVIEW", server_default=text("'PENDING_CA_REVIEW'"))
+    rule_origin: Mapped[str] = mapped_column(String(30), nullable=False, default="TENANT_CONFIG", server_default=text("'TENANT_CONFIG'"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
@@ -119,6 +123,10 @@ class FinancialYearTaxRule(Base):
     proof_cutoff_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     needs_ca_validation: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    rule_version: Mapped[str] = mapped_column(String(50), nullable=False, default="2026.1", server_default=text("'2026.1'"))
+    source_reference: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    verification_status: Mapped[str] = mapped_column(String(40), nullable=False, default="PENDING_CA_REVIEW", server_default=text("'PENDING_CA_REVIEW'"))
+    rule_origin: Mapped[str] = mapped_column(String(30), nullable=False, default="TENANT_CONFIG", server_default=text("'TENANT_CONFIG'"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 

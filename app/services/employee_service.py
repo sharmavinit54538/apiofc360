@@ -1578,6 +1578,21 @@ class EmployeeService:
                 )
                 self.session.add(audit_log)
 
+            target_company_id = company_id or employee.company_id
+            if target_company_id is not None:
+                from app.attendance.services.roster_integration_hooks import cleanup_employee_future_rosters
+                from app.attendance.utils.timezone import company_today, get_company_tz
+
+                emp_today = company_today(await get_company_tz(self.session, str(target_company_id)))
+                await cleanup_employee_future_rosters(
+                    self.session,
+                    company_id=target_company_id,
+                    employee_id=employee_uuid,
+                    cutoff_date=emp_today,
+                    reason=reason or "Employee deactivated",
+                    actor_user_id=admin_id,
+                )
+
             await self.session.commit()
             logger.info("update_employee: db commit success | employee_id=%s", employee_uuid)
             full_employee = await self.repo.get_by_id(employee_uuid)
@@ -1839,6 +1854,21 @@ class EmployeeService:
                 user_agent=None,
             )
             self.session.add(audit_log)
+
+            target_company_id = company_id or employee.company_id
+            if target_company_id is not None:
+                from app.attendance.services.roster_integration_hooks import cleanup_employee_future_rosters
+                from app.attendance.utils.timezone import company_today, get_company_tz
+
+                emp_today = company_today(await get_company_tz(self.session, str(target_company_id)))
+                await cleanup_employee_future_rosters(
+                    self.session,
+                    company_id=target_company_id,
+                    employee_id=employee_uuid,
+                    cutoff_date=emp_today,
+                    reason=reason or "Employee deactivated",
+                    actor_user_id=admin_id,
+                )
 
             await self.session.commit()
             logger.info("deactivate_employee: success | employee_id=%s", employee_uuid)

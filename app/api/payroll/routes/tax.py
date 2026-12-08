@@ -87,8 +87,18 @@ async def get_tax_management_records(
 
     decl_by_emp: dict = {}
     sal_by_emp: dict = {}
+    tax_info_by_emp: dict = {}
     ytd_by_emp: dict = {}
     if emp_ids:
+        from app.models.employee_tax_info import EmployeeTaxInfo
+        ti_rows = (
+            await db.execute(
+                select(EmployeeTaxInfo).where(EmployeeTaxInfo.employee_id.in_(emp_ids))
+            )
+        ).scalars().all()
+        for row in ti_rows:
+            tax_info_by_emp.setdefault(row.employee_id, row)
+
         decl_rows = (
             await db.execute(
                 select(EmployeeInvestmentDeclaration).where(
@@ -129,13 +139,17 @@ async def get_tax_management_records(
         for row in ytd_rows:
             ytd_by_emp[row[0]] = (float(row[1] or 0.0), float(row[2] or 0.0))
 
+    from app.services.payroll.tax_regime_resolver import resolve_tax_regime
     tax_items = []
     for emp in employees:
         decl = decl_by_emp.get(emp.id)
         sal = sal_by_emp.get(emp.id)
+        tax_info = tax_info_by_emp.get(emp.id)
 
         gross_salary = float(sal.annual_ctc) if sal and sal.annual_ctc else (float(emp.ctc) if emp.ctc else 0.0)
-        chosen_regime = (decl.tax_regime if decl and decl.tax_regime else (sal.tax_regime if sal and sal.tax_regime else (emp.tax_regime or "NEW"))).upper()
+        chosen_regime = resolve_tax_regime(
+            declaration=decl, tax_info=tax_info, employee=emp, salary_structure=sal, financial_year=fy
+        ).regime
 
         if tax_regime and tax_regime != "all":
             if tax_regime.upper() not in chosen_regime:

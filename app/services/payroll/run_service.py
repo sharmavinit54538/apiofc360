@@ -52,6 +52,7 @@ from app.services.payroll.attendance_integration_service import (
     AttendanceIntegrationService,
     _table_available,
 )
+from app.models.employee_tax_info import EmployeeTaxInfo
 from app.services.payroll.audit_service import PayrollAuditService
 from app.services.payroll.arrear_service import ArrearService
 from app.services.payroll.compensation_service import CompensationService
@@ -63,6 +64,7 @@ from app.services.payroll.money import (
 )
 from app.services.payroll.state_machine import PayrollRunStateMachine
 from app.services.payroll.statutory_service import StateStatutoryRule, StatutoryService
+from app.services.payroll.tax_regime_resolver import resolve_tax_regime
 from app.services.payroll.pf_eligibility_service import (
     evaluate_form11_membership,
     evaluate_higher_pension_authorizations,
@@ -1060,6 +1062,60 @@ class PayrollRunService:
             .values(status="FINALIZED")
         )
 
+        # Synchronize authoritative FY YTD TDS on declarations strictly upon finalization
+        # so unfinalized, rejected, or cancelled runs never pollute future TDS accumulation.
+        if await _table_available(session, "employee_investment_declarations") and await _table_available(session, "payslips"):
+            pay_dt = None
+            if run.period_id is not None and await _table_available(session, "payroll_periods"):
+                p_row = (
+                    await session.execute(select(PayrollPeriod).where(PayrollPeriod.id == run.period_id))
+                ).scalar_one_or_none()
+                if p_row is not None:
+                    pay_dt = p_row.payment_date or p_row.pay_date
+            if pay_dt is None:
+                pay_dt = date(run.period_year, run.period_month, 1)
+            fy_label_fin = StatutoryService.financial_year_for_salary_payment(pay_dt)
+            fy_s_yr = pay_dt.year if pay_dt.month >= 4 else pay_dt.year - 1
+            fy_fin_pairs = [(m, fy_s_yr if m >= 4 else fy_s_yr + 1) for m in range(4, 13)] + [(m, fy_s_yr + 1) for m in range(1, 4)]
+            run_emp_ids = list(
+                (
+                    await session.execute(
+                        select(Payslip.employee_id).where(Payslip.payroll_run_id == run.id)
+                    )
+                ).scalars().all()
+            )
+            if run_emp_ids:
+                fy_totals = (
+                    await session.execute(
+                        select(
+                            Payslip.employee_id,
+                            func.coalesce(func.sum(Payslip.tds), 0),
+                        )
+                        .join(PayrollRun, Payslip.payroll_run_id == PayrollRun.id)
+                        .where(
+                            bulk_membership(session, Payslip.employee_id, run_emp_ids),
+                            Payslip.company_id == run.company_id,
+                            PayrollRun.status.in_(("FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID")),
+                            or_(PayrollRun.is_locked.is_(True), PayrollRun.finalized_at.is_not(None), Payslip.payment_status == "PAID"),
+                            Payslip.payment_status.notin_(("CANCELLED", "VOID", "REVERSED")),
+                            or_(*[and_(Payslip.period_month == m, Payslip.period_year == y) for m, y in fy_fin_pairs]),
+                        )
+                        .group_by(Payslip.employee_id)
+                    )
+                ).all()
+                tds_map = {eid: int(as_decimal(tds_v or 0) * 100) for eid, tds_v in fy_totals}
+                decl_fin_rows = (
+                    await session.execute(
+                        select(EmployeeInvestmentDeclaration).where(
+                            bulk_membership(session, EmployeeInvestmentDeclaration.employee_id, run_emp_ids),
+                            EmployeeInvestmentDeclaration.financial_year == fy_label_fin,
+                        )
+                    )
+                ).scalars().all()
+                for d_fin in decl_fin_rows:
+                    if d_fin.employee_id in tds_map:
+                        d_fin.ytd_tds_paise = tds_map[d_fin.employee_id]
+
         audit_reason = notes or "Finalized payroll run"
 
         await PayrollAuditService.log_event(
@@ -1843,7 +1899,7 @@ class PayrollRunService:
                     or getattr(emp, "work_location", None)
                 )
                 try:
-                    StatutoryService.calculate_pt(
+                    pt_val_res = StatutoryService.calculate_pt(
                         gross_monthly_paise=v_monthly_gross,
                         state=v_state,
                         month=run.period_month,
@@ -1855,9 +1911,26 @@ class PayrollRunService:
                         half_yearly_income_paise=v_est_hy,
                         date_of_birth=getattr(emp, "date_of_birth", None),
                         is_pwd=bool(getattr(emp, "is_pwd", False)),
+                        disability_percent=getattr(emp, "disability_percent", None),
+                        pwd_certificate_ref=getattr(emp, "pwd_certificate_ref", None),
+                        pwd_exemption_status=getattr(emp, "pwd_exemption_status", None),
+                        pwd_exemption_valid_from=getattr(emp, "pwd_exemption_valid_from", None),
+                        pwd_exemption_valid_to=getattr(emp, "pwd_exemption_valid_to", None),
+                        require_verified_pwd=True,
                         is_armed_forces_exempt=bool(getattr(emp, "is_armed_forces_exempt", False)),
                         is_exit_month=bool(exit_dates.get(emp.id) and period_start <= exit_dates[emp.id] <= period_end),
                     )
+                    if bool(getattr(emp, "is_pwd", False)) and pt_val_res.get("pwd_validation_issue"):
+                        _add_issue(
+                            emp=emp,
+                            code="PWD_EXEMPTION_EVIDENCE_REVIEW_REQUIRED",
+                            severity="WARNING",
+                            category="STATUTORY",
+                            message=(
+                                f"{emp.first_name} {emp.last_name} is marked PwD but PT exemption could not be applied: "
+                                f"{pt_val_res['pwd_validation_issue']}"
+                            ),
+                        )
                 except ValueError as pt_exc:
                     _add_issue(
                         emp=emp,
@@ -2774,7 +2847,8 @@ class PayrollRunService:
         loans_by_emp: dict[uuid.UUID, list[AdvanceLoan]] = {}
         installments_by_loan: dict[uuid.UUID, AdvanceLoanInstallment] = {}
         decl_by_emp: dict[uuid.UUID, EmployeeInvestmentDeclaration] = {}
-        prior_payslip_totals_by_emp: dict[uuid.UUID, tuple[int, int, int, int]] = {}
+        tax_info_by_emp: dict[uuid.UUID, EmployeeTaxInfo] = {}
+        prior_payslip_totals_by_emp: dict[uuid.UUID, tuple[int, int, int, int, int]] = {}
         imported_ytd_totals_by_emp: dict[uuid.UUID, tuple[int, int, int, int]] = {}
         half_year_totals_by_emp: dict[uuid.UUID, tuple[int, int, int]] = {}
         form11_by_emp: dict[uuid.UUID, Any] = {}
@@ -2880,31 +2954,57 @@ class PayrollRunService:
                         })
                     decl_by_emp[d_row.employee_id] = d_row
 
-            if elapsed_pairs:
-                prior_stmt = (
-                    select(
-                        Payslip.employee_id,
-                        func.coalesce(func.sum(Payslip.tds), 0),
-                        func.coalesce(func.sum(Payslip.gross_earnings), 0),
-                        func.coalesce(func.sum(Payslip.professional_tax), 0),
-                        func.count(Payslip.id),
-                    )
-                    .where(
-                        bulk_membership(session, Payslip.employee_id, eligible_ids),
-                        Payslip.company_id == run.company_id,
-                        Payslip.payment_date >= date(fy_start_year, 4, 1),
-                        Payslip.payment_date < salary_payment_date,
-                    )
-                    .group_by(Payslip.employee_id)
+            if await _table_available(session, "employee_tax_info"):
+                ti_q = select(EmployeeTaxInfo).where(
+                    bulk_membership(session, EmployeeTaxInfo.employee_id, eligible_ids),
                 )
-                for p_eid, p_tds, p_gross, p_pt, p_cnt in (await session.execute(prior_stmt)).all():
-                    prior_payslip_totals_by_emp[p_eid] = (
-                        int(as_decimal(p_tds) * 100),
-                        int(as_decimal(p_gross) * 100),
-                        int(as_decimal(p_pt) * 100),
-                        int(p_cnt or 0),
-                    )
+                for ti_row in (await session.execute(ti_q)).scalars().all():
+                    tax_info_by_emp.setdefault(ti_row.employee_id, ti_row)
 
+            # YTD Income Tax accumulation across finalized/locked non-cancelled payslips in the FY
+            # (both elapsed FY months and earlier finalized runs within the current month),
+            # independent of bank disbursement status so accrued tax is never dropped before salary payment.
+            included_fy_pairs = list(elapsed_pairs) + [(run.period_month, run.period_year)]
+            fy_end_date = date(fy_start_year + 1, 3, 31)
+            fy_period_filter = or_(*[and_(Payslip.period_month == m, Payslip.period_year == y) for m, y in included_fy_pairs])
+            prior_stmt = (
+                select(
+                    Payslip.employee_id,
+                    func.coalesce(func.sum(Payslip.tds), 0),
+                    func.coalesce(func.sum(Payslip.gross_earnings), 0),
+                    func.coalesce(func.sum(Payslip.professional_tax), 0),
+                    func.count(Payslip.id),
+                    func.coalesce(
+                        func.sum(case((Payslip.payment_status == "PAID", Payslip.tds), else_=0)),
+                        0,
+                    ),
+                )
+                .join(PayrollRun, Payslip.payroll_run_id == PayrollRun.id)
+                .where(
+                    bulk_membership(session, Payslip.employee_id, eligible_ids),
+                    Payslip.company_id == run.company_id,
+                    Payslip.payroll_run_id != run.id,
+                    PayrollRun.status.in_(("FINALIZED", "LOCKED", "PAYMENT_PENDING", "PARTIALLY_PAID", "PAID")),
+                    or_(PayrollRun.is_locked.is_(True), PayrollRun.finalized_at.is_not(None), Payslip.payment_status == "PAID"),
+                    Payslip.payment_status.notin_(("CANCELLED", "VOID", "REVERSED")),
+                    fy_period_filter,
+                    or_(
+                        Payslip.payment_date.is_(None),
+                        and_(Payslip.payment_date >= date(fy_start_year, 4, 1), Payslip.payment_date <= fy_end_date),
+                    ),
+                )
+                .group_by(Payslip.employee_id)
+            )
+            for p_eid, p_tds, p_gross, p_pt, p_cnt, p_paid_tds in (await session.execute(prior_stmt)).all():
+                prior_payslip_totals_by_emp[p_eid] = (
+                    int(as_decimal(p_tds) * 100),
+                    int(as_decimal(p_gross) * 100),
+                    int(as_decimal(p_pt) * 100),
+                    int(p_cnt or 0),
+                    int(as_decimal(p_paid_tds) * 100),
+                )
+
+            if elapsed_pairs:
                 if await _table_available(session, "employee_ytd_salaries"):
                     payslip_for_import = select(Payslip.id).where(
                         Payslip.employee_id == EmployeeYTDSalary.employee_id,
@@ -3404,17 +3504,35 @@ class PayrollRunService:
 
             gross_paise = base_gross_paise + custom_earnings_paise
 
-            # 3b. Labour Codes (Code on Wages, 2019) — 50% Wage Definition Rule
+            # 3b. Labour Codes (Code on Wages, 2019) — Section 2(y) 50% Wage Definition Rule
+            code50_allowances: dict[str, int] = {
+                "HRA": emp_hra_paise,
+                "CONVEYANCE": emp_conveyance_paise,
+                "SPECIAL_ALLOWANCE": emp_special_paise,
+                "LTA": emp_lta_paise,
+                "STATUTORY_BONUS": emp_statutory_bonus_paise,
+            }
+            for k, v in emp_other_fixed_paise.items():
+                norm_k = str(k).strip().upper()
+                code50_allowances[norm_k] = code50_allowances.get(norm_k, 0) + int(v or 0)
+            for k, v in custom_earning_breakup.items():
+                norm_k = str(k).strip().upper()
+                code50_allowances[norm_k] = code50_allowances.get(norm_k, 0) + int(v or 0)
+            for k, v in var_component_paise.items():
+                norm_k = str(k).strip().upper()
+                code50_allowances[norm_k] = code50_allowances.get(norm_k, 0) + int(v or 0)
+            if total_arrear_paise:
+                code50_allowances["ARREARS"] = total_arrear_paise
+            if one_time_bonus_paise:
+                code50_allowances["ONE_TIME_BONUS"] = one_time_bonus_paise
+            non_rem_paise = emp_reimbursement_paise + var_component_paise.get("REIMBURSEMENT", 0)
             wage_rule = StatutoryService.apply_labour_code_wage_rule(
                 gross_remuneration_paise=gross_paise,
                 basic_paise=emp_basic_paise,
-                allowances={
-                    "HRA": emp_hra_paise,
-                    "CONVEYANCE": emp_conveyance_paise,
-                    "SPECIAL_ALLOWANCE": emp_special_paise,
-                    **var_component_paise,
-                },
+                allowances=code50_allowances,
                 config=config,
+                non_remuneration_paise=non_rem_paise,
+                effective_date=period_start,
             )
             statutory_wages_paise = wage_rule["statutory_wages_paise"]
 
@@ -3480,21 +3598,31 @@ class PayrollRunService:
             # Simple monthly time-rated fixed pay: use the full contractual
             # earnings, not earned gross after LOP. Complex/variable earnings
             # need wage-classification evidence before exemption can be granted.
+            emp_wage_basis = str(getattr(emp, "esi_wage_basis", None) or "").strip().upper() or None
+            emp_daily_rate = getattr(emp, "esi_daily_rate_paise", None)
             esi_full_monthly_wage = None
-            if (not is_earnings_only and len(comp_segments) <= 1
-                    and not variable_earnings_paise
-                    and not total_arrear_paise and not one_time_bonus_paise
-                    and not custom_earning_breakup and not reimbursement_monthly_paise
-                    and not lta_monthly_paise and not statutory_bonus_monthly_paise
-                    and not other_fixed_allowances_paise):
-                esi_full_monthly_wage = (basic_monthly_paise + hra_monthly_paise
-                                         + special_monthly_paise + conveyance_monthly_paise)
+            if (
+                emp_wage_basis not in {"DAILY_RATED", "PIECE_RATED"}
+                and not is_earnings_only and len(comp_segments) <= 1
+                and not variable_earnings_paise
+                and not total_arrear_paise and not one_time_bonus_paise
+                and not custom_earning_breakup and not reimbursement_monthly_paise
+                and not lta_monthly_paise and not statutory_bonus_monthly_paise
+                and not other_fixed_allowances_paise
+            ):
+                esi_full_monthly_wage = (
+                    basic_monthly_paise + hra_monthly_paise
+                    + special_monthly_paise + conveyance_monthly_paise
+                )
             esi_res = StatutoryService.calculate_esi(
                 gross_monthly_paise=gross_paise,
                 config=config,
                 contribution_wage_paise=gross_paise,
                 coverage_wage_paise=coverage_wage_now,
                 full_monthly_time_rate_wage_paise=esi_full_monthly_wage,
+                wage_basis=emp_wage_basis,
+                daily_rate_paise=emp_daily_rate,
+                worked_days=paid_days,
                 is_pwd=is_pwd,
                 covered_at_period_start=covered_at_start or (coverage_wage_now <= current_esi_ceiling),
                 contribution_period_start=esi_c_start,
@@ -3514,7 +3642,15 @@ class PayrollRunService:
 
             # Preloaded declaration & YTD salary projection (used by PT annual/HY states & TDS)
             decl = decl_by_emp.get(emp.id)
-            emp_regime = (decl.tax_regime if decl else None) or config.default_tax_regime or "NEW"
+            regime_res = resolve_tax_regime(
+                declaration=decl,
+                tax_info=tax_info_by_emp.get(emp.id),
+                employee=emp,
+                salary_structure=sal,
+                config=config,
+                financial_year=fy_label,
+            )
+            emp_regime = regime_res.regime
             current_one_time_variable_paise = sum(
                 int(v.amount_paise or 0)
                 for v in var_inputs
@@ -3522,7 +3658,7 @@ class PayrollRunService:
             )
             current_one_time_paise = one_time_bonus_paise + current_one_time_variable_paise
             current_recurring_monthly_paise = max(0, gross_paise - current_one_time_paise)
-            p_tds, p_gross, p_pt, p_cnt = prior_payslip_totals_by_emp.get(emp.id, (0, 0, 0, 0))
+            p_tds, p_gross, p_pt, p_cnt, p_paid_tds = prior_payslip_totals_by_emp.get(emp.id, (0, 0, 0, 0, 0))
             y_tds, y_gross, y_pt, y_cnt = imported_ytd_totals_by_emp.get(emp.id, (0, 0, 0, 0))
             hy_gross_prior, hy_pt_prior, hy_cnt = half_year_totals_by_emp.get(emp.id, (0, 0, 0))
             prior_tds_paise = p_tds + y_tds
@@ -3608,7 +3744,7 @@ class PayrollRunService:
                 else current_recurring_monthly_paise * (rem_months if getattr(emp, "joining_date", None) and emp.joining_date >= date(fy_start_year, 4, 1) and emp.joining_date >= period_start else 12)
             )
             declared_ytd_paise = int(getattr(decl, "ytd_tds_paise", 0) or 0) if decl else 0
-            ytd_for_projection = max(declared_ytd_paise, prior_tds_paise)
+            ytd_for_projection = prior_tds_paise if has_prior_history else declared_ytd_paise
             tds_res = StatutoryService.calculate_tds(
                 annual_gross_paise=recurring_annual_gross_paise,
                 tax_regime=emp_regime,
@@ -3632,8 +3768,7 @@ class PayrollRunService:
                 is_exit_month=is_exit_month,
             )
             tds_paise = tds_res["current_month_tds_paise"]
-            if decl is not None and run_country == "IN":
-                decl.ytd_tds_paise = max(declared_ytd_paise, prior_tds_paise + tds_paise)
+            # Never mutate decl.ytd_tds_paise during speculative/unfinalized runs.
 
             grat_res = StatutoryService.calculate_gratuity(
                 emp_basic_paise, statutory_wage_paise=statutory_wages_paise
@@ -3847,11 +3982,25 @@ class PayrollRunService:
                 "esi_employee_share_exempt": esi_res.get("employee_share_exempt", False),
                 "esi_employee_share_exemption_review_required": esi_res.get("employee_share_exemption_review_required", False),
                 "esi_full_monthly_time_rate_wage_paise": esi_res.get("full_monthly_time_rate_wage_paise"),
+                "esi_wage_basis": esi_res.get("wage_basis"),
+                "esi_computed_daily_average_paise": esi_res.get("computed_daily_average_paise"),
                 "esi_employee_share_exemption_rule": esi_res.get("employee_share_exemption_rule"),
                 "pt_paise": pt_paise,
+                "pt_exempt_reason": pt_res.get("exempt_reason"),
+                "pt_pwd_status": pt_res.get("pwd_exemption_status"),
+                "pt_pwd_validation_issue": pt_res.get("pwd_validation_issue"),
                 "lwf_paise": employee_lwf_paise,
                 "tds_paise": tds_paise,
                 "tds_financial_year": fy_label,
+                "tds_accounting": {
+                    "prior_finalized_tds_paise": p_tds,
+                    "prior_paid_tds_paise": p_paid_tds,
+                    "prior_unpaid_finalized_tds_paise": max(0, p_tds - p_paid_tds),
+                    "imported_ytd_tds_paise": y_tds,
+                    "ytd_tds_used_paise": ytd_for_projection,
+                    "current_month_tds_paise": tds_paise,
+                },
+                "labour_code_wage_rule": wage_rule,
                 "salary_payment_date": salary_payment_date.isoformat(),
                 "pf_statutory_wage_ceiling_paise": pf_res.get("statutory_wage_ceiling_paise", 0),
                 "eps_membership_active": pf_res.get("eps_membership_active", False),
@@ -3860,6 +4009,8 @@ class PayrollRunService:
                 "variable_deductions_paise": variable_deductions_paise,
                 "custom_deductions_paise": custom_deductions_paise,
                 "tax_regime": emp_regime,
+                "tax_regime_source": regime_res.source,
+                "tax_regime_conflict": regime_res.conflict_detected,
                 "country_code": run_country,
                 "currency": run_currency,
                 "statutory_rule_version": run.statutory_rule_version,
@@ -3934,6 +4085,8 @@ class PayrollRunService:
             payslip.employer_esi = paise_to_rupees(esi_res["employer_esi_paise"])
             payslip.professional_tax = paise_to_rupees(pt_paise)
             payslip.tds = paise_to_rupees(tds_paise)
+            payslip.tax_regime = emp_regime
+            payslip.tax_regime_source = regime_res.source
             payslip.total_deductions = paise_to_rupees(emp_deductions_paise)
             payslip.net_pay = paise_to_rupees(net_paise)
             payslip.currency = run_currency

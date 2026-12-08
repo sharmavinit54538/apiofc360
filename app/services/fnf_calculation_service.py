@@ -36,10 +36,11 @@ from app.models.payroll_models import (
     PayrollFinancialReservation,
     VariableInput,
 )
-from app.services.payroll.attendance_integration_service import _table_available
+from app.services.payroll.attendance_integration_service import _is_unpaid_leave_type, _table_available
 from app.services.payroll.compensation_service import CompensationService
 from app.services.payroll.money import as_decimal, paise_to_rupees, round_paise, rupees_to_paise
 from app.services.payroll.statutory_service import StatutoryService
+from app.services.payroll.tax_regime_resolver import resolve_tax_regime
 
 from app.services.payroll.fnf_remaining_source_evidence import (
     BONUS_TYPES, REIMBURSEMENT_TYPES, LOAN_TYPES, exact_paise,
@@ -530,7 +531,7 @@ class FnfCalculationService:
 
         # 2. Gratuity: distinguish eligibility evidence from payment authority.
         from app.models.labour_codes_config import LabourCodesConfig
-        from app.services.payroll.fnf_gratuity_values import gratuity_review
+        from app.services.payroll.fnf_gratuity_values import add_months, gratuity_review, service_years
         policy_cap = None
         if await _table_available(self.db, "labour_codes_configs"):
             policy = (await self.db.scalars(select(LabourCodesConfig).where(
@@ -540,12 +541,113 @@ class FnfCalculationService:
             ).order_by(LabourCodesConfig.effective_from.desc(), LabourCodesConfig.id).limit(1))).first()
             if policy is not None:
                 policy_cap = policy.gratuity_max_limit
+
+        worked_days_in_final_year: Optional[int] = None
+        attendance_evidence_status: Optional[str] = None
+        if emp.joining_date is not None and last_working_date > emp.joining_date:
+            raw_years, _ = service_years(emp.joining_date, last_working_date)
+            if raw_years == 4:
+                anniv_4 = add_months(emp.joining_date, 48) or emp.joining_date
+                cal_days_in_5th = (last_working_date - anniv_4).days + 1
+                att_present_dates: set[date] = set()
+                att_total_rows = 0
+                pai_rows_count = 0
+                pai_paid_days_sum = Decimal("0")
+                paid_leave_dates: set[date] = set()
+
+                if await _table_available(self.db, "attendances"):
+                    from app.attendance.models.attendance import Attendance
+                    att_rows = (
+                        await self.db.execute(
+                            select(Attendance.date, Attendance.status).where(
+                                Attendance.employee_id == emp.id,
+                                Attendance.date >= anniv_4,
+                                Attendance.date <= last_working_date,
+                            )
+                        )
+                    ).all()
+                    att_total_rows = len(att_rows)
+                    for a_dt, a_status in att_rows:
+                        st_norm = str(a_status or "").strip().lower()
+                        if st_norm not in {"absent", "lop", "unpaid", "loss of pay"}:
+                            att_present_dates.add(a_dt)
+
+                if await _table_available(self.db, "leave_requests"):
+                    from app.models.leave import LeaveRequest
+                    lr_rows = (
+                        await self.db.execute(
+                            select(LeaveRequest.start_date, LeaveRequest.end_date, LeaveRequest.leave_type).where(
+                                LeaveRequest.employee_id == emp.id,
+                                LeaveRequest.status == "APPROVED",
+                                LeaveRequest.start_date <= last_working_date,
+                                LeaveRequest.end_date >= anniv_4,
+                            )
+                        )
+                    ).all()
+                    for l_start, l_end, l_type in lr_rows:
+                        if not _is_unpaid_leave_type(l_type):
+                            cur_d = max(anniv_4, l_start)
+                            end_d = min(last_working_date, l_end)
+                            while cur_d <= end_d:
+                                if cur_d not in att_present_dates:
+                                    paid_leave_dates.add(cur_d)
+                                cur_d = date.fromordinal(cur_d.toordinal() + 1)
+
+                if await _table_available(self.db, "payroll_attendance_inputs"):
+                    ym_pairs: list[tuple[int, int]] = []
+                    ym_cur = date(anniv_4.year, anniv_4.month, 1)
+                    ym_end = date(last_working_date.year, last_working_date.month, 1)
+                    while ym_cur <= ym_end:
+                        ym_pairs.append((ym_cur.month, ym_cur.year))
+                        ym_cur = date(ym_cur.year + (1 if ym_cur.month == 12 else 0), 1 if ym_cur.month == 12 else ym_cur.month + 1, 1)
+                    if ym_pairs:
+                        pai_rows = (
+                            await self.db.execute(
+                                select(PayrollAttendanceInput.paid_days).where(
+                                    PayrollAttendanceInput.employee_id == emp.id,
+                                    or_(*[
+                                        (PayrollAttendanceInput.period_month == m) & (PayrollAttendanceInput.period_year == y)
+                                        for m, y in ym_pairs
+                                    ]),
+                                )
+                            )
+                        ).scalars().all()
+                        pai_rows_count = len(pai_rows)
+                        for pd_val in pai_rows:
+                            pai_paid_days_sum += as_decimal(pd_val or 0)
+
+                if att_total_rows == 0 and pai_rows_count == 0 and not paid_leave_dates:
+                    attendance_evidence_status = "MISSING"
+                    worked_days_in_final_year = None
+                else:
+                    if att_total_rows > 0 or paid_leave_dates:
+                        worked_days_in_final_year = min(
+                            cal_days_in_5th,
+                            len(att_present_dates) + len(paid_leave_dates),
+                        )
+                    else:
+                        worked_days_in_final_year = min(
+                            cal_days_in_5th,
+                            int(pai_paid_days_sum.quantize(Decimal("1"), rounding=ROUND_HALF_UP)),
+                        )
+                    expected_months = max(1, (cal_days_in_5th + 29) // 30)
+                    if (
+                        worked_days_in_final_year >= 190
+                        or pai_rows_count >= expected_months
+                        or att_total_rows >= 100
+                    ):
+                        attendance_evidence_status = "VERIFIED"
+                    else:
+                        attendance_evidence_status = "PARTIAL"
+
         # Only a linked exit supplies the event from the employee exit ledger.
         # Standalone previews cannot assert death/disablement or contract expiry.
         gratuity_validation = gratuity_review(basic_monthly, da, emp.joining_date, last_working_date,
             employment_type=emp.employment_type,
             exit_type=exit_obj.exit_type if exit_obj is not None else None,
-            policy_cap=policy_cap, fixed_term_pro_rata=fixed_term_pro_rata)
+            policy_cap=policy_cap, fixed_term_pro_rata=fixed_term_pro_rata,
+            worked_days_in_final_year=worked_days_in_final_year,
+            attendance_evidence_status=attendance_evidence_status)
         gratuity_paise = gratuity_validation["amount_paise"]
         gratuity = paise_to_rupees(gratuity_paise)
         if (gratuity_paise or self.is_fixed_term(emp.employment_type)
@@ -1198,7 +1300,22 @@ class FnfCalculationService:
                     # Never use a foreign tenant's declaration in the estimate.
                     blockers.add("TAX_DECLARATION_TENANT_MISMATCH")
                     decl = None
-            regime = (decl.tax_regime if decl else None) or getattr(sal_struct, "tax_regime", None) or getattr(effective_cfg, "default_tax_regime", "NEW") or "NEW"
+            tax_info = None
+            if await _table_available(self.db, "employee_tax_info"):
+                from app.models.employee_tax_info import EmployeeTaxInfo
+                tax_info = (
+                    await self.db.execute(
+                        select(EmployeeTaxInfo).where(EmployeeTaxInfo.employee_id == emp.id)
+                    )
+                ).scalars().first()
+            regime = resolve_tax_regime(
+                declaration=decl,
+                tax_info=tax_info,
+                employee=emp,
+                salary_structure=sal_struct,
+                config=effective_cfg,
+                financial_year=fy_label,
+            ).regime
             taxable_gratuity_paise = int(gratuity_validation.get("taxable_gratuity_paise") or 0) if isinstance(gratuity_validation, dict) else 0
             annual_fy_income_paise = ytd_gross_paise + taxable_salary_part_paise + taxable_gratuity_paise
             tds_res = StatutoryService.calculate_tds(

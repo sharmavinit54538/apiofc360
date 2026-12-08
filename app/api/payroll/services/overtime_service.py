@@ -4,13 +4,14 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional, List, Dict, Any
 
 from sqlalchemy import select, update, or_, and_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.payroll import OvertimeEntry, OvertimePolicy, PayCycle, PayrollAuditLog
+from app.models.payroll import OvertimeEntry, OvertimePolicy, PayCycle, PayrollAuditLog, SalaryStructure
+from app.models.payroll_models import Compensation
 from app.models.employee import Employee
 from app.services.payroll.audit_service import PayrollAuditService
 
@@ -177,22 +178,117 @@ class OvertimeService:
         except Exception as e:
             raise ValueError(f"Invalid overtime hours: {hrs_raw}") from e
 
-        # 6. Hourly rate calculation
+        # 6. Hourly rate calculation — derived from Employee Compensation/SalaryStructure + Shift/RosterPolicy
         rate_raw = data.get("hourlyRate") or data.get("ot_rate_per_hour")
         if rate_raw is not None:
             ot_rate = Decimal(str(rate_raw))
         else:
-            # Query active overtime policy
-            policy_stmt = select(OvertimePolicy).where(
-                OvertimePolicy.is_active == True,
-            )
+            import calendar as _cal
+            from app.attendance.services.shift_service import ShiftService
+            from app.attendance.services.roster_compliance_service import get_effective_roster_policy
+            from app.attendance.utils.timezone import get_employee_tz
+
+            # Query active overtime policy scoped by tenant (+ role/grade if configured)
+            policy_stmt = select(OvertimePolicy).where(OvertimePolicy.is_active == True)  # noqa: E712
             if cid:
                 policy_stmt = policy_stmt.where(OvertimePolicy.company_id == cid)
-            policy_res = await self.db.execute(policy_stmt)
-            policy = policy_res.scalars().first()
+            policies = list((await self.db.execute(policy_stmt)).scalars().all())
+            emp_role = getattr(emp, "role", None)
+            emp_grade = getattr(emp, "grade", None)
+            policies.sort(
+                key=lambda p: (
+                    p.applicable_role != emp_role and p.applicable_role is not None,
+                    p.applicable_grade != emp_grade and p.applicable_grade is not None,
+                    p.applicable_role is None,
+                    p.applicable_grade is None,
+                    str(p.id),
+                )
+            )
+            policy = policies[0] if policies else None
             multiplier = Decimal(str(policy.rate_multiplier)) if policy else Decimal("1.5")
-            base_hourly = Decimal("300.00")
-            ot_rate = base_hourly * multiplier
+            rate_base = str(getattr(policy, "rate_base", "BASIC") or "BASIC").upper()
+
+            monthly_base = Decimal("0")
+            comp_row = (
+                await self.db.execute(
+                    select(Compensation)
+                    .where(
+                        Compensation.employee_id == emp.id,
+                        Compensation.company_id == (cid or emp.company_id),
+                        Compensation.status == "ACTIVE",
+                    )
+                    .order_by(Compensation.effective_date.desc())
+                    .limit(1)
+                )
+            ).scalars().first()
+            if comp_row is not None:
+                basic_dec = Decimal(int(comp_row.basic_monthly_paise or 0)) / Decimal("100")
+                gross_dec = (
+                    Decimal(
+                        int(comp_row.basic_monthly_paise or 0)
+                        + int(comp_row.hra_monthly_paise or 0)
+                        + int(comp_row.special_allowance_monthly_paise or 0)
+                    )
+                    / Decimal("100")
+                )
+                monthly_base = gross_dec if rate_base in {"GROSS", "GROSS_MONTHLY"} else basic_dec
+            else:
+                sal_row = (
+                    await self.db.execute(
+                        select(SalaryStructure)
+                        .where(
+                            SalaryStructure.employee_id == emp.id,
+                            SalaryStructure.company_id == (cid or emp.company_id),
+                            SalaryStructure.is_active == True,  # noqa: E712
+                        )
+                        .order_by(SalaryStructure.effective_from.desc())
+                        .limit(1)
+                    )
+                ).scalars().first()
+                if sal_row is not None:
+                    basic_dec = Decimal(str(sal_row.basic_monthly or 0))
+                    gross_dec = basic_dec + Decimal(str(sal_row.hra_monthly or 0)) + Decimal(str(sal_row.special_allowance_monthly or 0)) + Decimal(str(sal_row.conveyance_monthly or 0))
+                    monthly_base = gross_dec if rate_base in {"GROSS", "GROSS_MONTHLY"} else basic_dec
+                elif getattr(emp, "basic_salary", None):
+                    monthly_base = Decimal(str(emp.basic_salary))
+
+            if monthly_base <= Decimal("0"):
+                raise ValueError(
+                    "Employee compensation or basic salary is not configured; cannot compute overtime rate."
+                )
+
+            p_start = date(period_year, period_month, 1)
+            p_end = date(period_year, period_month, _cal.monthrange(period_year, period_month)[1])
+            emp_tz = await get_employee_tz(self.db, emp)
+            resolved_month = await ShiftService(self.db).resolve_range(emp, p_start, p_end, emp_tz)
+            work_shifts = [s for s in resolved_month if not s.is_off and not s.is_holiday]
+            working_days_count = len(work_shifts)
+            avg_shift_hours = (
+                sum((Decimal(str(s.scheduled_net_hours)) for s in work_shifts if s.scheduled_net_hours > 0), Decimal("0"))
+                / Decimal(len([s for s in work_shifts if s.scheduled_net_hours > 0]))
+                if any(s.scheduled_net_hours > 0 for s in work_shifts)
+                else Decimal("0")
+            )
+            if working_days_count <= 0 or avg_shift_hours <= Decimal("0"):
+                eff_pol = await get_effective_roster_policy(
+                    self.db,
+                    cid or emp.company_id,
+                    branch_id=getattr(emp, "branch_id", None),
+                    department_id=getattr(emp, "department_id", None),
+                )
+                if working_days_count <= 0:
+                    off_set = set(eff_pol.default_weekly_off_days or [])
+                    working_days_count = sum(
+                        1
+                        for day_i in range((p_end - p_start).days + 1)
+                        if (p_start + date.resolution * day_i).weekday() not in off_set
+                    )
+                if avg_shift_hours <= Decimal("0"):
+                    avg_shift_hours = Decimal(str(eff_pol.max_daily_hours or Decimal("8")))
+
+            denom = Decimal(max(1, working_days_count)) * max(Decimal("1"), avg_shift_hours)
+            base_hourly = (monthly_base / denom).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            ot_rate = (base_hourly * multiplier).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
         ot_amount_raw = data.get("overtimeAmount") or data.get("ot_amount")
         if ot_amount_raw is not None:

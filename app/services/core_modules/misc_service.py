@@ -190,12 +190,66 @@ class ManagersService:
     async def get_manager_dashboard(
         self, manager_user_id: uuid.UUID, company_id: Optional[uuid.UUID]
     ) -> Dict[str, Any]:
+        """Compute live manager team dashboard metrics from DB without hardcoded constants (R42)."""
+        if not company_id:
+            return {
+                "direct_reports_count": 0,
+                "team_attendance_rate": 0.0,
+                "pending_leave_approvals": 0,
+                "pending_shift_changes": 0,
+                "upcoming_reviews": 0,
+            }
+        from app.attendance.services.roster_rbac import get_authorized_manager_employee_ids
+        from app.models.leave import LeaveRequest
+        from app.models.shift import ShiftChangeRequest
+
+        team_ids = list((await get_authorized_manager_employee_ids(self.session, company_id, manager_user_id)) or set())
+        direct_reports_count = len(team_ids)
+        if not team_ids:
+            return {
+                "direct_reports_count": 0,
+                "team_attendance_rate": 0.0,
+                "pending_leave_approvals": 0,
+                "pending_shift_changes": 0,
+                "upcoming_reviews": 0,
+            }
+
+        tz = await get_company_tz(self.session, str(company_id))
+        today = company_today(tz)
+        present_cnt = (
+            await self.session.execute(
+                select(func.count(Attendance.id)).where(
+                    Attendance.company_id == company_id,
+                    Attendance.employee_id.in_(team_ids),
+                    Attendance.date == today,
+                    Attendance.punch_type != "LEAVE",
+                )
+            )
+        ).scalar() or 0
+        pending_leaves = (
+            await self.session.execute(
+                select(func.count(LeaveRequest.id)).where(
+                    LeaveRequest.employee_id.in_(team_ids),
+                    func.upper(LeaveRequest.status) == "PENDING",
+                )
+            )
+        ).scalar() or 0
+        pending_shift_changes = (
+            await self.session.execute(
+                select(func.count(ShiftChangeRequest.id)).where(
+                    ShiftChangeRequest.company_id == company_id,
+                    ShiftChangeRequest.employee_id.in_(team_ids),
+                    ShiftChangeRequest.status == "PENDING",
+                )
+            )
+        ).scalar() or 0
+        rate = round((int(present_cnt) / direct_reports_count) * 100.0, 2) if direct_reports_count > 0 else 0.0
         return {
-            "direct_reports_count": 8,
-            "team_attendance_rate": 96.5,
-            "pending_leave_approvals": 2,
-            "upcoming_reviews": 3,
-            "team_productivity_score": 89.2,
+            "direct_reports_count": direct_reports_count,
+            "team_attendance_rate": rate,
+            "pending_leave_approvals": int(pending_leaves),
+            "pending_shift_changes": int(pending_shift_changes),
+            "upcoming_reviews": 0,
         }
 
 
@@ -218,13 +272,77 @@ class ReportsCoreService:
     async def get_attendance_report(
         self, company_id: Optional[uuid.UUID], month: Optional[int] = None, year: Optional[int] = None
     ) -> Dict[str, Any]:
+        """Compute attendance report for the period using ShiftService working days and real DB counts (R01, R42)."""
+        from datetime import timedelta
+        from app.attendance.services.shift_service import ShiftService
+
+        tz = await get_company_tz(self.session, str(company_id or ""))
+        today = company_today(tz)
+        m = month or today.month
+        y = year or today.year
+        period_start = date(y, m, 1)
+        period_end = date(y + 1, 1, 1) - timedelta(days=1) if m == 12 else date(y, m + 1, 1) - timedelta(days=1)
+
+        if not company_id:
+            return {
+                "period": f"{m}/{y}",
+                "total_working_days": 0,
+                "overall_attendance_rate": 0.0,
+                "total_present_instances": 0,
+                "total_absent_instances": 0,
+                "overtime_hours_logged": 0.0,
+            }
+
+        emps = list(
+            (
+                await self.session.execute(
+                    select(Employee).where(
+                        Employee.company_id == company_id,
+                        Employee.is_deleted == False,  # noqa: E712
+                        Employee.is_active == True,  # noqa: E712
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        working_days_count = 0
+        if emps:
+            sched_map = await ShiftService(self.session).resolve_for_employees_range(company_id, emps, period_start, period_end)
+            working_day_dates = {
+                rs.business_date
+                for days in sched_map.values()
+                for rs in days
+                if not rs.is_off and not rs.is_holiday and not rs.is_unassigned
+            }
+            working_days_count = len(working_day_dates)
+
+        att_rows = (
+            await self.session.execute(
+                select(Attendance).where(
+                    Attendance.company_id == company_id,
+                    Attendance.date >= period_start,
+                    Attendance.date <= period_end,
+                )
+            )
+        ).scalars().all()
+        present_cnt = sum(
+            1
+            for r in att_rows
+            if (r.status or "").lower() in ("present", "late", "half_day", "half day", "wfh", "remote", "auto-checked out")
+            and r.punch_type != "LEAVE"
+        )
+        absent_cnt = sum(1 for r in att_rows if (r.status or "").lower() == "absent")
+        ot_hours = round(sum(float(r.overtime_hours or 0.0) for r in att_rows), 2)
+        expected_slots = max(1, len(emps) * working_days_count)
+        rate = round((present_cnt / expected_slots) * 100.0, 2) if (emps and working_days_count) else 0.0
         return {
-            "period": f"{month or 9}/{year or 2026}",
-            "total_working_days": 22,
-            "overall_attendance_rate": 95.8,
-            "total_present_instances": 1840,
-            "total_absent_instances": 80,
-            "overtime_hours_logged": 142.5,
+            "period": f"{m}/{y}",
+            "total_working_days": working_days_count,
+            "overall_attendance_rate": rate,
+            "total_present_instances": present_cnt,
+            "total_absent_instances": absent_cnt,
+            "overtime_hours_logged": ot_hours,
         }
 
     async def export_report(

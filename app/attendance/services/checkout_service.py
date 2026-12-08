@@ -6,6 +6,7 @@ import base64
 import logging
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Optional
 
 from fastapi import HTTPException, UploadFile, status
@@ -17,6 +18,7 @@ from app.attendance.repositories.attendance_repository import AttendanceReposito
 from app.attendance.services.break_service import BreakService
 from app.attendance.services.face_service import FaceRecognitionService, MATCH_DISTANCE_THRESHOLD
 from app.attendance.services.geofence_service import GeofenceService
+from app.attendance.services.roster_compliance_service import get_effective_roster_policy
 from app.attendance.services.shift_service import CheckoutEval, ShiftService
 from app.attendance.services.validation_service import AttendanceValidationService
 from app.attendance.utils.helpers import save_base64_image, write_audit_log
@@ -68,8 +70,10 @@ class AttendanceCheckOutService:
                     sched_break_mins = 0
                     sched_net_hours = round(max(0.0, sched_gross), 2)
 
+            snap_pct = getattr(record, "night_premium_percent", None)
             return ResolvedShift(
                 shift_id=record.shift_id,
+                shift_version_id=getattr(record, "shift_version_id", None),
                 shift_name=record.shift_name or "Unknown",
                 source=record.shift_source or "unknown",
                 business_date=record.date,
@@ -84,8 +88,8 @@ class AttendanceCheckOutService:
                 off_reason=None,
                 is_holiday=record.is_holiday_work,
                 holiday_name=None,
-                night_shift=False,
-                night_premium_percent=0.0,
+                night_shift=record.scheduled_end.date() > record.scheduled_start.date(),
+                night_premium_percent=Decimal(str(snap_pct)) if snap_pct is not None else Decimal("0.00"),
                 working_days=[],
             )
         resolved, _ = await self.shift_service.resolve_for_timestamp(
@@ -265,14 +269,21 @@ class AttendanceCheckOutService:
 
             logged_break_hours = max(0.0, float(record.break_duration or 0.0))
             resolved = await self._resolve_checkout_shift(record, employee, tz)
+            eff_policy = await get_effective_roster_policy(
+                self.db,
+                company_id,
+                branch_id=getattr(employee, "branch_id", None),
+                department_id=getattr(employee, "department_id", None),
+            )
             eval_result: CheckoutEval = self.shift_service.evaluate_checkout(
-                resolved, record.check_in_time, now_dt, logged_break_hours
+                resolved, record.check_in_time, now_dt, logged_break_hours, policy=eff_policy
             )
 
             checkout_image_url = await save_base64_image(image_base64, prefix="checkout")
             uploaded_image_key = checkout_image_url
 
             new_notes = f"{record.notes} | Checkout: {notes}" if (record.notes and notes) else (notes or record.notes)
+            comp_ot_dec = Decimal(str(max(0.0, float(eval_result.computed_overtime_hours or 0.0)))).quantize(Decimal("0.01"))
             upd = (
                 update(Attendance)
                 .where(and_(Attendance.id == record.id, Attendance.check_out_time.is_(None)))
@@ -283,6 +294,7 @@ class AttendanceCheckOutService:
                     is_early_checkout=eval_result.is_early_checkout,
                     early_minutes=max(0, int(eval_result.early_minutes or 0)),
                     overtime_hours=max(0.0, float(eval_result.overtime_hours or 0.0)),
+                    computed_overtime_hours=comp_ot_dec,
                     attendance_state=AttendanceState.CHECKED_OUT,
                     punch_type="OUT",
                     latitude=lat_val if lat_val is not None else record.latitude,

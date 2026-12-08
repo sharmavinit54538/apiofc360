@@ -58,8 +58,13 @@ from app.services.payroll.pt_catalog import (
     MONTHLY_PT_SLABS_BY_CODE,
     PT_JURISDICTION_META,
     check_pt_exemption,
+    evaluate_pt_exemption_status,
     evaluate_special_period_pt,
     evaluate_tn_municipality_pt,
+)
+from app.services.payroll.tax_regime_resolver import (
+    normalize_tax_regime,
+    resolve_tax_regime,
 )
 from app.services.payroll.pf_eligibility_service import (
     evaluate_form11_membership,
@@ -577,6 +582,23 @@ class StatutoryService:
     #: the Code on Wages explicitly counts them inside "wages".
     ALWAYS_WAGE_COMPONENTS = frozenset({"BASIC", "DA", "DEARNESS_ALLOWANCE", "RETAINING_ALLOWANCE"})
 
+    #: Pure reimbursements and employer-side statutory provisions are non-remuneration
+    #: under Code on Wages, 2019 Sec 2(y) and are excluded from total remuneration denominator.
+    NON_REMUNERATION_COMPONENTS = frozenset({
+        "REIMBURSEMENT",
+        "REIMBURSEMENTS",
+        "EXPENSE_REIMBURSEMENT",
+        "CONVEYANCE_REIMBURSEMENT",
+        "MEDICAL_REIMBURSEMENT",
+        "FUEL_REIMBURSEMENT",
+        "EMPLOYER_PF",
+        "EMPLOYER_ESI",
+        "EMPLOYER_EPS",
+        "EMPLOYER_EDLI",
+        "GRATUITY",
+        "GRATUITY_PROVISION",
+    })
+
     DEFAULT_EXCLUDED_ALLOWANCES = (
         "HRA", "CONVEYANCE", "OVERTIME", "STATUTORY_BONUS", "COMMISSION",
     )
@@ -605,34 +627,64 @@ class StatutoryService:
         da_paise: int = 0,
         allowances: Optional[dict[str, int]] = None,
         config: Optional[StatutoryComplianceConfig] = None,
+        non_remuneration_paise: int = 0,
+        effective_date: Optional[date] = None,
     ) -> dict[str, Any]:
-        """Apply the Code on Wages, 2019 definition of "wages" (the 50% rule).
+        """Apply the Code on Wages, 2019 Section 2(y) definition of "wages".
 
-        Under the Code, "wages" means all remuneration **except** the excluded
-        allowances (HRA, conveyance, overtime, statutory bonus, commission, ...),
-        *provided* those exclusions do not exceed 50% (configurable via
-        ``min_basic_wage_ratio``) of the total remuneration.  Any excess must be
-        added back into the wage base used for PF, ESI and Gratuity.
-
-        Everything is integer paise; the ratio arithmetic uses ``Decimal`` with
-        ``ROUND_HALF_UP`` so no float ever touches a money value.
-
-        Returns a breakdown dict.  ``statutory_wages_paise`` is the amount PF /
-        ESI / Gratuity must be computed on.
+        Under Section 2(y):
+        1. All monetary remuneration not listed in statutory exclusions (e.g. Basic,
+           DA, Retaining Allowance, Special Allowance, Fixed Allowances) counts directly
+           inside "wages".
+        2. Statutory excluded components (a)-(k) (HRA, conveyance, overtime,
+           statutory bonus, commission, house/travel concessions, etc.) are excluded
+           only up to 50% (configurable via ``min_basic_wage_ratio``) of total
+           remuneration; any excess above ``(1 - ratio) * net_remuneration`` is added
+           back into ``statutory_wages_paise``.
+        3. Non-remuneration reimbursements and employer contributions are never
+           inflated into wages.
         """
-        gross_paise = int(gross_remuneration_paise or 0)
-        base_wages_paise = int(basic_paise or 0) + int(da_paise or 0)
+        gross_paise = max(0, int(gross_remuneration_paise or 0))
+        base_wages_paise = max(0, int(basic_paise or 0)) + max(0, int(da_paise or 0))
         excluded_codes = cls._excluded_allowance_codes(config)
+        excluded_code_set = set(excluded_codes)
         allowance_map = {
-            str(k).strip().upper(): int(v or 0) for k, v in (allowances or {}).items()
+            str(k).strip().upper(): max(0, int(v or 0)) for k, v in (allowances or {}).items()
         }
 
         enabled = bool(getattr(config, "labour_code_enabled", False)) if config else False
+        if enabled and effective_date is not None and effective_date < date(2025, 11, 21):
+            enabled = False
 
-        excluded_paise = sum(
-            amount for code, amount in allowance_map.items()
-            if code in excluded_codes and code not in cls.ALWAYS_WAGE_COMPONENTS
-        )
+        excluded_breakdown: dict[str, int] = {}
+        included_breakdown: dict[str, int] = {}
+        non_rem_breakdown: dict[str, int] = {}
+        base_in_map_paise = 0
+
+        for code, amount in allowance_map.items():
+            if code in cls.NON_REMUNERATION_COMPONENTS:
+                non_rem_breakdown[code] = amount
+            elif code in {"BASIC", "DA", "DEARNESS_ALLOWANCE"}:
+                # Track separately so Basic/DA are never double-counted if caller passes both args & dict.
+                base_in_map_paise += amount
+            elif code in excluded_code_set and code not in cls.ALWAYS_WAGE_COMPONENTS:
+                excluded_breakdown[code] = amount
+            else:
+                included_breakdown[code] = amount
+
+        excluded_paise = sum(excluded_breakdown.values())
+        included_allowances_paise = sum(included_breakdown.values())
+        non_rem_in_map_paise = sum(non_rem_breakdown.values())
+        explicit_non_rem = max(0, int(non_remuneration_paise or 0))
+        total_non_rem_paise = non_rem_in_map_paise + explicit_non_rem
+
+        # Only subtract non-remuneration from gross_paise if gross_paise actually contains it.
+        if total_non_rem_paise > 0 and gross_paise >= (
+            base_wages_paise + included_allowances_paise + excluded_paise + total_non_rem_paise
+        ):
+            net_remuneration_paise = gross_paise - total_non_rem_paise
+        else:
+            net_remuneration_paise = gross_paise
 
         if not enabled:
             return {
@@ -641,11 +693,16 @@ class StatutoryService:
                 "min_basic_wage_ratio": None,
                 "excluded_components": excluded_codes,
                 "excluded_allowances_paise": excluded_paise,
+                "included_allowances_paise": included_allowances_paise,
+                "non_remuneration_paise": total_non_rem_paise,
+                "included_component_breakdown": included_breakdown,
+                "excluded_component_breakdown": excluded_breakdown,
                 "max_excluded_paise": None,
                 "excess_paise": 0,
                 "basic_da_paise": base_wages_paise,
                 "statutory_wages_paise": base_wages_paise,
-                "gross_remuneration_paise": gross_paise,
+                "gross_remuneration_paise": net_remuneration_paise,
+                "rule_version": "LEGACY_BASIC_PLUS_DA",
             }
 
         ratio_raw = getattr(config, "min_basic_wage_ratio", None)
@@ -656,24 +713,29 @@ class StatutoryService:
             ratio = Decimal("1")
 
         max_excluded = (
-            Decimal(gross_paise) * (Decimal("1") - ratio)
+            Decimal(net_remuneration_paise) * (Decimal("1") - ratio)
         ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
         max_excluded_paise = int(max_excluded)
 
         excess_paise = max(0, excluded_paise - max_excluded_paise)
-        statutory_wages_paise = base_wages_paise + excess_paise
+        statutory_wages_paise = base_wages_paise + included_allowances_paise + excess_paise
 
         return {
             "labour_code_enabled": True,
-            "applied": excess_paise > 0,
+            "applied": excess_paise > 0 or included_allowances_paise > 0,
             "min_basic_wage_ratio": float(ratio),
             "excluded_components": excluded_codes,
             "excluded_allowances_paise": excluded_paise,
+            "included_allowances_paise": included_allowances_paise,
+            "non_remuneration_paise": total_non_rem_paise,
+            "included_component_breakdown": included_breakdown,
+            "excluded_component_breakdown": excluded_breakdown,
             "max_excluded_paise": max_excluded_paise,
             "excess_paise": excess_paise,
             "basic_da_paise": base_wages_paise,
             "statutory_wages_paise": statutory_wages_paise,
-            "gross_remuneration_paise": gross_paise,
+            "gross_remuneration_paise": net_remuneration_paise,
+            "rule_version": "CODE_ON_WAGES_2019_SEC_2Y",
         }
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -926,9 +988,15 @@ class StatutoryService:
                 rule["pt_slabs"] = [
                     {"min_gross_paise": 0, "max_gross_paise": 2499999, "amount_paise": 0}, taxable,
                 ]
-            # Karnataka Act 05/2025, section 7A(2). Annual December wages.
+            # Karnataka Act 05/2025, section 7A(2). Annual December wages;
+            # Karnataka Act 05/2026 (pub. 2026-01-07) lowered threshold from 50 to 10.
             if on_date >= date(2025, 1, 10):
                 rule.update(lwf_employee_paise=5000, lwf_employer_paise=10000)
+            rule["establishment_threshold_employees"] = 10 if on_date >= date(2026, 1, 7) else 50
+            rule["rule_version"] = f"KA-STAT-{on_date.isoformat()}"
+            rule["source_reference"] = (
+                "Karnataka Act 05/2026 (threshold >=10 eff. 2026-01-07), Act 05/2025, PT Acts 14/2023 & 33/2025"
+            )
         if code == "MH" and on_date >= date(2023, 4, 1):
             rule["pt_slabs"] = [
                 {"min_gross_paise": 0, "max_gross_paise": 750000, "amount_paise": 0, "gender": "MALE"},
@@ -946,6 +1014,16 @@ class StatutoryService:
                 {"min_gross_paise": 5000001, "max_gross_paise": 10000000, "amount_paise": 17000},
                 {"min_gross_paise": 10000001, "max_gross_paise": None, "amount_paise": 20800},
             ]
+        if "source_reference" not in rule:
+            pt_meta = PT_JURISDICTION_META.get(code)
+            parts = []
+            if pt_meta and pt_meta.governing_act:
+                parts.append(pt_meta.governing_act)
+            if spec and spec.governing_act:
+                parts.append(spec.governing_act)
+            rule["source_reference"] = " | ".join(parts) if parts else f"State statutory rule for {code}"
+        if "rule_version" not in rule:
+            rule["rule_version"] = f"{code}-STAT-{on_date.isoformat()}"
         return rule
 
     @classmethod
@@ -953,7 +1031,11 @@ class StatutoryService:
         cls, session: AsyncSession, state: str, company_id: Optional[uuid.UUID] = None,
         as_of: Optional[date] = None,
     ) -> Optional[StateStatutoryRule]:
-        """Resolve the latest effective tenant rule, falling back to defaults."""
+        """Resolve the latest effective tenant rule, falling back to effective-dated globals.
+
+        Obsolete ``LEGACY_2020_SEED`` global rows are skipped whenever a newer or
+        verified statutory global/tenant rule is effective for ``as_of``.
+        """
         code = cls._state_code(state)
         on_date = as_of or date.today()
         stmt = select(StateStatutoryRule).where(
@@ -969,7 +1051,14 @@ class StatutoryService:
         rows = (await session.execute(stmt)).scalars().all()
         if not rows:
             return None
-        rows.sort(key=lambda r: (r.company_id == company_id if company_id else False, r.effective_from), reverse=True)
+        rows.sort(
+            key=lambda r: (
+                r.company_id == company_id if company_id else False,
+                str(getattr(r, "rule_origin", "") or "") != "LEGACY_2020_SEED",
+                r.effective_from,
+            ),
+            reverse=True,
+        )
         return rows[0]
 
     @classmethod
@@ -985,7 +1074,7 @@ class StatutoryService:
         created = 0
         seed_dates_by_code: dict[str, list[date]] = {
             "MH": [date(2020, 1, 1), date(2023, 4, 1), date(2024, 3, 18)],
-            "KA": [date(2020, 1, 1), date(2023, 4, 1), date(2025, 1, 10), date(2025, 4, 1)],
+            "KA": [date(2020, 1, 1), date(2023, 4, 1), date(2025, 1, 10), date(2025, 4, 1), date(2026, 1, 7)],
             "HR": [date(2020, 1, 1), date(2024, 1, 1), date(2025, 1, 1), date(2026, 1, 1)],
             "WB": [date(2020, 1, 1), date(2024, 1, 1), date(2026, 10, 1)],
             "MP": [date(2020, 1, 1), date(2025, 1, 1)],
@@ -1012,7 +1101,11 @@ class StatutoryService:
                 if existing:
                     if company_id is None and expected_effective_to is not None and existing.effective_to is None:
                         existing.effective_to = expected_effective_to
+                    if company_id is None and not existing.rule_version:
+                        existing.rule_version = values.get("rule_version")
+                        existing.source_reference = values.get("source_reference")
                     continue
+                origin = "STATUTORY_CATALOG_SEED" if company_id is None else "TENANT_DEFAULT_SEED"
                 session.add(StateStatutoryRule(
                     company_id=company_id, state_code=code, state_name=values["state_name"],
                     effective_from=effective_from, effective_to=expected_effective_to,
@@ -1021,6 +1114,10 @@ class StatutoryService:
                     lwf_employer_paise=values.get("lwf_employer_paise", 0),
                     lwf_frequency=values.get("lwf_frequency", "NONE"),
                     lwf_applicable_months=values.get("lwf_applicable_months", []),
+                    rule_version=values.get("rule_version"),
+                    source_reference=values.get("source_reference"),
+                    verification_status="PENDING_CA_VERIFICATION",
+                    rule_origin=origin,
                     needs_ca_validation=True,
                 ))
                 created += 1
@@ -1045,12 +1142,67 @@ class StatutoryService:
         effective_from = payload.get("effective_from") or payload.get("effectiveFrom") or date.today()
         if isinstance(effective_from, str):
             effective_from = date.fromisoformat(effective_from)
+        effective_to = payload.get("effective_to") or payload.get("effectiveTo")
+        if isinstance(effective_to, str):
+            effective_to = date.fromisoformat(effective_to)
+        if effective_to is not None and effective_to < effective_from:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="effective_to cannot be earlier than effective_from.",
+            )
+
+        # Validate illegal rate overrides before touching database state.
+        lwf_emp = payload.get("lwf_employee_paise", payload.get("lwfEmployeePaise"))
+        lwf_er = payload.get("lwf_employer_paise", payload.get("lwfEmployerPaise"))
+        if lwf_emp is not None and int(lwf_emp) < 0:
+            raise HTTPException(status_code=422, detail="lwf_employee_paise cannot be negative.")
+        if lwf_er is not None and int(lwf_er) < 0:
+            raise HTTPException(status_code=422, detail="lwf_employer_paise cannot be negative.")
+        lwf_freq = payload.get("lwf_frequency", payload.get("lwfFrequency"))
+        if lwf_freq is not None and str(lwf_freq).upper() not in {"MONTHLY", "HALF_YEARLY", "ANNUAL", "NONE", "EXEMPT"}:
+            raise HTTPException(status_code=422, detail=f"Invalid lwf_frequency: {lwf_freq}")
+        lwf_months = payload.get("lwf_applicable_months", payload.get("lwfApplicableMonths"))
+        if lwf_months is not None:
+            if any(not isinstance(m, int) or isinstance(m, bool) or m < 1 or m > 12 for m in lwf_months):
+                raise HTTPException(status_code=422, detail="lwf_applicable_months must contain month numbers 1..12.")
+        pt_slabs_payload = payload.get("pt_slabs_json", payload.get("pt_slabs", payload.get("ptSlabs")))
+        if pt_slabs_payload is not None:
+            if not isinstance(pt_slabs_payload, list):
+                raise HTTPException(status_code=422, detail="pt_slabs_json must be a list of slab objects.")
+            if code == "OD" and effective_from >= date(2026, 4, 1):
+                for s in pt_slabs_payload:
+                    if isinstance(s, dict) and (cls._amount_paise(s.get("amount_paise"), paise=True) > 0 or cls._amount_paise(s.get("amount"), paise=False) > 0):
+                        raise HTTPException(status_code=422, detail="Odisha PT repealed eff. 2026-04-01; positive PT slabs disallowed.")
+            for s in pt_slabs_payload:
+                if not isinstance(s, dict):
+                    raise HTTPException(status_code=422, detail="Each PT slab must be a dict.")
+                amt_p = cls._amount_paise(s.get("amount_paise"), paise=True) if "amount_paise" in s else cls._amount_paise(s.get("amount", 0))
+                if amt_p < 0 or amt_p > CONSTITUTIONAL_PT_ANNUAL_CAP_PAISE:
+                    raise HTTPException(status_code=422, detail="PT slab amount violates Constitutional Article 276(2) bounds.")
+
         stmt = select(StateStatutoryRule).where(
             StateStatutoryRule.state_code == code,
             StateStatutoryRule.effective_from == effective_from,
             StateStatutoryRule.company_id.is_(None) if company_id is None else StateStatutoryRule.company_id == company_id,
         )
         rule = (await session.execute(stmt)).scalar_one_or_none()
+
+        # Check overlapping active rules for the exact same scope when creating a new version.
+        if rule is None and effective_to is not None:
+            overlap_stmt = select(StateStatutoryRule).where(
+                StateStatutoryRule.state_code == code,
+                StateStatutoryRule.company_id.is_(None) if company_id is None else StateStatutoryRule.company_id == company_id,
+                StateStatutoryRule.is_active == True,
+                StateStatutoryRule.effective_from <= effective_to,
+                or_(StateStatutoryRule.effective_to.is_(None), StateStatutoryRule.effective_to >= effective_from),
+            )
+            overlapping = (await session.execute(overlap_stmt)).scalars().all()
+            if overlapping:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Effective date range conflicts with existing active statutory rule(s) for {code}.",
+                )
+
         defaults = cls._default_rule(code, effective_from)
         if not rule:
             rule = StateStatutoryRule(
@@ -1060,6 +1212,10 @@ class StatutoryService:
                 lwf_employer_paise=defaults.get("lwf_employer_paise", 0),
                 lwf_frequency=defaults.get("lwf_frequency", "MONTHLY"),
                 lwf_applicable_months=defaults.get("lwf_applicable_months", []),
+                rule_version=defaults.get("rule_version") or f"{code}-TENANT-{effective_from.isoformat()}",
+                source_reference=defaults.get("source_reference"),
+                verification_status="PENDING_CA_VERIFICATION",
+                rule_origin="TENANT_OVERRIDE" if company_id is not None else "STATUTORY_CATALOG_SEED",
             )
             session.add(rule)
         for field, aliases in {
@@ -1071,6 +1227,10 @@ class StatutoryService:
             "lwf_applicable_months": ("lwf_applicable_months", "lwfApplicableMonths"),
             "needs_ca_validation": ("needs_ca_validation", "needsCaValidation"),
             "is_active": ("is_active", "isActive"),
+            "rule_version": ("rule_version", "ruleVersion"),
+            "source_reference": ("source_reference", "sourceReference"),
+            "verification_status": ("verification_status", "verificationStatus"),
+            "rule_origin": ("rule_origin", "ruleOrigin"),
         }.items():
             value = next((payload[name] for name in aliases if name in payload), None)
             if value is not None:
@@ -1132,13 +1292,18 @@ class StatutoryService:
                 corrected_seed = True
 
         gross = max(0, int(gross_monthly_paise or 0))
-        exempt_reason = check_pt_exemption(
+        exempt_reason, pwd_val_status, pwd_val_issue = evaluate_pt_exemption_status(
             code,
             on_date,
             age=kwargs.get("age"),
             date_of_birth=kwargs.get("date_of_birth"),
             is_pwd=bool(kwargs.get("is_pwd", False)),
             disability_percent=kwargs.get("disability_percent"),
+            pwd_certificate_ref=kwargs.get("pwd_certificate_ref"),
+            pwd_exemption_status=kwargs.get("pwd_exemption_status"),
+            pwd_exemption_valid_from=kwargs.get("pwd_exemption_valid_from"),
+            pwd_exemption_valid_to=kwargs.get("pwd_exemption_valid_to"),
+            require_verified_pwd=bool(kwargs.get("require_verified_pwd", False)),
             is_armed_forces_exempt=bool(kwargs.get("is_armed_forces_exempt", False)),
         )
         if code == "AS" and on_date >= date(2025, 4, 2) and (slabs is None or slabs == []):
@@ -1162,10 +1327,12 @@ class StatutoryService:
             elif on_date < date(2011, 4, 1) and slabs is None:
                 raise ValueError("PT rules missing for historical CG period before 2011-04-01; statutory review required.")
 
+        # Custom flat-slab override flag applies ONLY to TN (half-yearly ULB override)
+        # and MP (annual override), never to monthly slab states like KA/MH/WB.
         has_custom_tn_mp = (
             slabs is not None
-            and code in cls.DEFAULT_STATE_RULES
-            and slabs != cls.DEFAULT_STATE_RULES[code]["pt_slabs"]
+            and code in {"TN", "MP"}
+            and slabs != cls.DEFAULT_STATE_RULES.get(code, {}).get("pt_slabs")
             and len(slabs) > 0
         )
 
@@ -1267,6 +1434,10 @@ class StatutoryService:
                 amount = remaining_cap
                 cap_applied = True
 
+        rule_version = cls._rule_value(selected_rule, "rule_version", default=None) or defaults.get("rule_version")
+        source_ref = cls._rule_value(selected_rule, "source_reference", default=None) or (
+            pt_meta.governing_act if pt_meta else defaults.get("source_reference")
+        )
         return {
             "state": code, "state_code": code,
             "state_name": pt_meta.state_name if pt_meta else code,
@@ -1274,6 +1445,8 @@ class StatutoryService:
             "pt_paise": max(0, amount), "pt_inr": Decimal(max(0, amount)) / 100,
             "month": int(month), "gender": gender_code,
             "exempt_reason": exempt_reason,
+            "pwd_exemption_status": pwd_val_status,
+            "pwd_validation_issue": pwd_val_issue,
             "constitutional_cap_applied": cap_applied,
             "return_form": special_meta.get("return_form") or (pt_meta.return_form if pt_meta else None),
             "payment_due_rule": pt_meta.payment_due_rule if pt_meta else None,
@@ -1282,6 +1455,8 @@ class StatutoryService:
             "half_year_assessed_pt_paise": special_meta.get("half_year_assessed_pt_paise"),
             "annual_target_paise": special_meta.get("annual_target_paise"),
             "rule_id": str(cls._rule_value(selected_rule, "id", default="")) or None,
+            "rule_version": rule_version,
+            "source_reference": source_ref,
             "needs_ca_validation": corrected_seed or bool(cls._rule_value(selected_rule, "needs_ca_validation", default=True)),
             "used_corrected_seed": corrected_seed,
             "slab": selected_slab,
@@ -2218,6 +2393,7 @@ class StatutoryService:
         include_invalid: bool = False,
         apply_admin_minimum: bool = False,
         strict: bool = False,
+        is_nil_establishment_active: bool = True,
     ) -> dict[str, Any]:
         """Generate the eleven-column EPFO ECR v2 payload.
 
@@ -2246,7 +2422,12 @@ class StatutoryService:
         records: list[dict[str, Any]] = []
         raw_lines: list[str] = []
         validation_errors: list[dict[str, Any]] = []
-        totals = {key: 0 for key in ("gross", "epf_wages", "eps_wages", "edli_wages", "ee", "eps", "er_diff", "edli", "admin_wages")}
+        totals = {
+            key: 0 for key in (
+                "gross", "epf_wages", "eps_wages", "edli_wages",
+                "ee", "eps", "er_diff", "edli", "admin_wages", "emp_admin_provision",
+            )
+        }
         missing_uan_count = 0
 
         for ps, emp in rows:
@@ -2328,11 +2509,41 @@ class StatutoryService:
             totals["er_diff"] += pf.get("employer_epf_paise", 0)
             totals["edli"] += pf.get("employer_edli_paise", 0)
             totals["admin_wages"] += pf.get("pf_wage_paise", 0)
+            totals["emp_admin_provision"] += pf.get("employer_admin_paise", 0)
 
         admin_rate = as_decimal(getattr(config, "pf_admin_rate", Decimal("0.005")))
-        admin_paise = round_to_rupee_paise(Decimal(totals["admin_wages"]) * admin_rate) if totals["admin_wages"] else 0
-        if apply_admin_minimum and admin_paise:
-            admin_paise = max(50000, admin_paise)
+        raw_admin_paise = round_to_rupee_paise(Decimal(totals["admin_wages"]) * admin_rate) if totals["admin_wages"] else 0
+        admin_paise = raw_admin_paise
+        admin_minimum_applied = False
+        admin_minimum_type = "NONE"
+        if apply_admin_minimum and admin_rate > 0:
+            if totals["admin_wages"] > 0:
+                if admin_paise < 50000:
+                    admin_paise = 50000
+                    admin_minimum_applied = True
+                    admin_minimum_type = "CONTRIBUTORY_MIN_500"
+            elif is_nil_establishment_active and bool(getattr(config, "pf_enabled", True)):
+                admin_paise = 7500
+                admin_minimum_applied = True
+                admin_minimum_type = "NIL_ESTABLISHMENT_MIN_75"
+        account_breakdown = {
+            "account_1_epf_ee_paise": totals["ee"],
+            "account_1_epf_er_diff_paise": totals["er_diff"],
+            "account_1_total_paise": totals["ee"] + totals["er_diff"],
+            "account_2_epf_admin_paise": admin_paise,
+            "account_2_calculated_paise": raw_admin_paise,
+            "account_2_minimum_uplift_paise": max(0, admin_paise - raw_admin_paise),
+            "account_2_minimum_applied": admin_minimum_applied,
+            "account_2_minimum_type": admin_minimum_type,
+            "account_10_eps_paise": totals["eps"],
+            "account_21_edli_paise": totals["edli"],
+            "account_22_edli_admin_paise": 0,  # EDLI Admin Charges abolished w.e.f. 2018-04-01
+        }
+        admin_reconciliation = {
+            "employee_provision_sum_paise": totals["emp_admin_provision"],
+            "challan_account_2_paise": admin_paise,
+            "establishment_delta_paise": admin_paise - totals["emp_admin_provision"],
+        }
         total_liability_paise = totals["ee"] + totals["eps"] + totals["er_diff"] + totals["edli"] + admin_paise
         ecr_text = "\r\n".join(raw_lines) + ("\r\n" if raw_lines else "")
         filename = f"EPFO_ECR_{period.period_year}_{period.period_month:02d}.txt"
@@ -2402,6 +2613,8 @@ class StatutoryService:
             "total_ee_share_paise": totals["ee"], "total_eps_share_paise": totals["eps"],
             "total_er_diff_share_paise": totals["er_diff"], "total_edli_share_paise": totals["edli"],
             "admin_charges_paise": admin_paise, "total_pf_liability_paise": total_liability_paise,
+            "account_breakdown": account_breakdown,
+            "admin_reconciliation": admin_reconciliation,
             "records": records, "ecr_text": ecr_text, "content": ecr_text,
             "has_missing_uan": missing_uan_count > 0, "missing_uan_count": missing_uan_count,
             "validation_errors": validation_errors, "is_valid": not validation_errors,
@@ -3295,11 +3508,16 @@ class StatutoryService:
             EmployeeInvestmentDeclaration.financial_year == financial_year,
         )
         declaration = (await session.execute(decl_stmt)).scalar_one_or_none()
+        from app.models.employee_tax_info import EmployeeTaxInfo
+        tax_info_stmt = select(EmployeeTaxInfo).where(
+            EmployeeTaxInfo.employee_id == employee_id,
+        )
+        tax_info = (await session.execute(tax_info_stmt)).scalars().first()
+        config_for_regime = await cls.get_config(session, company_id=company_id or emp.company_id)
         decl_data = declarations or {}
         if declaration:
             for key in ("section_80c", "section_80d", "section_80ccd1b_nps", "home_loan_interest_24b", "section_80g", "hra_claimed", "lta_claimed", "other_deductions"):
                 decl_data.setdefault(key, getattr(declaration, key, 0) or 0)
-            regime = declaration.tax_regime
             proof_cutoff = declaration.proof_cutoff_date
             cutoff_reference = (period.end_date if period is not None and period.end_date else date.today())
             use_verified = bool(declaration.use_verified_amounts and proof_cutoff and proof_cutoff <= cutoff_reference)
@@ -3309,10 +3527,18 @@ class StatutoryService:
             bonus = declaration.one_time_bonus_paise
             variable = declaration.variable_pay_paise
         else:
-            regime = emp.tax_regime or "NEW"
             use_verified = False
             verified = None
             previous_income = previous_tds = bonus = variable = 0
+        regime_resolution = resolve_tax_regime(
+            declaration=declaration,
+            tax_info=tax_info,
+            employee=emp,
+            payslip=payslips[-1] if payslips else None,
+            config=config_for_regime,
+            financial_year=financial_year,
+        )
+        regime = regime_resolution.regime
         gross_paise = sum(int(as_decimal(ps.gross_earnings or 0) * 100) for ps in payslips)
         basic_paise = sum(int(as_decimal(ps.basic or 0) * 100) for ps in payslips)
         hra_paise = sum(int(as_decimal(ps.hra or 0) * 100) for ps in payslips)
@@ -3482,8 +3708,10 @@ class StatutoryService:
         employee_id: uuid.UUID,
         payload: dict[str, Any],
         company_id: Optional[uuid.UUID] = None,
+        actor_id: Optional[uuid.UUID] = None,
+        actor_role: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Update an employee's UAN, PF opt-in/opt-out, international worker flag, and wage ceiling toggle."""
+        """Update an employee's UAN, PF opt-in/out, PwD PT exemption, and ESI wage-basis settings."""
         emp_stmt = select(Employee).where(Employee.id == employee_id)
         if company_id:
             emp_stmt = emp_stmt.where(Employee.company_id == company_id)
@@ -3514,12 +3742,22 @@ class StatutoryService:
         if "pf_wage_ceiling_applicable" in payload or "pfWageCeilingApplicable" in payload:
             emp.pf_wage_ceiling_applicable = bool(payload.get("pf_wage_ceiling_applicable") if "pf_wage_ceiling_applicable" in payload else payload.get("pfWageCeilingApplicable"))
 
+        pwd_touched = False
+        old_pwd_status = getattr(emp, "pwd_exemption_status", None)
+
         for field, aliases in {
             "pf_membership_active": ("pf_membership_active", "pfMembershipActive"),
             "is_eps_eligible": ("is_eps_eligible", "isEpsEligible"),
             "pf_higher_wage_opted": ("pf_higher_wage_opted", "pfHigherWageOpted"),
             "eps_higher_wage_opted": ("eps_higher_wage_opted", "epsHigherWageOpted", "higher_wage_eps_opted"),
             "is_pwd": ("is_pwd", "isPwd"),
+            "disability_percent": ("disability_percent", "disabilityPercent"),
+            "pwd_certificate_ref": ("pwd_certificate_ref", "pwdCertificateRef"),
+            "pwd_exemption_status": ("pwd_exemption_status", "pwdExemptionStatus"),
+            "pwd_exemption_valid_from": ("pwd_exemption_valid_from", "pwdExemptionValidFrom"),
+            "pwd_exemption_valid_to": ("pwd_exemption_valid_to", "pwdExemptionValidTo"),
+            "esi_wage_basis": ("esi_wage_basis", "esiWageBasis"),
+            "esi_daily_rate_paise": ("esi_daily_rate_paise", "esiDailyRatePaise"),
             "state_code": ("state_code", "stateCode"),
             "vpf_rate": ("vpf_rate", "vpfRate"),
         }.items():
@@ -3531,9 +3769,63 @@ class StatutoryService:
                         value /= Decimal("100")
                     if value < 0 or value > 1:
                         raise HTTPException(status_code=422, detail="VPF rate must be between 0 and 100 percent.")
-                if field == "state_code":
+                elif field == "state_code":
                     value = cls._state_code(str(value))
+                elif field == "disability_percent":
+                    value = int(value)
+                    if value < 0 or value > 100:
+                        raise HTTPException(status_code=422, detail="disability_percent must be between 0 and 100.")
+                    pwd_touched = True
+                elif field in {"pwd_exemption_valid_from", "pwd_exemption_valid_to"}:
+                    if isinstance(value, str):
+                        value = date.fromisoformat(value)
+                    pwd_touched = True
+                elif field == "pwd_exemption_status":
+                    value = str(value).strip().upper()
+                    if value not in {"NONE", "PENDING", "VERIFIED", "APPROVED", "REJECTED", "EXPIRED"}:
+                        raise HTTPException(status_code=422, detail=f"Invalid pwd_exemption_status: {value}")
+                    pwd_touched = True
+                elif field in {"is_pwd", "pwd_certificate_ref"}:
+                    pwd_touched = True
+                elif field == "esi_wage_basis":
+                    value = str(value).strip().upper()
+                    if value not in {"MONTHLY_TIME_RATED", "DAILY_RATED", "PIECE_RATED"}:
+                        raise HTTPException(status_code=422, detail=f"Invalid esi_wage_basis: {value}")
+                elif field == "esi_daily_rate_paise":
+                    value = int(value)
+                    if value < 0:
+                        raise HTTPException(status_code=422, detail="esi_daily_rate_paise cannot be negative.")
                 setattr(emp, field, value)
+
+        v_from = getattr(emp, "pwd_exemption_valid_from", None)
+        v_to = getattr(emp, "pwd_exemption_valid_to", None)
+        if v_from is not None and v_to is not None and v_to < v_from:
+            raise HTTPException(status_code=422, detail="pwd_exemption_valid_to cannot precede pwd_exemption_valid_from.")
+        if str(getattr(emp, "pwd_exemption_status", "") or "").upper() in {"VERIFIED", "APPROVED"}:
+            pct = getattr(emp, "disability_percent", None)
+            cert_ref = getattr(emp, "pwd_certificate_ref", None)
+            if pct is None or int(pct) < 40:
+                raise HTTPException(status_code=422, detail="Verified PwD exemption requires benchmark disability_percent >= 40.")
+            if not cert_ref or not str(cert_ref).strip():
+                raise HTTPException(status_code=422, detail="Verified PwD exemption requires a non-empty certificate reference.")
+            if pwd_touched:
+                emp.pwd_verified_by = actor_id
+                emp.pwd_verified_at = datetime.now(timezone.utc)
+
+        if pwd_touched:
+            from app.services.payroll.audit_service import PayrollAuditService
+            await PayrollAuditService.log_event(
+                session=session,
+                entity_type="EmployeePwdExemption",
+                entity_id=emp.id,
+                action="PWD_EXEMPTION_UPDATED",
+                company_id=emp.company_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                before_status=str(old_pwd_status or "NONE"),
+                after_status=str(getattr(emp, "pwd_exemption_status", None) or "NONE"),
+                reason="PwD statutory PT exemption governance metadata updated",
+            )
 
         await session.commit()
         await session.refresh(emp)
@@ -3550,5 +3842,10 @@ class StatutoryService:
             "eps_higher_wage_opted": emp.eps_higher_wage_opted,
             "vpf_rate": float(emp.vpf_rate or 0),
             "is_pwd": emp.is_pwd,
+            "disability_percent": getattr(emp, "disability_percent", None),
+            "pwd_exemption_status": getattr(emp, "pwd_exemption_status", None),
+            "has_pwd_certificate": bool(getattr(emp, "pwd_certificate_ref", None)),
+            "esi_wage_basis": getattr(emp, "esi_wage_basis", None),
+            "esi_daily_rate_paise": getattr(emp, "esi_daily_rate_paise", None),
             "state_code": emp.state_code,
         }

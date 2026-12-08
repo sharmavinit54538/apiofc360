@@ -306,7 +306,14 @@ class PayrollService:
         financial_year: Optional[str] = None,
     ) -> Decimal:
         """Delegate TDS calculation to the authoritative StatutoryService engine."""
-        regime = "OLD" if str(sal_struct.tax_regime or config.default_tax_regime or "NEW").upper().startswith("OLD") else "NEW"
+        from app.services.payroll.tax_regime_resolver import resolve_tax_regime
+        regime = resolve_tax_regime(
+            declaration=declaration,
+            employee=emp,
+            salary_structure=sal_struct,
+            config=config,
+            financial_year=financial_year,
+        ).regime
 
         other_monthly = Decimal("0.00")
         if sal_struct.other_allowances and isinstance(sal_struct.other_allowances, dict):
