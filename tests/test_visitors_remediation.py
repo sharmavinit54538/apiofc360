@@ -199,8 +199,13 @@ async def test_vis12_date_to_max_does_not_overflow():
         _FakeResult(scalars_list=[]),  # visitors list
     ])
     res = await visitors_api.list_visitors(
+        page=1,
+        limit=20,
+        status_filter=None,
+        host_employee_id=None,
         date_from=date(2026, 1, 1),
         date_to=date(9999, 12, 31),
+        search=None,
         claims=_make_claims(company_id, user_id),
         db=db,
     )

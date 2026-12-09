@@ -87,7 +87,7 @@ class Visitor(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
 
-    host_employee: Mapped["Employee"] = relationship("Employee", lazy="select")
+    host_employee: Mapped["Employee"] = relationship("Employee", foreign_keys=[host_employee_id], lazy="select")
 
 
 class VisitorIdempotencyKey(Base):
