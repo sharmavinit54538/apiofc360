@@ -15,6 +15,7 @@ import base64
 import io
 import logging
 import os
+from pathlib import Path
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, BinaryIO, Optional
@@ -68,6 +69,21 @@ class BiometricStorage:
         if self._client is None:
             self._client = self._create_client()
         return self._client
+
+    def _is_local_fallback_enabled(self) -> bool:
+        """Allow local disk biometric storage in local/dev/test when S3 is not configured."""
+        env = str(getattr(self._settings, "ENVIRONMENT", "") or "").strip().lower()
+        return env in {"local", "development", "dev", "test"} and (
+            not self._bucket_name or not self._access_key or not self._secret_key
+        )
+
+    def _local_file_path(self, object_key: str) -> Path:
+        root = Path(__file__).resolve().parents[3] / "uploads"
+        safe_key = object_key.lstrip("/\\")
+        target = (root / safe_key).resolve()
+        if not str(target).startswith(str(root.resolve())):
+            raise BiometricStorageError("Invalid biometric object key.")
+        return target
     
     def _create_client(self):
         """Create boto3 S3 client with production-ready configuration."""
@@ -224,6 +240,20 @@ class BiometricStorage:
         if metadata:
             object_metadata.update(metadata)
 
+        if self._is_local_fallback_enabled():
+            local_path = self._local_file_path(object_key)
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            local_path.write_bytes(image_data)
+            _logger.info("Biometric image saved to local storage: path=%s, size=%d", local_path, len(image_data))
+            return {
+                "object_key": object_key,
+                "bucket": "local",
+                "size_bytes": len(image_data),
+                "format": fmt,
+                "dimensions": dimensions,
+                "uploaded_at": object_metadata["uploaded_at"],
+            }
+
         try:
             sse_params = self._get_sse_params()
             self.client.put_object(
@@ -233,6 +263,12 @@ class BiometricStorage:
                 ContentType=f"image/{ext}",
                 Metadata=object_metadata,
                 **sse_params,
+            )
+        except BiometricStorageError as exc:
+            _logger.error("Biometric storage unavailable: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": "BIOMETRIC_STORAGE_UNAVAILABLE", "message": str(exc)},
             )
         except (ClientError, BotoCoreError) as exc:
             _logger.error("Failed to upload biometric image to storage: %s", exc)
@@ -383,6 +419,16 @@ class BiometricStorage:
     
     async def delete_object(self, object_key: str) -> bool:
         """Delete biometric image from storage off the event loop."""
+        if self._is_local_fallback_enabled():
+            def _do_local_delete():
+                local_path = self._local_file_path(object_key)
+                if local_path.exists():
+                    local_path.unlink()
+                    return True
+                return False
+
+            return await self._run_sync(_do_local_delete)
+
         def _do_delete():
             try:
                 self.client.delete_object(Bucket=self._bucket_name, Key=object_key)
