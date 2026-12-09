@@ -55,7 +55,7 @@ from app.models.core_modules import Holiday
 from app.models.department import Department
 from app.models.employee import Employee
 from app.models.leave import LeaveRequest
-from app.models.notification import NotificationCenter
+from app.models.communication import NotificationCenter
 from app.models.onboarding import CompanySettings
 from app.models.payroll import OvertimeEntry, OvertimePolicy, PayrollRun, SalaryStructure
 from app.models.payroll_models import Compensation, PayrollPeriod, VariableInput

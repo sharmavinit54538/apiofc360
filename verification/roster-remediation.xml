@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="1" failures="0" skipped="0" tests="1" time="2.431" timestamp="2026-12-09T10:58:42.867163+05:30" hostname="DESKTOP-38AQMEN"><testcase classname="" name="tests.test_roster_complete_remediation" time="0.000"><error message="collection failure">ImportError while importing test module 'C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\tests\test_roster_complete_remediation.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+C:\Python314\Lib\importlib\__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests\test_roster_complete_remediation.py:58: in &lt;module&gt;
+    from app.models.notification import NotificationCenter
+E   ImportError: cannot import name 'NotificationCenter' from 'app.models.notification' (C:\Users\Dell\OneDrive\Desktop\ofcb\apiofc360\app\models\notification.py)</error></testcase></testsuite></testsuites>

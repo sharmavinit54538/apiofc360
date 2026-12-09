@@ -772,6 +772,10 @@ def create_app() -> FastAPI:
     # ── HR Interview Dashboard ──────────────────────────────────────────────
     app.include_router(hr_interview_dashboard_router, prefix="/api")
 
+    # ── Offboarding (Exit Management Aliases) ───────────────────────────────
+    from app.api.v1.offboarding import router as offboarding_router
+    app.include_router(offboarding_router, prefix="/api/v1")
+
     @app.get("/api/v1/analytics/recruitment", tags=["Recruitment Alternate Routing"])
     @app.get("/analytics/recruitment", tags=["Recruitment Alternate Routing"])
     @app.get("/api/v1/dashboard/recruitment", tags=["Recruitment Alternate Routing"])
@@ -830,6 +834,11 @@ def create_app() -> FastAPI:
     async def favicon():
         """Favicon.ico endpoint to prevent 404 logs."""
         return Response(status_code=204)
+
+    @app.get("/v1/models", include_in_schema=False)
+    async def list_v1_models():
+        """Minimal OpenAI-compatible models probe endpoint to prevent 404 logs."""
+        return {"object": "list", "data": []}
 
     from fastapi.staticfiles import StaticFiles
     import os

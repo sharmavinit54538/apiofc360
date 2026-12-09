@@ -184,6 +184,8 @@ async def get_unread_count(
     claims: dict = Depends(get_current_user_claims),
     session: AsyncSession = Depends(get_db_session),
 ) -> Dict[str, Any]:
+    if not claims.get("company_id") and str(claims.get("role") or "").strip().lower() == "super_admin":
+        return _ok({"unread_count": 0, "total": 0})
     company_id = _get_cid(claims)
     recipient_id = _get_uid(claims)
     counts = await notification_service.get_unread_count(
