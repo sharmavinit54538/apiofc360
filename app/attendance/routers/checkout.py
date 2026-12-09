@@ -17,7 +17,7 @@ from app.attendance.utils.helpers import parse_face_request_with_security
 from app.core.exceptions import AppException
 from app.core.rbac import reject_super_admin_operational_access
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
+from app.attendance.services.access_scope import require_attendance_role as get_current_user_claims
 
 logger = logging.getLogger(__name__)
 

@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import reject_super_admin_operational_access, require_tenant_hr_admin
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
+from app.attendance.services.access_scope import require_attendance_role as get_current_user_claims
 from app.models.employee import Employee
 from app.models.user import User
 from app.attendance.repositories.attendance_repository import AttendanceRepository

@@ -20,7 +20,7 @@ from app.attendance.services.roster_rbac import (
 )
 from app.db.database import get_db_session
 from app.db.base import Base
-from app.middleware.auth import get_current_user_claims
+from app.attendance.services.access_scope import require_attendance_role as get_current_user_claims
 from app.attendance.schemas.response import AttendanceTodayResponse
 from app.attendance.services.history_service import AttendanceHistoryService
 from app.models.employee import Employee
