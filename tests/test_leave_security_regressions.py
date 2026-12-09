@@ -10,13 +10,14 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy.dialects import postgresql
 
-from app.core.exceptions import AppException, BadRequestException
+from app.core.exceptions import AppException, BadRequestException, ConflictException
 from app.api.leaves import _get_current_employee_id, get_employee_balances
 from app.api.settings import get_leave_settings as get_legacy_leave_settings
 from app.routers.settings import get_leave_settings as get_core_leave_settings
 from app.models.employee import Employee
 from app.models.employee_leave_policy import EmployeeLeavePolicy
 from app.repositories.leave_repository import LeaveRepository
+from app.services.leave_policy_assignment_service import LeavePolicyAssignmentService
 from app.services.leave_service import LeaveService
 
 
@@ -35,7 +36,12 @@ async def test_balance_read_does_not_create_allocations():
     pending_result.scalar.return_value = Decimal("0")
     session.execute = AsyncMock(side_effect=[policy_result, active_result, pending_result])
 
-    balances = await service.get_leave_balances(uuid.uuid4())
+    with patch.object(LeavePolicyAssignmentService, "resolve_applicable_policies", new_callable=AsyncMock, return_value=[]), \
+         patch.object(LeaveRepository, "get_employee_leave_policies", new_callable=AsyncMock, return_value=policies), \
+         patch.object(LeaveRepository, "get_pending_leave_days_by_type", new_callable=AsyncMock, return_value=Decimal("0")), \
+         patch.object(service.balance_calculator, "_calculate_encashment_deductions", new_callable=AsyncMock, return_value=Decimal("0")), \
+         patch.object(service.balance_calculator, "_calculate_expired_leaves", new_callable=AsyncMock, return_value=Decimal("0")):
+        balances = await service.get_leave_balances(uuid.uuid4())
 
     assert [(balance.leave_type, balance.remaining_days) for balance in balances] == [
         ("Custom Leave", 3.0)
@@ -58,7 +64,12 @@ async def test_pending_reservation_is_visible_without_double_counting_entitlemen
     pending.scalar.return_value = Decimal("3")
     session.execute = AsyncMock(side_effect=[all_policies, active_policy, pending])
 
-    balances = await service.get_leave_balances(uuid.uuid4())
+    with patch.object(LeavePolicyAssignmentService, "resolve_applicable_policies", new_callable=AsyncMock, return_value=[]), \
+         patch.object(LeaveRepository, "get_employee_leave_policies", new_callable=AsyncMock, return_value=[policy]), \
+         patch.object(LeaveRepository, "get_pending_leave_days_by_type", new_callable=AsyncMock, return_value=Decimal("3")), \
+         patch.object(service.balance_calculator, "_calculate_encashment_deductions", new_callable=AsyncMock, return_value=Decimal("0")), \
+         patch.object(service.balance_calculator, "_calculate_expired_leaves", new_callable=AsyncMock, return_value=Decimal("0")):
+        balances = await service.get_leave_balances(uuid.uuid4())
 
     assert len(balances) == 1
     assert balances[0].total_days == 12
@@ -158,12 +169,15 @@ async def test_leave_approval_does_not_overwrite_real_attendance():
     result = MagicMock()
     result.scalars.return_value.first.return_value = SimpleNamespace(punch_verified_by="FACE")
     session.execute.return_value = result
+    emp = SimpleNamespace(company_id=uuid.uuid4())
     leave = SimpleNamespace(
-        employee_id=uuid.uuid4(), start_date=date(2026, 12, 10), end_date=date(2026, 12, 10),
+        employee=emp, employee_id=uuid.uuid4(), leave_type="Sick Leave",
+        start_date=date(2026, 12, 10), end_date=date(2026, 12, 10),
         duration_type="FULL_DAY", half_day_dates=None,
     )
-    with pytest.raises(BadRequestException, match="Attendance already exists"):
-        await LeaveService(session)._sync_attendance_for_approved_leave(leave)
+    with patch("app.services.leave_service.is_working_day", new_callable=AsyncMock, return_value=True):
+        with pytest.raises(ConflictException, match="Attendance already exists"):
+            await LeaveService(session)._sync_attendance_for_approved_leave(leave)
     session.commit.assert_not_awaited()
 
 

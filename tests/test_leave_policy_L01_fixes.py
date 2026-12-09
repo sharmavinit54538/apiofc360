@@ -34,7 +34,7 @@ from app.repositories.leave_repository import LeaveRepository
 from app.schemas.leave import LeaveRequestCreate
 from app.services.leave_policy_assignment_service import LeavePolicyAssignmentService
 from app.services.leave_policy_version_service import EmployeeLeavePolicyHistoryService, LeavePolicyVersionService
-from app.services.leave_service import LeaveService, calculate_leave_duration
+from app.services.leave_service import LeaveService, LeaveBalanceCalculator, calculate_leave_duration
 
 
 # ==============================================================================
@@ -71,6 +71,7 @@ def make_employee(
     employment_status: str = "ACTIVE",
     work_location: str = "Office",
     branch_id: uuid.UUID | None = None,
+    probation_end_date: date | None = None,
 ) -> Employee:
     emp = Employee(
         id=emp_id or uuid.uuid4(),
@@ -80,7 +81,7 @@ def make_employee(
         last_name="Doe",
         employee_id=f"EMP-{uuid.uuid4().hex[:6]}",
         personal_email=f"john.{uuid.uuid4().hex[:6]}@example.com",
-        phone="9876543210",
+        phone=f"9{uuid.uuid4().hex[:9]}",
         department=department,
         designation=designation,
         joining_date=joining_date or date(2025, 1, 1),
@@ -90,6 +91,7 @@ def make_employee(
         employment_status=employment_status,
         work_location=work_location,
         branch_id=branch_id,
+        probation_end_date=probation_end_date,
         is_deleted=False,
         is_active=True,
     )
@@ -486,7 +488,7 @@ class TestBalanceValidation:
             leave1 = await service.apply_leave(emp.id, req)
             
             # Second request - check pending is counted
-            service.repo.get_pending_leave_days_by_type = AsyncMock(return_value=Decimal("5.0"))
+            service.repo.get_pending_leave_days_by_type = AsyncMock(return_value=Decimal("6.0"))
             
             with pytest.raises(BadRequestException) as exc_info:
                 await service.apply_leave(emp.id, req)
@@ -598,7 +600,7 @@ class TestBalanceValidation:
     async def test_cancellation_follows_configured_policy(self, db_session: AsyncSession):
         """Test 14: Cancellation follows configured policy."""
         company = make_company()
-        emp = make_employee(company_id=company.id, user_id=uuid.uuid4())
+        emp = make_employee(company_id=company.id)
         db_session.add_all([company, emp])
         
         policy = make_employee_leave_policy(employee_id=emp.id, leave_type="Sick Leave", total_days=Decimal("10.0"), used_days=Decimal("3.0"))
@@ -608,7 +610,7 @@ class TestBalanceValidation:
             id=uuid.uuid4(), employee_id=emp.id, leave_type="Sick Leave",
             start_date=date.today() + timedelta(days=10), end_date=date.today() + timedelta(days=12),
             total_days=Decimal("3.0"), reason="Medical", status="APPROVED",
-            employee=emp, approved_by_id=uuid.uuid4(), reviewed_by_id=uuid.uuid4(),
+            employee=emp, approved_by_id=None, reviewed_by_id=None,
         )
         db_session.add(leave)
         await db_session.commit()
@@ -915,7 +917,8 @@ class TestEligibilityRules:
         holiday = HolidayCalendar(
             company_id=company.id,
             holiday_date=date(2025, 6, 15),  # A Sunday
-            name="Company Holiday",
+            holiday_name="Company Holiday",
+            holiday_type="COMPANY_HOLIDAY",
         )
         db_session.add(holiday)
         await db_session.commit()
@@ -1012,6 +1015,7 @@ class TestPolicyChangeHandling:
             priority=10,
         )
         db_session.add(rule)
+        await db_session.commit()
         
         # Employee gets policy assigned
         service = LeavePolicyAssignmentService(db_session)

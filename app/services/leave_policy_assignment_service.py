@@ -54,8 +54,18 @@ class LeavePolicyAssignmentService:
         rules = list(rules_result.scalars().all())
 
         matching_assignments = []
+        seen_leave_types: set[str] = set()
         for rule in rules:
             if self._rule_matches_employee(rule, employee):
+                leave_policy = await self.session.get(LeavePolicy, rule.leave_policy_id)
+                if not leave_policy:
+                    continue
+                ltype = leave_policy.leave_type or leave_policy.name
+                # Only keep the highest-priority assignment per leave type
+                if ltype in seen_leave_types:
+                    continue
+                seen_leave_types.add(ltype)
+                
                 # Check if assignment already exists for this rule
                 existing_stmt = select(EmployeeLeavePolicyAssignment).where(
                     EmployeeLeavePolicyAssignment.employee_id == employee_id,

@@ -39,6 +39,7 @@ from app.schemas.leave import (
     LeaveRequestCreate,
     LeaveRequestResponse,
 )
+from app.services.leave_policy_assignment_service import LeavePolicyAssignmentService
 from app.services.leave_service import (
     LeaveService,
     calculate_leave_days,
@@ -230,8 +231,10 @@ async def test_manager_team_scope_enforcement():
     
     with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock), \
          patch.object(LeaveService, "_sync_attendance_for_approved_leave", new_callable=AsyncMock), \
+         patch.object(LeaveService, "_reconcile_roster_on_approved_leave", new_callable=AsyncMock), \
          patch("app.services.payroll.arrear_service.ArrearService.create_arrear", new_callable=AsyncMock), \
-         patch("app.services.leave_service.attendance_period_block_reason", return_value=None):
+         patch("app.services.leave_service.attendance_period_block_reason", return_value=None), \
+         patch("app.services.payroll.legacy_balance_guard.assert_leave_unowned", new_callable=AsyncMock):
         reviewed = await service.review_leave(
             leave_id=leave.id,
             status="APPROVED",
@@ -496,10 +499,14 @@ async def test_cancel_approved_future_leave_refunds_balance():
     service.repo.get_employee_leave_policy_by_type_for_date = AsyncMock(return_value=policy)
     service.check_all_affected_payroll_periods = AsyncMock(return_value=[])
 
+    from datetime import date as _date
+    from zoneinfo import ZoneInfo
     with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock), \
          patch.object(LeaveService, "_reverse_attendance_for_cancelled_leave", new_callable=AsyncMock), \
          patch("app.services.payroll.arrear_service.ArrearService.create_arrear", new_callable=AsyncMock), \
-         patch("app.services.payroll.legacy_balance_guard.assert_leave_unowned", new_callable=AsyncMock):
+         patch("app.services.payroll.legacy_balance_guard.assert_leave_unowned", new_callable=AsyncMock), \
+         patch("app.attendance.utils.timezone.get_company_tz", new_callable=AsyncMock, return_value=ZoneInfo("UTC")), \
+         patch("app.attendance.utils.timezone.company_today", return_value=_date.today() - timedelta(days=5)):
         cancelled = await service.cancel_leave(
             leave_id=leave.id,
             caller_user_id=emp.user_id,
@@ -530,7 +537,11 @@ async def test_cancel_approved_past_leave_rejected():
     service.repo.get_leave_by_id = AsyncMock(return_value=leave)
     service.check_all_affected_payroll_periods = AsyncMock(return_value=[])
 
-    with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock):
+    from datetime import date as _date
+    from zoneinfo import ZoneInfo
+    with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock), \
+         patch("app.attendance.utils.timezone.get_company_tz", new_callable=AsyncMock, return_value=ZoneInfo("UTC")), \
+         patch("app.attendance.utils.timezone.company_today", return_value=_date.today() + timedelta(days=5)):
         with pytest.raises(BadRequestException) as exc_info:
             await service.cancel_leave(
                 leave_id=leave.id,
@@ -600,26 +611,28 @@ async def test_leave_balances_returns_all_three_types_in_fixed_order():
     mock_session = AsyncMock()
     service = LeaveService(mock_session)
 
-    # Existing policy only has Casual Leave - the service now only returns allocated types
-    existing_policies = [
-        EmployeeLeavePolicy(
-            employee_id=emp_id,
-            leave_type="Casual Leave",
-            total_days=Decimal("10.0"),
-            used_days=Decimal("2.0"),
-        )
-    ]
-    policy_result = MagicMock()
-    policy_result.scalars.return_value.all.return_value = existing_policies
-    active_result = MagicMock()
-    active_result.scalars.return_value.all.return_value = existing_policies
-    pending_result = MagicMock()
-    pending_result.scalar.return_value = Decimal("0")
-    mock_session.execute = AsyncMock(side_effect=[policy_result, active_result, pending_result])
+    # Mock no policy assignments from rules
+    with patch.object(LeavePolicyAssignmentService, "resolve_applicable_policies", new_callable=AsyncMock, return_value=[]):
+        # Existing policy only has Casual Leave
+        existing_policies = [
+            EmployeeLeavePolicy(
+                employee_id=emp_id,
+                leave_type="Casual Leave",
+                total_days=Decimal("10.0"),
+                used_days=Decimal("2.0"),
+            )
+        ]
+        mock_result = MagicMock()
+        mock_result.scalars.return_value.all.return_value = existing_policies
+        mock_session.execute = AsyncMock(return_value=mock_result)
+        service.repo.get_pending_leave_days_by_type = AsyncMock(return_value=Decimal("0"))
+        service.balance_calculator.repo.get_pending_leave_days_by_type = AsyncMock(return_value=Decimal("0"))
+        service.balance_calculator._calculate_encashment_deductions = AsyncMock(return_value=Decimal("0"))
+        service.balance_calculator._calculate_expired_leaves = AsyncMock(return_value=Decimal("0"))
 
-    balances = await service.get_leave_balances(emp_id)
+        balances = await service.get_leave_balances(emp_id)
 
-    # Service now returns only allocated leave types, not all 3 canonical types
+    # Service returns only allocated leave types
     assert len(balances) == 1
     assert balances[0].leave_type == "Casual Leave"
     assert balances[0].used_days == 2.0

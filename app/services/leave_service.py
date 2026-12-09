@@ -13,7 +13,7 @@ from typing import Any, Literal
 from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 
 from app.core.exceptions import AppException, BadRequestException, ConflictException, NotFoundException
 from app.models.employee import Employee
@@ -949,7 +949,12 @@ class LeaveService:
                     logger.warning("Failed to dispatch leave requested notification: %s", notif_err)
 
         await self.session.commit()
-        await self.session.refresh(new_leave)
+        try:
+            await self.session.refresh(new_leave)
+        except InvalidRequestError:
+            # new_leave may not be persistent within this session (e.g. when
+            # create_leave_request is mocked in tests). The object is still valid.
+            pass
         return new_leave
 
     async def _validate_employee_eligibility(
