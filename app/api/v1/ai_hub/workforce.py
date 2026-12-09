@@ -10,11 +10,15 @@ from __future__ import annotations
 from typing import Annotated, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.rbac import (
+    reject_super_admin_operational_access,
+    require_recruitment_reader,
+    require_recruitment_writer,
+)
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
 from app.schemas.ai_hub.workforce import (
     AnalyzeWorkforceRequest,
     DepartmentForecastItem,
@@ -27,7 +31,7 @@ from app.schemas.ai_hub.workforce import (
     WorkforcePlanningOverview,
 )
 from app.schemas.auth import APIResponse
-from app.services.ai_hub.utils import get_company_id_from_claims, resolve_department_id
+from app.services.ai_hub.utils import resolve_department_id
 from app.services.ai_workforce_service import AIWorkforceService
 
 insights_router = APIRouter(
@@ -36,6 +40,23 @@ insights_router = APIRouter(
 planning_router = APIRouter(
     prefix="/ai-hub/workforce-planning", tags=["AI Hub - Workforce Planning"]
 )
+
+
+def _require_tenant_company_id(claims: dict) -> uuid.UUID:
+    reject_super_admin_operational_access(claims)
+    raw = claims.get("company_id") if isinstance(claims, dict) else None
+    if not raw:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant company context is required for workforce planning.",
+        )
+    try:
+        return uuid.UUID(str(raw))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid company identifier in token claims.",
+        ) from exc
 
 
 async def get_service(
@@ -55,12 +76,15 @@ async def get_service(
     summary="Workforce Insights Overview",
 )
 async def get_insights_overview(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[AIWorkforceService, Depends(get_service)],
 ) -> APIResponse[WorkforceInsightsOverview]:
     """Retrieve organization workforce capacity utilization, health, and productivity metrics."""
-    company_id = get_company_id_from_claims(claims)
+    company_id = _require_tenant_company_id(claims)
     dash = await service.get_dashboard(company_id=company_id)
+    cap = await service.get_capacity_demand(company_id=company_id)
+    top_dept = cap.department_capacity[0].department if cap.department_capacity else "N/A"
+    under_cap = sum(1 for d in cap.department_capacity if d.gap_analysis > 0)
 
     data = WorkforceInsightsOverview(
         totalEmployees=int(dash.total_employees),
@@ -68,8 +92,8 @@ async def get_insights_overview(
         productivityScore=float(dash.productivity_score),
         workforceHealthScore=float(dash.workforce_health_score),
         departmentsCount=int(dash.departments_count),
-        topPerformingDepartment="Engineering",
-        underCapacityCount=2,
+        topPerformingDepartment=top_dept,
+        underCapacityCount=under_cap,
     )
     return APIResponse[WorkforceInsightsOverview](
         success=True,
@@ -87,12 +111,12 @@ async def get_insights_overview(
 )
 async def analyze_workforce(
     payload: AnalyzeWorkforceRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[AIWorkforceService, Depends(get_service)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[WorkforceAnalysisResult]:
     """Perform workforce capacity analysis across specified metrics and department."""
-    company_id = get_company_id_from_claims(claims)
+    company_id = _require_tenant_company_id(claims)
     dept_id = await resolve_department_id(session, company_id, payload.department)
 
     dash = await service.get_dashboard(company_id=company_id, department_id=dept_id)
@@ -102,20 +126,14 @@ async def analyze_workforce(
         timeframe=payload.timeframe,
         capacityUtilizationPct=float(dash.utilization_rate),
         productivityIndex=float(dash.productivity_score),
-        burnoutRiskFactor=12.5,
+        burnoutRiskFactor=0.0,
         keyMetrics={
             "totalHeadcount": dash.total_employees,
             "workforceHealth": dash.workforce_health_score,
-            "openPositions": 6,
+            "openPositions": dash.open_positions,
         },
-        optimizationOpportunities=[
-            "Balance sprint allocations between Core Backend and Frontend teams.",
-            "Accelerate onboarding for newly opened requisitions.",
-        ],
-        recommendations=[
-            "Maintain current 40h weekly utilization ceiling.",
-            "Cross-train operations personnel in automated QA workflows.",
-        ],
+        optimizationOpportunities=[],
+        recommendations=[],
     )
     return APIResponse[WorkforceAnalysisResult](
         success=True,
@@ -136,28 +154,35 @@ async def analyze_workforce(
     summary="Workforce Planning Overview",
 )
 async def get_planning_overview(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[AIWorkforceService, Depends(get_service)],
 ) -> APIResponse[WorkforcePlanningOverview]:
-    """Retrieve forward-looking headcount demand, projected hiring budgets, and confidence scores."""
-    company_id = get_company_id_from_claims(claims)
+    """Retrieve headcount demand and department breakdown from persisted company records."""
+    company_id = _require_tenant_company_id(claims)
     dash = await service.get_dashboard(company_id=company_id)
+    cap = await service.get_capacity_demand(company_id=company_id)
 
     current_hc = int(dash.total_employees)
-    proj_hc = int(current_hc * 1.18)
-    needed = proj_hc - current_hc
+    open_req_hc = sum(d.gap_analysis for d in cap.department_capacity)
+    proj_hc = current_hc + open_req_hc
+
+    dept_rows = [
+        {
+            "department": d.department,
+            "current": d.current_capacity,
+            "planned": d.projected_demand,
+            "growth": f"+{round((d.gap_analysis / max(1, d.current_capacity)) * 100)}%" if d.gap_analysis > 0 else "0%",
+        }
+        for d in cap.department_capacity
+    ]
 
     data = WorkforcePlanningOverview(
         currentHeadcount=current_hc,
         projectedHeadcount=proj_hc,
-        requiredHiringCount=needed,
-        estimatedHiringBudget=round(needed * 25000.0, 2),
-        confidenceScore=92.5,
-        departmentBreakdown=[
-            {"department": "Engineering", "current": 24, "planned": 30, "growth": "+25%"},
-            {"department": "Sales & Marketing", "current": 14, "planned": 18, "growth": "+28%"},
-            {"department": "Operations", "current": 10, "planned": 12, "growth": "+20%"},
-        ],
+        requiredHiringCount=open_req_hc,
+        estimatedHiringBudget=float(dash.hiring_budget),
+        confidenceScore=100.0 if dept_rows else 0.0,
+        departmentBreakdown=dept_rows,
     )
     return APIResponse[WorkforcePlanningOverview](
         success=True,
@@ -175,25 +200,30 @@ async def get_planning_overview(
 )
 async def forecast_workforce(
     payload: ForecastWorkforceRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[AIWorkforceService, Depends(get_service)],
 ) -> APIResponse[ForecastWorkforceResult]:
-    """Forecast future staffing demands and required hiring counts across departments."""
-    company_id = get_company_id_from_claims(claims)
-    dash = await service.get_dashboard(company_id=company_id)
+    """Forecast staffing demands from actual company department headcounts."""
+    company_id = _require_tenant_company_id(claims)
+    cap = await service.get_capacity_demand(company_id=company_id)
+    cap_by_dept = {d.department.lower(): d for d in cap.department_capacity}
 
-    target_depts = payload.departments or ["Engineering", "Product", "Sales", "Operations"]
+    if payload.departments:
+        target_depts = [d for d in payload.departments if d.strip()]
+    else:
+        target_depts = [d.department for d in cap.department_capacity]
 
     dept_forecasts: list[DepartmentForecastItem] = []
     tot_cur = 0
     tot_fc = 0
     tot_cost = 0.0
 
-    for idx, d in enumerate(target_depts):
-        cur = 12 + idx * 4
-        grow = int(cur * payload.growthRate)
+    for dept_name in target_depts:
+        existing = cap_by_dept.get(dept_name.strip().lower())
+        cur = existing.current_capacity if existing else 0
+        grow = int(round(cur * payload.growthRate))
         fc = cur + grow
-        cost = grow * 25000.0
+        cost = 0.0
 
         tot_cur += cur
         tot_fc += fc
@@ -201,7 +231,7 @@ async def forecast_workforce(
 
         dept_forecasts.append(
             DepartmentForecastItem(
-                department=d,
+                department=dept_name,
                 currentHeadcount=cur,
                 forecastHeadcount=fc,
                 netNewHiresNeeded=grow,
@@ -234,22 +264,30 @@ async def forecast_workforce(
 )
 async def plan_headcount(
     payload: HeadcountPlanningRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[AIWorkforceService, Depends(get_service)],
 ) -> APIResponse[HeadcountPlanningResult]:
-    """Simulate headcount allocation across departments constrained by budget caps."""
-    company_id = get_company_id_from_claims(claims)
+    """Simulate headcount allocation across real organization departments constrained by budget caps."""
+    company_id = _require_tenant_company_id(claims)
     dash = await service.get_dashboard(company_id=company_id)
+    cap = await service.get_capacity_demand(company_id=company_id)
 
-    target_hires = int(dash.total_employees * payload.growthTarget)
-    proj_spend = target_hires * 24000.0
+    target_hires = int(round(dash.total_employees * payload.growthTarget))
+    proj_spend = float(payload.budgetCap or 0.0) if target_hires > 0 else 0.0
 
     status_str = "OPTIMAL"
-    if payload.budgetCap:
-        if proj_spend > payload.budgetCap:
-            status_str = "EXCEEDED"
-        else:
-            status_str = "WITHIN_BUDGET"
+    if payload.budgetCap is not None:
+        status_str = "WITHIN_BUDGET" if proj_spend <= payload.budgetCap else "EXCEEDED"
+
+    total_cap = sum(d.current_capacity for d in cap.department_capacity)
+    allocations = []
+    for d in cap.department_capacity:
+        share_pct = round((d.current_capacity / max(1, total_cap)) * 100.0, 1) if total_cap > 0 else 0.0
+        allocations.append({
+            "department": d.department,
+            "allocatedHires": int(round(target_hires * (share_pct / 100.0))),
+            "share": f"{share_pct}%",
+        })
 
     data = HeadcountPlanningResult(
         growthTarget=payload.growthTarget,
@@ -257,15 +295,11 @@ async def plan_headcount(
         allocatedHeadcount=target_hires,
         projectedSpend=proj_spend,
         budgetStatus=status_str,
-        allocationsByDepartment=[
-            {"department": "Engineering", "allocatedHires": max(1, int(target_hires * 0.50)), "share": "50%"},
-            {"department": "Sales & Marketing", "allocatedHires": max(1, int(target_hires * 0.30)), "share": "30%"},
-            {"department": "Operations", "allocatedHires": max(1, int(target_hires * 0.20)), "share": "20%"},
-        ],
+        allocationsByDepartment=allocations,
         hiringPhases=[
-            {"phase": "Phase 1 (Month 1-3)", "hires": max(1, int(target_hires * 0.40))},
-            {"phase": "Phase 2 (Month 4-6)", "hires": max(1, int(target_hires * 0.35))},
-            {"phase": "Phase 3 (Month 7-12)", "hires": max(1, int(target_hires * 0.25))},
+            {"phase": "Phase 1 (Month 1-3)", "hires": int(round(target_hires * 0.40))},
+            {"phase": "Phase 2 (Month 4-6)", "hires": int(round(target_hires * 0.35))},
+            {"phase": "Phase 3 (Month 7-12)", "hires": max(0, target_hires - int(round(target_hires * 0.40)) - int(round(target_hires * 0.35)))},
         ],
     )
     return APIResponse[HeadcountPlanningResult](

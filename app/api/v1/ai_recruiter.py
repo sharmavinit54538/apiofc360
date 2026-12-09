@@ -5,11 +5,15 @@ from __future__ import annotations
 import uuid
 from typing import Annotated, List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.rbac import (
+    reject_super_admin_operational_access,
+    require_recruitment_reader,
+    require_recruitment_writer,
+)
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
 from app.schemas.auth import APIResponse
 from app.schemas.ai_recruiter import (
     CandidateRankRequest,
@@ -38,9 +42,21 @@ async def get_ai_recruiter_service(
     return AIRecruiterService(session=session)
 
 
-def get_company_id_from_claims(claims: dict) -> Optional[uuid.UUID]:
+def _require_tenant_company_id(claims: dict) -> uuid.UUID:
+    reject_super_admin_operational_access(claims)
     co_id_str = claims.get("company_id") if isinstance(claims, dict) else None
-    return uuid.UUID(str(co_id_str)) if co_id_str else None
+    if not co_id_str:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant company context is required for AI recruitment operations.",
+        )
+    try:
+        return uuid.UUID(str(co_id_str))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid company identifier in token claims.",
+        ) from exc
 
 
 @router.get(
@@ -50,11 +66,11 @@ def get_company_id_from_claims(claims: dict) -> Optional[uuid.UUID]:
     summary="Get AI Recruiter Dashboard KPIs",
 )
 async def get_recruiter_dashboard(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[AIRecruiterService, Depends(get_ai_recruiter_service)],
 ) -> APIResponse[RecruiterDashboardResponse]:
     """Retrieve dynamic dashboard KPIs: Open Roles, Candidates Screened, Top Matches, Average Time To Hire."""
-    company_id = get_company_id_from_claims(claims)
+    company_id = _require_tenant_company_id(claims)
     data = await service.get_dashboard(company_id=company_id)
     return APIResponse[RecruiterDashboardResponse](
         success=True,
@@ -71,11 +87,11 @@ async def get_recruiter_dashboard(
     summary="Get Candidate Funnel Chart data",
 )
 async def get_recruiter_funnel(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[AIRecruiterService, Depends(get_ai_recruiter_service)],
 ) -> APIResponse[List[FunnelWeekItem]]:
     """Retrieve candidate funnel breakdown by week (Applied, Screened, Shortlisted, Interviewed, Selected, Rejected, Offer Sent, Offer Accepted)."""
-    company_id = get_company_id_from_claims(claims)
+    company_id = _require_tenant_company_id(claims)
     data = await service.get_funnel(company_id=company_id)
     return APIResponse[List[FunnelWeekItem]](
         success=True,
@@ -92,11 +108,11 @@ async def get_recruiter_funnel(
     summary="Get JD Match Distribution Buckets",
 )
 async def get_match_distribution(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[AIRecruiterService, Depends(get_ai_recruiter_service)],
 ) -> APIResponse[MatchDistributionResponse]:
     """Retrieve candidate match score distribution across 90-100, 80-89, 70-79, 60-69, Below 60 bands."""
-    company_id = get_company_id_from_claims(claims)
+    company_id = _require_tenant_company_id(claims)
     data = await service.get_match_distribution(company_id=company_id)
     return APIResponse[MatchDistributionResponse](
         success=True,
@@ -113,11 +129,11 @@ async def get_match_distribution(
     summary="Get Recruitment Analytics",
 )
 async def get_recruitment_analytics(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[AIRecruiterService, Depends(get_ai_recruiter_service)],
 ) -> APIResponse[RecruitmentAnalyticsResponse]:
     """Retrieve time-to-hire, time-to-fill, source of hire, department breakdown, hiring trend, offer acceptance rate, and interview success rate."""
-    company_id = get_company_id_from_claims(claims)
+    company_id = _require_tenant_company_id(claims)
     data = await service.get_analytics(company_id=company_id)
     return APIResponse[RecruitmentAnalyticsResponse](
         success=True,
@@ -135,11 +151,11 @@ async def get_recruitment_analytics(
 )
 async def get_candidate_score(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[AIRecruiterService, Depends(get_ai_recruiter_service)],
 ) -> APIResponse[CandidateScoreResponse]:
     """Retrieve overall score, skill score, experience score, culture score, communication score, and growth score for candidate."""
-    company_id = get_company_id_from_claims(claims)
+    company_id = _require_tenant_company_id(claims)
     data = await service.get_candidate_score(candidate_id=id, company_id=company_id)
     return APIResponse[CandidateScoreResponse](
         success=True,
@@ -157,11 +173,11 @@ async def get_candidate_score(
 )
 async def get_candidate_recommendation(
     id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[AIRecruiterService, Depends(get_ai_recruiter_service)],
 ) -> APIResponse[HiringRecommendationResponse]:
     """Retrieve hiring decision (STRONG_HIRE, HIRE, MAYBE, REJECT), confidence, reasoning, strengths, weaknesses, and risk analysis."""
-    company_id = get_company_id_from_claims(claims)
+    company_id = _require_tenant_company_id(claims)
     data = await service.get_candidate_recommendation(candidate_id=id, company_id=company_id)
     return APIResponse[HiringRecommendationResponse](
         success=True,
@@ -178,14 +194,14 @@ async def get_candidate_recommendation(
     summary="Perform Automated Resume Screening & Skill Extraction",
 )
 async def analyze_resume(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[AIRecruiterService, Depends(get_ai_recruiter_service)],
     file: Optional[UploadFile] = File(None),
     resume_id: Optional[uuid.UUID] = Form(None),
     candidate_id: Optional[uuid.UUID] = Form(None),
 ) -> APIResponse[ResumeAnalyzeResponse]:
     """Parse resume, extract skills, experience, education, certifications, and perform keyword matching."""
-    company_id = get_company_id_from_claims(claims)
+    company_id = _require_tenant_company_id(claims)
     user_id = uuid.UUID(claims.get("sub")) if claims.get("sub") else None
 
     data = await service.analyze_resume(
@@ -211,11 +227,11 @@ async def analyze_resume(
 )
 async def match_jd(
     payload: JDMatchRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[AIRecruiterService, Depends(get_ai_recruiter_service)],
 ) -> APIResponse[JDMatchResponse]:
     """Calculate semantic match score, matched skills, missing skills, and hiring recommendation for candidate against Job."""
-    company_id = get_company_id_from_claims(claims)
+    company_id = _require_tenant_company_id(claims)
     data = await service.match_jd(
         job_id=payload.job_id, candidate_id=payload.candidate_id, company_id=company_id
     )
@@ -235,11 +251,11 @@ async def match_jd(
 )
 async def rank_candidates(
     payload: CandidateRankRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[AIRecruiterService, Depends(get_ai_recruiter_service)],
 ) -> APIResponse[CandidateRankResponse]:
     """Rank candidates using skill match, experience, education, location, notice period, salary, and previous interview score."""
-    company_id = get_company_id_from_claims(claims)
+    company_id = _require_tenant_company_id(claims)
     data = await service.rank_candidates(
         job_id=payload.job_id, candidate_ids=payload.candidate_ids, company_id=company_id
     )
@@ -259,11 +275,11 @@ async def rank_candidates(
 )
 async def generate_interview_questions(
     payload: GenerateInterviewQuestionsRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[AIRecruiterService, Depends(get_ai_recruiter_service)],
 ) -> APIResponse[GenerateInterviewQuestionsResponse]:
     """Generate tailored Technical, Behavioral, Scenario Based, and Managerial interview questions for candidate."""
-    company_id = get_company_id_from_claims(claims)
+    company_id = _require_tenant_company_id(claims)
     data = await service.generate_interview_questions(
         job_id=payload.job_id, candidate_id=payload.candidate_id, company_id=company_id
     )

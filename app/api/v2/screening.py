@@ -15,7 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.screening_agent import ScreeningAgent
 from app.core.config import settings
-from app.core.rbac import require_admin_or_manager
+from app.core.rbac import (
+    reject_super_admin_operational_access,
+    require_recruitment_reader,
+    require_recruitment_writer,
+)
 from app.db.database import AsyncSessionLocal, get_db_session
 from app.llm.client import get_llm_client
 from app.middleware.auth import get_current_user_claims
@@ -34,7 +38,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/screening",
     tags=["AI Screening Agent v2"],
-    dependencies=[Depends(require_admin_or_manager)],
+    dependencies=[Depends(require_recruitment_reader)],
 )
 
 
@@ -77,12 +81,13 @@ class ScreeningDecisionRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 def _get_company_id(claims: dict | None) -> uuid.UUID:
-    """Extract and validate tenant company_id from claims. Raises 401/403 if invalid."""
+    """Extract and validate tenant company_id from claims (excludes Super Admin). Raises 401/403 if invalid."""
     if not claims or not isinstance(claims, dict):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
         )
+    reject_super_admin_operational_access(claims)
     raw = claims.get("company_id")
     if not raw:
         raise HTTPException(
@@ -445,7 +450,7 @@ async def _execute_screening_run(
 )
 async def screen_candidate(
     body: ScreenRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_writer)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Screen a single candidate and return detailed analysis with tenant isolation."""
@@ -581,15 +586,15 @@ async def screen_candidate(
     )
     db.add(screening_rec)
 
-    # 7. Auto-apply decision if requested, application exists, and compliance rules satisfied
+    # 7. Auto-apply shortlist only when explicitly requested; never autonomously reject solely on AI score
     if body.auto_apply_decision and result.status == "COMPLETED" and application_id:
         rec_service = _get_recruitment_service(db)
         if result.auto_shortlisted:
             await rec_service.update_application_status(application_id, "SHORTLISTED")
             logger.info("Auto-shortlisted application %s", application_id)
-        elif result.auto_rejected and getattr(settings, "AI_AUTO_REJECT_ENABLED", False):
-            await rec_service.update_application_status(application_id, "REJECTED")
-            logger.info("Auto-rejected application %s", application_id)
+        elif result.decision == "REJECT":
+            await rec_service.update_application_status(application_id, "UNDER_REVIEW")
+            logger.info("Routed low-score application %s for mandatory human review", application_id)
 
     await db.commit()
 
@@ -616,7 +621,7 @@ async def screen_candidate(
 )
 async def batch_screen_candidates(
     body: BatchScreenRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_writer)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Screen multiple candidates concurrently with tenant scoping, persistence, and per-item fault tolerance."""
@@ -747,12 +752,12 @@ async def batch_screen_candidates(
                 )
                 screening_records.append(screening_rec)
 
-                # Honor auto_apply_decisions
+                # Honor auto_apply_decisions for shortlisting; require human review before any rejection
                 if body.auto_apply_decisions and result.status == "COMPLETED":
                     if result.auto_shortlisted:
                         await rec_service.update_application_status(application_id, "SHORTLISTED")
-                    elif result.auto_rejected and getattr(settings, "AI_AUTO_REJECT_ENABLED", False):
-                        await rec_service.update_application_status(application_id, "REJECTED")
+                    elif result.decision == "REJECT":
+                        await rec_service.update_application_status(application_id, "UNDER_REVIEW")
 
             if result.status == "FAILED":
                 failed += 1
@@ -814,7 +819,7 @@ async def run_job_screening(
     job_id: uuid.UUID,
     background_tasks: BackgroundTasks,
     body: JobScreenRunRequest | None = None,
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_writer)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Run AI screening as a background task across job applications."""
@@ -880,7 +885,7 @@ async def get_job_screening_results(
     decision: Annotated[str | None, Query(description="Filter by decision: SHORTLIST, REVIEW, or REJECT (case-insensitive)")] = None,
     page: Annotated[int, Query(ge=1, description="Page number (1-indexed)")] = 1,
     limit: Annotated[int, Query(ge=1, le=100, description="Items per page")] = 20,
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_reader)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Return paginated screening results for a job with summary counts."""
@@ -1019,7 +1024,7 @@ async def get_job_screening_results(
 async def submit_human_decision(
     screening_id: uuid.UUID,
     body: ScreeningDecisionRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_writer)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Record human reviewer decision (SHORTLIST|REJECT|KEEP_REVIEW) and apply stage change."""
@@ -1121,7 +1126,7 @@ async def submit_human_decision(
 )
 async def get_screening_history(
     application_id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_reader)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Retrieve all screening results for an application scoped to tenant."""

@@ -94,12 +94,18 @@ async def get_analytics(
     summary="Get recruitment summary",
 )
 async def get_recruitment_dashboard_stats(
-    claims: Annotated[dict, Depends(require_tenant_admin_or_manager)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[dict]:
-    """Retrieve recruitment metrics counts. Admin, HR, and Manager."""
+    """Retrieve recruitment metrics counts scoped to caller tenant (excludes Super Admin)."""
+    reject_super_admin_operational_access(claims)
     company_id_raw = claims.get("company_id") if isinstance(claims, dict) else None
-    company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+    if not company_id_raw:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant company context is required for recruitment dashboard stats.",
+        )
+    company_id = uuid.UUID(str(company_id_raw))
     res = await service.get_dashboard_stats(company_id=company_id)
     if hasattr(res, "model_dump"):
         res = res.model_dump()

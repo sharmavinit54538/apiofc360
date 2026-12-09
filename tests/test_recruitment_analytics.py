@@ -367,7 +367,7 @@ def test_recruitment_analytics_query_filters():
     claims = {
         "sub": str(user_id),
         "company_id": str(company_id),
-        "role": "super_admin",
+        "role": "hr_admin",
         "type": "access",
     }
 
@@ -398,3 +398,20 @@ def test_recruitment_analytics_query_filters():
     finally:
         app.dependency_overrides.pop(get_current_user_claims, None)
         app.dependency_overrides.pop(get_recruitment_service, None)
+
+
+def test_recruitment_analytics_rbac_super_admin_forbidden():
+    """Verify Super Admin cannot access tenant operational recruitment analytics."""
+    claims = {
+        "sub": str(uuid.uuid4()),
+        "company_id": str(uuid.uuid4()),
+        "role": "super_admin",
+        "type": "access",
+    }
+    app.dependency_overrides[get_current_user_claims] = lambda: claims
+    try:
+        with TestClient(app) as client:
+            response = client.get("/api/v1/recruitment/analytics")
+            assert response.status_code == 403
+    finally:
+        app.dependency_overrides.pop(get_current_user_claims, None)

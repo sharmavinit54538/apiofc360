@@ -8,9 +8,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.rbac import require_admin_or_manager
+from app.core.rbac import (
+    reject_super_admin_operational_access,
+    require_recruitment_reader,
+    require_recruitment_writer,
+)
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
 from app.schemas.auth import APIResponse
 from app.agents.candidate_matcher import CandidateMatcherAgent
 from app.llm.client import get_llm_client
@@ -20,8 +23,25 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/matching",
     tags=["AI Candidate Matching v2"],
-    dependencies=[Depends(require_admin_or_manager)],
+    dependencies=[Depends(require_recruitment_reader)],
 )
+
+
+def _require_tenant_company_id(claims: dict | None) -> uuid.UUID:
+    reject_super_admin_operational_access(claims or {})
+    raw = claims.get("company_id") if isinstance(claims, dict) else None
+    if not raw:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant company context is required.",
+        )
+    try:
+        return uuid.UUID(str(raw))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid company identifier in token claims.",
+        ) from exc
 
 
 class MatchRequest(BaseModel):
@@ -43,21 +63,25 @@ class BatchMatchRequest(BaseModel):
 )
 async def compute_match_score(
     body: MatchRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_writer)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Compute a multi-dimensional match score (10 dimensions).
 
-    Requires a parsed resume document and a job ID.
+    Requires a parsed resume document and a job ID belonging to the caller's tenant.
     Returns scores, explanations, skill gaps, and hiring recommendation.
     """
     from app.models.ai_recruitment import AIResumeDocument, CandidateMatchScore
     from app.models.recruitment import Job
-    from sqlalchemy import update
 
-    # Load resume document
+    company_id = _require_tenant_company_id(claims)
+
+    # Load resume document scoped to tenant
     doc_res = await db.execute(
-        select(AIResumeDocument).where(AIResumeDocument.id == body.resume_document_id)
+        select(AIResumeDocument).where(
+            AIResumeDocument.id == body.resume_document_id,
+            AIResumeDocument.company_id == company_id,
+        )
     )
     doc = doc_res.scalar_one_or_none()
     if not doc:
@@ -65,8 +89,14 @@ async def compute_match_score(
     if doc.parse_status != "COMPLETED":
         raise HTTPException(status_code=422, detail="Resume not yet parsed. Run /parse first.")
 
-    # Load job
-    job_res = await db.execute(select(Job).where(Job.id == body.job_id, Job.is_deleted == False))
+    # Load job scoped to tenant
+    job_res = await db.execute(
+        select(Job).where(
+            Job.id == body.job_id,
+            Job.company_id == company_id,
+            Job.is_deleted == False,
+        )
+    )
     job = job_res.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -102,6 +132,7 @@ async def compute_match_score(
 
     # Store in DB
     score_record = CandidateMatchScore(
+        company_id=company_id,
         resume_document_id=body.resume_document_id,
         job_id=body.job_id,
         candidate_id=doc.candidate_id,
@@ -144,29 +175,40 @@ async def compute_match_score(
 )
 async def batch_match_scores(
     body: BatchMatchRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_writer)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Match multiple candidate resumes against a job concurrently (max 100)."""
     from app.models.ai_recruitment import AIResumeDocument
     from app.models.recruitment import Job
 
-    # Load job
-    job_res = await db.execute(select(Job).where(Job.id == body.job_id, Job.is_deleted == False))
+    company_id = _require_tenant_company_id(claims)
+
+    # Load job scoped to tenant
+    job_res = await db.execute(
+        select(Job).where(
+            Job.id == body.job_id,
+            Job.company_id == company_id,
+            Job.is_deleted == False,
+        )
+    )
     job = job_res.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
     jd_text = job.job_description + "\n" + (job.requirements or "")
 
-    # Load all resume documents
+    # Load all resume documents scoped to tenant
     docs_res = await db.execute(
         select(AIResumeDocument).where(
             AIResumeDocument.id.in_(body.resume_document_ids),
+            AIResumeDocument.company_id == company_id,
             AIResumeDocument.parse_status == "COMPLETED",
         )
     )
     docs = docs_res.scalars().all()
+    if not docs:
+        raise HTTPException(status_code=422, detail="No parsed resume documents found in organization.")
 
     candidates = [
         {
@@ -209,15 +251,30 @@ async def batch_match_scores(
 )
 async def get_match_history(
     resume_document_id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_reader)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
-    """Retrieve all match scores for a given resume document."""
-    from app.models.ai_recruitment import CandidateMatchScore
+    """Retrieve all match scores for a given resume document scoped to tenant."""
+    from app.models.ai_recruitment import AIResumeDocument, CandidateMatchScore
+
+    company_id = _require_tenant_company_id(claims)
+    doc = (
+        await db.execute(
+            select(AIResumeDocument.id).where(
+                AIResumeDocument.id == resume_document_id,
+                AIResumeDocument.company_id == company_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Resume document not found")
 
     result = await db.execute(
         select(CandidateMatchScore)
-        .where(CandidateMatchScore.resume_document_id == resume_document_id)
+        .where(
+            CandidateMatchScore.resume_document_id == resume_document_id,
+            CandidateMatchScore.company_id == company_id,
+        )
         .order_by(CandidateMatchScore.created_at.desc())
     )
     scores = result.scalars().all()

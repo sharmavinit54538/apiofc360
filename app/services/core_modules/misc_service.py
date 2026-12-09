@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance.models.attendance import Attendance
 from app.attendance.utils.timezone import company_today, get_company_tz
+from app.core.exceptions import AuthorizationException, ValidationException
 from app.models.asset.asset import Asset
 from app.models.communication import NotificationCenter
 from app.models.calendar import HolidayCalendar
@@ -39,9 +40,9 @@ class RecruiterCoreService:
     async def list_jobs(
         self, company_id: Optional[uuid.UUID], status: Optional[str] = None, page: int = 1, limit: int = 20
     ) -> Dict[str, Any]:
-        stmt = select(Job).where(Job.is_deleted == False)
-        if company_id:
-            stmt = stmt.where(Job.company_id == company_id)
+        if not company_id:
+            raise AuthorizationException(message="Tenant company context is required.")
+        stmt = select(Job).where(Job.is_deleted == False, Job.company_id == company_id)
         if status:
             stmt = stmt.where(Job.status == status)
 
@@ -68,15 +69,21 @@ class RecruiterCoreService:
 
     async def create_job(self, company_id: Optional[uuid.UUID], payload: JobPostingCreateRequest) -> Job:
         import re
+        if not company_id:
+            raise AuthorizationException(message="Tenant company context is required to create a job.")
+        if not (payload.department or "").strip():
+            raise ValidationException(message="Department is required.", field="department")
+        if not (payload.location or "").strip():
+            raise ValidationException(message="Location is required.", field="location")
         slug = re.sub(r"[^a-zA-Z0-9]+", "-", payload.title.lower()).strip("-") + f"-{uuid.uuid4().hex[:6]}"
         job = Job(
             id=uuid.uuid4(),
             company_id=company_id,
             title=payload.title,
             slug=slug,
-            department=payload.department or "General",
+            department=payload.department.strip(),
             designation=payload.title,
-            location=payload.location or "Remote",
+            location=payload.location.strip(),
             status=payload.status.upper(),
             job_description=payload.description or payload.title,
             requirements=payload.requirements,
@@ -87,9 +94,15 @@ class RecruiterCoreService:
         return job
 
     async def list_candidates(
-        self, page: int = 1, limit: int = 20, talent_pool: Optional[bool] = None
+        self,
+        company_id: Optional[uuid.UUID] = None,
+        page: int = 1,
+        limit: int = 20,
+        talent_pool: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        stmt = select(Candidate)
+        if not company_id:
+            raise AuthorizationException(message="Tenant company context is required to list candidates.")
+        stmt = select(Candidate).where(Candidate.company_id == company_id)
         if talent_pool is not None:
             stmt = stmt.where(Candidate.is_talent_pool == talent_pool)
 
@@ -106,8 +119,10 @@ class RecruiterCoreService:
                     "id": str(c.id),
                     "first_name": c.first_name,
                     "last_name": c.last_name,
+                    "name": f"{c.first_name or ''} {c.last_name or ''}".strip() or c.email,
                     "email": c.email,
                     "phone": c.phone,
+                    "source": c.source,
                     "skills": c.skills if isinstance(c.skills, list) else [],
                     "years_experience": float(c.years_experience) if c.years_experience else 0.0,
                     "created_at": c.created_at.isoformat() if c.created_at else None,

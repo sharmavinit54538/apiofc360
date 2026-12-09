@@ -16,13 +16,22 @@ All queries are async and PostgreSQL-native for performance at scale.
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, select, case, and_, text
+from sqlalchemy import and_, case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_uuid(value: str | uuid.UUID | None) -> uuid.UUID | None:
+    if value is None:
+        return None
+    if isinstance(value, uuid.UUID):
+        return value
+    return uuid.UUID(str(value))
 
 
 class AnalyticsService:
@@ -33,22 +42,39 @@ class AnalyticsService:
 
     async def get_hiring_funnel(
         self,
-        company_id: str | None = None,
+        company_id: str | uuid.UUID | None = None,
         date_from: datetime | None = None,
         date_to: datetime | None = None,
+        job_id: str | uuid.UUID | None = None,
+        department: str | None = None,
+        location: str | None = None,
     ) -> dict[str, Any]:
-        """Compute the hiring funnel — conversion at each stage."""
-        from app.models.recruitment import Application
+        """Compute the hiring funnel — conversion at each stage without duplicate application counts."""
+        from app.models.recruitment import Application, Job
+
+        cid = _parse_uuid(company_id)
+        jid = _parse_uuid(job_id)
 
         filters = []
-        if company_id:
-            filters.append(Application.company_id == company_id)
+        if cid:
+            filters.append(Application.company_id == cid)
+        if jid:
+            filters.append(Application.job_id == jid)
         if date_from:
             filters.append(Application.created_at >= date_from)
         if date_to:
             filters.append(Application.created_at <= date_to)
 
-        base_q = select(Application.status, func.count().label("count"))
+        base_q = select(Application.status, func.count(func.distinct(Application.id)).label("count"))
+        if department or location:
+            base_q = base_q.join(Job, Job.id == Application.job_id)
+            if cid:
+                filters.append(Job.company_id == cid)
+            if department:
+                filters.append(func.lower(Job.department) == department.strip().lower())
+            if location:
+                filters.append(func.lower(Job.location) == location.strip().lower())
+
         if filters:
             base_q = base_q.where(and_(*filters))
         base_q = base_q.group_by(Application.status)
@@ -58,13 +84,26 @@ class AnalyticsService:
 
         status_counts: dict[str, int] = {}
         for row in rows:
-            status_counts[row.status] = int(row.count)
+            key = str(row.status or "").upper()
+            status_counts[key] = status_counts.get(key, 0) + int(row.count)
 
         total = sum(status_counts.values())
 
         funnel_stages = [
-            "APPLIED", "SHORTLISTED", "INTERVIEW_SCHEDULED",
-            "INTERVIEW_COMPLETED", "OFFERED", "HIRED", "REJECTED",
+            "APPLIED",
+            "UNDER_REVIEW",
+            "SCREENED",
+            "SHORTLISTED",
+            "INTERVIEW_SCHEDULED",
+            "INTERVIEW_COMPLETED",
+            "SELECTED",
+            "OFFER_SENT",
+            "OFFERED",
+            "OFFER_ACCEPTED",
+            "HIRED",
+            "EMPLOYEE_CREATED",
+            "REJECTED",
+            "WITHDRAWN",
         ]
 
         funnel: list[dict] = []
@@ -79,6 +118,7 @@ class AnalyticsService:
         return {
             "total_applications": total,
             "funnel": funnel,
+            "status_counts": status_counts,
             "period": {
                 "from": date_from.isoformat() if date_from else None,
                 "to": date_to.isoformat() if date_to else None,
@@ -231,27 +271,29 @@ class AnalyticsService:
 
     async def get_recruiter_performance(
         self,
-        company_id: str | None = None,
+        company_id: str | uuid.UUID | None = None,
         days: int = 90,
     ) -> list[dict[str, Any]]:
-        """Compute per-recruiter performance metrics."""
+        """Compute per-recruiter performance metrics strictly scoped to tenant."""
         from app.models.recruitment import Job
         from app.models.user import User
 
         since = datetime.now(tz=timezone.utc) - timedelta(days=days)
+        cid = _parse_uuid(company_id)
 
         q = (
             select(
                 User.id.label("user_id"),
-                User.first_name,
-                User.last_name,
+                User.name.label("user_name"),
                 func.count(Job.id).label("jobs_created"),
             )
             .join(Job, Job.created_by == User.id)
-            .where(Job.created_at >= since)
-            .group_by(User.id, User.first_name, User.last_name)
-            .order_by(func.count(Job.id).desc())
+            .where(Job.created_at >= since, Job.is_deleted == False)
         )
+        if cid:
+            q = q.where(Job.company_id == cid)
+
+        q = q.group_by(User.id, User.name).order_by(func.count(Job.id).desc())
 
         result = await self._db.execute(q)
         rows = result.all()
@@ -259,7 +301,7 @@ class AnalyticsService:
         return [
             {
                 "recruiter_id": str(row.user_id),
-                "recruiter_name": f"{row.first_name} {row.last_name}",
+                "recruiter_name": row.user_name or "Recruiter",
                 "jobs_created": int(row.jobs_created or 0),
             }
             for row in rows
@@ -351,44 +393,40 @@ class AnalyticsService:
 
     async def get_dashboard_summary(
         self,
-        company_id: str | None = None,
+        company_id: str | uuid.UUID | None = None,
     ) -> dict[str, Any]:
-        """Get a high-level recruitment dashboard summary."""
-        from app.models.recruitment import Application, Job, Candidate
+        """Get a high-level recruitment dashboard summary scoped strictly to tenant."""
+        from app.models.recruitment import Application, Candidate, Job, Offer
 
-        # Total active jobs
-        jobs_q = select(func.count()).select_from(Job).where(Job.status == "OPEN")
-        if company_id:
-            jobs_q = jobs_q.where(Job.company_id == company_id)
+        cid = _parse_uuid(company_id)
+
+        jobs_q = select(func.count(Job.id)).where(
+            Job.status.in_(["PUBLISHED", "ACTIVE", "OPEN"]),
+            Job.is_deleted == False,
+        )
+        if cid:
+            jobs_q = jobs_q.where(Job.company_id == cid)
 
         total_jobs = (await self._db.execute(jobs_q)).scalar() or 0
 
-        # Total candidates
-        total_candidates = (
-            await self._db.execute(select(func.count()).select_from(Candidate))
-        ).scalar() or 0
+        cand_q = select(func.count(Candidate.id))
+        if cid:
+            cand_q = cand_q.where(Candidate.company_id == cid)
+        total_candidates = (await self._db.execute(cand_q)).scalar() or 0
 
-        # Applications this week
         week_ago = datetime.now(tz=timezone.utc) - timedelta(days=7)
         apps_q = (
-            select(func.count())
+            select(func.count(func.distinct(Application.id)))
             .select_from(Application)
             .where(Application.created_at >= week_ago)
         )
-        if company_id:
-            apps_q = apps_q.where(Application.company_id == company_id)
+        if cid:
+            apps_q = apps_q.where(Application.company_id == cid)
         weekly_apps = (await self._db.execute(apps_q)).scalar() or 0
 
-        # Pending offers
-        offers_q = (
-            select(func.count())
-            .select_from(__import__("app.models.recruitment", fromlist=["Offer"]).Offer)
-            .where(__import__("app.models.recruitment", fromlist=["Offer"]).Offer.status == "SENT")
-        )
-        if company_id:
-            offers_q = offers_q.where(
-                __import__("app.models.recruitment", fromlist=["Offer"]).Offer.company_id == company_id
-            )
+        offers_q = select(func.count(Offer.id)).where(Offer.status.in_(["SENT", "OFFER_SENT"]))
+        if cid:
+            offers_q = offers_q.where(Offer.company_id == cid)
         pending_offers = (await self._db.execute(offers_q)).scalar() or 0
 
         return {

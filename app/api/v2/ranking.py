@@ -10,9 +10,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.rbac import require_admin_or_manager
+from app.core.rbac import (
+    reject_super_admin_operational_access,
+    require_recruitment_reader,
+    require_recruitment_writer,
+)
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
 from app.schemas.auth import APIResponse
 from app.agents.resume_ranker import ResumeRankerAgent
 from app.llm.client import get_llm_client
@@ -22,8 +25,25 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/ranking",
     tags=["AI Resume Ranking v2"],
-    dependencies=[Depends(require_admin_or_manager)],
+    dependencies=[Depends(require_recruitment_reader)],
 )
+
+
+def _require_tenant_company_id(claims: dict | None) -> uuid.UUID:
+    reject_super_admin_operational_access(claims or {})
+    raw = claims.get("company_id") if isinstance(claims, dict) else None
+    if not raw:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant company context is required.",
+        )
+    try:
+        return uuid.UUID(str(raw))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid company identifier in token claims.",
+        ) from exc
 
 VALID_TOP_N = {10, 25, 50, 100}
 
@@ -58,28 +78,37 @@ Returns Top 10 / 25 / 50 / 100 ranked list with per-dimension explanations.
 )
 async def rank_candidates(
     body: RankCandidatesRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_writer)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Rank candidates for a job and return ordered list."""
     from app.models.ai_recruitment import AIResumeDocument, CandidateMatchScore
     from app.models.recruitment import Job
 
+    company_id = _require_tenant_company_id(claims)
+
     # Validate top_n
     top_n = body.top_n if body.top_n in VALID_TOP_N else 50
 
-    # Load job
-    job_res = await db.execute(select(Job).where(Job.id == body.job_id, Job.is_deleted == False))
+    # Load job scoped to tenant
+    job_res = await db.execute(
+        select(Job).where(
+            Job.id == body.job_id,
+            Job.company_id == company_id,
+            Job.is_deleted == False,
+        )
+    )
     job = job_res.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
     jd_text = job.job_description + "\n" + (job.requirements or "") + "\n" + (job.responsibilities or "")
 
-    # Load resume documents
+    # Load resume documents scoped to tenant
     docs_res = await db.execute(
         select(AIResumeDocument).where(
             AIResumeDocument.id.in_(body.resume_document_ids),
+            AIResumeDocument.company_id == company_id,
             AIResumeDocument.parse_status == "COMPLETED",
         )
     )
@@ -94,6 +123,7 @@ async def rank_candidates(
         select(CandidateMatchScore).where(
             CandidateMatchScore.resume_document_id.in_([d.id for d in docs]),
             CandidateMatchScore.job_id == body.job_id,
+            CandidateMatchScore.company_id == company_id,
         )
     )
     for s in scores_res.scalars().all():
@@ -140,17 +170,34 @@ async def rank_candidates(
 async def get_ranked_candidates(
     job_id: uuid.UUID,
     top_n: int = Query(10, description="Number of top candidates (10|25|50|100)"),
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_reader)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Retrieve ranked candidates using stored match scores (no new LLM call)."""
     from app.models.ai_recruitment import CandidateMatchScore, AIResumeDocument
+    from app.models.recruitment import Job
+
+    company_id = _require_tenant_company_id(claims)
+    job = (
+        await db.execute(
+            select(Job.id).where(
+                Job.id == job_id,
+                Job.company_id == company_id,
+                Job.is_deleted == False,
+            )
+        )
+    ).scalar_one_or_none()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
 
     top_n = top_n if top_n in VALID_TOP_N else 10
 
     result = await db.execute(
         select(CandidateMatchScore)
-        .where(CandidateMatchScore.job_id == job_id)
+        .where(
+            CandidateMatchScore.job_id == job_id,
+            CandidateMatchScore.company_id == company_id,
+        )
         .order_by(CandidateMatchScore.overall_match_score.desc())
         .limit(top_n)
     )
@@ -159,7 +206,10 @@ async def get_ranked_candidates(
     ranked = []
     for rank, score in enumerate(scores, start=1):
         doc_res = await db.execute(
-            select(AIResumeDocument).where(AIResumeDocument.id == score.resume_document_id)
+            select(AIResumeDocument).where(
+                AIResumeDocument.id == score.resume_document_id,
+                AIResumeDocument.company_id == company_id,
+            )
         )
         doc = doc_res.scalar_one_or_none()
         ranked.append({

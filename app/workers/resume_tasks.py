@@ -161,39 +161,120 @@ async def _batch_screen_async(
     candidate_ids: list[str],
     model: str | None = None,
 ) -> dict:
-    """Batch screening implementation loading actual candidate data from DB and running screening engine."""
+    """Batch screening implementation loading tenant-scoped candidates/resumes and running CandidateMatcherAgent."""
     logger.info("Starting batch screening for job %s with %d candidates", job_id, len(candidate_ids))
     success_count = 0
+    failed_count = 0
+    from sqlalchemy import desc, select
+    from app.agents.candidate_matcher import CandidateMatcherAgent
     from app.db.database import AsyncSessionLocal
-    from app.models.recruitment import Application
-    from sqlalchemy import select
+    from app.llm.client import get_llm_client
+    from app.models.ai_recruitment import AIResumeDocument, AIScreeningResult, CandidateMatchScore
+    from app.models.recruitment import Application, Candidate, Job
+
+    job_uuid = uuid.UUID(str(job_id))
+    app_uuids = [uuid.UUID(str(cid)) for cid in candidate_ids] if candidate_ids else []
 
     async with AsyncSessionLocal() as session:
-        stmt = select(Application).where(Application.job_id == job_id)
-        if candidate_ids:
-            stmt = stmt.where(Application.id.in_(candidate_ids))
-        res = await session.execute(stmt)
-        candidates = res.scalars().all()
+        job = (
+            await session.execute(
+                select(Job).where(Job.id == job_uuid, Job.is_deleted == False)
+            )
+        ).scalar_one_or_none()
+        if not job or not job.company_id:
+            return {"status": "failed", "job_id": job_id, "error": "Job or tenant not found", "screened": 0}
 
-        for cand in candidates:
+        stmt = (
+            select(Application, Candidate)
+            .join(Candidate, Candidate.id == Application.candidate_id)
+            .where(
+                Application.job_id == job_uuid,
+                Application.company_id == job.company_id,
+                Candidate.company_id == job.company_id,
+            )
+        )
+        if app_uuids:
+            stmt = stmt.where(Application.id.in_(app_uuids))
+
+        rows = (await session.execute(stmt)).all()
+        jd_text = "\n".join(p for p in [job.title, job.job_description, job.requirements] if p)
+        matcher = CandidateMatcherAgent(llm_client=get_llm_client())
+
+        for application, cand in rows:
             try:
-                ok = await _screen_candidate_async(
-                    candidate_id=str(cand.id),
-                    candidate_name=f"{cand.first_name} {cand.last_name}",
-                    resume_text=cand.resume_text or "",
-                    skills=cand.skills or [],
-                    job_id=str(cand.job_id),
+                doc = (
+                    await session.execute(
+                        select(AIResumeDocument)
+                        .where(
+                            AIResumeDocument.company_id == job.company_id,
+                            AIResumeDocument.candidate_id == cand.id,
+                        )
+                        .order_by(desc(AIResumeDocument.created_at))
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                resume_text = (doc.raw_text or "").strip() if doc else ""
+                if not resume_text:
+                    resume_text = (cand.resume_text or "").strip()
+                if not resume_text:
+                    failed_count += 1
+                    continue
+
+                match_res = await matcher.match(resume_text=resume_text, jd_text=jd_text, model=model)
+                if doc:
+                    session.add(
+                        CandidateMatchScore(
+                            company_id=job.company_id,
+                            resume_document_id=doc.id,
+                            job_id=job.id,
+                            candidate_id=cand.id,
+                            overall_match_score=match_res.overall_match_score,
+                            skill_match_score=match_res.skill_match_score,
+                            experience_match_score=match_res.experience_match_score,
+                            education_match_score=match_res.education_match_score,
+                            domain_match_score=match_res.domain_match_score,
+                            industry_match_score=match_res.industry_match_score,
+                            location_match_score=match_res.location_match_score,
+                            salary_match_score=match_res.salary_match_score,
+                            availability_score=match_res.availability_score,
+                            ai_confidence_score=match_res.ai_confidence_score,
+                            matching_skills=match_res.matching_skills,
+                            missing_skills=match_res.missing_skills,
+                            extra_skills=match_res.extra_skills,
+                            analysis_data=match_res.to_dict(),
+                            recommendation=match_res.recommendation,
+                            model_used=model,
+                        )
+                    )
+                session.add(
+                    AIScreeningResult(
+                        company_id=job.company_id,
+                        application_id=application.id,
+                        job_id=job.id,
+                        resume_document_id=doc.id if doc else None,
+                        status="COMPLETED",
+                        decision="SHORTLIST" if match_res.overall_match_score >= 0.75 else "REVIEW",
+                        confidence=match_res.ai_confidence_score,
+                        match_score=match_res.overall_match_score,
+                        missing_skills=match_res.missing_skills,
+                        hiring_recommendation=match_res.recommendation,
+                        hr_notes=match_res.overall_explanation,
+                        model_used=model or "default",
+                    )
                 )
-                if ok:
-                    success_count += 1
+                success_count += 1
             except Exception as exc:
-                logger.error("Error screening candidate %s: %s", cand.id, exc)
+                failed_count += 1
+                logger.error("Error screening application %s: %s", application.id, exc)
+
+        await session.commit()
 
     return {
         "status": "completed",
         "job_id": job_id,
         "total_requested": len(candidate_ids),
         "screened": success_count,
+        "failed": failed_count,
     }
 
 

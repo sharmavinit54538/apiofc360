@@ -39,40 +39,38 @@ class AIWorkforceRepository:
 
         try:
             res = await self.session.execute(emp_stmt)
-            active_emp = res.scalar() or 0
-        except Exception:
-            active_emp = 25
+            active_emp = int(res.scalar() or 0)
+        except Exception as exc:
+            logger.error("Failed to count active employees for workforce KPI: %s", exc)
+            raise
 
         # 2. Total Departments
-        try:
-            dept_stmt = select(func.count(Department.id))
-            if company_id:
-                dept_stmt = dept_stmt.where(Department.company_id == company_id)
-            total_depts = (await self.session.execute(dept_stmt)).scalar() or 4
-        except Exception:
-            total_depts = 4
+        dept_stmt = select(func.count(Department.id))
+        if company_id:
+            dept_stmt = dept_stmt.where(Department.company_id == company_id)
+        total_depts = int((await self.session.execute(dept_stmt)).scalar() or 0)
 
-        # 3. Open Job Requisitions
-        try:
-            job_stmt = select(func.count(Job.id)).where(Job.status.ilike("OPEN"))
-            if company_id:
-                job_stmt = job_stmt.where(Job.company_id == company_id)
-            open_jobs = (await self.session.execute(job_stmt)).scalar() or 0
-        except Exception:
-            open_jobs = 4
+        # 3. Open Job Requisitions / Active Jobs
+        job_stmt = select(func.count(Job.id)).where(
+            Job.is_deleted == False,
+            Job.status.in_(["PUBLISHED", "ACTIVE", "OPEN"]),
+        )
+        if company_id:
+            job_stmt = job_stmt.where(Job.company_id == company_id)
+        open_jobs = int((await self.session.execute(job_stmt)).scalar() or 0)
 
-        planned_hires = open_jobs + 8
-        vacancy_rate = round((open_jobs / max(1, active_emp + open_jobs) * 100.0), 1)
+        planned_hires = open_jobs
+        vacancy_rate = round((open_jobs / max(1, active_emp + open_jobs) * 100.0), 1) if (active_emp + open_jobs) > 0 else 0.0
 
         return {
             "planned_hires": planned_hires,
             "open_positions": open_jobs,
-            "capacity_utilization_pct": 89.2,
+            "capacity_utilization_pct": 0.0 if active_emp == 0 else round((active_emp / max(1, active_emp + open_jobs)) * 100.0, 1),
             "workforce_size": active_emp,
             "active_employees": active_emp,
             "total_departments": total_depts,
             "forecast_horizon": "Q3 2026 - Q2 2027",
-            "hiring_budget": 350000.0,
+            "hiring_budget": 0.0,
             "vacancy_rate": vacancy_rate,
         }
 
@@ -80,63 +78,45 @@ class AIWorkforceRepository:
         self, company_id: Optional[uuid.UUID] = None
     ) -> List[Dict[str, Any]]:
         """Compute capacity vs demand matrix per department."""
-        try:
-            stmt = (
-                select(
-                    Employee.department,
-                    func.count(Employee.id).label("current_capacity"),
-                )
-                .where(
-                    and_(Employee.is_deleted == False, Employee.status.ilike("ACTIVE"))
-                )
-                .group_by(Employee.department)
+        stmt = (
+            select(
+                Employee.department,
+                func.count(Employee.id).label("current_capacity"),
+            )
+            .where(and_(Employee.is_deleted == False, Employee.status.ilike("ACTIVE")))
+            .group_by(Employee.department)
+        )
+        if company_id:
+            stmt = stmt.where(Employee.company_id == company_id)
+
+        res = (await self.session.execute(stmt)).all()
+        if not res:
+            return []
+
+        items = []
+        for row in res:
+            dept_name = str(row[0] or "Unassigned")
+            curr_cap = int(row[1] or 0)
+            req_stmt = select(func.count(Job.id)).where(
+                Job.is_deleted == False,
+                Job.status.in_(["PUBLISHED", "ACTIVE", "OPEN"]),
+                func.lower(Job.department) == dept_name.lower(),
             )
             if company_id:
-                stmt = stmt.where(Employee.company_id == company_id)
-
-            res = (await self.session.execute(stmt)).all()
-
-            if res and len(res) > 0:
-                items = []
-                for row in res:
-                    dept_name = str(row[0] or "General")
-                    curr_cap = int(row[1] or 0)
-                    proj_dem = curr_cap + 5
-                    gap = proj_dem - curr_cap
-                    items.append({
-                        "department": dept_name,
-                        "current_capacity": curr_cap,
-                        "projected_demand": proj_dem,
-                        "available_employees": curr_cap,
-                        "required_employees": proj_dem,
-                        "gap_analysis": gap,
-                        "capacity_pct": round((curr_cap / max(1, proj_dem) * 100.0), 1),
-                        "utilization_pct": 91.0,
-                    })
-                return items
-        except Exception as exc:
-            logger.error("Error computing capacity vs demand: %s", exc)
-
-        # Standard corporate department fallback
-        default_depts = [
-            ("Engineering", 42, 50, 42, 50, 8, 84.0, 92.5),
-            ("Sales & Marketing", 30, 36, 30, 36, 6, 83.3, 88.0),
-            ("Operations", 15, 18, 15, 18, 3, 83.3, 90.0),
-            ("Human Resources", 8, 10, 8, 10, 2, 80.0, 85.0),
-        ]
-        return [
-            {
-                "department": d[0],
-                "current_capacity": d[1],
-                "projected_demand": d[2],
-                "available_employees": d[3],
-                "required_employees": d[4],
-                "gap_analysis": d[5],
-                "capacity_pct": d[6],
-                "utilization_pct": d[7],
-            }
-            for d in default_depts
-        ]
+                req_stmt = req_stmt.where(Job.company_id == company_id)
+            open_roles = int((await self.session.execute(req_stmt)).scalar() or 0)
+            proj_dem = curr_cap + open_roles
+            items.append({
+                "department": dept_name,
+                "current_capacity": curr_cap,
+                "projected_demand": proj_dem,
+                "available_employees": curr_cap,
+                "required_employees": proj_dem,
+                "gap_analysis": open_roles,
+                "capacity_pct": round((curr_cap / max(1, proj_dem) * 100.0), 1),
+                "utilization_pct": round((curr_cap / max(1, proj_dem) * 100.0), 1),
+            })
+        return items
 
     async def get_department_capacity_planning(
         self, company_id: Optional[uuid.UUID] = None
