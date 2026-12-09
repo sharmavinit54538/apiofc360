@@ -6,7 +6,12 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.core.rbac import reject_super_admin_operational_access, require_recruitment_reader, require_tenant_admin_or_manager
+from app.core.rbac import (
+    reject_super_admin_operational_access,
+    require_recruitment_reader,
+    require_tenant_admin,
+    require_tenant_admin_or_manager,
+)
 from app.schemas.auth import APIResponse
 from app.schemas.recruitment import (
     RecruitmentAnalyticsResponse,
