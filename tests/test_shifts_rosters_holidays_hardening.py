@@ -1302,3 +1302,38 @@ async def test_pg18_concurrency_and_1000_employee_benchmark(pg_ctx):
         f"seed={seed_ms:.1f}ms | resolve_1000_emps={resolve_ms:.1f}ms ({sql_count} SQL queries on list) | "
         f"bulk_create_1000_rosters={bulk_ms:.1f}ms | list_100_of_1000={list_ms:.1f}ms"
     )
+
+
+async def test_pending_permanent_request_database_race(pg_ctx):
+    """Independent sessions with distinct start dates cannot bypass the interval guard."""
+    db, client, _, sf = pg_ctx
+    seeded = await _seed_company_actors(db, "request-race")
+    shift_response = await client.post(
+        "/api/v1/attendance/shifts",
+        headers=_auth_headers(seeded["admin_u"]),
+        json={"name": "Request Race Target", "code": "REQ_RACE", "start_time": "09:00", "end_time": "18:00"},
+    )
+    assert shift_response.status_code == 201, shift_response.text
+    shift_id = uuid.UUID(shift_response.json()["data"]["id"])
+
+    async def submit(offset: int) -> int:
+        async with sf() as session:
+            session.add(ShiftChangeRequest(
+                company_id=seeded["company"].id,
+                employee_id=seeded["emp1"].id,
+                requested_shift_id=shift_id,
+                effective_date=date(2027, 1, 1) + timedelta(days=offset),
+                end_date=None,
+                reason="Concurrent request guard regression",
+                status="PENDING",
+            ))
+            try:
+                await session.commit()
+                return 201
+            except IntegrityError:
+                await session.rollback()
+                return 409
+
+    outcomes = await asyncio.gather(*(submit(i) for i in range(10)))
+    assert outcomes.count(201) == 1
+    assert outcomes.count(409) == 9

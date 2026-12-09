@@ -952,16 +952,16 @@ async def get_shift_assigned_employees(
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     company_id = _get_company_id(claims)
+    allowed_ids = None
+    if not is_org_wide_roster_operator(claims):
+        allowed_ids = await get_authorized_manager_employee_ids(db, company_id, _get_user_id(claims)) or set()
     items, total = await ShiftManagementService(db).get_assigned_employees(
         shift_id=shift_id,
         company_id=company_id,
         page=page,
         limit=limit,
+        allowed_employee_ids=allowed_ids,
     )
-    if not is_org_wide_roster_operator(claims):
-        allowed_ids = await get_authorized_manager_employee_ids(db, company_id, _get_user_id(claims))
-        items = [it for it in items if it["id"] in (allowed_ids or set())]
-        total = len(items)
     serialized = [
         {
             "id": str(it["id"]),
