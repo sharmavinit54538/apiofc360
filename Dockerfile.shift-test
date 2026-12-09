@@ -1,0 +1,4 @@
+FROM ofc360-shift-test-base:local
+
+COPY requirements-dev.txt /tmp/shift-requirements-dev.txt
+RUN pip install --no-cache-dir -r /tmp/shift-requirements-dev.txt

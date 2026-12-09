@@ -94,13 +94,15 @@ class ShiftManagementService:
         self, company_id: uuid.UUID, start: date, end: Optional[date]
     ) -> None:
         locked_ranges, locked_months = await _load_locked_payroll_markers(self.db, company_id)
+        attendance_conditions = [
+            PayrollPeriod.company_id == company_id,
+            PayrollPeriod.attendance_locked_at.is_not(None),
+            PayrollPeriod.end_date >= start,
+        ]
+        if end is not None:
+            attendance_conditions.append(PayrollPeriod.start_date <= end)
         attendance_locks = (await self.db.execute(
-            select(PayrollPeriod.start_date, PayrollPeriod.end_date).where(
-                PayrollPeriod.company_id == company_id,
-                PayrollPeriod.attendance_locked_at.is_not(None),
-                PayrollPeriod.end_date >= start,
-                *( [PayrollPeriod.start_date <= end] if end is not None else [] ),
-            )
+            select(PayrollPeriod.start_date, PayrollPeriod.end_date).where(*attendance_conditions)
         )).all()
         if any(_ranges_overlap(a, b, start, end) for a, b in locked_ranges) or any(
             _month_intersects_interval(year, month, start, end)
@@ -1772,22 +1774,23 @@ class ShiftManagementService:
         tz = await get_company_tz(self.db, str(company_id))
         today = company_today(tz)
 
+        scope_conditions = [
+            EmployeeShiftAssignment.shift_id == shift_id,
+            EmployeeShiftAssignment.company_id == company_id,
+            Employee.company_id == company_id,
+            Employee.is_deleted == False,
+            or_(
+                EmployeeShiftAssignment.effective_to.is_(None),
+                EmployeeShiftAssignment.effective_to >= today,
+            ),
+        ]
+        if allowed_employee_ids is not None:
+            scope_conditions.append(Employee.id.in_(allowed_employee_ids))
+
         stmt = (
             select(EmployeeShiftAssignment, Employee)
             .join(Employee, EmployeeShiftAssignment.employee_id == Employee.id)
-            .where(
-                and_(
-                    EmployeeShiftAssignment.shift_id == shift_id,
-                    EmployeeShiftAssignment.company_id == company_id,
-                    Employee.company_id == company_id,
-                    Employee.is_deleted == False,
-                    *( [Employee.id.in_(allowed_employee_ids)] if allowed_employee_ids is not None else [] ),
-                    or_(
-                        EmployeeShiftAssignment.effective_to.is_(None),
-                        EmployeeShiftAssignment.effective_to >= today,
-                    ),
-                )
-            )
+            .where(*scope_conditions)
             .order_by(EmployeeShiftAssignment.effective_from.desc(), Employee.first_name.asc(), Employee.id.asc(), EmployeeShiftAssignment.id.asc())
         )
         total = (await self.db.execute(select(func.count()).select_from(stmt.subquery()))).scalar() or 0

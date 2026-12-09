@@ -437,6 +437,13 @@ async def test_shifts_module_hardening(pg_ctx):
     assert nd["work_hours"] == 7.0
     night_id = nd["id"]
 
+    r_mgr_global_reassign = await client.post(
+        f"/api/v1/attendance/shifts/{day_id}/reassign",
+        headers=hdr_mgr,
+        json={"target_shift_id": night_id, "effective_date": "2027-01-01"},
+    )
+    assert r_mgr_global_reassign.status_code == 403
+
     r_early = await client.post(
         "/api/v1/attendance/shifts",
         headers=hdr_adm,

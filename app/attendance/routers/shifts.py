@@ -822,6 +822,11 @@ async def reassign_shift(
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     company_id = _get_company_id(claims)
+    if not is_org_wide_roster_operator(claims):
+        raise AppException(
+            message="Organization-wide shift reassignment requires organization-level access.",
+            status_code=403,
+        )
     res = await ShiftManagementService(db).reassign_shift(
         source_shift_id=shift_id,
         target_shift_id=payload.target_shift_id,

@@ -1,0 +1,67 @@
+name: ofc360-shift-release
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: shift_test
+      POSTGRES_DB: shift_test_fresh
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command: ["postgres", "-c", "max_connections=180"]
+    tmpfs:
+      - /var/lib/postgresql
+    networks: [isolated]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shift_test -d shift_test_fresh"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    networks: [isolated]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.shift-test
+    environment: &test_environment
+      ENVIRONMENT: testing
+      DATABASE_URL: postgresql+asyncpg://shift_test@postgres:5432/shift_test_fresh
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      SECRET_KEY: ${SHIFT_TEST_SECRET_KEY:?Generate an ephemeral test key}
+      FIELD_ENCRYPTION_KEY: ${SHIFT_TEST_FIELD_KEY:?Generate an ephemeral test field key}
+      OLLAMA_ENABLED: "false"
+      DEBUG: "false"
+      RUN_MIGRATIONS: "false"
+    volumes:
+      - ./tests:/app/tests:ro
+      - ./scripts:/app/scripts:ro
+    networks: [isolated]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+  worker:
+    profiles: [workers]
+    build:
+      context: .
+      dockerfile: Dockerfile.shift-test
+    environment: *test_environment
+    networks: [isolated]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    command: ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "--pool=prefork", "--concurrency=2", "--loglevel=INFO"]
+
+networks:
+  isolated:
+    internal: true
