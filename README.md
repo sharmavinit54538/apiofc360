@@ -1,7 +1,59 @@
+<div align="center">
+
 # OFC360 Backend
 
-> **Enterprise Human Resources Management & Organizational Intelligence Platform**
-> High-performance, multi-tenant backend built with FastAPI, SQLAlchemy 2.0 (AsyncPG), PostgreSQL 16, Redis 7, Celery 5, and local AI runtime integration.
+**Enterprise Human Resources Management & Organizational Intelligence Platform**
+
+High-performance, multi-tenant SaaS backend built with **FastAPI**, **SQLAlchemy 2.0 (AsyncPG)**, **PostgreSQL 16**, **Redis 7**, **Celery 5**, and **Local Ollama AI** integration.
+
+[![Python](https://img.shields.io/badge/Python-3.11--slim-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-%3E%3D0.115.0-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-2.0%20Async-D71F00?logo=sqlalchemy&logoColor=white)](https://www.sqlalchemy.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16--alpine-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Redis](https://img.shields.io/badge/Redis-7--alpine-DC382D?logo=redis&logoColor=white)](https://redis.io/)
+[![Celery](https://img.shields.io/badge/Celery-%3E%3D5.4.0-37814A?logo=celery&logoColor=white)](https://docs.celeryq.dev/)
+[![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white)](./Dockerfile)
+
+[API Docs (`/docs`)](./app/main.py) · [Architecture](#3-architecture) · [API Endpoints](#6-api-endpoints) · [Local Setup](#12-local-development) · [Deployment](#21-deployment)
+
+</div>
+
+---
+
+<details>
+<summary><strong>Table of Contents</strong></summary>
+
+1. [Project Overview](#1-project-overview)
+2. [Tech Stack & Repository Metrics](#2-tech-stack)
+3. [Architecture](#3-architecture)
+4. [Project Structure](#4-project-structure)
+5. [API Architecture](#5-api-architecture)
+6. [API Endpoints](#6-api-endpoints)
+7. [Authentication & Authorization](#7-authentication--authorization)
+8. [Database](#8-database)
+9. [Database Models](#9-database-models)
+10. [Alembic Migrations](#10-alembic-migrations)
+11. [Environment Variables](#11-environment-variables)
+12. [Local Development](#12-local-development)
+13. [Running the Backend](#13-running-the-backend)
+14. [Background Jobs & Automation](#14-background-jobs--automation)
+15. [Email System](#15-email-system)
+16. [CORS (Cross-Origin Resource Sharing)](#16-cors-cross-origin-resource-sharing)
+17. [API Error Handling](#17-api-error-handling)
+18. [Security](#18-security)
+19. [Docker](#19-docker)
+20. [Testing](#20-testing)
+21. [Deployment](#21-deployment)
+22. [Health Checks & Monitoring](#22-health-checks--monitoring)
+23. [API Documentation](#23-api-documentation)
+24. [Troubleshooting](#24-troubleshooting)
+25. [Production Readiness Checklist](#25-production-readiness-checklist)
+26. [API ↔ Frontend Integration](#26-api--frontend-integration)
+27. [Contributing](#27-contributing)
+28. [License](#28-license)
+29. [Maintainers](#29-maintainers)
+
+</details>
 
 ## 1. Project Overview
 
@@ -49,6 +101,17 @@ The technology stack is verified directly from `requirements.txt`, `Dockerfile`,
 
 > [!NOTE]
 > **AI Provider Status**: External cloud LLM providers (OpenAI, Anthropic Claude, Google Gemini, OpenRouter) are **intentionally disabled** in the codebase. All AI capabilities are powered strictly by the local Ollama runtime to protect sensitive employee records and payroll data.
+
+### Verified Repository Metrics
+
+| Metric | Verified Count | Scope / Source |
+| :--- | :---: | :--- |
+| **Application Python Files** | `1,003` | `app/**/*.py` |
+| **Router / API Files** | `285` | `app/api/**` & `app/routers/**` |
+| **Database Model Files** | `168` | `app/models/**/*.py` |
+| **Alembic Migrations** | `90` | `alembic/versions/*.py` |
+| **Automated Test Files** | `216` | `tests/**/test_*.py` |
+| **Top-Level Router Registrations** | `14` | `include_router` in `app/main.py` |
 
 ## 3. Architecture
 
