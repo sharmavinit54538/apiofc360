@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone, time
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Depends, UploadFile, status
-from sqlalchemy import select, func
+from sqlalchemy import select, func, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,14 +20,18 @@ from app.core.config import settings
 from app.core.exceptions import AppException, ConflictException, DatabaseException
 from app.core.security import hash_password, hash_password_async
 from app.db.database import get_db_session
+from app.models.ai_recruitment.audit import RecruitmentAuditLog
 from app.models.recruitment import (
     EmployeeReferralLink,
     InterviewSchedule,
+    Job,
     JobPublishChannel,
+    JobRequisition,
 )
 from app.repositories.auth_repository import AuthRepository
 from app.repositories.employee_repository import EmployeeRepository
 from app.repositories.recruitment_repository import RecruitmentRepository
+from app.services.recruitment_company_config import validate_and_resolve_recruitment_refs
 from app.schemas.recruitment import (
     ApplicationCreate,
     ApplicationListItem,
@@ -58,6 +62,8 @@ from app.schemas.recruitment import (
     JobRequisitionCreate,
     JobRequisitionUpdate,
     JobRequisitionResponse,
+    RequisitionConvertToJobRequest,
+    RequisitionConvertToJobResponse,
     RecruitmentVendorCreate,
     RecruitmentVendorUpdate,
     RecruitmentVendorResponse,
@@ -184,6 +190,9 @@ class RecruitmentService:
 
     async def _serialize_job_response(self, job: Job) -> JobResponse:
         resp = JobResponse.model_validate(job)
+        hm = getattr(job, "hiring_manager", None)
+        if hm is not None and not resp.hiring_manager_name:
+            resp.hiring_manager_name = getattr(hm, "name", None)
         try:
             stmt = select(JobPublishChannel).where(
                 JobPublishChannel.job_id == job.id,
@@ -232,12 +241,115 @@ class RecruitmentService:
         await self.session.flush()
         return public_chan
 
-    async def create_job(self, user_id: uuid.UUID, payload: JobCreate, company_id: uuid.UUID | None = None) -> JobResponse:
+    async def create_job(
+        self,
+        user_id: uuid.UUID,
+        payload: JobCreate,
+        company_id: uuid.UUID | None = None,
+        idempotency_key: str | None = None,
+    ) -> JobResponse:
         logger.info("create_job | user_id=%s | title=%s", user_id, payload.title)
         try:
-            slug = await generate_job_slug(payload.title, self.repo)
-            
+            eff_idem_key = (payload.idempotency_key or idempotency_key or "").strip() or None
+            if payload.requisition_id is not None:
+                if company_id is None:
+                    raise AppException(
+                        message="Company context is required to create a job linked to a requisition.",
+                        code="COMPANY_CONTEXT_REQUIRED",
+                        status_code=status.HTTP_403_FORBIDDEN,
+                    )
+                conv_req = RequisitionConvertToJobRequest(
+                    title=payload.title,
+                    category=payload.category,
+                    department=payload.department,
+                    department_id=payload.department_id,
+                    designation=payload.designation,
+                    designation_id=payload.designation_id,
+                    office_location_id=payload.office_location_id,
+                    branch_id=payload.branch_id,
+                    hiring_manager_id=payload.hiring_manager_id,
+                    location=payload.location,
+                    work_mode=payload.work_mode,
+                    employment_type=payload.employment_type,
+                    vacancies=payload.vacancies,
+                    min_experience=payload.min_experience,
+                    max_experience=payload.max_experience,
+                    min_salary=payload.min_salary,
+                    max_salary=payload.max_salary,
+                    currency=payload.currency,
+                    job_description=payload.job_description,
+                    skills=payload.skills,
+                    status=payload.status if payload.status in {"DRAFT", "PUBLISHED"} else "DRAFT",
+                    idempotency_key=eff_idem_key,
+                )
+                converted = await self.convert_requisition_to_job(
+                    user_id=user_id,
+                    req_uuid=payload.requisition_id,
+                    payload=conv_req,
+                    company_id=company_id,
+                    idempotency_key=eff_idem_key,
+                )
+                return converted.job
+
+            if company_id is not None and eff_idem_key:
+                await self.session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))").execution_options(tenant_safe=True),
+                    {"key": f"job_create:{company_id}:{eff_idem_key}"},
+                )
+                existing_idem = await self.repo.get_job_by_idempotency_key(company_id, eff_idem_key)
+                if existing_idem:
+                    return await self._serialize_job_response(existing_idem)
+
             job_data = payload.model_dump(exclude={"rounds", "skills"})
+            if eff_idem_key:
+                job_data["idempotency_key"] = eff_idem_key
+
+            if company_id is not None:
+                resolved = await validate_and_resolve_recruitment_refs(
+                    self.session,
+                    company_id=company_id,
+                    department=job_data.get("department"),
+                    department_id=job_data.get("department_id"),
+                    designation=job_data.get("designation"),
+                    designation_id=job_data.get("designation_id"),
+                    office_location_id=job_data.get("office_location_id"),
+                    branch_id=job_data.get("branch_id"),
+                    location=job_data.get("location"),
+                    work_mode=job_data.get("work_mode"),
+                    hiring_manager_id=job_data.get("hiring_manager_id"),
+                    employment_type=job_data.get("employment_type"),
+                    require_location=True,
+                )
+                for field in (
+                    "department",
+                    "department_id",
+                    "designation",
+                    "designation_id",
+                    "office_location_id",
+                    "branch_id",
+                    "location",
+                    "hiring_manager_id",
+                    "employment_type",
+                ):
+                    if resolved.get(field) is not None:
+                        job_data[field] = resolved[field]
+
+            if company_id is not None and job_data.get("location"):
+                dup_stmt = select(Job.id).where(
+                    Job.company_id == company_id,
+                    Job.is_deleted == False,  # noqa: E712
+                    Job.status.in_(["DRAFT", "PUBLISHED"]),
+                    func.lower(Job.title) == str(job_data.get("title") or "").strip().lower(),
+                    func.lower(Job.department) == str(job_data.get("department") or "").strip().lower(),
+                    func.lower(Job.location) == str(job_data.get("location") or "").strip().lower(),
+                ).limit(1)
+                if (await self.session.execute(dup_stmt)).scalar_one_or_none():
+                    raise ConflictException(
+                        message=f"An active job posting for '{job_data.get('title')}' in '{job_data.get('department')}' ({job_data.get('location')}) already exists.",
+                        code="DUPLICATE_JOB",
+                    )
+
+            slug = await generate_job_slug(payload.title, self.repo)
             job_data["slug"] = slug
             job_data["created_by"] = user_id
             if company_id:
@@ -253,12 +365,26 @@ class RecruitmentService:
             if payload.status == "PUBLISHED":
                 await self._ensure_publish_channels_for_job(job, activate=True)
 
+            self.session.add(
+                RecruitmentAuditLog(
+                    user_id=user_id,
+                    company_id=company_id,
+                    action="JOB_CREATED",
+                    entity_type="Job",
+                    entity_id=str(job.id),
+                    after_state={"title": job.title, "department": job.department, "location": job.location, "status": job.status},
+                )
+            )
+            await self.session.flush()
             await self.session.commit()
 
             # Re-fetch full job details
-            full_job = await self.repo.get_job_by_id(job.id)
+            full_job = await self.repo.get_job_by_id(job.id, company_id=company_id)
             return await self._serialize_job_response(full_job)
 
+        except AppException:
+            await self.session.rollback()
+            raise
         except SQLAlchemyError as exc:
             await self.session.rollback()
             logger.exception("create_job: db error", exc_info=exc)
@@ -328,6 +454,48 @@ class RecruitmentService:
                 raise AppException(message="Job posting not found.", status_code=status.HTTP_404_NOT_FOUND)
 
             job_data = {k: v for k, v in payload.model_dump(exclude={"skills"}).items() if v is not None}
+            if company_id is not None and any(
+                k in job_data
+                for k in (
+                    "department",
+                    "department_id",
+                    "designation",
+                    "designation_id",
+                    "office_location_id",
+                    "branch_id",
+                    "location",
+                    "hiring_manager_id",
+                    "employment_type",
+                )
+            ):
+                resolved = await validate_and_resolve_recruitment_refs(
+                    self.session,
+                    company_id=company_id,
+                    department=job_data.get("department"),
+                    department_id=job_data.get("department_id"),
+                    designation=job_data.get("designation"),
+                    designation_id=job_data.get("designation_id"),
+                    office_location_id=job_data.get("office_location_id"),
+                    branch_id=job_data.get("branch_id"),
+                    location=job_data.get("location"),
+                    work_mode=job_data.get("work_mode", job.work_mode),
+                    hiring_manager_id=job_data.get("hiring_manager_id"),
+                    employment_type=job_data.get("employment_type"),
+                    require_location=False,
+                )
+                for field in (
+                    "department",
+                    "department_id",
+                    "designation",
+                    "designation_id",
+                    "office_location_id",
+                    "branch_id",
+                    "location",
+                    "hiring_manager_id",
+                    "employment_type",
+                ):
+                    if resolved.get(field) is not None:
+                        job_data[field] = resolved[field]
             if "title" in job_data and job_data["title"] != job.title:
                 job_data["slug"] = await generate_job_slug(job_data["title"], self.repo)
 
@@ -341,12 +509,12 @@ class RecruitmentService:
                         await self.repo.add_job_skill(job_uuid, s)
 
             if job_data.get("status") == "PUBLISHED":
-                refreshed = await self.repo.get_job_by_id(job_uuid)
+                refreshed = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
                 if refreshed:
                     await self._ensure_publish_channels_for_job(refreshed, activate=True)
 
             await self.session.commit()
-            full_job = await self.repo.get_job_by_id(job_uuid)
+            full_job = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
             return await self._serialize_job_response(full_job)
         except AppException:
             await self.session.rollback()
@@ -372,22 +540,57 @@ class RecruitmentService:
             logger.exception("delete_job: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def update_job_status(self, job_uuid: uuid.UUID, new_status: str, company_id: uuid.UUID | None = None) -> JobResponse:
+    # Valid job status transitions
+    VALID_JOB_TRANSITIONS = {
+        "DRAFT": {"APPROVED", "ARCHIVED", "CLOSED"},
+        "APPROVED": {"PUBLISHED", "DRAFT", "CLOSED", "ARCHIVED"},
+        "PUBLISHED": {"ON_HOLD", "CLOSED", "ARCHIVED"},
+        "ON_HOLD": {"PUBLISHED", "CLOSED", "ARCHIVED"},
+        "CLOSED": {"ARCHIVED", "DRAFT"},  # Reopen only to DRAFT
+        "ARCHIVED": set(),  # Terminal state
+    }
+
+    async def update_job_status(self, job_uuid: uuid.UUID, new_status: str, company_id: uuid.UUID | None = None, user_id: uuid.UUID | None = None) -> JobResponse:
         try:
             job = await self.repo.get_job_by_id(job_uuid, company_id=company_id)
             if not job:
                 raise AppException(message="Job posting not found.", status_code=status.HTTP_404_NOT_FOUND)
+            
             target_status = new_status.upper()
+            current_status = job.status.upper()
+            
+            # Validate transition
+            if target_status == current_status:
+                return await self._serialize_job_response(job)
+            
+            valid_next = self.VALID_JOB_TRANSITIONS.get(current_status, set())
+            if target_status not in valid_next:
+                raise AppException(
+                    message=f"Invalid job status transition from {current_status} to {target_status}. Valid transitions: {', '.join(sorted(valid_next))}",
+                    status_code=status.HTTP_400_BAD_REQUEST
+                )
+            
+            # Prevent unauthorized publishing - only HR Admin and above can publish
+            if target_status == "PUBLISHED" and current_status != "APPROVED":
+                raise AppException(
+                    message="Jobs must be approved before publishing.",
+                    status_code=status.HTTP_403_FORBIDDEN
+                )
+            
+            # Prevent applications against closed or unpublished jobs (validated in apply_to_job)
+            
             await self.repo.update_job(job_uuid, status=target_status)
+            
             if target_status == "PUBLISHED":
                 await self._ensure_publish_channels_for_job(job, activate=True)
-            elif target_status in {"CLOSED", "DRAFT", "ARCHIVED"}:
+            elif target_status in {"CLOSED", "DRAFT", "ARCHIVED", "ON_HOLD"}:
                 from sqlalchemy import update as sql_update
                 await self.session.execute(
                     sql_update(JobPublishChannel)
                     .where(JobPublishChannel.job_id == job_uuid)
                     .values(is_active=False, published_at=None)
                 )
+            
             await self.session.commit()
             full_job = await self.repo.get_job_by_id(job_uuid)
             return await self._serialize_job_response(full_job)
@@ -1896,8 +2099,20 @@ class RecruitmentService:
 
         async with AsyncSessionLocal() as session:
             try:
-                # 1. Fetch all published/active jobs
-                jobs_res = await session.execute(select(Job).where(Job.status == "PUBLISHED"))
+                from app.models.recruitment import Candidate
+                cand = await session.scalar(select(Candidate).where(Candidate.id == candidate_id))
+                if not cand or not cand.company_id:
+                    logger.warning("Skipping auto job matching: candidate %s has no tenant company_id", candidate_id)
+                    return
+
+                # 1. Fetch ONLY published/active jobs belonging to candidate's tenant company
+                jobs_res = await session.execute(
+                    select(Job).where(
+                        Job.status == "PUBLISHED",
+                        Job.is_deleted == False,  # noqa: E712
+                        Job.company_id == cand.company_id,
+                    )
+                )
                 jobs = jobs_res.scalars().all()
                 if not jobs:
                     logger.info("No published jobs found to match candidate_id=%s", candidate_id)
@@ -1948,7 +2163,7 @@ class RecruitmentService:
                         matching_skills=result.matching_skills,
                         missing_skills=result.missing_skills,
                         extra_skills=result.extra_skills,
-                        recommendation="HIRE" if result.overall_match_score >= 0.75 else "REJECT" if result.overall_match_score < 0.4 else "REVIEW",
+                        recommendation="SHORTLIST" if result.overall_match_score >= 0.75 else "REVIEW",
                     )
                     session.add(score_record)
 
@@ -1958,72 +2173,531 @@ class RecruitmentService:
                 logger.exception("Error during auto job matching task: %s", str(e))
 
     # ------------------------------------------------------------------
-    # Job Requisitions
+    # Job Requisitions & Atomic Requisition-to-Job Workflow
     # ------------------------------------------------------------------
 
-    async def create_requisition(self, user_id: uuid.UUID, payload: JobRequisitionCreate) -> JobRequisitionResponse:
+    _REQ_WORKFLOW_TRANSITIONS: dict[str, set[str]] = {
+        "DRAFT": {"PENDING", "CANCELLED"},
+        "PENDING": {"IN_REVIEW", "APPROVED", "REJECTED", "CANCELLED"},
+        "IN_REVIEW": {"APPROVED", "REJECTED", "CANCELLED"},
+        "APPROVED": {"PARTIALLY_FILLED", "CONVERTED", "CLOSED", "CANCELLED"},
+        "PARTIALLY_FILLED": {"CONVERTED", "CLOSED", "CANCELLED"},
+        "CONVERTED": {"CLOSED"},
+        "REJECTED": set(),
+        "CANCELLED": set(),
+        "CLOSED": set(),
+    }
+
+    def _serialize_requisition_response(self, req: JobRequisition) -> JobRequisitionResponse:
+        resp = JobRequisitionResponse.model_validate(req)
+        hm = getattr(req, "hiring_manager", None)
+        if hm is not None and not resp.hiring_manager_name:
+            resp.hiring_manager_name = getattr(hm, "name", None)
+        requester = getattr(req, "requester", None)
+        if requester is not None and not resp.requester_name:
+            resp.requester_name = getattr(requester, "name", None)
+        resp.remaining_vacancies = max(0, int(resp.vacancies or 1) - int(resp.filled_vacancies or 0))
+        return resp
+
+    async def create_requisition(
+        self,
+        user_id: uuid.UUID,
+        payload: JobRequisitionCreate,
+        company_id: uuid.UUID | None = None,
+        actor_role: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> JobRequisitionResponse:
+        if company_id is None:
+            raise AppException(
+                message="Company context is required to create a job requisition.",
+                code="COMPANY_CONTEXT_REQUIRED",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
         try:
+            eff_idem_key = (payload.idempotency_key or idempotency_key or "").strip() or None
+            if eff_idem_key:
+                await self.session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))").execution_options(tenant_safe=True),
+                    {"key": f"req_create:{company_id}:{eff_idem_key}"},
+                )
+                existing_req = await self.repo.get_requisition_by_idempotency_key(company_id, eff_idem_key)
+                if existing_req:
+                    return self._serialize_requisition_response(existing_req)
+
             req_data = payload.model_dump()
+            if eff_idem_key:
+                req_data["idempotency_key"] = eff_idem_key
+
+            resolved = await validate_and_resolve_recruitment_refs(
+                self.session,
+                company_id=company_id,
+                department=req_data.get("department"),
+                department_id=req_data.get("department_id"),
+                designation=req_data.get("designation"),
+                designation_id=req_data.get("designation_id"),
+                office_location_id=req_data.get("office_location_id"),
+                branch_id=req_data.get("branch_id"),
+                location=req_data.get("location"),
+                work_mode=req_data.get("work_mode"),
+                hiring_manager_id=req_data.get("hiring_manager_id"),
+                employment_type=req_data.get("employment_type"),
+                require_location=False,
+            )
+            for field in (
+                "department",
+                "department_id",
+                "designation",
+                "designation_id",
+                "office_location_id",
+                "branch_id",
+                "location",
+                "hiring_manager_id",
+                "employment_type",
+            ):
+                if resolved.get(field) is not None:
+                    req_data[field] = resolved[field]
+
+            if not req_data.get("designation"):
+                req_data["designation"] = req_data.get("title", "")
+
             req_data["requested_by"] = user_id
-            req_data["status"] = "PENDING"
+            req_data["company_id"] = company_id
+            req_data["filled_vacancies"] = 0
+
             req = await self.repo.create_requisition(**req_data)
+
+            await self.repo.add_requisition_approval_history(
+                requisition_id=req.id,
+                action="SUBMITTED" if req.status == "PENDING" else "DRAFTED",
+                actor_id=user_id,
+                actor_role=(actor_role or "REQUESTER").upper(),
+                comment=req_data.get("justification"),
+                previous_status=None,
+                new_status=req.status,
+                meta_data={
+                    "vacancies": req.vacancies,
+                    "hiring_budget": str(req.hiring_budget) if req.hiring_budget is not None else None,
+                    "department_id": str(req.department_id) if req.department_id else None,
+                    "office_location_id": str(req.office_location_id) if req.office_location_id else None,
+                    "branch_id": str(req.branch_id) if req.branch_id else None,
+                },
+            )
+            self.session.add(
+                RecruitmentAuditLog(
+                    user_id=user_id,
+                    company_id=company_id,
+                    action="REQUISITION_CREATED",
+                    entity_type="JobRequisition",
+                    entity_id=str(req.id),
+                    after_state={"title": req.title, "department": req.department, "vacancies": req.vacancies, "status": req.status},
+                )
+            )
+            await self.session.flush()
             await self.session.commit()
-            full_req = await self.repo.get_requisition_by_id(req.id)
-            return JobRequisitionResponse.model_validate(full_req)
+
+            full_req = await self.repo.get_requisition_by_id(req.id, company_id=company_id)
+            return self._serialize_requisition_response(full_req)
+        except AppException:
+            await self.session.rollback()
+            raise
         except SQLAlchemyError as exc:
             await self.session.rollback()
             logger.exception("create_requisition: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def get_requisition(self, req_uuid: uuid.UUID) -> JobRequisitionResponse:
-        req = await self.repo.get_requisition_by_id(req_uuid)
+    async def get_requisition(self, req_uuid: uuid.UUID, company_id: uuid.UUID | None = None) -> JobRequisitionResponse:
+        if company_id is None:
+            raise AppException(message="Company context is required.", code="COMPANY_CONTEXT_REQUIRED", status_code=status.HTTP_403_FORBIDDEN)
+        req = await self.repo.get_requisition_by_id(req_uuid, company_id=company_id)
         if not req:
             raise AppException(message="Requisition not found.", status_code=status.HTTP_404_NOT_FOUND)
-        return JobRequisitionResponse.model_validate(req)
+        return self._serialize_requisition_response(req)
 
-    async def list_requisitions(self, status: str | None, page: int, limit: int) -> dict:
+    async def list_requisitions(self, status_filter: str | None, page: int, limit: int, company_id: uuid.UUID | None = None) -> dict:
+        if company_id is None:
+            raise AppException(message="Company context is required.", code="COMPANY_CONTEXT_REQUIRED", status_code=status.HTTP_403_FORBIDDEN)
         try:
             offset = (page - 1) * limit
-            reqs = await self.repo.list_requisitions(status=status, limit=limit, offset=offset)
-            total = await self.repo.count_requisitions(status=status)
-            items = [JobRequisitionResponse.model_validate(r) for r in reqs]
+            reqs = await self.repo.list_requisitions(status=status_filter, limit=limit, offset=offset, company_id=company_id)
+            total = await self.repo.count_requisitions(status=status_filter, company_id=company_id)
+            items = [self._serialize_requisition_response(r) for r in reqs]
             pages = math.ceil(total / limit) if limit > 0 else 0
             return {"items": items, "total": total, "page": page, "limit": limit, "pages": pages}
         except SQLAlchemyError as exc:
             logger.exception("list_requisitions: db error", exc_info=exc)
             raise DatabaseException() from exc
 
-    async def approve_requisition(self, user_id: uuid.UUID, req_uuid: uuid.UUID, approve: bool, location: str | None = None, employment_type: str = "FULL_TIME") -> JobRequisitionResponse:
+    async def update_requisition_status(
+        self,
+        user_id: uuid.UUID,
+        req_uuid: uuid.UUID,
+        target_status: str,
+        comment: str | None = None,
+        company_id: uuid.UUID | None = None,
+        actor_role: str | None = None,
+    ) -> JobRequisitionResponse:
+        if company_id is None:
+            raise AppException(message="Company context is required.", code="COMPANY_CONTEXT_REQUIRED", status_code=status.HTTP_403_FORBIDDEN)
+        norm_target = (target_status or "").strip().upper().replace(" ", "_")
+        if norm_target in {"SUBMIT", "SUBMITTED", "PENDING_APPROVAL"}:
+            norm_target = "PENDING"
         try:
-            new_status = "APPROVED" if approve else "REJECTED"
-            await self.repo.update_requisition_status(req_uuid, new_status, approved_by=user_id)
-            
-            # If approved, automatically promote/convert it to a published or draft Job posting!
-            req = await self.repo.get_requisition_by_id(req_uuid)
-            if approve:
-                if not location:
-                    raise AppException(message="Location is required to create a job from an approved requisition.", status_code=status.HTTP_400_BAD_REQUEST)
-                
-                # Create Job from Requisition within a transaction
-                slug = await generate_job_slug(req.title, self.repo)
-                await self.repo.create_job(
-                    title=req.title,
-                    slug=slug,
-                    department=req.department,
-                    designation=req.title,
-                    employment_type=employment_type,
-                    vacancies=req.vacancies,
-                    min_experience=req.min_experience,
-                    max_experience=req.max_experience,
-                    min_salary=req.min_salary,
-                    max_salary=req.max_salary,
-                    location=location,
-                    job_description=req.description,
-                    status="DRAFT",
-                    created_by=user_id,
+            req = (
+                await self.session.execute(
+                    select(JobRequisition)
+                    .where(JobRequisition.id == req_uuid, JobRequisition.company_id == company_id)
+                    .with_for_update()
                 )
+            ).scalar_one_or_none()
+            if not req:
+                raise AppException(message="Requisition not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+            prev_status = (req.status or "PENDING").upper()
+            allowed = self._REQ_WORKFLOW_TRANSITIONS.get(prev_status, set())
+            if norm_target not in allowed:
+                raise AppException(
+                    message=f"Invalid requisition transition from {prev_status} to {norm_target}.",
+                    code="INVALID_REQUISITION_TRANSITION",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+
+            now = datetime.now(timezone.utc)
+            req.status = norm_target
+            if norm_target == "APPROVED":
+                req.approved_by = user_id
+                req.approved_at = now
+            elif norm_target == "CANCELLED":
+                req.cancelled_by = user_id
+                req.cancelled_at = now
+
+            await self.repo.add_requisition_approval_history(
+                requisition_id=req.id,
+                action=norm_target,
+                actor_id=user_id,
+                actor_role=(actor_role or "ADMIN").upper(),
+                comment=comment,
+                previous_status=prev_status,
+                new_status=norm_target,
+            )
+            self.session.add(
+                RecruitmentAuditLog(
+                    user_id=user_id,
+                    company_id=company_id,
+                    action=f"REQUISITION_{norm_target}",
+                    entity_type="JobRequisition",
+                    entity_id=str(req.id),
+                    before_state={"status": prev_status},
+                    after_state={"status": norm_target},
+                )
+            )
+            await self.session.flush()
             await self.session.commit()
-            return JobRequisitionResponse.model_validate(req)
+            full_req = await self.repo.get_requisition_by_id(req.id, company_id=company_id)
+            return self._serialize_requisition_response(full_req)
+        except AppException:
+            await self.session.rollback()
+            raise
+        except SQLAlchemyError as exc:
+            await self.session.rollback()
+            logger.exception("update_requisition_status: db error", exc_info=exc)
+            raise DatabaseException() from exc
+
+    async def _convert_locked_requisition_to_job(
+        self,
+        *,
+        req: JobRequisition,
+        user_id: uuid.UUID,
+        company_id: uuid.UUID,
+        payload: RequisitionConvertToJobRequest,
+        actor_role: str | None = None,
+    ) -> tuple[Job, bool]:
+        """Core atomic requisition-to-job creation helper; assumes caller holds FOR UPDATE lock inside a transaction."""
+        eff_idem_key = (payload.idempotency_key or "").strip() or None
+        if eff_idem_key:
+            await self.session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))").execution_options(tenant_safe=True),
+                {"key": f"req_convert:{company_id}:{eff_idem_key}"},
+            )
+            existing_idem = await self.repo.get_job_by_idempotency_key(company_id, eff_idem_key)
+            if existing_idem:
+                if existing_idem.requisition_id != req.id:
+                    raise ConflictException(
+                        message="Idempotency key already used for a different requisition.",
+                        code="IDEMPOTENCY_CONFLICT",
+                    )
+                return existing_idem, False
+
+        prev_status = (req.status or "").upper()
+        if prev_status not in {"APPROVED", "PARTIALLY_FILLED"}:
+            raise AppException(
+                message=f"Requisition must be APPROVED or PARTIALLY_FILLED before converting to a job (current status: {prev_status}).",
+                code="REQUISITION_NOT_APPROVED",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        remaining_headcount = int(req.vacancies or 1) - int(req.filled_vacancies or 0)
+        if remaining_headcount <= 0:
+            raise ConflictException(
+                message="All approved vacancies on this requisition have already been converted into jobs.",
+                code="REQUISITION_HEADCOUNT_EXHAUSTED",
+            )
+
+        target_vacancies = payload.vacancies if payload.vacancies is not None else remaining_headcount
+        if target_vacancies > remaining_headcount:
+            raise ConflictException(
+                message=f"Requested {target_vacancies} vacancies exceeds remaining approved headcount ({remaining_headcount}).",
+                code="HEADCOUNT_LIMIT_EXCEEDED",
+            )
+
+        target_title = (payload.title or req.title).strip()
+        target_work_mode = payload.work_mode or req.work_mode or "On-site"
+        resolved = await validate_and_resolve_recruitment_refs(
+            self.session,
+            company_id=company_id,
+            department=payload.department or req.department,
+            department_id=payload.department_id or req.department_id,
+            designation=payload.designation or req.designation or target_title,
+            designation_id=payload.designation_id or req.designation_id,
+            office_location_id=payload.office_location_id or req.office_location_id,
+            branch_id=payload.branch_id or req.branch_id,
+            location=payload.location or req.location,
+            work_mode=target_work_mode,
+            hiring_manager_id=payload.hiring_manager_id or req.hiring_manager_id,
+            employment_type=payload.employment_type or req.employment_type,
+            require_location=True,
+        )
+
+        dup_job_stmt = select(Job.id).where(
+            Job.company_id == company_id,
+            Job.requisition_id == req.id,
+            Job.is_deleted == False,  # noqa: E712
+            func.lower(Job.title) == target_title.lower(),
+            func.lower(Job.location) == str(resolved["location"] or "").lower(),
+        ).limit(1)
+        if (await self.session.execute(dup_job_stmt)).scalar_one_or_none():
+            raise ConflictException(
+                message=f"A job posting for requisition '{req.title}' at '{resolved['location']}' already exists.",
+                code="DUPLICATE_REQUISITION_JOB",
+            )
+
+        slug = await generate_job_slug(target_title, self.repo)
+        min_exp = payload.min_experience if payload.min_experience is not None else int(req.min_experience or 0)
+        max_exp = payload.max_experience if payload.max_experience is not None else req.max_experience
+        min_sal = payload.min_salary if payload.min_salary is not None else req.min_salary
+        max_sal = payload.max_salary if payload.max_salary is not None else req.max_salary
+        if max_exp is not None and max_exp < min_exp:
+            raise AppException(message="max_experience cannot be less than min_experience.", status_code=status.HTTP_400_BAD_REQUEST)
+        if min_sal is not None and max_sal is not None and max_sal < min_sal:
+            raise AppException(message="max_salary cannot be less than min_salary.", status_code=status.HTTP_400_BAD_REQUEST)
+
+        job = await self.repo.create_job(
+            company_id=company_id,
+            requisition_id=req.id,
+            department_id=resolved["department_id"],
+            designation_id=resolved["designation_id"],
+            office_location_id=resolved["office_location_id"],
+            branch_id=resolved["branch_id"],
+            hiring_manager_id=resolved["hiring_manager_id"],
+            idempotency_key=eff_idem_key,
+            title=target_title,
+            slug=slug,
+            category=payload.category,
+            department=resolved["department"] or req.department,
+            designation=resolved["designation"] or req.designation or target_title,
+            employment_type=resolved["employment_type"] or req.employment_type or "FULL_TIME",
+            work_mode=target_work_mode,
+            currency=payload.currency or req.currency or "INR",
+            experience_level=req.experience_level,
+            vacancies=target_vacancies,
+            min_experience=min_exp,
+            max_experience=max_exp,
+            min_salary=min_sal,
+            max_salary=max_sal,
+            location=resolved["location"],
+            job_description=(payload.job_description or req.description or req.justification or target_title).strip(),
+            status=payload.status,
+            created_by=user_id,
+        )
+
+        for s in (payload.skills if payload.skills is not None else (req.skills or [])):
+            if s and str(s).strip():
+                await self.repo.add_job_skill(job.id, str(s).strip())
+
+        if payload.status == "PUBLISHED":
+            await self._ensure_publish_channels_for_job(job, activate=True)
+
+        req.filled_vacancies = int(req.filled_vacancies or 0) + target_vacancies
+        if not req.converted_job_id:
+            req.converted_job_id = job.id
+        req.status = "CONVERTED" if req.filled_vacancies >= int(req.vacancies or 1) else "PARTIALLY_FILLED"
+
+        await self.repo.add_requisition_approval_history(
+            requisition_id=req.id,
+            action="CONVERTED_TO_JOB",
+            actor_id=user_id,
+            actor_role=(actor_role or "RECRUITER").upper(),
+            comment=payload.comment or f"Created job '{job.title}' ({job.vacancies} vacancies).",
+            previous_status=prev_status,
+            new_status=req.status,
+            meta_data={
+                "job_id": str(job.id),
+                "job_vacancies": job.vacancies,
+                "filled_vacancies": req.filled_vacancies,
+                "total_vacancies": req.vacancies,
+                "location": job.location,
+            },
+        )
+        self.session.add(
+            RecruitmentAuditLog(
+                user_id=user_id,
+                company_id=company_id,
+                action="REQUISITION_CONVERTED_TO_JOB",
+                entity_type="JobRequisition",
+                entity_id=str(req.id),
+                before_state={"status": prev_status, "filled_vacancies": req.filled_vacancies - target_vacancies},
+                after_state={"status": req.status, "filled_vacancies": req.filled_vacancies, "job_id": str(job.id)},
+                meta_data={"job_id": str(job.id), "location": job.location},
+            )
+        )
+        return job, True
+
+    async def convert_requisition_to_job(
+        self,
+        user_id: uuid.UUID,
+        req_uuid: uuid.UUID,
+        payload: RequisitionConvertToJobRequest,
+        company_id: uuid.UUID | None = None,
+        actor_role: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> RequisitionConvertToJobResponse:
+        if company_id is None:
+            raise AppException(message="Company context is required.", code="COMPANY_CONTEXT_REQUIRED", status_code=status.HTTP_403_FORBIDDEN)
+        eff_payload = payload.model_copy(update={"idempotency_key": payload.idempotency_key or idempotency_key})
+        try:
+            req = (
+                await self.session.execute(
+                    select(JobRequisition)
+                    .where(JobRequisition.id == req_uuid, JobRequisition.company_id == company_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if not req:
+                raise AppException(message="Requisition not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+            job, created = await self._convert_locked_requisition_to_job(
+                req=req,
+                user_id=user_id,
+                company_id=company_id,
+                payload=eff_payload,
+                actor_role=actor_role,
+            )
+            await self.session.flush()
+            await self.session.commit()
+
+            full_req = await self.repo.get_requisition_by_id(req.id, company_id=company_id)
+            full_job = await self.repo.get_job_by_id(job.id, company_id=company_id)
+            return RequisitionConvertToJobResponse(
+                requisition=self._serialize_requisition_response(full_req),
+                job=await self._serialize_job_response(full_job),
+                created=created,
+            )
+        except AppException:
+            await self.session.rollback()
+            raise
+        except SQLAlchemyError as exc:
+            await self.session.rollback()
+            logger.exception("convert_requisition_to_job: db error", exc_info=exc)
+            raise DatabaseException() from exc
+
+    async def approve_requisition(
+        self,
+        user_id: uuid.UUID,
+        req_uuid: uuid.UUID,
+        approve: bool,
+        location: str | None = None,
+        employment_type: str = "FULL_TIME",
+        comment: str | None = None,
+        company_id: uuid.UUID | None = None,
+        create_job: bool = False,
+        office_location_id: uuid.UUID | None = None,
+        branch_id: uuid.UUID | None = None,
+        actor_role: str | None = None,
+    ) -> JobRequisitionResponse:
+        if company_id is None:
+            raise AppException(message="Company context is required.", code="COMPANY_CONTEXT_REQUIRED", status_code=status.HTTP_403_FORBIDDEN)
+        try:
+            req = (
+                await self.session.execute(
+                    select(JobRequisition)
+                    .where(JobRequisition.id == req_uuid, JobRequisition.company_id == company_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if not req:
+                raise AppException(message="Requisition not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+            prev_status = (req.status or "PENDING").upper()
+            if prev_status in {"REJECTED", "CANCELLED", "CLOSED", "CONVERTED"}:
+                raise AppException(
+                    message=f"Cannot approve or reject a requisition that is already {prev_status}.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+            if approve and prev_status in {"APPROVED", "PARTIALLY_FILLED"}:
+                raise AppException(
+                    message="Requisition is already approved.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+
+            new_status = "APPROVED" if approve else "REJECTED"
+            req.status = new_status
+            if approve:
+                req.approved_by = user_id
+                req.approved_at = datetime.now(timezone.utc)
+
+            await self.repo.add_requisition_approval_history(
+                requisition_id=req_uuid,
+                action="APPROVED" if approve else "REJECTED",
+                actor_id=user_id,
+                actor_role=(actor_role or "APPROVER").upper(),
+                comment=comment,
+                previous_status=prev_status,
+                new_status=new_status,
+                meta_data={"location": location, "employment_type": employment_type} if approve else None,
+            )
+            self.session.add(
+                RecruitmentAuditLog(
+                    user_id=user_id,
+                    company_id=company_id,
+                    action=f"REQUISITION_{new_status}",
+                    entity_type="JobRequisition",
+                    entity_id=str(req.id),
+                    before_state={"status": prev_status},
+                    after_state={"status": new_status},
+                )
+            )
+
+            should_create_job = bool(approve and (create_job or location or office_location_id or branch_id))
+            if should_create_job:
+                await self._convert_locked_requisition_to_job(
+                    req=req,
+                    user_id=user_id,
+                    company_id=company_id,
+                    payload=RequisitionConvertToJobRequest(
+                        location=location or req.location,
+                        office_location_id=office_location_id or req.office_location_id,
+                        branch_id=branch_id or req.branch_id,
+                        employment_type=employment_type or req.employment_type,
+                        status="DRAFT",
+                        comment="Auto-created during requisition approval",
+                    ),
+                    actor_role=actor_role,
+                )
+
+            await self.session.flush()
+            await self.session.commit()
+
+            full_req = await self.repo.get_requisition_by_id(req_uuid, company_id=company_id)
+            return self._serialize_requisition_response(full_req)
         except AppException:
             await self.session.rollback()
             raise
@@ -2523,16 +3197,20 @@ class RecruitmentService:
         end_date: date | None = None,
         department: str | None = None,
         job_id: uuid.UUID | None = None,
+        location: str | None = None,
     ) -> RecruitmentAnalyticsResponse:
         """Calculate complete recruitment metrics, pipeline stages, funnel conversions, and time-to-hire."""
         try:
-            raw_data = await self.repo.get_recruitment_analytics_data(
-                company_id=company_id,
-                start_date=start_date,
-                end_date=end_date,
-                department=department,
-                job_id=job_id,
-            )
+            repo_kwargs: dict[str, Any] = {
+                "company_id": company_id,
+                "start_date": start_date,
+                "end_date": end_date,
+                "department": department,
+                "job_id": job_id,
+            }
+            if location is not None:
+                repo_kwargs["location"] = location
+            raw_data = await self.repo.get_recruitment_analytics_data(**repo_kwargs)
 
             job_row = raw_data["job_row"]
             req_row = raw_data["req_row"]
@@ -2557,24 +3235,33 @@ class RecruitmentService:
             )
 
             # 2. Pipeline Breakdown (current status distribution)
-            applied_count = status_map.get("APPLIED", 0) + status_map.get("UNDER_REVIEW", 0)
+            applied_only = status_map.get("APPLIED", 0)
+            under_review_or_screened = status_map.get("UNDER_REVIEW", 0) + status_map.get("SCREENED", 0)
+            applied_count = applied_only + under_review_or_screened
             shortlisted_count = status_map.get("SHORTLISTED", 0)
-            interviewed_count = (
-                status_map.get("INTERVIEW_SCHEDULED", 0)
-                + status_map.get("INTERVIEW_COMPLETED", 0)
-                + status_map.get("SELECTED", 0)
-            )
+            interview_sched_count = status_map.get("INTERVIEW_SCHEDULED", 0)
+            interview_comp_count = status_map.get("INTERVIEW_COMPLETED", 0)
+            selected_count = status_map.get("SELECTED", 0)
+            interviewed_count = interview_sched_count + interview_comp_count + selected_count
             offered_count = status_map.get("OFFER_SENT", 0)
             hired_count = status_map.get("OFFER_ACCEPTED", 0) + status_map.get("EMPLOYEE_CREATED", 0)
             rejected_count = status_map.get("REJECTED", 0) + status_map.get("OFFER_REJECTED", 0)
+            withdrawn_count = status_map.get("WITHDRAWN", 0)
 
             pipeline = PipelineBreakdown(
                 applied=applied_count,
+                screened=under_review_or_screened,
                 shortlisted=shortlisted_count,
+                interview_scheduled=interview_sched_count,
+                interview_completed=interview_comp_count,
+                selected=selected_count,
                 interviewed=interviewed_count,
+                offers_issued=offered_count + hired_count + status_map.get("OFFER_REJECTED", 0),
+                offers_accepted=hired_count,
                 offered=offered_count,
                 hired=hired_count,
                 rejected=rejected_count,
+                withdrawn=withdrawn_count,
             )
 
             # 3. Applicant volume metrics

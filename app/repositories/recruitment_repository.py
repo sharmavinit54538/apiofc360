@@ -25,6 +25,7 @@ from app.models.recruitment import (
     CareerPageSetting,
     Candidate,
     JobRequisition,
+    JobRequisitionApprovalHistory,
     RecruitmentVendor,
     ScorecardTemplate,
     ScorecardSubmission,
@@ -61,7 +62,21 @@ class RecruitmentRepository:
         result = await self.session.execute(
             select(Job)
             .where(and_(*conditions))
-            .options(selectinload(Job.skills))
+            .options(selectinload(Job.skills), selectinload(Job.hiring_manager))
+        )
+        return result.scalar_one_or_none()
+
+    async def get_job_by_idempotency_key(self, company_id: uuid.UUID, idempotency_key: str) -> Job | None:
+        result = await self.session.execute(
+            select(Job)
+            .where(
+                and_(
+                    Job.company_id == company_id,
+                    Job.idempotency_key == idempotency_key,
+                    self._active_job_filter(),
+                )
+            )
+            .options(selectinload(Job.skills), selectinload(Job.hiring_manager))
         )
         return result.scalar_one_or_none()
 
@@ -634,6 +649,7 @@ class RecruitmentRepository:
         start_date: date | None = None,
         end_date: date | None = None,
         department: str | None = None,
+        location: str | None = None,
         job_id: uuid.UUID | None = None,
     ) -> dict[str, Any]:
         """Aggregate recruitment funnel, job volume, pipeline, and department metrics efficiently."""
@@ -649,6 +665,8 @@ class RecruitmentRepository:
             job_filters.append(Job.company_id == company_id)
         if department:
             job_filters.append(Job.department.ilike(f"%{department}%"))
+        if location:
+            job_filters.append(Job.location.ilike(f"%{location}%"))
         if job_id:
             job_filters.append(Job.id == job_id)
         if start_date:
@@ -658,7 +676,7 @@ class RecruitmentRepository:
 
         stmt_jobs = select(
             func.count(Job.id).label("total_jobs"),
-            func.count(case((Job.status.in_(["PUBLISHED", "ACTIVE"]), 1))).label("active_jobs"),
+            func.count(case((Job.status.in_(["PUBLISHED", "ACTIVE", "OPEN"]), 1))).label("active_jobs"),
             func.count(case((Job.status == "DRAFT", 1))).label("draft_jobs"),
             func.count(case((Job.status == "CLOSED", 1))).label("closed_jobs"),
             func.coalesce(func.sum(Job.vacancies), 0).label("total_vacancies"),
@@ -668,12 +686,17 @@ class RecruitmentRepository:
         req_filters = []
         if company_id:
             req_filters.append(
-                JobRequisition.requested_by.in_(
-                    select(User.id).where(User.company_id == company_id)
+                or_(
+                    JobRequisition.company_id == company_id,
+                    JobRequisition.requested_by.in_(
+                        select(User.id).where(User.company_id == company_id)
+                    ),
                 )
             )
         if department:
             req_filters.append(JobRequisition.department.ilike(f"%{department}%"))
+        if location:
+            req_filters.append(JobRequisition.location.ilike(f"%{location}%"))
         if start_date:
             req_filters.append(cast(JobRequisition.created_at, Date) >= start_date)
         if end_date:
@@ -681,9 +704,9 @@ class RecruitmentRepository:
 
         stmt_reqs = select(
             func.count(JobRequisition.id).label("total_requisitions"),
-            func.count(case((JobRequisition.status == "APPROVED", 1))).label("active_requisitions"),
-            func.count(case((JobRequisition.status == "PENDING", 1))).label("pending_requisitions"),
-            func.count(case((JobRequisition.status.in_(["REJECTED", "CLOSED"]), 1))).label("closed_requisitions"),
+            func.count(case((JobRequisition.status.in_(["APPROVED", "PARTIALLY_FILLED", "CONVERTED"]), 1))).label("active_requisitions"),
+            func.count(case((JobRequisition.status.in_(["PENDING", "IN_REVIEW"]), 1))).label("pending_requisitions"),
+            func.count(case((JobRequisition.status.in_(["REJECTED", "CANCELLED", "CLOSED"]), 1))).label("closed_requisitions"),
         )
         if req_filters:
             stmt_reqs = stmt_reqs.where(and_(*req_filters))
@@ -699,13 +722,16 @@ class RecruitmentRepository:
             )
         if job_id:
             app_filters.append(Application.job_id == job_id)
-        if department:
+        if department or location:
+            sub_job_filters = [self._active_job_filter()]
+            if company_id:
+                sub_job_filters.append(Job.company_id == company_id)
+            if department:
+                sub_job_filters.append(Job.department.ilike(f"%{department}%"))
+            if location:
+                sub_job_filters.append(Job.location.ilike(f"%{location}%"))
             app_filters.append(
-                Application.job_id.in_(
-                    select(Job.id).where(
-                        and_(Job.department.ilike(f"%{department}%"), self._active_job_filter())
-                    )
-                )
+                Application.job_id.in_(select(Job.id).where(and_(*sub_job_filters)))
             )
         if start_date:
             app_filters.append(cast(Application.created_at, Date) >= start_date)
@@ -731,17 +757,25 @@ class RecruitmentRepository:
         if app_filters:
             stmt_app_summary = stmt_app_summary.where(and_(*app_filters))
 
-        # 4. Candidate metrics
+        # 4. Candidate metrics (strictly tenant-isolated; filter by job/dept/location when specified)
         cand_filters = []
         if company_id:
             cand_filters.append(
                 or_(
-                    Candidate.applications.any(Application.company_id == company_id),
-                    Candidate.applications.any(
-                        Application.job_id.in_(select(Job.id).where(Job.company_id == company_id))
+                    Candidate.company_id == company_id,
+                    and_(
+                        Candidate.company_id.is_(None),
+                        or_(
+                            Candidate.applications.any(Application.company_id == company_id),
+                            Candidate.applications.any(
+                                Application.job_id.in_(select(Job.id).where(Job.company_id == company_id))
+                            ),
+                        ),
                     ),
                 )
             )
+        if job_id or department or location:
+            cand_filters.append(Candidate.applications.any(and_(*app_filters)) if app_filters else Candidate.applications.any())
         if start_date:
             cand_filters.append(cast(Candidate.created_at, Date) >= start_date)
         if end_date:
@@ -769,6 +803,10 @@ class RecruitmentRepository:
             dept_job_filters.append(Job.company_id == company_id)
         if department:
             dept_job_filters.append(Job.department.ilike(f"%{department}%"))
+        if location:
+            dept_job_filters.append(Job.location.ilike(f"%{location}%"))
+        if job_id:
+            dept_job_filters.append(Job.id == job_id)
 
         stmt_dept = (
             select(
@@ -875,11 +913,16 @@ class RecruitmentRepository:
         if company_id:
             stmt = stmt.where(
                 or_(
-                    Candidate.applications.any(Application.company_id == company_id),
-                    Candidate.applications.any(
-                        Application.job_id.in_(select(Job.id).where(Job.company_id == company_id))
+                    Candidate.company_id == company_id,
+                    and_(
+                        Candidate.company_id.is_(None),
+                        or_(
+                            Candidate.applications.any(Application.company_id == company_id),
+                            Candidate.applications.any(
+                                Application.job_id.in_(select(Job.id).where(Job.company_id == company_id))
+                            ),
+                        ),
                     ),
-                    ~Candidate.applications.any(),
                 )
             )
         if is_talent_pool is not None:
@@ -927,11 +970,16 @@ class RecruitmentRepository:
         if company_id:
             stmt = stmt.where(
                 or_(
-                    Candidate.applications.any(Application.company_id == company_id),
-                    Candidate.applications.any(
-                        Application.job_id.in_(select(Job.id).where(Job.company_id == company_id))
+                    Candidate.company_id == company_id,
+                    and_(
+                        Candidate.company_id.is_(None),
+                        or_(
+                            Candidate.applications.any(Application.company_id == company_id),
+                            Candidate.applications.any(
+                                Application.job_id.in_(select(Job.id).where(Job.company_id == company_id))
+                            ),
+                        ),
                     ),
-                    ~Candidate.applications.any(),
                 )
             )
         if is_talent_pool is not None:
@@ -977,13 +1025,35 @@ class RecruitmentRepository:
         await self.session.flush()
         return obj
 
-    async def get_requisition_by_id(self, req_uuid: uuid.UUID) -> JobRequisition | None:
+    async def get_requisition_by_id(self, req_uuid: uuid.UUID, company_id: uuid.UUID | None = None) -> JobRequisition | None:
+        conditions = [JobRequisition.id == req_uuid]
+        if company_id is not None:
+            conditions.append(JobRequisition.company_id == company_id)
         result = await self.session.execute(
             select(JobRequisition)
-            .where(JobRequisition.id == req_uuid)
+            .where(and_(*conditions))
             .options(
                 selectinload(JobRequisition.requester),
                 selectinload(JobRequisition.approver),
+                selectinload(JobRequisition.canceller),
+                selectinload(JobRequisition.hiring_manager),
+                selectinload(JobRequisition.jobs),
+                selectinload(JobRequisition.approval_history).selectinload(JobRequisitionApprovalHistory.actor),
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def get_requisition_by_idempotency_key(self, company_id: uuid.UUID, idempotency_key: str) -> JobRequisition | None:
+        result = await self.session.execute(
+            select(JobRequisition)
+            .where(and_(JobRequisition.company_id == company_id, JobRequisition.idempotency_key == idempotency_key))
+            .options(
+                selectinload(JobRequisition.requester),
+                selectinload(JobRequisition.approver),
+                selectinload(JobRequisition.canceller),
+                selectinload(JobRequisition.hiring_manager),
+                selectinload(JobRequisition.jobs),
+                selectinload(JobRequisition.approval_history).selectinload(JobRequisitionApprovalHistory.actor),
             )
         )
         return result.scalar_one_or_none()
@@ -993,33 +1063,66 @@ class RecruitmentRepository:
         status: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        company_id: uuid.UUID | None = None,
     ) -> list[JobRequisition]:
         stmt = select(JobRequisition).options(
             selectinload(JobRequisition.requester),
             selectinload(JobRequisition.approver),
+            selectinload(JobRequisition.canceller),
+            selectinload(JobRequisition.hiring_manager),
+            selectinload(JobRequisition.jobs),
+            selectinload(JobRequisition.approval_history).selectinload(JobRequisitionApprovalHistory.actor),
         )
+        if company_id is not None:
+            stmt = stmt.where(JobRequisition.company_id == company_id)
         if status:
             stmt = stmt.where(JobRequisition.status == status.upper())
         stmt = stmt.order_by(JobRequisition.created_at.desc()).limit(limit).offset(offset)
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
-    async def count_requisitions(self, status: str | None = None) -> int:
+    async def count_requisitions(self, status: str | None = None, company_id: uuid.UUID | None = None) -> int:
         stmt = select(func.count()).select_from(JobRequisition)
+        if company_id is not None:
+            stmt = stmt.where(JobRequisition.company_id == company_id)
         if status:
             stmt = stmt.where(JobRequisition.status == status.upper())
         result = await self.session.execute(stmt)
         return result.scalar_one()
 
     async def update_requisition_status(
-        self, req_uuid: uuid.UUID, status: str, approved_by: uuid.UUID | None = None
+        self, req_uuid: uuid.UUID, status: str, approved_by: uuid.UUID | None = None, company_id: uuid.UUID | None = None
     ) -> None:
-        vals = {"status": status.upper()}
+        conditions = [JobRequisition.id == req_uuid]
+        if company_id is not None:
+            conditions.append(JobRequisition.company_id == company_id)
+        vals: dict[str, Any] = {"status": status.upper()}
         if approved_by:
             vals["approved_by"] = approved_by
+            vals["approved_at"] = func.now()
         await self.session.execute(
-            update(JobRequisition).where(JobRequisition.id == req_uuid).values(**vals)
+            update(JobRequisition).where(and_(*conditions)).values(**vals)
         )
+
+    async def add_requisition_approval_history(self, **kwargs: Any) -> JobRequisitionApprovalHistory:
+        data = dict(kwargs)
+        if "metadata" in data and "meta_data" not in data:
+            data["meta_data"] = data.pop("metadata")
+        elif "approval_metadata" in data and "meta_data" not in data:
+            data["meta_data"] = data.pop("approval_metadata")
+        obj = JobRequisitionApprovalHistory(**data)
+        self.session.add(obj)
+        await self.session.flush()
+        return obj
+
+    async def get_requisition_approval_history(self, req_uuid: uuid.UUID) -> list[JobRequisitionApprovalHistory]:
+        result = await self.session.execute(
+            select(JobRequisitionApprovalHistory)
+            .where(JobRequisitionApprovalHistory.requisition_id == req_uuid)
+            .options(selectinload(JobRequisitionApprovalHistory.actor))
+            .order_by(JobRequisitionApprovalHistory.created_at.desc())
+        )
+        return list(result.scalars().all())
 
     # ------------------------------------------------------------------
     # Recruitment Vendors CRUD

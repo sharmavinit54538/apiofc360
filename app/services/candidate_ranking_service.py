@@ -22,12 +22,10 @@ class CandidateRankingService:
         return "Low Match"
 
     def determine_hiring_recommendation(self, ats_score: float) -> str:
-        """Determine recommendation decision."""
+        """Determine advisory recommendation decision (never autonomously rejects; requires human review)."""
         if ats_score >= 75.0:
             return "SHORTLIST"
-        if ats_score >= 50.0:
-            return "REVIEW"
-        return "REJECT"
+        return "REVIEW"
 
     def determine_career_level(self, total_experience_years: float) -> str:
         """Categorize candidate career level based on experience."""

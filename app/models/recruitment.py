@@ -30,10 +30,19 @@ class Job(Base):
         Index("ix_jobs_slug", "slug", unique=True),
         Index("ix_jobs_status", "status"),
         Index("ix_jobs_is_deleted", "is_deleted"),
+        Index("ix_jobs_requisition_id", "requisition_id"),
+        Index("ix_jobs_company_idempotency", "company_id", "idempotency_key", unique=True),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     company_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=True)
+    requisition_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("job_requisitions.id", ondelete="SET NULL"), nullable=True)
+    department_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("departments.id", ondelete="SET NULL"), nullable=True)
+    designation_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("designations.id", ondelete="SET NULL"), nullable=True)
+    office_location_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("office_locations.id", ondelete="SET NULL"), nullable=True)
+    branch_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("branches.id", ondelete="SET NULL"), nullable=True)
+    hiring_manager_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(120), nullable=True)
     title: Mapped[str] = mapped_column(String(150), nullable=False)
     slug: Mapped[str] = mapped_column(String(200), nullable=False)
     department: Mapped[str] = mapped_column(String(100), nullable=False)
@@ -84,6 +93,8 @@ class Job(Base):
 
     # Relations
     creator: Mapped[User | None] = relationship("User", foreign_keys=[created_by], lazy="select")
+    hiring_manager: Mapped[User | None] = relationship("User", foreign_keys=[hiring_manager_id], lazy="select")
+    requisition: Mapped[JobRequisition | None] = relationship("JobRequisition", foreign_keys=[requisition_id], back_populates="jobs", lazy="select")
     skills: Mapped[list[JobSkill]] = relationship("JobSkill", back_populates="job", cascade="all, delete-orphan", lazy="select")
     applications: Mapped[list[Application]] = relationship("Application", back_populates="job", cascade="all, delete-orphan", lazy="select")
 
@@ -393,24 +404,83 @@ class JobRequisition(Base):
     """Job requisition pre-approval flow."""
 
     __tablename__ = "job_requisitions"
+    __table_args__ = (
+        Index("ix_job_requisitions_status", "status"),
+        Index("ix_job_requisitions_company_id", "company_id"),
+        Index("ix_job_requisitions_company_idempotency", "company_id", "idempotency_key", unique=True),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=True)
+    department_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("departments.id", ondelete="SET NULL"), nullable=True)
+    designation_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("designations.id", ondelete="SET NULL"), nullable=True)
+    office_location_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("office_locations.id", ondelete="SET NULL"), nullable=True)
+    branch_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("branches.id", ondelete="SET NULL"), nullable=True)
+    hiring_manager_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    converted_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("jobs.id", ondelete="SET NULL", use_alter=True, name="fk_job_requisitions_converted_job_id"),
+        nullable=True,
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(String(120), nullable=True)
     title: Mapped[str] = mapped_column(String(150), nullable=False)
     department: Mapped[str] = mapped_column(String(100), nullable=False)
+    designation: Mapped[str | None] = mapped_column(String(100), nullable=True)
     vacancies: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    filled_vacancies: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    planned_quarter: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    priority: Mapped[str] = mapped_column(String(20), nullable=False, default="MEDIUM", server_default=text("'MEDIUM'"))
+    experience_level: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    skills: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     min_experience: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     max_experience: Mapped[int | None] = mapped_column(Integer, nullable=True)
     min_salary: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
     max_salary: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    hiring_budget: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    currency: Mapped[str] = mapped_column(String(10), nullable=False, default="INR", server_default=text("'INR'"))
+    location: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    work_mode: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    employment_type: Mapped[str] = mapped_column(String(30), nullable=False, default="FULL_TIME", server_default=text("'FULL_TIME'"))
     description: Mapped[str] = mapped_column(Text, nullable=False)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")  # PENDING, APPROVED, REJECTED
+    justification: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")  # DRAFT, PENDING, IN_REVIEW, APPROVED, PARTIALLY_FILLED, CONVERTED, REJECTED, CANCELLED, CLOSED
     requested_by: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     approved_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    cancelled_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     requester: Mapped[User] = relationship("User", foreign_keys=[requested_by], lazy="select")
     approver: Mapped[User | None] = relationship("User", foreign_keys=[approved_by], lazy="select")
+    canceller: Mapped[User | None] = relationship("User", foreign_keys=[cancelled_by], lazy="select")
+    hiring_manager: Mapped[User | None] = relationship("User", foreign_keys=[hiring_manager_id], lazy="select")
+    jobs: Mapped[list[Job]] = relationship("Job", foreign_keys="[Job.requisition_id]", back_populates="requisition", lazy="select")
+    approval_history: Mapped[list[JobRequisitionApprovalHistory]] = relationship("JobRequisitionApprovalHistory", back_populates="requisition", cascade="all, delete-orphan", lazy="select")
+
+
+class JobRequisitionApprovalHistory(Base):
+    """Approval history for job requisitions."""
+
+    __tablename__ = "job_requisition_approval_history"
+    __table_args__ = (
+        Index("ix_job_req_hist_requisition_id", "requisition_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    requisition_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("job_requisitions.id", ondelete="CASCADE"), nullable=False)
+    action: Mapped[str] = mapped_column(String(30), nullable=False)  # SUBMITTED, APPROVED, REJECTED, CANCELLED, REVISED, CONVERTED_TO_JOB
+    actor_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    actor_role: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    previous_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    new_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    meta_data: Mapped[dict | None] = mapped_column("metadata", JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    requisition: Mapped[JobRequisition] = relationship("JobRequisition", back_populates="approval_history", lazy="select")
+    actor: Mapped[User] = relationship("User", lazy="select")
 
 
 class RecruitmentVendor(Base):

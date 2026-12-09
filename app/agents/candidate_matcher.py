@@ -21,6 +21,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.core.exceptions import AppException, LLMUnavailableError
 from app.llm.client import LLMClient, get_llm_client
 from app.llm.prompts import PromptLibrary
 from app.llm.response_parser import ResponseParser
@@ -133,9 +134,25 @@ class CandidateMatcherAgent:
             candidate_metadata: Additional data (salary, notice period, location)
                                  used for rule-based score components.
         """
-        # Sanitize inputs
+        if not (resume_text or "").strip():
+            raise AppException(
+                message="Candidate resume text is required for matching.",
+                code="MISSING_RESUME",
+                status_code=422,
+            )
+        if not (jd_text or "").strip() or len(jd_text.strip()) < 10:
+            raise AppException(
+                message="A valid non-empty job description is required for matching.",
+                code="INVALID_JOB_DESCRIPTION",
+                status_code=422,
+            )
+
+        # Sanitize inputs and strip embedded structural delimiter tags against prompt injection
         safe_resume = ResponseParser.sanitize_user_input(resume_text, max_length=5000)
         safe_jd = ResponseParser.sanitize_user_input(jd_text, max_length=3000)
+        for tag in ("<candidate_resume>", "</candidate_resume>", "<job_description>", "</job_description>", "<resume>", "</resume>"):
+            safe_resume = safe_resume.replace(tag, " ")
+            safe_jd = safe_jd.replace(tag, " ")
 
         # LLM-based matching
         llm_result = await self._llm_match(safe_resume, safe_jd, model=model)
@@ -189,39 +206,65 @@ class CandidateMatcherAgent:
         prompt = PromptLibrary.candidate_matching_user(resume_text, jd_text)
         system = PromptLibrary.MATCHING_SYSTEM
 
-        response = await self._llm.complete(
-            prompt=prompt,
-            system=system,
-            model=model,
-            json_mode=True,
-            temperature=0.2,
-            num_predict=2000,
-        )
+        try:
+            response = await self._llm.complete(
+                prompt=prompt,
+                system=system,
+                model=model,
+                json_mode=True,
+                temperature=0.2,
+                num_predict=2000,
+            )
+        except TimeoutError as exc:
+            raise AppException(
+                message="AI candidate matching timed out. Please retry.",
+                code="AI_TIMEOUT",
+                status_code=504,
+            ) from exc
+        except Exception as exc:
+            raise LLMUnavailableError(f"AI candidate matching provider unavailable: {exc}") from exc
 
-        if not response:
-            logger.warning("LLM matching returned empty response")
-            return MatchResult()
+        if not response or not str(response).strip():
+            raise LLMUnavailableError("AI candidate matching returned an empty response.")
 
         data = ResponseParser.extract_json_object(response)
-        if not data:
-            logger.warning("Could not parse LLM matching JSON")
-            return MatchResult()
+        if not data or not isinstance(data, dict):
+            raise AppException(
+                message="AI matching returned malformed JSON output.",
+                code="AI_INVALID_OUTPUT",
+                status_code=502,
+            )
 
-        # Validate and clamp scores
-        data = ResponseParser.ensure_score_fields(data, SCORE_FIELDS, default=0.5)
+        if "overall_match_score" not in data or not isinstance(data["overall_match_score"], (int, float)):
+            raise AppException(
+                message="AI matching output missing required numeric overall_match_score.",
+                code="AI_INVALID_OUTPUT",
+                status_code=502,
+            )
+
+        # Normalize & strictly bound scores into [0.0, 1.0]; never inject fake 0.5 defaults on missing dimensions
+        for field in SCORE_FIELDS:
+            raw_val = data.get(field)
+            if raw_val is None or not isinstance(raw_val, (int, float)):
+                data[field] = 0.0
+                continue
+            val = float(raw_val)
+            if val > 1.0 and val <= 100.0:
+                val = val / 100.0
+            data[field] = round(max(0.0, min(1.0, val)), 4)
+
         data = ResponseParser.ensure_list_fields(
             data, ["matching_skills", "missing_skills", "extra_skills",
                    "hiring_signals", "risk_factors"]
         )
 
-        # Normalize recommendation
-        recommendation = ResponseParser.normalize_decision(
+        # Normalize recommendation — never auto-reject solely on AI score (require human review)
+        raw_rec = ResponseParser.normalize_decision(
             data.get("recommendation", "REVIEW"),
             valid={"SHORTLIST", "REVIEW", "REJECT", "MAYBE"},
             default="REVIEW",
         )
-        if recommendation == "MAYBE":
-            recommendation = "REVIEW"
+        recommendation = "SHORTLIST" if raw_rec == "SHORTLIST" and data["overall_match_score"] >= 0.7 else "REVIEW"
 
         return MatchResult(
             overall_match_score=data["overall_match_score"],

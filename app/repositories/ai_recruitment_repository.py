@@ -23,9 +23,11 @@ class AIRecruitmentRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def get_job_by_id(self, job_id: uuid.UUID) -> Job | None:
-        """Fetch Job by ID with eager loaded skills."""
-        stmt = select(Job).options(selectinload(Job.skills)).where(Job.id == job_id)
+    async def get_job_by_id(self, job_id: uuid.UUID, company_id: uuid.UUID | None = None) -> Job | None:
+        """Fetch Job by ID with eager loaded skills, optionally scoped to company_id."""
+        stmt = select(Job).options(selectinload(Job.skills)).where(Job.id == job_id, Job.is_deleted == False)  # noqa: E712
+        if company_id is not None:
+            stmt = stmt.where(Job.company_id == company_id)
         res = await self.session.execute(stmt)
         return res.scalar_one_or_none()
 
@@ -43,15 +45,18 @@ class AIRecruitmentRepository:
         resume_path: str | None = None,
         resume_name: str | None = None,
     ) -> Candidate:
-        """Fetch existing candidate by email or create a new candidate record."""
+        """Fetch existing candidate by email within company or create a new candidate record."""
         cand = None
         if email and email.strip():
             stmt = select(Candidate).where(Candidate.email.ilike(email.strip()))
+            if company_id is not None:
+                stmt = stmt.where(Candidate.company_id == company_id)
             res = await self.session.execute(stmt)
             cand = res.scalar_one_or_none()
 
         if cand:
-            # Update attributes if they were empty or provided freshly
+            if company_id is not None and not cand.company_id:
+                cand.company_id = company_id
             if current_company:
                 cand.current_company = current_company
             if current_role:
@@ -60,8 +65,8 @@ class AIRecruitmentRepository:
                 cand.years_experience = years_experience
             if skills and hasattr(cand, "skills"):
                 cand.skills = skills
-            if location and (not cand.location or cand.location == "Default Location"):
-                cand.location = location
+            if location and location.strip():
+                cand.location = location.strip()
             if resume_path:
                 cand.resume_path = resume_path
             if resume_name:
@@ -74,11 +79,12 @@ class AIRecruitmentRepository:
             last_name = " ".join(names[1:]) if len(names) > 1 else ""
 
             cand = Candidate(
+                company_id=company_id,
                 first_name=first_name,
                 last_name=last_name or "Candidate",
                 email=email or f"candidate_{uuid.uuid4().hex[:8]}@example.com",
                 phone=phone or "0000000000",
-                location=location or "Default Location",
+                location=(location or "").strip() or "Unspecified",
                 years_experience=years_experience,
                 current_company=current_company or "",
                 current_role=current_role or "",
@@ -115,9 +121,22 @@ class AIRecruitmentRepository:
         await self.session.refresh(screening)
         return screening
 
-    async def get_candidate_by_id(self, candidate_id: uuid.UUID) -> Candidate | None:
-        """Fetch candidate by UUID."""
+    async def get_candidate_by_id(self, candidate_id: uuid.UUID, company_id: uuid.UUID | None = None) -> Candidate | None:
+        """Fetch candidate by UUID, optionally enforcing tenant isolation."""
         stmt = select(Candidate).where(Candidate.id == candidate_id)
+        if company_id is not None:
+            stmt = stmt.where(
+                or_(
+                    Candidate.company_id == company_id,
+                    and_(
+                        Candidate.company_id.is_(None),
+                        or_(
+                            Candidate.applications.any(Application.company_id == company_id),
+                            Candidate.applications.any(Application.job_id.in_(select(Job.id).where(Job.company_id == company_id))),
+                        ),
+                    ),
+                )
+            )
         res = await self.session.execute(stmt)
         return res.scalar_one_or_none()
 
@@ -152,11 +171,16 @@ class AIRecruitmentRepository:
         if company_id:
             stmt = stmt.where(
                 or_(
-                    Candidate.applications.any(Application.company_id == company_id),
-                    Candidate.applications.any(
-                        Application.job_id.in_(select(Job.id).where(Job.company_id == company_id))
+                    Candidate.company_id == company_id,
+                    and_(
+                        Candidate.company_id.is_(None),
+                        or_(
+                            Candidate.applications.any(Application.company_id == company_id),
+                            Candidate.applications.any(
+                                Application.job_id.in_(select(Job.id).where(Job.company_id == company_id))
+                            ),
+                        ),
                     ),
-                    ~Candidate.applications.any(),
                 )
             )
 
@@ -193,8 +217,8 @@ class AIRecruitmentRepository:
         results = []
         for idx, cand in enumerate(candidates, start=1):
             resume = await self.get_latest_resume_doc(cand.id)
-            ats_score = 75.0
-            match_tier = "Good Match"
+            ats_score = None
+            match_tier = "Not Screened"
             status = "APPLIED"
             resume_doc_id = None
 
@@ -202,7 +226,7 @@ class AIRecruitmentRepository:
                 resume_doc_id = resume.id
                 status = resume.parse_status
                 ms = await self.get_match_score(resume.id)
-                if ms:
+                if ms and ms.overall_match_score is not None:
                     ats_score = round(ms.overall_match_score * 100, 1) if ms.overall_match_score <= 1.0 else round(ms.overall_match_score, 1)
                     if ats_score >= 85:
                         match_tier = "Best Match"

@@ -79,34 +79,56 @@ class AIRecruiterService:
         if not candidate:
             raise NotFoundException(message=f"Candidate with ID '{candidate_id}' not found.")
 
-        match_record = await self.repo.get_latest_candidate_match(candidate_id)
+        match_record = await self.repo.get_latest_candidate_match(candidate_id, company_id=company_id)
         resume_doc = await self.repo.get_latest_resume_document(candidate_id)
+
+        if not match_record and not (candidate.skills or []) and not resume_doc:
+            raise AppException(
+                message="Candidate has not completed resume parsing or job matching yet.",
+                code="MISSING_EVALUATION_DATA",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
 
         name = f"{candidate.first_name} {candidate.last_name}".strip()
 
-        # Skill Score
-        if match_record and match_record.skill_match_score > 0:
-            skill_score = match_record.skill_match_score if match_record.skill_match_score > 1.0 else match_record.skill_match_score * 100.0
+        # Skill Score (strictly from match score or real parsed/stored candidate skills)
+        if match_record and match_record.skill_match_score is not None:
+            skill_score = float(match_record.skill_match_score)
+            if 0.0 < skill_score <= 1.0:
+                skill_score *= 100.0
         elif candidate.skills:
-            skill_score = min(95.0, 50.0 + len(candidate.skills) * 5.0)
+            skill_score = min(100.0, float(len(candidate.skills)) * 10.0)
         else:
-            skill_score = 75.0
+            skill_score = 0.0
 
         # Experience Score
         exp_years = float(candidate.years_experience or 0.0)
         if resume_doc and resume_doc.years_experience:
             exp_years = max(exp_years, float(resume_doc.years_experience))
-        exp_score = min(98.0, 40.0 + (exp_years * 8.0))
+        if match_record and match_record.experience_match_score is not None:
+            exp_score = float(match_record.experience_match_score)
+            if 0.0 < exp_score <= 1.0:
+                exp_score *= 100.0
+        else:
+            exp_score = min(100.0, exp_years * 10.0) if exp_years > 0 else 0.0
 
         # Overall Score
-        if match_record and match_record.overall_match_score > 0:
-            overall_score = match_record.overall_match_score if match_record.overall_match_score > 1.0 else match_record.overall_match_score * 100.0
+        if match_record and match_record.overall_match_score is not None:
+            overall_score = float(match_record.overall_match_score)
+            if 0.0 < overall_score <= 1.0:
+                overall_score *= 100.0
         else:
             overall_score = round((skill_score * 0.5) + (exp_score * 0.5), 1)
 
-        culture_score = round(min(95.0, overall_score * 0.9 + 5.0), 1)
-        communication_score = round(min(96.0, skill_score * 0.85 + 10.0), 1)
-        growth_score = round(min(94.0, exp_score * 0.88 + 8.0), 1)
+        domain_score = float(getattr(match_record, "domain_match_score", 0.0) or 0.0)
+        if 0.0 < domain_score <= 1.0:
+            domain_score *= 100.0
+        availability_score = float(getattr(match_record, "availability_score", 0.0) or 0.0)
+        if 0.0 < availability_score <= 1.0:
+            availability_score *= 100.0
+        confidence_score = float(getattr(match_record, "ai_confidence_score", 0.0) or 0.0)
+        if 0.0 < confidence_score <= 1.0:
+            confidence_score *= 100.0
 
         return CandidateScoreResponse(
             candidate_id=candidate_id,
@@ -114,58 +136,61 @@ class AIRecruiterService:
             overall_score=round(overall_score, 1),
             skill_score=round(skill_score, 1),
             experience_score=round(exp_score, 1),
-            culture_score=culture_score,
-            communication_score=communication_score,
-            growth_score=growth_score,
+            culture_score=round(domain_score, 1),
+            communication_score=round(confidence_score, 1),
+            growth_score=round(availability_score, 1),
         )
 
     async def get_candidate_recommendation(
         self, candidate_id: uuid.UUID, company_id: Optional[uuid.UUID] = None
     ) -> HiringRecommendationResponse:
-        """Get AI Hiring recommendation for candidate."""
+        """Get advisory AI Hiring recommendation requiring human review."""
         candidate = await self.repo.get_candidate_by_id(candidate_id, company_id)
         if not candidate:
             raise NotFoundException(message=f"Candidate with ID '{candidate_id}' not found.")
 
         name = f"{candidate.first_name} {candidate.last_name}".strip()
-        screening = await self.repo.get_latest_candidate_screening(candidate_id)
-        match_record = await self.repo.get_latest_candidate_match(candidate_id)
+        screening = await self.repo.get_latest_candidate_screening(candidate_id, company_id=company_id)
+        match_record = await self.repo.get_latest_candidate_match(candidate_id, company_id=company_id)
 
-        rec = "HIRE"
-        confidence = 85.0
-        reason = f"{name} demonstrates strong alignment with required technical role competencies."
-        strengths = [f"Proven background as {candidate.current_role or 'Professional'}.", f"{candidate.years_experience or 0} years experience."]
-        weaknesses = ["Standard onboarding required for missing niche toolsets."]
-        risk_analysis = ["Low flight risk based on current stability metrics."]
+        if not screening and not match_record:
+            return HiringRecommendationResponse(
+                candidate_id=candidate_id,
+                candidate_name=name,
+                recommendation="REVIEW",
+                confidence=0.0,
+                reason="No AI screening or job match evaluation recorded yet; human review required.",
+                strengths=[],
+                weaknesses=[],
+                risk_analysis=[],
+            )
+
+        rec = "REVIEW"
+        confidence = 0.0
+        reason = "Requires human reviewer sign-off based on recorded screening evidence."
+        strengths: list[str] = []
+        weaknesses: list[str] = []
+        risk_analysis: list[str] = []
 
         if screening:
-            if screening.decision in ["SHORTLIST", "HIRE"]:
-                rec = "STRONG_HIRE" if screening.confidence >= 85.0 else "HIRE"
-            elif screening.decision in ["REVIEW", "MAYBE"]:
-                rec = "MAYBE"
-            elif screening.decision in ["REJECT"]:
-                rec = "REJECT"
-
             confidence = float(screening.confidence * 100.0) if screening.confidence <= 1.0 else float(screening.confidence)
-            if screening.hiring_recommendation:
-                reason = screening.hiring_recommendation
-            if screening.strengths:
-                strengths = screening.strengths
-            if screening.weaknesses:
-                weaknesses = screening.weaknesses
-            if screening.risk_analysis:
-                risk_analysis = screening.risk_analysis
-        elif match_record:
-            score = match_record.overall_match_score if match_record.overall_match_score > 1.0 else match_record.overall_match_score * 100.0
-            if score >= 85.0:
-                rec = "STRONG_HIRE"
-            elif score >= 70.0:
-                rec = "HIRE"
-            elif score >= 50.0:
-                rec = "MAYBE"
+            if screening.decision in ["SHORTLIST", "HIRE"]:
+                rec = "STRONG_HIRE" if confidence >= 85.0 else "HIRE"
             else:
-                rec = "REJECT"
+                rec = "REVIEW"
+            reason = screening.hiring_recommendation or reason
+            strengths = list(screening.strengths or [])
+            weaknesses = list(screening.weaknesses or [])
+            risk_analysis = list(screening.risk_analysis or [])
+        elif match_record:
+            score = float(match_record.overall_match_score or 0.0)
+            if 0.0 < score <= 1.0:
+                score *= 100.0
+            rec = "HIRE" if score >= 75.0 else "REVIEW"
             confidence = round(score, 1)
+            strengths = [f"Matched skills: {', '.join(match_record.matching_skills[:5])}"] if match_record.matching_skills else []
+            weaknesses = [f"Missing skills: {', '.join(match_record.missing_skills[:5])}"] if match_record.missing_skills else []
+            reason = f"Advised based on {confidence}% stored job match score (human review required)."
 
         return HiringRecommendationResponse(
             candidate_id=candidate_id,
@@ -250,21 +275,30 @@ class AIRecruiterService:
     async def match_jd(
         self, job_id: uuid.UUID, candidate_id: uuid.UUID, company_id: Optional[uuid.UUID] = None
     ) -> JDMatchResponse:
-        """Compute semantic match score between candidate and Job Description."""
-        job = await self.ai_recruitment_repo.get_job_by_id(job_id)
+        """Compute semantic match score between candidate and Job Description within caller's tenant."""
+        job = await self.ai_recruitment_repo.get_job_by_id(job_id, company_id=company_id)
         if not job:
             raise NotFoundException(message=f"Job position '{job_id}' not found.")
+
+        jd_text = (getattr(job, "job_description", "") or "").strip()
+        if not jd_text:
+            raise AppException(
+                message="Target job does not have a valid job description to match against.",
+                code="INVALID_JOB_DESCRIPTION",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
 
         candidate = await self.repo.get_candidate_by_id(candidate_id, company_id)
         if not candidate:
             raise NotFoundException(message=f"Candidate with ID '{candidate_id}' not found.")
 
         resume_doc = await self.repo.get_latest_resume_document(candidate_id)
-        candidate_skills = candidate.skills or []
+        candidate_skills = list(candidate.skills or [])
         resume_text = ""
+        education: list[Any] = []
 
         if resume_doc:
-            resume_text = resume_doc.raw_text or ""
+            resume_text = (resume_doc.raw_text or "").strip()
             if resume_doc.parsed_data and isinstance(resume_doc.parsed_data, dict):
                 raw_s = resume_doc.parsed_data.get("skills")
                 if isinstance(raw_s, dict):
@@ -275,43 +309,57 @@ class AIRecruiterService:
                             candidate_skills.append(v)
                 elif isinstance(raw_s, list):
                     candidate_skills.extend([str(x) for x in raw_s])
+                raw_edu = resume_doc.parsed_data.get("education")
+                if isinstance(raw_edu, list):
+                    education = raw_edu
 
-        # Required job skills
-        job_skills = [getattr(s, "skill_name", str(s)) for s in job.skills] if hasattr(job, "skills") and job.skills else ["Python", "FastAPI", "PostgreSQL", "React"]
+        if not resume_text and not candidate_skills:
+            raise AppException(
+                message="Candidate resume text or parsed profile skills are required for matching.",
+                code="MISSING_RESUME",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+
+        job_skills = [getattr(s, "skill_name", str(s)) for s in (getattr(job, "skills", None) or [])]
         candidate_data = {
-            "skills": candidate_skills,
+            "skills": list(dict.fromkeys(s for s in candidate_skills if str(s).strip())),
             "total_experience_years": float(candidate.years_experience or 0.0),
-            "education": [{"degree": "Bachelor"}],
+            "education": education,
             "raw_text": resume_text,
         }
         job_data = {
             "title": getattr(job, "title", "Position"),
-            "job_description": getattr(job, "job_description", ""),
+            "job_description": jd_text,
             "required_skills": job_skills,
-            "min_experience": float(getattr(job, "min_experience", 2) or 2.0),
+            "min_experience": float(getattr(job, "min_experience", 0) or 0.0),
         }
 
-        # Run ATS scoring service
         ats_result = self.ats_scoring_service.calculate_ats_score(
             candidate_data=candidate_data,
             job_data=job_data,
         )
-        ats_score = float(ats_result.get("overall_ats_score", 75.0))
+        if "overall_ats_score" not in ats_result:
+            raise AppException(
+                message="Scoring engine did not produce an overall ATS score.",
+                code="SCORING_FAILED",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        ats_score = max(0.0, min(100.0, float(ats_result["overall_ats_score"])))
         matched_skills = ats_result.get("matched_skills", [])
         missing_skills = ats_result.get("missing_skills", [])
 
-        recommendation = self.ranking_service.determine_hiring_recommendation(ats_score)
+        # Human review required for low/borderline scores — never auto-reject
+        recommendation = "SHORTLIST" if ats_score >= 75.0 else "REVIEW"
 
-        # Save/update CandidateMatchScore in DB
         if resume_doc:
             match_score_obj = CandidateMatchScore(
                 resume_document_id=resume_doc.id,
                 job_id=job_id,
                 candidate_id=candidate_id,
                 overall_match_score=round(ats_score, 1),
-                skill_match_score=round(ats_result.get("skill_score", ats_score), 1),
-                experience_match_score=round(ats_result.get("experience_score", ats_score), 1),
-                education_match_score=round(ats_result.get("education_score", ats_score), 1),
+                skill_match_score=round(float(ats_result.get("skill_score", 0.0)), 1),
+                experience_match_score=round(float(ats_result.get("experience_score", 0.0)), 1),
+                education_match_score=round(float(ats_result.get("education_score", 0.0)), 1),
                 matching_skills=matched_skills,
                 missing_skills=missing_skills,
                 recommendation=recommendation,
@@ -335,52 +383,58 @@ class AIRecruiterService:
         candidate_ids: Optional[List[uuid.UUID]] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> CandidateRankResponse:
-        """Rank candidates based on skill match, experience, education, location, notice period, salary, and interview score."""
-        job = await self.ai_recruitment_repo.get_job_by_id(job_id)
+        """Rank candidates strictly from persisted match, experience, and interview data within tenant."""
+        job = await self.ai_recruitment_repo.get_job_by_id(job_id, company_id=company_id)
         if not job:
             raise NotFoundException(message=f"Job position '{job_id}' not found.")
 
-        # Fetch candidates
         if candidate_ids:
             candidates = [
                 c for c_id in candidate_ids
                 if (c := await self.repo.get_candidate_by_id(c_id, company_id)) is not None
             ]
         else:
-            cand_res = await self.repo.list_candidates(page=1, limit=50, company_id=company_id) if hasattr(self.repo, "list_candidates") else None
-            # Fetch candidates from DB
             from app.models.recruitment import Candidate
             from sqlalchemy import select
             stmt = select(Candidate)
-            if company_id:
+            if company_id is not None:
                 stmt = stmt.where(Candidate.company_id == company_id)
             res = await self.session.execute(stmt)
             candidates = res.scalars().all()
 
         ranked_items = []
         for c in candidates:
-            match_record = await self.repo.get_latest_candidate_match(c.id)
-            match_score = (match_record.overall_match_score if match_record else 75.0)
-            if match_score <= 1.0:
-                match_score *= 100.0
+            match_record = await self.repo.get_latest_candidate_match(c.id, company_id=company_id)
+            if match_record and match_record.overall_match_score is not None:
+                match_score = float(match_record.overall_match_score)
+                if 0.0 < match_score <= 1.0:
+                    match_score *= 100.0
+            else:
+                match_score = 0.0
 
-            exp_score = min(100.0, float(c.years_experience or 0.0) * 10.0 + 30.0)
-            edu_score = 85.0
-            loc_score = 90.0
-            salary_score = 85.0
-            notice_days = getattr(c, "notice_days", 30) or 30
-            notice_score = 90.0 if notice_days <= 30 else 70.0
-            interview_score = 80.0
+            def _pct(attr: str) -> float:
+                val = getattr(match_record, attr, None) if match_record else None
+                if val is None:
+                    return 0.0
+                num = float(val)
+                return round(num * 100.0 if 0.0 < num <= 1.0 else num, 1)
 
-            # Weighted overall ranking score
+            exp_score = _pct("experience_match_score") or (
+                min(100.0, float(c.years_experience or 0.0) * 10.0) if c.years_experience else 0.0
+            )
+            edu_score = _pct("education_match_score")
+            loc_score = _pct("location_match_score")
+            salary_score = _pct("salary_match_score")
+            notice_score = _pct("availability_score")
+            interview_score = 0.0
+
             total_score = round(
-                (match_score * 0.35)
-                + (exp_score * 0.20)
+                (match_score * 0.45)
+                + (exp_score * 0.25)
                 + (edu_score * 0.10)
                 + (loc_score * 0.10)
-                + (salary_score * 0.10)
-                + (notice_score * 0.05)
-                + (interview_score * 0.10),
+                + (salary_score * 0.05)
+                + (notice_score * 0.05),
                 1,
             )
 
@@ -401,7 +455,6 @@ class AIRecruiterService:
                 )
             )
 
-        # Sort by total_score descending
         ranked_items.sort(key=lambda x: x.total_score, reverse=True)
         for i, item in enumerate(ranked_items):
             item.rank = i + 1
@@ -415,8 +468,8 @@ class AIRecruiterService:
     async def generate_interview_questions(
         self, job_id: uuid.UUID, candidate_id: uuid.UUID, company_id: Optional[uuid.UUID] = None
     ) -> GenerateInterviewQuestionsResponse:
-        """Generate AI tailored interview questions (Technical, Behavioral, Scenario, Managerial)."""
-        job = await self.ai_recruitment_repo.get_job_by_id(job_id)
+        """Generate AI tailored interview questions (fails explicitly when AI provider is unavailable)."""
+        job = await self.ai_recruitment_repo.get_job_by_id(job_id, company_id=company_id)
         if not job:
             raise NotFoundException(message=f"Job position '{job_id}' not found.")
 
@@ -462,27 +515,12 @@ Return ONLY a JSON object with this structure:
             except Exception as e:
                 logger.warning("Failed to parse Ollama JSON interview questions: %s", e)
 
-        # Robust fallbacks if LLM fails or is offline
-        if not tech_q:
-            tech_q = [
-                f"Can you explain your experience and architecture decisions using {job_skills}?",
-                f"How do you handle performance optimization and debugging in a complex {job_title} codebase?",
-            ]
-        if not beh_q:
-            beh_q = [
-                "Describe a situation where you faced a major technical disagreement with a team member and how you resolved it.",
-                "How do you prioritize competing deadlines when managing critical project deliverables?",
-            ]
-        if not scen_q:
-            scen_q = [
-                f"If production experiences a high latency issue under peak load, what immediate steps would you take as a {job_title}?",
-                "How would you migrate a legacy monolith module to a microservice without downtime?",
-            ]
-        if not man_q:
-            man_q = [
-                "What is your approach to mentoring junior team members and maintaining code quality standards?",
-                "How do you align software engineering goals with business objectives and product roadmaps?",
-            ]
+        if not tech_q or not beh_q:
+            raise AppException(
+                message="AI question generation failed or returned incomplete interview questions.",
+                code="AI_UNAVAILABLE",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
         return GenerateInterviewQuestionsResponse(
             job_id=job_id,

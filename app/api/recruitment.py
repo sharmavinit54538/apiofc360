@@ -3,13 +3,14 @@
 import uuid
 from typing import Annotated, Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, Form, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.jobs import check_ai_jd_rate_limit
+from app.core.exceptions import AppException
 from app.core.rate_limiter import rate_limiter
-from app.core.rbac import require_recruitment_writer
+from app.core.rbac import reject_super_admin_operational_access, require_recruitment_reader, require_recruitment_writer
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.schemas.ai_resume import (
@@ -27,10 +28,52 @@ from app.schemas.recruitment import (
     JobDescriptionStructuredRequest,
     JobDescriptionStructuredResponse,
     JobDescriptionModifyStructuredRequest,
+    RecruitmentCompanyConfigResponse,
 )
 from app.services.ai_screening_pipeline_service import AIScreeningPipelineService
+from app.services.recruitment_company_config import get_authorized_company_config
 
 router = APIRouter(prefix="/recruitment", tags=["AI Resume Screening & ATS Matching"])
+
+
+def _require_tenant_company_id(claims: dict | None) -> uuid.UUID:
+    reject_super_admin_operational_access(claims)
+    raw = claims.get("company_id") if isinstance(claims, dict) else None
+    if not raw:
+        raise AppException(
+            message="Tenant company context is required.",
+            code="COMPANY_CONTEXT_REQUIRED",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+    try:
+        return uuid.UUID(str(raw))
+    except (TypeError, ValueError) as exc:
+        raise AppException(
+            message="Invalid tenant company context in token.",
+            code="INVALID_COMPANY_ID",
+            status_code=status.HTTP_403_FORBIDDEN,
+        ) from exc
+
+
+@router.get(
+    "/company-config",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[RecruitmentCompanyConfigResponse],
+    summary="Get authorized organization master data for Recruitment",
+)
+async def get_recruitment_company_config(
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> APIResponse[RecruitmentCompanyConfigResponse]:
+    """Return authorized organization name, office locations, branches, departments, designations, hiring managers, and employment types."""
+    company_id = _require_tenant_company_id(claims)
+    cfg = await get_authorized_company_config(db, company_id)
+    return APIResponse[RecruitmentCompanyConfigResponse](
+        success=True,
+        message="Organization recruitment configuration retrieved successfully.",
+        data=RecruitmentCompanyConfigResponse(**cfg),
+        errors=None,
+    )
 
 
 async def get_pipeline_service(
@@ -69,12 +112,11 @@ async def check_resume_upload_rate_limit(request: Request) -> None:
 async def upload_and_screen_resume(
     file: UploadFile,
     job_id: uuid.UUID | None = Form(None, description="Optional target Job ID for ATS matching"),
-    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    claims: Annotated[dict, Depends(require_recruitment_writer)] = None,
     service: Annotated[AIScreeningPipelineService, Depends(get_pipeline_service)] = None,
 ) -> CandidateScreeningResponse:
     """Upload resume (PDF, DOCX, DOC, TXT, PNG, JPG, JPEG), extract text, parse, clean, run quality & duplicate detection, compute ATS score, generate AI insights, and save structured records."""
-    company_id_raw = claims.get("company_id") if claims else None
-    company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+    company_id = _require_tenant_company_id(claims)
     user_id_raw = claims.get("sub") if claims else None
     user_id = uuid.UUID(str(user_id_raw)) if user_id_raw else None
 
@@ -94,12 +136,11 @@ async def upload_and_screen_resume(
 )
 async def parse_resume_direct(
     payload: ResumeParseDirectRequest,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[AIScreeningPipelineService, Depends(get_pipeline_service)],
 ) -> APIResponse[dict]:
     """Directly parse raw resume text and return structured candidate profile, skills, and ATS analysis."""
-    company_id_raw = claims.get("company_id") if isinstance(claims, dict) else None
-    company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+    company_id = _require_tenant_company_id(claims)
 
     result = await service.parse_resume_direct(
         raw_text=payload.raw_text or "",
@@ -121,16 +162,15 @@ async def parse_resume_direct(
     summary="List all parsed candidates",
 )
 async def list_parsed_candidates(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[AIScreeningPipelineService, Depends(get_pipeline_service)],
     search: str | None = Query(None, description="Search candidate name, email, or designation"),
     status_filter: str | None = Query(None, alias="status", description="Filter status (COMPLETED, PENDING, FAILED)"),
     page: int = Query(1, ge=1, description="Page number"),
     limit: int = Query(20, ge=1, le=100, description="Items per page"),
 ) -> APIResponse[dict]:
-    """Retrieve paginated list of candidate profiles with ATS score, rank, and match tier."""
-    company_id_raw = claims.get("company_id") if isinstance(claims, dict) else None
-    company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+    """Retrieve paginated list of candidate profiles scoped strictly to caller's tenant."""
+    company_id = _require_tenant_company_id(claims)
 
     offset = (page - 1) * limit
     candidates, total = await service.repo.list_candidates(
@@ -163,11 +203,12 @@ async def list_parsed_candidates(
 )
 async def get_candidate_profile(
     candidate_id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[AIScreeningPipelineService, Depends(get_pipeline_service)],
 ) -> APIResponse[CandidateProfileDetailResponse]:
     """Retrieve structured candidate resume, experience breakdown, education, skills, projects, certifications, ATS scores, and AI insights."""
-    profile_data = await service.get_candidate_profile_full(candidate_id)
+    company_id = _require_tenant_company_id(claims)
+    profile_data = await service.get_candidate_profile_full(candidate_id, company_id=company_id)
     return APIResponse[CandidateProfileDetailResponse](
         success=True,
         message="Candidate profile details retrieved successfully.",
@@ -184,11 +225,12 @@ async def get_candidate_profile(
 )
 async def get_candidate_ats_analysis(
     candidate_id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_reader)],
     service: Annotated[AIScreeningPipelineService, Depends(get_pipeline_service)],
 ) -> APIResponse[CandidateATSAnalysisResponse]:
     """Retrieve candidate ATS score breakdown, matched/missing skills, hiring recommendation, and interview questions."""
-    ats_data = await service.get_candidate_ats_analysis(candidate_id)
+    company_id = _require_tenant_company_id(claims)
+    ats_data = await service.get_candidate_ats_analysis(candidate_id, company_id=company_id)
     return APIResponse[CandidateATSAnalysisResponse](
         success=True,
         message="Candidate ATS analysis retrieved successfully.",
@@ -206,11 +248,12 @@ async def get_candidate_ats_analysis(
 async def match_candidate_against_job(
     candidate_id: uuid.UUID,
     job_id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[AIScreeningPipelineService, Depends(get_pipeline_service)],
 ) -> APIResponse[CandidateJobMatchDetailResponse]:
     """Match candidate against target job and calculate multi-dimensional scores and recommendations."""
-    result = await service.match_candidate_for_job(candidate_id=candidate_id, job_id=job_id)
+    company_id = _require_tenant_company_id(claims)
+    result = await service.match_candidate_for_job(candidate_id=candidate_id, job_id=job_id, company_id=company_id)
     return APIResponse[CandidateJobMatchDetailResponse](
         success=True,
         message="Candidate matched against job successfully.",
@@ -227,11 +270,12 @@ async def match_candidate_against_job(
 )
 async def match_candidates_for_job(
     job_id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[AIScreeningPipelineService, Depends(get_pipeline_service)],
 ) -> APIResponse[JobMatchResponse]:
     """Recalculate ATS score, ranking, and matched/missing skills for all applicants against the selected Job Description."""
-    result = await service.match_job_candidates(job_id)
+    company_id = _require_tenant_company_id(claims)
+    result = await service.match_job_candidates(job_id, company_id=company_id)
     return APIResponse[JobMatchResponse](
         success=True,
         message="Job candidates matched and ranked successfully.",
@@ -346,11 +390,10 @@ class ProviderConnectionRequest(BaseModel):
 
 
 @router.post("/integrations/{provider}/connections", status_code=201)
-async def configure_recruitment_provider(provider: str, body: ProviderConnectionRequest, claims: Annotated[dict, Depends(get_current_user_claims)], db: Annotated[AsyncSession, Depends(get_db_session)]):
-    _require_admin(claims)
+async def configure_recruitment_provider(provider: str, body: ProviderConnectionRequest, claims: Annotated[dict, Depends(require_recruitment_writer)], db: Annotated[AsyncSession, Depends(get_db_session)]):
     try:
         connection = await RecruitmentIntegrationService(db).configure_integration(
-            company_id=_tenant_id(claims), provider=provider, **body.model_dump(),
+            company_id=_require_tenant_company_id(claims), provider=provider, **body.model_dump(),
         )
         return _ok({"id": str(connection.id), "provider": connection.provider, "is_active": connection.is_active})
     except ValueError as exc:
@@ -358,10 +401,9 @@ async def configure_recruitment_provider(provider: str, body: ProviderConnection
 
 
 @router.post("/integrations/{provider}/jobs/{job_id}/sync")
-async def sync_recruitment_job(provider: str, job_id: uuid.UUID, claims: Annotated[dict, Depends(get_current_user_claims)], db: Annotated[AsyncSession, Depends(get_db_session)]):
-    _require_admin(claims)
+async def sync_recruitment_job(provider: str, job_id: uuid.UUID, claims: Annotated[dict, Depends(require_recruitment_writer)], db: Annotated[AsyncSession, Depends(get_db_session)]):
     try:
-        sync = await RecruitmentIntegrationService(db).sync_job(job_id, company_id=_tenant_id(claims), provider=provider)
+        sync = await RecruitmentIntegrationService(db).sync_job(job_id, company_id=_require_tenant_company_id(claims), provider=provider)
         return _ok({"id": str(sync.id), "external_job_id": sync.external_job_id, "status": sync.status})
     except (ValueError, LookupError) as exc:
         _translate(exc)
@@ -383,6 +425,5 @@ async def recruitment_provider_webhook(
 
 
 @router.get("/integrations/analytics")
-async def recruitment_source_analytics(claims: Annotated[dict, Depends(get_current_user_claims)], db: Annotated[AsyncSession, Depends(get_db_session)]):
-    _require_manager(claims)
-    return _ok(await RecruitmentIntegrationService(db).source_analytics(company_id=_tenant_id(claims)))
+async def recruitment_source_analytics(claims: Annotated[dict, Depends(require_recruitment_reader)], db: Annotated[AsyncSession, Depends(get_db_session)]):
+    return _ok(await RecruitmentIntegrationService(db).source_analytics(company_id=_require_tenant_company_id(claims)))

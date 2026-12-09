@@ -55,13 +55,15 @@ router = APIRouter(prefix="/jobs", tags=["Job Management"])
 )
 async def create_job(
     payload: JobCreate,
+    request: Request,
     claims: Annotated[dict, Depends(require_recruitment_writer)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[JobResponse]:
     """Create a new job posting (Draft or Published). HR Admin, Recruiter, or permitted Manager only; Super Admin excluded."""
     user_id = uuid.UUID(claims["sub"])
     company_id = _extract_company_id(claims)
-    job = await service.create_job(user_id, payload, company_id)
+    idem_key = request.headers.get("Idempotency-Key")
+    job = await service.create_job(user_id, payload, company_id, idempotency_key=idem_key) if idem_key else await service.create_job(user_id, payload, company_id)
     return APIResponse[JobResponse](
         success=True,
         message="Job posting created successfully.",
@@ -559,10 +561,13 @@ async def get_sourcing_link(
     user_id = uuid.UUID(claims["sub"])
     audit = AuditLog(
         user_id=user_id,
+        company_id=company_id,
         action="COPIED_LINK",
         email=user_email,
         ip_address=ip_address,
         user_agent=user_agent,
+        entity_type="Job",
+        entity_id=str(id),
         details=f"Copied sourcing link for Job ID: {id}",
     )
     db.add(audit)
@@ -622,10 +627,13 @@ async def generate_qr(
     user_id = uuid.UUID(claims["sub"])
     audit = AuditLog(
         user_id=user_id,
+        company_id=company_id,
         action="GENERATED_QR",
         email=user_email,
         ip_address=ip_address,
         user_agent=user_agent,
+        entity_type="Job",
+        entity_id=str(id),
         details=f"Generated Job QR Code for Job ID: {id}",
     )
     db.add(audit)
@@ -682,10 +690,13 @@ async def export_applicants(
     user_id = uuid.UUID(claims["sub"])
     audit = AuditLog(
         user_id=user_id,
+        company_id=company_id,
         action="DOWNLOADED_APPLICANTS",
         email=user_email,
         ip_address=ip_address,
         user_agent=user_agent,
+        entity_type="Job",
+        entity_id=str(id),
         details=f"Exported applicants for Job ID: {id} in {format.upper()} format. Filter: {stage_filter}.",
     )
     db.add(audit)

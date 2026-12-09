@@ -78,6 +78,7 @@ from app.models.recruitment import (
     CareerPageSetting,
     Candidate,
     JobRequisition,
+    JobRequisitionApprovalHistory,
     RecruitmentVendor,
     ScorecardTemplate,
     ScorecardSubmission,

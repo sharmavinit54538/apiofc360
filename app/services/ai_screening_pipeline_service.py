@@ -289,17 +289,17 @@ class AIScreeningPipelineService:
         }
 
     async def match_candidate_for_job(
-        self, candidate_id: uuid.UUID, job_id: uuid.UUID
+        self, candidate_id: uuid.UUID, job_id: uuid.UUID, company_id: uuid.UUID | None = None
     ) -> dict[str, Any]:
         """Match a specific candidate against a specific job and return match breakdown."""
-        job = await self.repo.get_job_by_id(job_id)
+        job = await self.repo.get_job_by_id(job_id, company_id=company_id)
         if not job:
             raise AppException(
                 message=f"Job with ID '{job_id}' not found.",
                 status_code=status.HTTP_404_NOT_FOUND,
             )
 
-        cand = await self.repo.get_candidate_by_id(candidate_id)
+        cand = await self.repo.get_candidate_by_id(candidate_id, company_id=company_id)
         if not cand:
             raise AppException(
                 message=f"Candidate with ID '{candidate_id}' not found.",
@@ -356,9 +356,9 @@ class AIScreeningPipelineService:
             "ai_insights": ai_insights,
         }
 
-    async def get_candidate_profile_full(self, candidate_id: uuid.UUID) -> dict[str, Any]:
+    async def get_candidate_profile_full(self, candidate_id: uuid.UUID, company_id: uuid.UUID | None = None) -> dict[str, Any]:
         """Fetch complete candidate profile details."""
-        cand = await self.repo.get_candidate_by_id(candidate_id)
+        cand = await self.repo.get_candidate_by_id(candidate_id, company_id=company_id)
         if not cand:
             raise AppException(
                 message=f"Candidate with ID '{candidate_id}' not found.",
@@ -403,9 +403,9 @@ class AIScreeningPipelineService:
             "updated_at": cand.updated_at,
         }
 
-    async def get_candidate_ats_analysis(self, candidate_id: uuid.UUID) -> dict[str, Any]:
+    async def get_candidate_ats_analysis(self, candidate_id: uuid.UUID, company_id: uuid.UUID | None = None) -> dict[str, Any]:
         """Fetch detailed ATS score breakdown and insights for candidate."""
-        profile = await self.get_candidate_profile_full(candidate_id)
+        profile = await self.get_candidate_profile_full(candidate_id, company_id=company_id)
         ats_breakdown = profile.get("ats_breakdown")
         ai_insights = profile.get("ai_insights")
 
@@ -521,16 +521,16 @@ class AIScreeningPipelineService:
 
         return ats_breakdown, ai_insights
 
-    async def match_job_candidates(self, job_id: uuid.UUID) -> dict[str, Any]:
+    async def match_job_candidates(self, job_id: uuid.UUID, company_id: uuid.UUID | None = None) -> dict[str, Any]:
         """Recalculate ATS scores and rankings for all candidates against the specified job."""
-        job = await self.repo.get_job_by_id(job_id)
+        job = await self.repo.get_job_by_id(job_id, company_id=company_id)
         if not job:
             raise AppException(
                 message=f"Job with ID '{job_id}' not found.",
                 status_code=status.HTTP_404_NOT_FOUND,
             )
 
-        candidates, total = await self.repo.list_candidates(limit=100)
+        candidates, total = await self.repo.list_candidates(limit=100, company_id=company_id)
         matched_results = []
         total_scores = []
 

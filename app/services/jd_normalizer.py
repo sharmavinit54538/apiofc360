@@ -715,10 +715,40 @@ async def extract_authorized_company_context(
     industry = str(prof.get("industry") or "").strip()
     website = str(prof.get("website") or "").strip()
 
-    # Office locations strictly from verified company data
+    # Office locations strictly from verified company data (OfficeLocation, Branch, CompanyProfile)
+    from app.attendance.models.office_location import OfficeLocation
+    from app.models.company import Branch
+
     locations: list[str] = []
+    office_rows = (
+        await db.execute(
+            select(OfficeLocation.name, OfficeLocation.branch).where(
+                OfficeLocation.company_id == company_uuid,
+                OfficeLocation.is_active == True,  # noqa: E712
+            )
+        )
+    ).all()
+    for name, branch in office_rows:
+        loc_str = f"{name} ({branch})" if branch and branch.strip() and branch.strip().lower() not in name.lower() else name
+        if loc_str and loc_str not in locations:
+            locations.append(loc_str)
+
+    branch_rows = (
+        await db.execute(
+            select(Branch.name).where(
+                Branch.company_id == company_uuid,
+                Branch.is_active == True,  # noqa: E712
+            )
+        )
+    ).scalars().all()
+    for b_name in branch_rows:
+        if b_name and b_name.strip() and b_name.strip() not in locations:
+            locations.append(b_name.strip())
+
     for loc_key in ("office_locations", "locations"):
-        locations.extend(_extract_string_list(prof.get(loc_key)))
+        for item in _extract_string_list(prof.get(loc_key)):
+            if item not in locations:
+                locations.append(item)
     hq_parts = [str(prof.get(k) or "").strip() for k in ("city", "state", "country")]
     hq = ", ".join(p for p in hq_parts if p)
     if hq and hq not in locations:

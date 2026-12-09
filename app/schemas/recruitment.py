@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 import uuid
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # Enums & Status Constants
@@ -24,14 +24,19 @@ EMPLOYMENT_TYPE_VALUES = {
     "FIXED_TERM",
 }
 WORK_MODE_VALUES = {"On-site", "Remote", "Hybrid", "Field-based"}
-JOB_STATUS_VALUES = {"DRAFT", "PUBLISHED", "CLOSED", "ARCHIVED"}
+JOB_STATUS_VALUES = {"DRAFT", "APPROVED", "PUBLISHED", "ON_HOLD", "CLOSED", "ARCHIVED"}
 INTERVIEW_MODE_VALUES = {"ONLINE", "OFFLINE"}
 ROUND_STATUS_VALUES = {"PENDING", "PASSED", "REJECTED", "HOLD"}
 APPLICATION_STATUS_VALUES = {
-    "APPLIED", "UNDER_REVIEW", "SHORTLISTED", "INTERVIEW_SCHEDULED",
+    "APPLIED", "UNDER_REVIEW", "SCREENED", "SHORTLISTED", "INTERVIEW_SCHEDULED",
     "INTERVIEW_COMPLETED", "SELECTED", "REJECTED", "OFFER_SENT",
-    "OFFER_ACCEPTED", "OFFER_REJECTED", "EMPLOYEE_CREATED",
+    "OFFER_ACCEPTED", "OFFER_REJECTED", "WITHDRAWN", "EMPLOYEE_CREATED",
 }
+REQUISITION_STATUS_VALUES = {
+    "DRAFT", "PENDING", "IN_REVIEW", "APPROVED",
+    "PARTIALLY_FILLED", "CONVERTED", "REJECTED", "CANCELLED", "CLOSED",
+}
+REQUISITION_PRIORITY_VALUES = {"LOW", "MEDIUM", "HIGH", "URGENT", "CRITICAL"}
 OFFER_STATUS_VALUES = {"SENT", "ACCEPTED", "REJECTED", "EXPIRED"}
 
 
@@ -53,8 +58,15 @@ class JobSkillResponse(BaseModel):
 class JobCreate(BaseModel):
     title: str = Field(..., min_length=1, max_length=150)
     category: str | None = Field(None, max_length=100)
-    department: str = Field(..., min_length=1, max_length=100)
-    designation: str = Field(..., min_length=1, max_length=100)
+    department: str | None = Field(None, min_length=1, max_length=100)
+    department_id: uuid.UUID | None = None
+    designation: str | None = Field(None, min_length=1, max_length=100)
+    designation_id: uuid.UUID | None = None
+    office_location_id: uuid.UUID | None = None
+    branch_id: uuid.UUID | None = None
+    hiring_manager_id: uuid.UUID | None = None
+    requisition_id: uuid.UUID | None = None
+    idempotency_key: str | None = Field(None, max_length=120)
     employment_type: str = "FULL_TIME"
     work_mode: str = "On-site"
     currency: str = Field("INR", min_length=1, max_length=10)
@@ -65,7 +77,7 @@ class JobCreate(BaseModel):
     min_salary: Decimal | None = Field(None, ge=0)
     max_salary: Decimal | None = Field(None, ge=0)
     salary_visible: bool = False
-    location: str = Field(..., min_length=1, max_length=100)
+    location: str | None = Field(None, min_length=1, max_length=100)
     vacancies: int = Field(1, ge=1)
     job_description: str = Field(..., min_length=1)
     responsibilities: str | None = None
@@ -118,9 +130,31 @@ class JobCreate(BaseModel):
             d["referral_instructions"] = d["referralInstructions"]
         if "applicationFormConfig" in d and "application_form_config" not in d:
             d["application_form_config"] = d["applicationFormConfig"]
-        if "departmentId" in d and "department" not in d:
-            d["department"] = d["departmentId"]
-        if "designation" not in d and "title" in d:
+        if "departmentId" in d and "department_id" not in d:
+            d["department_id"] = d["departmentId"]
+        if "designationId" in d and "designation_id" not in d:
+            d["designation_id"] = d["designationId"]
+        if "officeLocationId" in d and "office_location_id" not in d:
+            d["office_location_id"] = d["officeLocationId"]
+        if "branchId" in d and "branch_id" not in d:
+            d["branch_id"] = d["branchId"]
+        if "hiringManagerId" in d and "hiring_manager_id" not in d:
+            d["hiring_manager_id"] = d["hiringManagerId"]
+        if "departmentId" in d and "department_id" not in d:
+            d["department_id"] = d["departmentId"]
+        if "designationId" in d and "designation_id" not in d:
+            d["designation_id"] = d["designationId"]
+        if "officeLocationId" in d and "office_location_id" not in d:
+            d["office_location_id"] = d["officeLocationId"]
+        if "branchId" in d and "branch_id" not in d:
+            d["branch_id"] = d["branchId"]
+        if "hiringManagerId" in d and "hiring_manager_id" not in d:
+            d["hiring_manager_id"] = d["hiringManagerId"]
+        if "requisitionId" in d and "requisition_id" not in d:
+            d["requisition_id"] = d["requisitionId"]
+        if "idempotencyKey" in d and "idempotency_key" not in d:
+            d["idempotency_key"] = d["idempotencyKey"]
+        if "designation" not in d and not d.get("designation_id") and "title" in d:
             d["designation"] = d["title"]
         if "openingsCount" in d and "vacancies" not in d:
             d["vacancies"] = d["openingsCount"]
@@ -132,8 +166,10 @@ class JobCreate(BaseModel):
             d["min_salary"] = d["minSalary"]
         if "maxSalary" in d and "max_salary" not in d:
             d["max_salary"] = d["maxSalary"]
-        if "location" not in d or not d["location"]:
-            d["location"] = "On-site"
+        if isinstance(d.get("location"), str) and not d["location"].strip():
+            d["location"] = None
+        if not d.get("location") and str(d.get("work_mode") or "").strip().lower() == "remote":
+            d["location"] = "Remote"
 
         for date_field in ("application_deadline", "referral_deadline"):
             if d.get(date_field) == "":
@@ -189,6 +225,12 @@ class JobCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_ranges(self) -> JobCreate:
+        if not self.department and not self.department_id:
+            raise ValueError("Department or department_id is required.")
+        if not self.designation and not self.designation_id:
+            self.designation = self.title
+        if not self.location and not self.office_location_id and not self.branch_id and self.work_mode != "Remote":
+            raise ValueError("Location or an active office_location_id/branch_id is required for non-remote jobs.")
         if self.max_experience is not None and self.max_experience < self.min_experience:
             raise ValueError("Maximum experience cannot be less than minimum experience.")
         if self.min_salary is not None and self.max_salary is not None and self.max_salary < self.min_salary:
@@ -397,7 +439,13 @@ class JobUpdate(BaseModel):
     title: str | None = Field(None, min_length=1, max_length=150)
     category: str | None = Field(None, max_length=100)
     department: str | None = Field(None, max_length=100)
+    department_id: uuid.UUID | None = None
     designation: str | None = Field(None, max_length=100)
+    designation_id: uuid.UUID | None = None
+    office_location_id: uuid.UUID | None = None
+    branch_id: uuid.UUID | None = None
+    hiring_manager_id: uuid.UUID | None = None
+    requisition_id: uuid.UUID | None = None
     employment_type: str | None = None
     work_mode: str | None = None
     currency: str | None = Field(None, max_length=10)
@@ -455,6 +503,16 @@ class JobUpdate(BaseModel):
             d["referral_instructions"] = d["referralInstructions"]
         if "applicationFormConfig" in d and "application_form_config" not in d:
             d["application_form_config"] = d["applicationFormConfig"]
+        if "departmentId" in d and "department_id" not in d:
+            d["department_id"] = d["departmentId"]
+        if "designationId" in d and "designation_id" not in d:
+            d["designation_id"] = d["designationId"]
+        if "officeLocationId" in d and "office_location_id" not in d:
+            d["office_location_id"] = d["officeLocationId"]
+        if "branchId" in d and "branch_id" not in d:
+            d["branch_id"] = d["branchId"]
+        if "hiringManagerId" in d and "hiring_manager_id" not in d:
+            d["hiring_manager_id"] = d["hiringManagerId"]
         for field_name in ("responsibilities", "requirements", "benefits"):
             val = d.get(field_name)
             if isinstance(val, list):
@@ -509,6 +567,15 @@ class JobResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    company_id: uuid.UUID | None = None
+    requisition_id: uuid.UUID | None = None
+    department_id: uuid.UUID | None = None
+    designation_id: uuid.UUID | None = None
+    office_location_id: uuid.UUID | None = None
+    branch_id: uuid.UUID | None = None
+    hiring_manager_id: uuid.UUID | None = None
+    hiring_manager_name: str | None = None
+    company_name: str | None = None
     title: str
     slug: str
     category: str | None = None
@@ -552,6 +619,12 @@ class JobListItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    requisition_id: uuid.UUID | None = None
+    department_id: uuid.UUID | None = None
+    designation_id: uuid.UUID | None = None
+    office_location_id: uuid.UUID | None = None
+    branch_id: uuid.UUID | None = None
+    hiring_manager_id: uuid.UUID | None = None
     title: str
     slug: str
     category: str | None = None
@@ -937,11 +1010,18 @@ class PipelineBreakdown(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     applied: int = 0
+    screened: int = 0
     shortlisted: int = 0
+    interview_scheduled: int = 0
+    interview_completed: int = 0
+    selected: int = 0
     interviewed: int = 0
+    offers_issued: int = 0
+    offers_accepted: int = 0
     offered: int = 0
     hired: int = 0
     rejected: int = 0
+    withdrawn: int = 0
 
 
 class FunnelStage(BaseModel):
@@ -1091,44 +1171,201 @@ class CandidateResponse(BaseModel):
 
 class JobRequisitionCreate(BaseModel):
     title: str = Field(..., min_length=1, max_length=150)
-    department: str = Field(..., min_length=1, max_length=100)
+    department: str | None = Field(None, min_length=1, max_length=100)
+    department_id: uuid.UUID | None = None
+    designation: str | None = Field(None, max_length=100)
+    designation_id: uuid.UUID | None = None
+    office_location_id: uuid.UUID | None = None
+    branch_id: uuid.UUID | None = None
+    hiring_manager_id: uuid.UUID | None = None
+    idempotency_key: str | None = Field(None, max_length=120)
     vacancies: int = Field(1, ge=1)
+    planned_quarter: str | None = Field(None, max_length=20)
+    priority: str = Field("MEDIUM", max_length=20)
+    experience_level: str | None = Field(None, max_length=60)
+    skills: list[str] = Field(default_factory=list)
     min_experience: int = Field(0, ge=0)
     max_experience: int | None = Field(None, ge=0)
     min_salary: Decimal | None = Field(None, ge=0.0)
     max_salary: Decimal | None = Field(None, ge=0.0)
-    description: str = Field(..., min_length=1)
+    hiring_budget: Decimal | None = Field(None, ge=0.0)
+    currency: str = Field("INR", min_length=1, max_length=10)
+    location: str | None = Field(None, max_length=100)
+    work_mode: str | None = Field(None, max_length=30)
+    employment_type: str = Field("FULL_TIME", max_length=30)
+    description: str = Field("", max_length=5000)
+    justification: str | None = Field(None, max_length=2000)
+    status: str = Field("PENDING", max_length=20)
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_req_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        alias_pairs = (
+            ("headcount", "vacancies"),
+            ("openingsCount", "vacancies"),
+            ("reason", "justification"),
+            ("budget_min", "min_salary"),
+            ("budget_max", "max_salary"),
+            ("budgetMin", "min_salary"),
+            ("budgetMax", "max_salary"),
+            ("hiringBudget", "hiring_budget"),
+            ("plannedQuarter", "planned_quarter"),
+            ("experienceLevel", "experience_level"),
+            ("employmentType", "employment_type"),
+            ("workMode", "work_mode"),
+            ("departmentId", "department_id"),
+            ("designationId", "designation_id"),
+            ("officeLocationId", "office_location_id"),
+            ("branchId", "branch_id"),
+            ("hiringManagerId", "hiring_manager_id"),
+            ("idempotencyKey", "idempotency_key"),
+        )
+        for src, dst in alias_pairs:
+            if src in d and dst not in d:
+                d[dst] = d[src]
+        if isinstance(d.get("skills"), str):
+            d["skills"] = [s.strip() for s in d["skills"].split(",") if s.strip()]
+        if not d.get("description") and d.get("justification"):
+            d["description"] = str(d["justification"]).strip()
+        if not d.get("justification") and d.get("description"):
+            d["justification"] = str(d["description"]).strip()
+        if isinstance(d.get("location"), str) and not d["location"].strip():
+            d["location"] = None
+        return d
+
+    @field_validator("employment_type")
+    @classmethod
+    def validate_employment_type(cls, v: str) -> str:
+        norm = v.strip().upper().replace("-", "_").replace(" ", "_")
+        alias_map = {"FULLTIME": "FULL_TIME", "PARTTIME": "PART_TIME", "FIXEDTERM": "FIXED_TERM", "INTERN": "INTERNSHIP"}
+        norm = alias_map.get(norm, norm)
+        if norm not in EMPLOYMENT_TYPE_VALUES:
+            raise ValueError("employment_type must be: " + ", ".join(sorted(EMPLOYMENT_TYPE_VALUES)))
+        return norm
+
+    @field_validator("priority")
+    @classmethod
+    def validate_priority(cls, v: str) -> str:
+        norm = (v or "MEDIUM").strip().upper()
+        if norm not in REQUISITION_PRIORITY_VALUES:
+            raise ValueError("priority must be: " + ", ".join(sorted(REQUISITION_PRIORITY_VALUES)))
+        return norm
+
+    @field_validator("status")
+    @classmethod
+    def validate_req_initial_status(cls, v: str) -> str:
+        norm = (v or "PENDING").strip().upper().replace(" ", "_")
+        if norm in {"SUBMITTED", "PENDING_APPROVAL"}:
+            norm = "PENDING"
+        if norm not in {"DRAFT", "PENDING"}:
+            raise ValueError("Initial requisition status must be DRAFT or PENDING.")
+        return norm
+
+    @model_validator(mode="after")
+    def validate_req_ranges(self) -> JobRequisitionCreate:
+        if not self.department and not self.department_id:
+            raise ValueError("Department or department_id is required.")
+        if not self.description.strip():
+            raise ValueError("Description or business justification is required.")
+        if self.max_experience is not None and self.max_experience < self.min_experience:
+            raise ValueError("max_experience cannot be less than min_experience.")
+        if self.min_salary is not None and self.max_salary is not None and self.max_salary < self.min_salary:
+            raise ValueError("max_salary cannot be less than min_salary.")
+        return self
 
 
 class JobRequisitionUpdate(BaseModel):
     title: str | None = Field(None, min_length=1, max_length=150)
     department: str | None = Field(None, max_length=100)
+    department_id: uuid.UUID | None = None
+    designation: str | None = Field(None, max_length=100)
+    designation_id: uuid.UUID | None = None
+    office_location_id: uuid.UUID | None = None
+    branch_id: uuid.UUID | None = None
+    hiring_manager_id: uuid.UUID | None = None
     vacancies: int | None = Field(None, ge=1)
+    planned_quarter: str | None = Field(None, max_length=20)
+    priority: str | None = Field(None, max_length=20)
+    experience_level: str | None = Field(None, max_length=60)
+    skills: list[str] | None = None
     min_experience: int | None = Field(None, ge=0)
     max_experience: int | None = Field(None, ge=0)
     min_salary: Decimal | None = Field(None, ge=0.0)
     max_salary: Decimal | None = Field(None, ge=0.0)
+    hiring_budget: Decimal | None = Field(None, ge=0.0)
+    currency: str | None = Field(None, max_length=10)
+    location: str | None = Field(None, max_length=100)
+    work_mode: str | None = Field(None, max_length=30)
+    employment_type: str | None = None
     description: str | None = None
+    justification: str | None = None
     status: str | None = None
+
+
+class JobRequisitionApprovalHistoryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+    id: uuid.UUID
+    requisition_id: uuid.UUID
+    action: str
+    actor_id: uuid.UUID
+    actor_role: str | None
+    comment: str | None
+    previous_status: str | None
+    new_status: str
+    metadata: dict | None = Field(None, validation_alias=AliasChoices("meta_data", "metadata", "approval_metadata"), serialization_alias="metadata")
+    created_at: datetime
+    actor_name: str | None = None
 
 
 class JobRequisitionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    company_id: uuid.UUID | None
+    department_id: uuid.UUID | None = None
+    designation_id: uuid.UUID | None = None
+    office_location_id: uuid.UUID | None = None
+    branch_id: uuid.UUID | None = None
+    hiring_manager_id: uuid.UUID | None = None
+    hiring_manager_name: str | None = None
+    converted_job_id: uuid.UUID | None = None
+    idempotency_key: str | None = None
     title: str
     department: str
+    designation: str | None
     vacancies: int
+    filled_vacancies: int = 0
+    remaining_vacancies: int = 0
+    planned_quarter: str | None = None
+    priority: str = "MEDIUM"
+    experience_level: str | None = None
+    skills: list[str] | None = None
     min_experience: int
     max_experience: int | None
     min_salary: Decimal | None
     max_salary: Decimal | None
+    hiring_budget: Decimal | None
+    currency: str
+    location: str | None
+    work_mode: str | None
+    employment_type: str
     description: str
+    justification: str | None
     status: str
     requested_by: uuid.UUID
+    requester_name: str | None = None
     approved_by: uuid.UUID | None
+    cancelled_by: uuid.UUID | None
     created_at: datetime
     updated_at: datetime
+    approved_at: datetime | None
+    cancelled_at: datetime | None
+    jobs: list[JobListItem] = []
+    approval_history: list[JobRequisitionApprovalHistoryResponse] = []
 
 
 class RecruitmentVendorCreate(BaseModel):
@@ -1317,10 +1554,73 @@ class RecruitmentRecentActivity(BaseModel):
 
 
 class RequisitionApproval(BaseModel):
-    requisition_id: uuid.UUID
-    approve: bool
+    requisition_id: uuid.UUID | None = None
+    approve: bool = True
+    create_job: bool | None = None
     location: str | None = Field(None, min_length=1, max_length=100)
+    office_location_id: uuid.UUID | None = None
+    branch_id: uuid.UUID | None = None
     employment_type: str = "FULL_TIME"
+    comment: str | None = Field(None, max_length=2000)
+
+
+class RequisitionStatusUpdateRequest(BaseModel):
+    status: str = Field(..., min_length=1, max_length=30)
+    comment: str | None = Field(None, max_length=2000)
+
+
+class RequisitionConvertToJobRequest(BaseModel):
+    title: str | None = Field(None, min_length=1, max_length=150)
+    category: str | None = Field(None, max_length=100)
+    department: str | None = Field(None, min_length=1, max_length=100)
+    department_id: uuid.UUID | None = None
+    designation: str | None = Field(None, min_length=1, max_length=100)
+    designation_id: uuid.UUID | None = None
+    office_location_id: uuid.UUID | None = None
+    branch_id: uuid.UUID | None = None
+    hiring_manager_id: uuid.UUID | None = None
+    location: str | None = Field(None, min_length=1, max_length=100)
+    work_mode: str | None = Field(None, max_length=30)
+    employment_type: str | None = None
+    vacancies: int | None = Field(None, ge=1)
+    min_experience: int | None = Field(None, ge=0)
+    max_experience: int | None = Field(None, ge=0)
+    min_salary: Decimal | None = Field(None, ge=0)
+    max_salary: Decimal | None = Field(None, ge=0)
+    currency: str | None = Field(None, min_length=1, max_length=10)
+    job_description: str | None = None
+    skills: list[str] | None = None
+    status: str = "DRAFT"
+    idempotency_key: str | None = Field(None, max_length=120)
+    comment: str | None = Field(None, max_length=2000)
+
+    @field_validator("status")
+    @classmethod
+    def validate_target_job_status(cls, v: str) -> str:
+        norm = (v or "DRAFT").strip().upper()
+        if norm == "ACTIVE":
+            norm = "PUBLISHED"
+        if norm not in {"DRAFT", "PUBLISHED"}:
+            raise ValueError("Converted job status must be DRAFT or PUBLISHED.")
+        return norm
+
+
+class RequisitionConvertToJobResponse(BaseModel):
+    requisition: JobRequisitionResponse
+    job: JobResponse
+    created: bool = True
+
+
+class RecruitmentCompanyConfigResponse(BaseModel):
+    company: dict[str, Any]
+    config_complete: bool
+    missing_fields: list[str] = []
+    office_locations: list[dict[str, Any]] = []
+    branches: list[dict[str, Any]] = []
+    departments: list[dict[str, Any]] = []
+    designations: list[dict[str, Any]] = []
+    hiring_managers: list[dict[str, Any]] = []
+    employment_types: list[dict[str, Any]] = []
 
 
 class JobPublishResponse(BaseModel):

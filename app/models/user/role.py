@@ -17,6 +17,7 @@ class RoleEnum(str, enum.Enum):
     EXECUTIVE = "executive"
     IT_ADMIN = "it_admin"
     INTERN = "intern"
+    RECRUITER = "recruiter"
 
     # Executive & Admin roles present in production database
     ADMIN = "admin"
