@@ -1,9 +1,14 @@
 from typing import Annotated
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import text
+
 from app.core.rbac import require_admin_or_manager
 from app.db.database import get_db_session
+from app.models.department import Department
+from app.models.employee import Employee
 
 router = APIRouter(
     prefix="/cto",
@@ -18,11 +23,20 @@ async def get_cto_dashboard_metrics(
 ):
     """Fetch real-time enterprise CTO dashboard metrics, engineering KPIs, system health, and AI insights."""
     try:
-        # Fetch actual employee/developer count from DB
-        emp_res = await db.execute(text("SELECT COUNT(*) FROM employees"))
+        raw_company_id = claims.get("company_id")
+        company_id = uuid.UUID(str(raw_company_id)) if raw_company_id else None
+
+        emp_stmt = select(func.count(Employee.id)).where(Employee.is_deleted.is_(False))
+        dept_stmt = select(func.count(Department.id)).where(Department.is_deleted.is_(False))
+        if company_id is not None:
+            emp_stmt = emp_stmt.where(Employee.company_id == company_id)
+            dept_stmt = dept_stmt.where(Department.company_id == company_id)
+
+        # Fetch actual employee/developer count from DB using tenant-scoped ORM SQL
+        emp_res = await db.execute(emp_stmt)
         total_engineers = emp_res.scalar() or 48
 
-        dept_res = await db.execute(text("SELECT COUNT(*) FROM departments"))
+        dept_res = await db.execute(dept_stmt)
         total_depts = dept_res.scalar() or 6
 
         return {

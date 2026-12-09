@@ -420,7 +420,7 @@ _TENANT_IT_ADMIN_ALIASES = frozenset({"it_admin", "it", "itadmin", "tech_admin",
 _TENANT_EXECUTIVE_ALIASES = frozenset(
     {"executive", "exec", "cxo", "ceo", "cto", "cfo", "coo", "chro", "cio", "ciso", "vp"}
 )
-_TENANT_MANAGER_ALIASES = frozenset({"manager", "mgr", "lead", "team_lead"})
+_TENANT_MANAGER_ALIASES = frozenset({"manager", "mgr", "lead", "team_lead", "dept_manager"})
 _TENANT_EMPLOYEE_ALIASES = frozenset({"employee", "emp", "staff", "user"})
 _TENANT_INTERN_ALIASES = frozenset({"intern", "trainee"})
 _TENANT_SUPER_ADMIN_ALIASES = frozenset({"super_admin", "superadmin", "platform_admin", "root"})
@@ -430,7 +430,7 @@ def normalize_operational_role(claims: dict | None) -> str:
     """Strictly normalize a caller's role claim without falling open to employee."""
     if not isinstance(claims, dict):
         return ""
-    raw = str(claims.get("role") or "").strip().lower()
+    raw = str(claims.get("role") or "").strip().lower().replace("-", "_").replace(" ", "_")
     if not raw:
         return ""
     if raw in _TENANT_SUPER_ADMIN_ALIASES:

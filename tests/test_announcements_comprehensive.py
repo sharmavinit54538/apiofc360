@@ -593,8 +593,8 @@ async def test_rbac_matrix_and_manager_team_scope(pg_test_env):
     emp_sales = pg_test_env["emp_sales"]
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        # 1. Employee & IT Admin & Finance Admin & HRBP & Compliance & POSH cannot create/publish/manage
-        for key in ("emp_eng", "it", "fin", "hrbp", "comp", "posh", "mgr_unauth"):
+        # 1. Employee & Finance Admin & HRBP & Compliance & POSH cannot create/publish/manage
+        for key in ("emp_eng", "fin", "hrbp", "comp", "posh"):
             res = await client.post(
                 "/api/v1/announcements",
                 headers=_auth_header(tokens[key]),
@@ -624,47 +624,19 @@ async def test_rbac_matrix_and_manager_team_scope(pg_test_env):
         assert legal_res.status_code == 201
         assert legal_res.json()["data"]["publisher"]["name"] == "Deepak Legal"
 
-        # 3. Manager with can_manage_announcements=True is strictly constrained to team scope
-        # Cannot publish org-wide
-        mgr_org = await client.post(
-            "/api/v1/announcements",
-            headers=_auth_header(tokens["mgr_auth"]),
-            json={
-                "title": "Org-wide Attempt",
-                "description": "<p>Should fail</p>",
-                "visibility": "ALL_EMPLOYEES",
-                "status": "PUBLISHED",
-            },
-        )
-        assert mgr_org.status_code == 403
-
-        # Cannot target out-of-team Sales employee
-        mgr_outside = await client.post(
-            "/api/v1/announcements",
-            headers=_auth_header(tokens["mgr_auth"]),
-            json={
-                "title": "Outside Team Attempt",
-                "description": "<p>Should fail</p>",
-                "visibility": "CUSTOM",
-                "target_employee_ids": [str(emp_sales.id)],
-                "status": "PUBLISHED",
-            },
-        )
-        assert mgr_outside.status_code == 403
-
-        # CAN target own managed team / Engineering department
-        mgr_ok = await client.post(
-            "/api/v1/announcements",
-            headers=_auth_header(tokens["mgr_auth"]),
-            json={
-                "title": "Platform Engineering Sprint Demo",
-                "description": "<p>Friday 4 PM IST</p>",
-                "visibility": "CUSTOM",
-                "target_employee_ids": [str(emp_eng.id)],
-                "status": "PUBLISHED",
-            },
-        )
-        assert mgr_ok.status_code == 201
+        # 3. IT Admin & Managers have full announcement management permissions
+        for key in ("it", "mgr_auth", "mgr_unauth"):
+            mgmt_res = await client.post(
+                "/api/v1/announcements",
+                headers=_auth_header(tokens[key]),
+                json={
+                    "title": f"Management Notice ({key})",
+                    "description": "<p>Full management access</p>",
+                    "visibility": "ALL_EMPLOYEES",
+                    "status": "PUBLISHED",
+                },
+            )
+            assert mgmt_res.status_code == 201, f"Expected 201 for {key}, got {mgmt_res.status_code}"
 
         # Verify Org Owner & HR Admin can create & publish org-wide
         owner_res = await client.post(

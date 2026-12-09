@@ -14,7 +14,7 @@ router = APIRouter(prefix="/sidebar", tags=["Sidebar Permissions"])
 
 
 def _get_permissions_for_role(role: str) -> dict[str, Any]:
-    role_lower = (role or "employee").lower().strip()
+    role_lower = (role or "employee").lower().strip().replace("-", "_").replace(" ", "_")
 
     if role_lower in {"super_admin"}:
         # Platform Super Admin has platform-level analytics/control center ONLY, zero tenant operational HR/roster CRUD.
@@ -40,7 +40,10 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "managers:read",
             "attendance:read",
             "documents:read", "documents:write",
-            "announcements.read", "announcements.acknowledge",
+            "announcements.read", "announcements.create", "announcements.update",
+            "announcements.publish", "announcements.schedule", "announcements.archive",
+            "announcements.restore", "announcements.delete", "announcements.pin",
+            "announcements.acknowledge", "announcements.analytics.read", "announcements.categories.manage",
             "settings:read", "settings:write",
             "reports:read", "exports:read",
             "analytics:read",
@@ -63,8 +66,10 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "payroll:read",
             "recruitment:read",
             "documents:read",
-            "announcements.read",
-            "announcements.acknowledge",
+            "announcements.read", "announcements.create", "announcements.update",
+            "announcements.publish", "announcements.schedule", "announcements.archive",
+            "announcements.restore", "announcements.delete", "announcements.pin",
+            "announcements.acknowledge", "announcements.analytics.read", "announcements.categories.manage",
             "reports:read", "exports:read",
             "analytics:read",
         ]
@@ -109,7 +114,10 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "leaves:read", "leaves:approve",
             "timesheets:read", "timesheets:approve",
             "documents:read",
-            "announcements.read", "announcements.acknowledge",
+            "announcements.read", "announcements.create", "announcements.update",
+            "announcements.publish", "announcements.schedule", "announcements.archive",
+            "announcements.restore", "announcements.delete", "announcements.pin",
+            "announcements.acknowledge", "announcements.analytics.read", "announcements.categories.manage",
             "reports:read",
         ]
         modules = {

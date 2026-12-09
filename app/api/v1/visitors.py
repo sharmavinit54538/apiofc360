@@ -71,6 +71,8 @@ async def _visitor_access(claims: dict, db: AsyncSession, action: str) -> uuid.U
     )).scalar_one_or_none()
     if granted is not None:
         return None
+    if action == "read" and employee is not None:
+        return employee.id
     raise HTTPException(status_code=403, detail="Visitor permission denied")
 
 

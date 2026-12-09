@@ -238,7 +238,7 @@ class AssetCreate(BaseModel):
     location: str | None = Field(None, max_length=5000)
     notes: str | None = Field(None, max_length=10000)
     description: str | None = Field(None, max_length=10000)
-    image_url: str | None = Field(None, max_length=2048)  # Cloudinary image URL
+    image_url: str | None = Field(None)  # Cloudinary image URL or base64 data:image
 
     # Normalize whitespace on string fields
     @field_validator("tag", "name", "category", "serial", "vendor", "brand", "model", "location", "notes", "description", mode="before")
@@ -262,6 +262,8 @@ class AssetCreate(BaseModel):
             return None
         v = str(v).strip()
         # Reject base64 data URLs being stored directly
+        if v.startswith("data:image/"):
+            return v
         if v.startswith("data:"):
             raise ValueError("Base64 data URLs are not allowed. Upload images using the /assets/upload-image endpoint.")
         # Reject blob URLs
@@ -295,7 +297,7 @@ class AssetUpdate(BaseModel):
     location: str | None = Field(None, max_length=5000)
     notes: str | None = Field(None, max_length=10000)
     description: str | None = Field(None, max_length=10000)
-    image_url: str | None = Field(None, max_length=2048)  # Cloudinary image URL
+    image_url: str | None = Field(None)  # Cloudinary image URL or base64 data:image
 
     # Normalize whitespace on string fields
     @field_validator("name", "category", "serial", "vendor", "brand", "model", "location", "notes", "description", mode="before")
@@ -318,6 +320,8 @@ class AssetUpdate(BaseModel):
         if v is None or v == "":
             return None
         v = str(v).strip()
+        if v.startswith("data:image/"):
+            return v
         if v.startswith("data:"):
             raise ValueError("Base64 data URLs are not allowed. Upload images using the /assets/upload-image endpoint.")
         if v.startswith("blob:"):

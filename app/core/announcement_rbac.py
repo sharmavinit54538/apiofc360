@@ -60,12 +60,18 @@ MANAGEMENT_PERMISSIONS: frozenset[str] = frozenset(
 ORG_ADMIN_ANNOUNCEMENT_ROLES: frozenset[str] = frozenset(
     {"org_owner", "company_admin", "admin", "hr_admin", "hr_manager", "hr"}
 )
-NON_DELEGATED_ENTERPRISE_ROLES: frozenset[str] = frozenset(
-    {
+FULL_MANAGEMENT_ANNOUNCEMENT_ROLES: frozenset[str] = frozenset(
+    ORG_ADMIN_ANNOUNCEMENT_ROLES
+    | {
         "it_admin",
-        "finance_admin",
-        "payroll_admin",
+        "it",
+        "itadmin",
+        "tech_admin",
+        "system_admin",
+        "sysadmin",
         "executive",
+        "exec",
+        "cxo",
         "ceo",
         "cto",
         "cfo",
@@ -74,6 +80,19 @@ NON_DELEGATED_ENTERPRISE_ROLES: frozenset[str] = frozenset(
         "clo",
         "ciso",
         "cio",
+        "chro",
+        "vp",
+        "manager",
+        "mgr",
+        "lead",
+        "team_lead",
+        "dept_manager",
+    }
+)
+NON_DELEGATED_ENTERPRISE_ROLES: frozenset[str] = frozenset(
+    {
+        "finance_admin",
+        "payroll_admin",
         "hr_business_partner",
         "hrbp",
         "legal_admin",
@@ -85,6 +104,13 @@ NON_DELEGATED_ENTERPRISE_ROLES: frozenset[str] = frozenset(
         "intern",
     }
 )
+
+
+def _normalize_role_token(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    return text.replace("-", "_").replace(" ", "_")
 
 
 def _expand_announcement_permission_codes(raw_codes: Iterable[Any] | None) -> set[str]:
@@ -199,7 +225,7 @@ class AnnouncementActor:
 
 
 def _reject_if_super_admin(claims: dict[str, Any]) -> None:
-    raw_role = str(claims.get("role") or "").strip().lower()
+    raw_role = _normalize_role_token(claims.get("role"))
     if claims.get("is_super_admin") is True or raw_role in {"super_admin", "platform_admin", "superadmin"}:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -328,8 +354,9 @@ async def get_announcement_actor(
     user_id = _parse_uuid(claims.get("sub"), "Invalid user identity for announcements access.")
     company_id = _parse_uuid(claims.get("company_id"), "Tenant context required for announcements access.")
 
-    raw_role = str(claims.get("role") or "").strip().lower()
-    op_role = normalize_operational_role(claims) or ""
+    raw_role = _normalize_role_token(claims.get("role"))
+    normalized_claims = {**claims, "role": raw_role} if raw_role else claims
+    op_role = normalize_operational_role(normalized_claims) or ""
 
     employee = (
         await db.execute(
@@ -350,16 +377,21 @@ async def get_announcement_actor(
         )
     ).scalar_one_or_none()
 
-    custom_role_from_emp = (
-        str(employee.role).strip().lower()
+    raw_emp_role = (
+        _normalize_role_token(employee.role)
         if employee and employee.role and str(employee.role).strip()
         else ""
+    )
+    # Employee.role defaults to "employee" on all employee rows; only treat it as an
+    # explicit custom enterprise role override when it is not the generic base default.
+    custom_role_from_emp = (
+        raw_emp_role if raw_emp_role not in {"employee", "intern"} else ""
     )
     custom_claim_role = ""
     for claim_key in ("custom_role_code", "role_code"):
         val = claims.get(claim_key)
         if isinstance(val, str) and val.strip():
-            custom_claim_role = val.strip().lower()
+            custom_claim_role = _normalize_role_token(val)
             break
 
     # Prioritize explicit custom enterprise role (e.g. hr_business_partner, legal_admin) over base enum role
@@ -368,6 +400,18 @@ async def get_announcement_actor(
 
     is_org_admin = (
         (raw_role in ORG_ADMIN_ANNOUNCEMENT_ROLES or op_role in ORG_ADMIN_ANNOUNCEMENT_ROLES)
+        and raw_role not in NON_DELEGATED_ENTERPRISE_ROLES
+        and custom_role_from_emp not in NON_DELEGATED_ENTERPRISE_ROLES
+        and custom_claim_role not in NON_DELEGATED_ENTERPRISE_ROLES
+    )
+
+    is_full_management = is_org_admin or (
+        (
+            raw_role in FULL_MANAGEMENT_ANNOUNCEMENT_ROLES
+            or op_role in FULL_MANAGEMENT_ANNOUNCEMENT_ROLES
+            or custom_role_from_emp in FULL_MANAGEMENT_ANNOUNCEMENT_ROLES
+            or custom_claim_role in FULL_MANAGEMENT_ANNOUNCEMENT_ROLES
+        )
         and raw_role not in NON_DELEGATED_ENTERPRISE_ROLES
         and custom_role_from_emp not in NON_DELEGATED_ENTERPRISE_ROLES
         and custom_claim_role not in NON_DELEGATED_ENTERPRISE_ROLES
@@ -396,20 +440,15 @@ async def get_announcement_actor(
         resolved = set(explicit_claims_perms)
     elif db_perms:
         resolved = set(db_perms)
-    elif is_org_admin:
+    elif is_full_management:
         resolved = set(ANNOUNCEMENT_PERMISSION_SET)
-    elif is_manager_role:
-        if manager is not None and bool(manager.can_manage_announcements):
-            resolved = set(MANAGER_TEAM_MANAGEMENT_PERMISSIONS)
-        else:
-            resolved = set(READ_ONLY_ANNOUNCEMENT_PERMISSIONS)
     else:
-        # All other roles (employee, intern, it_admin, finance_admin, legal_admin,
-        # compliance_officer, ethics_officer, posh_officer, hr_business_partner, executive, etc.)
+        # Non-management roles (employee, intern, finance_admin, legal_admin,
+        # compliance_officer, ethics_officer, posh_officer, hr_business_partner, etc.)
         # receive read & acknowledge only unless explicitly assigned management permissions.
         resolved = set(READ_ONLY_ANNOUNCEMENT_PERMISSIONS)
 
-    team_scoped = bool(is_manager_role and not is_org_admin and (resolved & MANAGEMENT_PERMISSIONS))
+    team_scoped = False
     team_emp_ids: frozenset[uuid.UUID] = frozenset()
     team_user_ids: frozenset[uuid.UUID] = frozenset()
     managed_dept_ids: frozenset[uuid.UUID] = frozenset()
