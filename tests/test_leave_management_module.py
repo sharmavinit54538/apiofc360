@@ -25,7 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.core.exceptions import AppException, BadRequestException, NotFoundException
+from app.core.exceptions import AppException, BadRequestException, ConflictException, NotFoundException
 from app.models.department import Department
 from app.models.employee import Employee
 from app.models.employee_leave_policy import EmployeeLeavePolicy
@@ -228,11 +228,10 @@ async def test_manager_team_scope_enforcement():
     service.repo.get_pending_leave_days_by_type = AsyncMock(return_value=Decimal("0.0"))
     service.check_all_affected_payroll_periods = AsyncMock(return_value=[])
     
-    # Mock the attendance period check and attendance sync
     with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock), \
          patch.object(LeaveService, "_sync_attendance_for_approved_leave", new_callable=AsyncMock), \
          patch("app.services.payroll.arrear_service.ArrearService.create_arrear", new_callable=AsyncMock), \
-         patch("app.attendance.services.validation_service.attendance_period_block_reason", return_value=None):
+         patch("app.services.leave_service.attendance_period_block_reason", return_value=None):
         reviewed = await service.review_leave(
             leave_id=leave.id,
             status="APPROVED",
@@ -277,9 +276,10 @@ async def test_client_total_days_ignored():
     mock_admin_result.scalars.return_value.all.return_value = []
     mock_session.execute = AsyncMock(return_value=mock_admin_result)
 
-    # Mock attendance period check and calculate_leave_duration
+    # Mock attendance period check, calculate_leave_duration, and payroll guard
     with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock), \
-         patch("app.services.leave_service.calculate_leave_duration", new_callable=AsyncMock) as mock_calc:
+         patch("app.services.leave_service.calculate_leave_duration", new_callable=AsyncMock) as mock_calc, \
+         patch("app.services.payroll.legacy_balance_guard.assert_leave_unowned", new_callable=AsyncMock):
         mock_calc.return_value = Decimal("3.0")
         
         # Use future dates to avoid backdating restrictions
@@ -331,7 +331,7 @@ async def test_double_approve_deducts_once():
     )
     service.repo.get_employee_leave_policy_by_type = AsyncMock(return_value=policy)
 
-    with pytest.raises(BadRequestException) as exc_info:
+    with pytest.raises(ConflictException) as exc_info:
         await service.review_leave(
             leave_id=leave.id,
             status="APPROVED",
@@ -339,7 +339,7 @@ async def test_double_approve_deducts_once():
             reviewer_role="hr_admin",
             reviewer_company_id=comp_id,
         )
-    assert "pending state" in exc_info.value.message.lower()
+    assert "already been reviewed" in exc_info.value.message.lower()
     # Used days unchanged
     assert policy.used_days == Decimal("3.0")
 
@@ -371,9 +371,10 @@ async def test_pending_reservation_blocks_overbooking():
     service.repo.get_pending_leave_days_by_type = AsyncMock(return_value=Decimal("7.0"))
     service.check_all_affected_payroll_periods = AsyncMock(return_value=[])
 
-    # Mock attendance period check and calculate_leave_duration
+    # Mock attendance period check, calculate_leave_duration, and payroll guard
     with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock), \
-         patch("app.services.leave_service.calculate_leave_duration", new_callable=AsyncMock) as mock_calc:
+         patch("app.services.leave_service.calculate_leave_duration", new_callable=AsyncMock) as mock_calc, \
+         patch("app.services.payroll.legacy_balance_guard.assert_leave_unowned", new_callable=AsyncMock):
         mock_calc.return_value = Decimal("4.0")
         
         # Requesting 4 days: Available is 10 - 0 - 7 = 3 days. 4 > 3 -> Should fail!
@@ -497,7 +498,8 @@ async def test_cancel_approved_future_leave_refunds_balance():
 
     with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock), \
          patch.object(LeaveService, "_reverse_attendance_for_cancelled_leave", new_callable=AsyncMock), \
-         patch("app.services.payroll.arrear_service.ArrearService.create_arrear", new_callable=AsyncMock):
+         patch("app.services.payroll.arrear_service.ArrearService.create_arrear", new_callable=AsyncMock), \
+         patch("app.services.payroll.legacy_balance_guard.assert_leave_unowned", new_callable=AsyncMock):
         cancelled = await service.cancel_leave(
             leave_id=leave.id,
             caller_user_id=emp.user_id,

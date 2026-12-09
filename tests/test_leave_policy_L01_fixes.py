@@ -51,9 +51,9 @@ def make_user(user_id: uuid.UUID | None = None, company_id: uuid.UUID | None = N
         company_id=company_id,
         name="Test User",
         email=f"test{uuid.uuid4().hex[:8]}@example.com",
-        phone="9876543210",
+        phone=f"9{uuid.uuid4().hex[:9]}",
         password_hash="hash",
-        role=role.upper(),
+        role=role,
         is_active=True,
         is_verified=True,
     )
@@ -524,7 +524,8 @@ class TestBalanceValidation:
         
         with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock), \
              patch.object(LeaveService, "_sync_attendance_for_approved_leave", new_callable=AsyncMock), \
-             patch("app.attendance.services.validation_service.attendance_period_block_reason", return_value=None):
+             patch("app.services.leave_service.attendance_period_block_reason", return_value=None), \
+             patch("app.services.payroll.arrear_service.ArrearService.create_arrear", new_callable=AsyncMock):
             
             reviewed = await service.review_leave(
                 leave_id=leave.id,
@@ -722,7 +723,8 @@ class TestConcurrencySafety:
         
         with patch("app.services.leave_service.assert_attendance_period_editable", new_callable=AsyncMock), \
              patch.object(LeaveService, "_sync_attendance_for_approved_leave", new_callable=AsyncMock), \
-             patch("app.attendance.services.validation_service.attendance_period_block_reason", return_value=None):
+             patch("app.services.leave_service.attendance_period_block_reason", return_value=None), \
+             patch("app.services.payroll.arrear_service.ArrearService.create_arrear", new_callable=AsyncMock):
             
             # First approval
             reviewed1 = await service.review_leave(
