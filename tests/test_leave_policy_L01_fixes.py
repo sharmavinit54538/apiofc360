@@ -74,7 +74,7 @@ def make_employee(
 ) -> Employee:
     emp = Employee(
         id=emp_id or uuid.uuid4(),
-        user_id=user_id or uuid.uuid4(),
+        user_id=user_id,
         company_id=company_id or uuid.uuid4(),
         first_name="John",
         last_name="Doe",

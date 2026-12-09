@@ -155,7 +155,10 @@ class LeavePolicyAssignmentService:
         # Check for existing policy for this leave type and effective date
         existing_stmt = select(EmployeeLeavePolicy).where(
             EmployeeLeavePolicy.employee_id == employee.id,
-            EmployeeLeavePolicy.leave_type == leave_policy.leave_type or leave_policy.name,
+            or_(
+                EmployeeLeavePolicy.leave_type == leave_policy.leave_type,
+                EmployeeLeavePolicy.leave_type == leave_policy.name,
+            ),
             EmployeeLeavePolicy.effective_from == effective_from,
         )
         existing_result = await self.session.execute(existing_stmt)

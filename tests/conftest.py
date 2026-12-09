@@ -5,6 +5,8 @@ import pytest_asyncio
 from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
 
 from app.core.config import settings
+from app.db.database import AsyncSessionLocal, get_db_session
+from app.main import app
 
 USE_REAL_DB = bool(os.getenv("DATABASE_URL") or getattr(settings, "DATABASE_URL", None))
 
@@ -126,3 +128,23 @@ async def db_engine_lifecycle():
     from app.db.database import engine
     yield
     await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db_session():
+    """Provide a real database session for integration tests (PostgreSQL).
+
+    Rolls back all changes after each test to keep tests isolated.
+    Requires DATABASE_URL to be configured (verified at import time).
+    """
+    if not USE_REAL_DB:
+        pytest.skip("DATABASE_URL not configured; real DB tests skipped.")
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+        finally:
+            await session.rollback()
+            await session.close()
+
+
+
