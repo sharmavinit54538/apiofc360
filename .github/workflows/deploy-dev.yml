@@ -55,8 +55,16 @@ jobs:
 
       - name: Run database migrations
         run: |
-          docker compose stop api celery_worker celery_beat || true
-          docker compose run --rm --no-deps api python scripts/run_migrations.py
+          set -euo pipefail
+          CURRENT_REV="$(docker compose run --rm --no-deps api alembic current 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
+          HEAD_REV="$(docker compose run --rm --no-deps api alembic heads 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
+          if [ -n "$CURRENT_REV" ] && [ "$CURRENT_REV" = "$HEAD_REV" ]; then
+            echo "[Deploy] Database already at head ($HEAD_REV). Skipping stop & migration."
+          else
+            echo "[Deploy] Pending migration ($CURRENT_REV -> $HEAD_REV). Stopping app containers..."
+            docker compose stop api celery_worker celery_beat || true
+            docker compose run --rm --no-deps api python scripts/run_migrations.py
+          fi
 
       - name: Restart app containers
         run: docker compose up -d --no-deps api celery_worker celery_beat
