@@ -27,18 +27,17 @@ jobs:
       - name: Sync latest code in workspace
         uses: actions/checkout@v4
 
-      - name: Setup .env
-        env:
-          DEV_ENV: ${{ secrets.DEV_ENV }}
+      - name: Setup .env from server
         run: |
           set -euo pipefail
           umask 077
-          if [ -n "$DEV_ENV" ]; then
-            printf '%s\n' "$DEV_ENV" > .env
-          elif [ -r /root/apiofc360/.env ]; then
+          if [ -r /root/apiofc360/.env ]; then
             cp /root/apiofc360/.env .env
+          elif sudo -n test -f /root/apiofc360/.env 2>/dev/null; then
+            sudo -n cp /root/apiofc360/.env .env
+            sudo -n chown "$(id -u):$(id -g)" .env
           else
-            echo '[Deploy] No readable environment file.' >&2
+            echo '[Deploy] ERROR: /root/apiofc360/.env not found or not readable on server.' >&2
             exit 1
           fi
           docker compose config --quiet
