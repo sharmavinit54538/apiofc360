@@ -230,7 +230,7 @@ async def match_candidates(
         ).scalar_one_or_none()
         resume_text = (doc.raw_text or "").strip() if doc else ""
         if not resume_text:
-            resume_text = (cand.resume_text or cand.cover_letter or "").strip()
+            resume_text = (cand.summary or "").strip()
         if not resume_text and cand.skills:
             resume_text = f"Candidate skills: {', '.join(str(s) for s in cand.skills)}. Experience: {cand.years_experience or 0} years."
         if not resume_text:

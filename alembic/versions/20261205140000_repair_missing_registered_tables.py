@@ -55,6 +55,9 @@ _POST_20261205140000_TABLES = {
     "employee_leave_policy_history",
     "leave_policy_assignment_rules",
     "leave_policy_versions",
+    # Created by 20261209090000 and 20261209150000.
+    "visitor_idempotency_keys",
+    "job_requisition_approval_history",
 }
 
 

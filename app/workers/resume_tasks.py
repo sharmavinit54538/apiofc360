@@ -215,7 +215,7 @@ async def _batch_screen_async(
                 ).scalar_one_or_none()
                 resume_text = (doc.raw_text or "").strip() if doc else ""
                 if not resume_text:
-                    resume_text = (cand.resume_text or "").strip()
+                    resume_text = (cand.summary or "").strip()
                 if not resume_text:
                     failed_count += 1
                     continue

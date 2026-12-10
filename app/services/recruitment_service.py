@@ -2428,6 +2428,11 @@ class RecruitmentService:
                 return existing_idem, False
 
         prev_status = (req.status or "").upper()
+        if prev_status == "CONVERTED":
+            raise ConflictException(
+                message="All approved vacancies on this requisition have already been converted into jobs.",
+                code="REQUISITION_HEADCOUNT_EXHAUSTED",
+            )
         if prev_status not in {"APPROVED", "PARTIALLY_FILLED"}:
             raise AppException(
                 message=f"Requisition must be APPROVED or PARTIALLY_FILLED before converting to a job (current status: {prev_status}).",
@@ -2608,6 +2613,9 @@ class RecruitmentService:
             await self.session.rollback()
             logger.exception("convert_requisition_to_job: db error", exc_info=exc)
             raise DatabaseException() from exc
+        except Exception:
+            await self.session.rollback()
+            raise
 
     async def approve_requisition(
         self,
