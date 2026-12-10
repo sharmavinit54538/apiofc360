@@ -657,24 +657,34 @@ async def google_auth(
 
     effective_role = user.role.value if hasattr(user.role, "value") else str(user.role)
 
-    # Safely resolve company name without triggering lazy-load errors
     company_name = None
+    company_profile = None
     if getattr(user, "company", None):
         try:
             company_name = user.company.name
+            company_profile = getattr(user.company, "company_profile", None)
         except Exception:
             company_name = None
 
-    if not company_name and user.company_id:
+    if (not company_name or company_profile is None) and user.company_id:
         try:
             from sqlalchemy import select
             from app.models.company import Company
             comp_res = await auth_service.session.execute(
-                select(Company.name).where(Company.id == user.company_id).execution_options(bypass_tenant=True)
+                select(Company.name, Company.company_profile).where(Company.id == user.company_id).execution_options(bypass_tenant=True)
             )
-            company_name = comp_res.scalar_one_or_none()
+            comp_row = comp_res.first() if hasattr(comp_res, "first") else None
+            if comp_row is not None:
+                company_name = company_name or comp_row[0]
+                if company_profile is None:
+                    company_profile = comp_row[1]
         except Exception:
-            company_name = None
+            company_name = company_name or None
+
+    from app.services.company_branding_storage import missing_required_onboarding_fields
+    oauth_onboarding_done = bool(getattr(user, "onboarding_completed", False))
+    if str(effective_role).lower() == "hr_admin" and missing_required_onboarding_fields(company_profile):
+        oauth_onboarding_done = False
 
     user_data = UserLoginPublic(
         id=user.id,
@@ -686,7 +696,7 @@ async def google_auth(
         email_verified=bool(user.is_verified),
         account_status=str(getattr(user, "account_status", "ACTIVE") or "ACTIVE"),
         must_change_password=bool(getattr(user, "must_change_password", False)),
-        onboarding_completed=bool(getattr(user, "onboarding_completed", False)) if (settings.ENABLE_ONBOARDING_FLOW or str(effective_role).lower() == "hr_admin") else True,
+        onboarding_completed=oauth_onboarding_done if (settings.ENABLE_ONBOARDING_FLOW or str(effective_role).lower() == "hr_admin") else True,
         company_id=user.company_id,
         company_name=company_name,
     )
@@ -777,16 +787,34 @@ async def github_auth(
         except Exception:
             company_name = None
 
-    if not company_name and user.company_id:
+    company_name = None
+    company_profile = None
+    if getattr(user, "company", None):
+        try:
+            company_name = user.company.name
+            company_profile = getattr(user.company, "company_profile", None)
+        except Exception:
+            company_name = None
+
+    if (not company_name or company_profile is None) and user.company_id:
         try:
             from sqlalchemy import select
             from app.models.company import Company
             comp_res = await auth_service.session.execute(
-                select(Company.name).where(Company.id == user.company_id).execution_options(bypass_tenant=True)
+                select(Company.name, Company.company_profile).where(Company.id == user.company_id).execution_options(bypass_tenant=True)
             )
-            company_name = comp_res.scalar_one_or_none()
+            comp_row = comp_res.first() if hasattr(comp_res, "first") else None
+            if comp_row is not None:
+                company_name = company_name or comp_row[0]
+                if company_profile is None:
+                    company_profile = comp_row[1]
         except Exception:
-            company_name = None
+            company_name = company_name or None
+
+    from app.services.company_branding_storage import missing_required_onboarding_fields
+    github_onboarding_done = bool(getattr(user, "onboarding_completed", False))
+    if str(effective_role).lower() == "hr_admin" and missing_required_onboarding_fields(company_profile):
+        github_onboarding_done = False
 
     user_data = UserLoginPublic(
         id=user.id,
@@ -798,7 +826,7 @@ async def github_auth(
         email_verified=bool(user.is_verified),
         account_status=str(getattr(user, "account_status", "ACTIVE") or "ACTIVE"),
         must_change_password=bool(getattr(user, "must_change_password", False)),
-        onboarding_completed=bool(getattr(user, "onboarding_completed", False)) if (settings.ENABLE_ONBOARDING_FLOW or str(effective_role).lower() == "hr_admin") else True,
+        onboarding_completed=github_onboarding_done if (settings.ENABLE_ONBOARDING_FLOW or str(effective_role).lower() == "hr_admin") else True,
         company_id=user.company_id,
         company_name=company_name,
     )

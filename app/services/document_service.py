@@ -864,7 +864,12 @@ class DocumentService:
             return TemplateResponse.model_validate(template)
         except IntegrityError as exc:
             await self.session.rollback()
-            if "uq_document_templates_name" in str(exc).lower():
+            err_str = str(exc).lower()
+            if (
+                "uq_document_templates_name" in err_str
+                or "uq_document_templates_company_name" in err_str
+                or "uq_document_templates_global_name" in err_str
+            ):
                 raise AppException(
                     message=f"A document template named '{payload.name}' already exists.",
                     status_code=status.HTTP_409_CONFLICT,
