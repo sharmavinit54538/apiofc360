@@ -53,8 +53,13 @@ jobs:
       - name: Build new Docker image with new git hash
         run: docker compose build api
 
+      - name: Run database migrations
+        run: |
+          docker compose stop api celery_worker celery_beat || true
+          docker compose run --rm --no-deps api python scripts/run_migrations.py
+
       - name: Restart app containers
-        run: docker compose up -d --no-deps api
+        run: docker compose up -d --no-deps api celery_worker celery_beat
 
       - name: Health check
         run: |
@@ -82,7 +87,7 @@ jobs:
           set -euo pipefail
           if docker image inspect "apiofc360-app:rollback-${GITHUB_RUN_ID}" >/dev/null 2>&1; then
             docker tag "apiofc360-app:rollback-${GITHUB_RUN_ID}" "apiofc360-app:latest"
-            docker compose up -d --no-deps api
+            docker compose up -d --no-deps api celery_worker celery_beat
           fi
 
       - name: Clean up old images
