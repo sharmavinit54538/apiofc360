@@ -102,6 +102,19 @@ class HRAdminProfileInput(OnboardingRequestModel):
         validation_alias=AliasChoices("profile_photo_url", "profilePhotoUrl", "profile_photo", "profilePhoto", "photo", "avatar"),
         description="Profile photo URL",
     )
+    hr_signature_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "hr_signature_url",
+            "hrSignatureUrl",
+            "hr_signature",
+            "hrSignature",
+            "signature_url",
+            "signatureUrl",
+            "signature",
+        ),
+        description="HR Admin signature image URL or data URL",
+    )
 
     @field_validator("phone_number")
     @classmethod
@@ -122,6 +135,7 @@ class HRAdminProfileResponse(BaseModel):
     phone_number: str
     job_title: str
     profile_photo_url: str | None = None
+    hr_signature_url: str | None = None
     organization_id: str | None = None
 
 

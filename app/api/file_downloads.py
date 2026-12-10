@@ -57,10 +57,10 @@ async def get_company_branding_image(
     claims: Annotated[dict, Depends(get_current_user_claims)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ):
-    if kind not in {"logo", "stamp"}:
+    if kind not in {"logo", "stamp", "signature"}:
         raise HTTPException(status_code=404, detail="Branding image not found.")
-    if kind == "stamp" and str(claims.get("role") or "").lower() not in {"super_admin", "hr_admin", "hr_manager", "company_admin"}:
-        raise HTTPException(status_code=403, detail="Official seal access required.")
+    if kind in {"stamp", "signature"} and str(claims.get("role") or "").lower() not in {"super_admin", "hr_admin", "hr_manager", "company_admin"}:
+        raise HTTPException(status_code=403, detail="Official seal or signature access required.")
     company_id = _get_company_id_from_claims(claims)
     if not company_id:
         raise HTTPException(status_code=403, detail="No company association found.")

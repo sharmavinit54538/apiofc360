@@ -462,6 +462,15 @@ class HRAdminOnboardingService:
             or getattr(user, "avatar_url", None)
         )
 
+        from app.services.company_branding_storage import branding_reference
+        comp_prof = (company_for_profile.company_profile or {}) if company_for_profile else {}
+        has_signature = branding_reference(comp_prof, "signature") is not None
+        hr_signature_url = (
+            "/api/v1/files/company-branding/signature"
+            if has_signature
+            else snapshot.get("hr_signature_url") or comp_prof.get("hr_signature_url")
+        )
+
         return HRAdminProfileResponse(
             first_name=first_name,
             last_name=last_name,
@@ -469,6 +478,7 @@ class HRAdminOnboardingService:
             phone_number=user.phone or "",
             job_title=designation,
             profile_photo_url=photo_url,
+            hr_signature_url=hr_signature_url,
             organization_id=str(company_id) if company_id else None,
         )
 
@@ -524,9 +534,16 @@ class HRAdminOnboardingService:
                 emp.profile_photo_url = payload.profile_photo_url
             if not emp.company_id:
                 emp.company_id = company_id
+        # Process base64 data URL for HR signature if provided
+        resolved_signature_url = payload.hr_signature_url
+        if resolved_signature_url and resolved_signature_url.startswith("data:"):
+            resolved_signature_url = _process_data_url_image(resolved_signature_url, "hr_signature")
+
         # Update snapshot on company
         company = await self.get_company(company_id)
         prof = company.company_profile or {}
+        existing_admin_prof = prof.get("admin_profile") if isinstance(prof.get("admin_profile"), dict) else {}
+        final_signature_ref = resolved_signature_url or existing_admin_prof.get("hr_signature_url") or prof.get("hr_signature_url")
         prof["admin_profile"] = {
             "first_name": clean_first,
             "last_name": clean_last,
@@ -534,7 +551,11 @@ class HRAdminOnboardingService:
             "phone_number": clean_phone,
             "job_title": payload.job_title,
             "profile_photo_url": payload.profile_photo_url,
+            "hr_signature_url": final_signature_ref,
         }
+        if final_signature_ref:
+            prof["hr_signature_url"] = final_signature_ref
+            prof["signature_url"] = final_signature_ref
         company.company_profile = prof
         flag_modified(company, "company_profile")
 
@@ -543,6 +564,8 @@ class HRAdminOnboardingService:
 
         await self.session.commit()
 
+        from app.services.company_branding_storage import branding_reference
+        has_signature = branding_reference(prof, "signature") is not None
         return HRAdminProfileResponse(
             first_name=clean_first,
             last_name=clean_last,
@@ -550,6 +573,7 @@ class HRAdminOnboardingService:
             phone_number=clean_phone,
             job_title=payload.job_title or "HR Admin",
             profile_photo_url=payload.profile_photo_url,
+            hr_signature_url="/api/v1/files/company-branding/signature" if has_signature else final_signature_ref,
             organization_id=str(company_id),
         )
 

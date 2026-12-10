@@ -13,13 +13,15 @@ def upload_root() -> Path:
 
 
 def branding_file(reference: str | None, kind: str) -> Path | None:
-    if not reference or kind not in {"logo", "stamp"}:
+    if not reference or kind not in {"logo", "stamp", "signature"}:
         return None
     path = urlsplit(reference).path
     if kind == "logo":
         allowed = ("uploads/logos/", "uploads/onboarding/company_logo/", "uploads/onboarding/companylogo/")
-    else:
+    elif kind == "stamp":
         allowed = ("uploads/onboarding/company_stamp/", "uploads/onboarding/companystamp/")
+    else:
+        allowed = ("uploads/onboarding/hr_signature/", "uploads/onboarding/hrsignature/", "uploads/signatures/")
     relative = path.lstrip("/")
     if not any(relative.startswith(prefix) for prefix in allowed):
         return None
@@ -31,8 +33,19 @@ def branding_file(reference: str | None, kind: str) -> Path | None:
 
 
 def branding_reference(profile: dict, kind: str) -> str | None:
-    keys = ("company_logo_url", "company_logo", "logo_url", "logoUrl", "logo") if kind == "logo" else ("company_stamp_url", "company_stamp", "stamp_url", "stampUrl", "stamp")
-    return next((str(profile[key]) for key in keys if profile.get(key)), None)
+    if kind == "logo":
+        keys = ("company_logo_url", "company_logo", "logo_url", "logoUrl", "logo")
+    elif kind == "stamp":
+        keys = ("company_stamp_url", "company_stamp", "stamp_url", "stampUrl", "stamp")
+    else:
+        keys = ("hr_signature_url", "hr_signature", "signature_url", "signatureUrl", "signature", "digital_signature_url")
+    val = next((str(profile[key]) for key in keys if profile.get(key)), None)
+    if val:
+        return val
+    if kind == "signature" and isinstance(profile.get("admin_profile"), dict):
+        admin_prof = profile["admin_profile"]
+        return next((str(admin_prof[key]) for key in keys if admin_prof.get(key)), None)
+    return None
 
 
 def branding_bytes(profile: dict, kind: str) -> bytes | None:
