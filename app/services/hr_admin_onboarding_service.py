@@ -264,19 +264,27 @@ class HRAdminOnboardingService:
         point) and it means we never need to reject a legitimate save with a 409
         just because a stale flag column had not been flipped yet.
         """
+        from app.services.company_branding_storage import missing_required_onboarding_fields
         company = await self.session.scalar(
             select(Company).where(Company.id == progress.company_id)
         )
+        missing_fields: list[str] = []
         if company is not None:
             profile = company.company_profile or {}
-            progress.company_completed = bool(progress.company_completed) or bool(profile)
-            if company.onboarding_completed:
+            missing_fields = missing_required_onboarding_fields(profile)
+            has_company_required = bool(profile) and ("cin" not in missing_fields and "gst_number" not in missing_fields)
+            progress.company_completed = has_company_required
+            if company.onboarding_completed and not missing_fields:
                 progress.onboarding_completed = True
+            elif missing_fields:
+                progress.onboarding_completed = False
 
         if progress.user_id:
             admin = await self.session.scalar(select(User).where(User.id == progress.user_id))
-            if admin is not None and (admin.name or "").strip():
+            if admin is not None and (admin.name or "").strip() and "hr_signature" not in missing_fields:
                 progress.admin_completed = True
+            elif "hr_signature" in missing_fields:
+                progress.admin_completed = False
 
         settings_exists = await self.session.scalar(
             select(func.count(CompanySettings.id)).where(
@@ -344,9 +352,6 @@ class HRAdminOnboardingService:
         elif not (progress.departments_completed and progress.designations_completed):
             derived_step = 4
             derived_status = "in_progress"
-        elif not progress.employees_invited:
-            derived_step = 5
-            derived_status = "in_progress"
         else:
             derived_step = 6
             derived_status = "in_progress"
@@ -355,7 +360,13 @@ class HRAdminOnboardingService:
             persisted_step = int(progress.current_step or 0)
         except (TypeError, ValueError):
             persisted_step = 0
-        progress.current_step = 7 if progress.onboarding_completed else max(derived_step, persisted_step, 1)
+        if progress.onboarding_completed:
+            progress.current_step = 7
+        elif persisted_step >= 7:
+            # Previously completed workspace now missing newly required fields -> jump to first incomplete step
+            progress.current_step = derived_step
+        else:
+            progress.current_step = max(derived_step, persisted_step, 1)
 
         persisted_status = progress.status if progress.status in self._STATUS_RANK else "not_started"
         if self._STATUS_RANK[derived_status] > self._STATUS_RANK[persisted_status]:
@@ -1668,7 +1679,8 @@ class HRAdminOnboardingService:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot activate another organization.")
         progress = await self.get_or_create_progress(company_id, user_id)
 
-        # Idempotency check: if already completed, return immediately without duplicating records
+        await self._recompute_completion_evidence(progress)
+        # Idempotency check: if already completed and all required fields exist, return immediately
         if progress.onboarding_completed and company.onboarding_completed:
             logger.info("complete_onboarding called on already completed organization: %s", company_id)
             return {
@@ -1683,7 +1695,7 @@ class HRAdminOnboardingService:
         await self._recompute_completion_evidence(progress)
         required_flags = (
             "company_completed", "admin_completed", "hr_completed",
-            "departments_completed", "designations_completed", "employees_invited",
+            "departments_completed", "designations_completed",
         )
         missing = [flag for flag in required_flags if not getattr(progress, flag)]
         if missing:
@@ -1852,6 +1864,7 @@ class HRAdminOnboardingService:
         """Get all saved progress and wizard data."""
         company = await self.get_company(company_id)
         progress = await self.get_or_create_progress(company_id, user_id)
+        await self._recompute_completion_evidence(progress)
         await self._refresh_state(progress, company)
 
         admin = await self.get_admin_profile(user_id, company_id)

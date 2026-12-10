@@ -210,7 +210,25 @@ async def _resolve_user_login_profile(session: AsyncSession, user: Any) -> UserL
     if user_role_str == "super_admin":
         onboarding_completed = True
     elif user_role_str == "hr_admin":
-        if getattr(user, "company", None) and getattr(user.company, "onboarding_completed", False) and not user.onboarding_completed:
+        from app.services.company_branding_storage import missing_required_onboarding_fields
+        comp_profile = getattr(getattr(user, "company", None), "company_profile", None)
+        comp_onboarded = bool(getattr(getattr(user, "company", None), "onboarding_completed", False))
+        if comp_profile is None and getattr(user, "company_id", None):
+            try:
+                from sqlalchemy import select
+                from app.models.company import Company
+                comp_res = await session.execute(
+                    select(Company.onboarding_completed, Company.company_profile)
+                    .where(Company.id == user.company_id)
+                    .execution_options(bypass_tenant=True)
+                )
+                comp_row = comp_res.first() if hasattr(comp_res, "first") else None
+                if comp_row is not None:
+                    comp_onboarded = bool(comp_row[0])
+                    comp_profile = comp_row[1]
+            except Exception:
+                comp_profile = None
+        if comp_onboarded and not user.onboarding_completed and not missing_required_onboarding_fields(comp_profile):
             try:
                 user.onboarding_completed = True
                 user.onboarding_step = 7
@@ -218,7 +236,7 @@ async def _resolve_user_login_profile(session: AsyncSession, user: Any) -> UserL
                 await session.commit()
             except Exception as err:
                 logger.warning("Failed to sync admin onboarding status: %s", err)
-        onboarding_completed = bool(getattr(user, "onboarding_completed", False))
+        onboarding_completed = bool(getattr(user, "onboarding_completed", False)) and not missing_required_onboarding_fields(comp_profile)
     elif user_role_str == "employee":
         onboarding_completed = bool(getattr(user, "onboarding_completed", False))
         try:

@@ -6,7 +6,7 @@ from datetime import date, datetime
 from typing import Any
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.services.document_categories import CANONICAL_CATEGORIES
 
@@ -237,9 +237,18 @@ class CompanyDocumentResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class TemplateCreate(BaseModel):
-    name: str = Field(..., min_length=1, max_length=150)
+    name: str = Field(
+        ...,
+        min_length=1,
+        max_length=150,
+        validation_alias=AliasChoices("name", "title"),
+    )
     description: str | None = None
-    template_body: str = Field(..., min_length=1)
+    template_body: str = Field(
+        ...,
+        min_length=1,
+        validation_alias=AliasChoices("template_body", "content", "body", "template_text"),
+    )
 
 
 class TemplateResponse(BaseModel):

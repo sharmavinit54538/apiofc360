@@ -13,7 +13,7 @@ from typing import Any
 
 from fastapi import Depends, UploadFile, status
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -862,6 +862,15 @@ class DocumentService:
             )
             await self.session.commit()
             return TemplateResponse.model_validate(template)
+        except IntegrityError as exc:
+            await self.session.rollback()
+            if "uq_document_templates_name" in str(exc).lower():
+                raise AppException(
+                    message=f"A document template named '{payload.name}' already exists.",
+                    status_code=status.HTTP_409_CONFLICT,
+                ) from exc
+            logger.exception("create_template: integrity error", exc_info=exc)
+            raise DatabaseException() from exc
         except SQLAlchemyError as exc:
             await self.session.rollback()
             logger.exception("create_template: db error", exc_info=exc)

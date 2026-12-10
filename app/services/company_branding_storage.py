@@ -53,6 +53,21 @@ def branding_bytes(profile: dict, kind: str) -> bytes | None:
     return path.read_bytes() if path and path.is_file() else None
 
 
+def missing_required_onboarding_fields(profile: dict | None) -> list[str]:
+    """Return required HR Admin onboarding fields missing from company_profile."""
+    prof = profile if isinstance(profile, dict) else {}
+    missing: list[str] = []
+    cin = str(prof.get("cin") or prof.get("cin_number") or prof.get("cinNumber") or "").strip()
+    gst = str(prof.get("gst_number") or prof.get("gstNumber") or prof.get("gst") or prof.get("gstin") or "").strip()
+    if not cin:
+        missing.append("cin")
+    if not gst:
+        missing.append("gst_number")
+    if not branding_reference(prof, "signature"):
+        missing.append("hr_signature")
+    return missing
+
+
 def pdf_branding(company) -> dict:
     """Read only the authenticated tenant's stored image bytes for PDF rendering."""
     profile = company.company_profile or {}

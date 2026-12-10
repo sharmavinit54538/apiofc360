@@ -67,11 +67,13 @@ class AccountService:
 
             company_name = None
             company_onboarding_completed = False
+            company_profile = None
             loaded_company = user.__dict__.get("company") if hasattr(user, "__dict__") else getattr(user, "company", None)
             if loaded_company is not None:
                 try:
                     company_name = getattr(loaded_company, "name", None)
                     company_onboarding_completed = bool(getattr(loaded_company, "onboarding_completed", False))
+                    company_profile = getattr(loaded_company, "company_profile", None)
                 except Exception:
                     company_name = None
             elif getattr(user, "company_id", None):
@@ -79,7 +81,7 @@ class AccountService:
                     from sqlalchemy import select
                     from app.models.company import Company
                     comp_res = await self.session.execute(
-                        select(Company.name, Company.onboarding_completed)
+                        select(Company.name, Company.onboarding_completed, Company.company_profile)
                         .where(Company.id == user.company_id)
                         .execution_options(bypass_tenant=True)
                     )
@@ -87,16 +89,21 @@ class AccountService:
                     if comp_row is not None:
                         company_name = comp_row[0]
                         company_onboarding_completed = bool(comp_row[1])
+                        company_profile = comp_row[2]
                 except Exception:
                     company_name = None
 
-            if user.role in ("super_admin", "hr_admin") and company_onboarding_completed and not user.onboarding_completed:
+            from app.services.company_branding_storage import missing_required_onboarding_fields
+            missing_hr_fields = missing_required_onboarding_fields(company_profile)
+            if user.role in ("super_admin", "hr_admin") and company_onboarding_completed and not user.onboarding_completed and (user.role == "super_admin" or not missing_hr_fields):
                 user.onboarding_completed = True
                 user.onboarding_step = 7
                 self.session.add(user)
                 await self.session.commit()
 
             onboarding_completed = user.onboarding_completed
+            if str(user.role.value if hasattr(user.role, "value") else user.role).lower() == "hr_admin" and missing_hr_fields:
+                onboarding_completed = False
             if user.role == "employee":
                 from sqlalchemy import select
                 from app.models.employee import Employee

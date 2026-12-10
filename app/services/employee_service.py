@@ -1589,7 +1589,7 @@ class EmployeeService:
                     company_id=target_company_id,
                     employee_id=employee_uuid,
                     cutoff_date=emp_today,
-                    reason=reason or "Employee deactivated",
+                    reason="Employee deactivated",
                     actor_user_id=admin_id,
                 )
 
@@ -1866,7 +1866,7 @@ class EmployeeService:
                     company_id=target_company_id,
                     employee_id=employee_uuid,
                     cutoff_date=emp_today,
-                    reason=reason or "Employee deactivated",
+                    reason="Employee deactivated",
                     actor_user_id=admin_id,
                 )
 
