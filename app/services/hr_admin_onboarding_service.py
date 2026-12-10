@@ -1663,16 +1663,12 @@ class HRAdminOnboardingService:
         )
         missing = [flag for flag in required_flags if not getattr(progress, flag)]
         if missing:
-            # Activation is the HR Admin's explicit decision on the "Review &
-            # Activate" screen, so it is never hard-blocked here: an organization
-            # may legitimately go live before inviting employees (that step is
-            # skippable) or before adding designations.  The gaps are surfaced in
-            # the response payload and in the audit log instead of a 409, which
-            # used to make the call non-idempotent from the client's point of view.
-            logger.warning(
-                "workspace_activation_with_incomplete_steps company_id=%s missing=%s",
-                company_id,
-                ",".join(missing),
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "message": "Complete the required onboarding steps before activating the workspace.",
+                    "missing_steps": missing,
+                },
             )
 
         now = datetime.now(timezone.utc)
