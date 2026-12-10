@@ -58,6 +58,7 @@ from app.api.documents import router as documents_router
 from app.api.templates import router as templates_router
 from app.api.branches import router as branches_router
 from app.api.announcements import router as announcements_router
+from app.api.activity_feed import router as activity_feed_router
 from app.api.news import router as news_router
 from app.api.events import router as events_router
 from app.api.polls import router as polls_router
@@ -208,6 +209,7 @@ def get_v1_router() -> APIRouter:
         templates_router,
         branches_router,
         announcements_router,
+        activity_feed_router,
         news_router,
         events_router,
         polls_router,

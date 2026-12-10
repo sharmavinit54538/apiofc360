@@ -1567,16 +1567,19 @@ class EmployeeService:
                     if not u_chk.scalar_one_or_none():
                         audit_user_id = None
 
-                audit_log = AuditLog(
-                    id=uuid.uuid4(),
+                from app.services.activity_feed_service import record_activity
+                await record_activity(
+                    self.session,
+                    company_id=company_id or employee.company_id,
+                    action="EMPLOYEE_UPDATED",
                     user_id=audit_user_id,
-                    company_id=company_id,
-                    action="Employee Updated",
-                    details=f"Updated employee {employee_uuid}. Changed fields: {', '.join(changed_fields)}",
+                    entity_type="employee",
+                    entity_id=str(employee_uuid),
+                    details=f"Changed fields: {', '.join(changed_fields)}",
+                    metadata={"changed_fields": changed_fields},
                     ip_address=ip_address,
                     user_agent=user_agent,
                 )
-                self.session.add(audit_log)
 
             target_company_id = company_id or employee.company_id
             if target_company_id is not None:
