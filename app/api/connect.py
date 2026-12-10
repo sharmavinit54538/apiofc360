@@ -1534,7 +1534,7 @@ async def _authorize_ws_room_access(
 
     from app.repositories.connect_repository import ConnectRepository
 
-    is_admin = role_hint.lower() in {"super_admin", "hr_admin", "it_admin"}
+    is_admin = role_hint.lower() in {"hr_admin", "it_admin"}
     async with AsyncSessionLocal() as session:
         repo = ConnectRepository(session)
         if prefix == "channel":
@@ -1555,6 +1555,19 @@ async def _authorize_ws_room_access(
     return False
 
 
+def _is_allowed_ws_origin(origin: str | None) -> bool:
+    """Validate WebSocket Origin header against configured allowed origins to prevent CSWSH."""
+    if not origin:
+        return True
+    from app.core.config import settings
+
+    allowed = set(settings.CORS_ORIGINS + settings.BACKEND_CORS_ORIGINS + settings.ALLOWED_ORIGINS)
+    if settings.ENVIRONMENT.lower() not in {"production", "prod", "staging"}:
+        allowed.update(settings.DEV_CORS_ORIGINS)
+    normalized_origin = origin.strip().rstrip("/").lower()
+    return any(str(a).strip().rstrip("/").lower() == normalized_origin for a in allowed if a)
+
+
 @router.websocket("/ws")
 async def connect_websocket(
     websocket: WebSocket,
@@ -1567,6 +1580,12 @@ async def connect_websocket(
     2. Sec-WebSocket-Protocol: bearer, <token> (browser WebSocket API) or Bearer <token>
     3. Query parameter ?token=... (deprecated, not recommended for production)
     """
+    origin = websocket.headers.get("origin") or websocket.headers.get("Origin")
+    if not _is_allowed_ws_origin(origin):
+        logger.warning("WebSocket connection rejected due to disallowed origin: %s", origin)
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Origin not allowed.")
+        return
+
     auth_token = None
     selected_subprotocol: str | None = None
 
@@ -1628,6 +1647,21 @@ async def connect_websocket(
     user_role_claim = str(claims.get("role") or "")
     user_display_name = str(claims.get("name") or "")
 
+    # Verify user is still active in DB and use current DB role
+    try:
+        async with AsyncSessionLocal() as session:
+            db_user = await session.get(User, user_id)
+            if not db_user or not getattr(db_user, "is_active", True):
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Account is inactive.")
+                return
+            db_role = getattr(db_user.role, "value", str(db_user.role)) if getattr(db_user, "role", None) else ""
+            if db_role:
+                user_role_claim = db_role
+            if getattr(db_user, "name", None):
+                user_display_name = str(db_user.name)
+    except Exception as db_err:
+        logger.debug("WebSocket user status check notice: %s", db_err)
+
     ws_manager = get_connect_ws_manager()
     if selected_subprotocol:
         await websocket.accept(subprotocol=selected_subprotocol)
@@ -1638,7 +1672,18 @@ async def connect_websocket(
     try:
         while True:
             try:
-                data = await websocket.receive_json()
+                raw_text = await websocket.receive_text()
+                if len(raw_text.encode("utf-8")) > 65536:
+                    await websocket.send_json({
+                        "type": "error",
+                        "event": "error",
+                        "code": "PAYLOAD_TOO_LARGE",
+                        "message": "WebSocket payload exceeds maximum allowed size (64 KB).",
+                        "success": False,
+                    })
+                    continue
+                import json as _json
+                data = _json.loads(raw_text)
             except Exception:
                 try:
                     await websocket.send_json({
