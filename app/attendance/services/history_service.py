@@ -79,6 +79,12 @@ class AttendanceHistoryService:
             return {
                 "checked_in": False,
                 "checked_out": False,
+                "can_check_in": True,
+                "can_check_out": False,
+                "sessions": [],
+                "session_count": 0,
+                "active_session": None,
+                "total_worked_minutes": 0.0,
                 "check_in_time": None,
                 "check_out_time": None,
                 "working_hours": None,
@@ -101,6 +107,48 @@ class AttendanceHistoryService:
         # Check break details
         break_summary = await self.break_service.get_break_summary(record.id)
 
+        # Fetch sessions for multi-session visibility
+        sessions_list = await self.repo.get_sessions_for_attendance(record.id)
+        serialized_sessions = [
+            {
+                "id": str(s.id),
+                "session_number": s.session_number,
+                "check_in_time": s.check_in_time.isoformat() if s.check_in_time else None,
+                "check_out_time": s.check_out_time.isoformat() if s.check_out_time else None,
+                "duration_minutes": s.duration_minutes,
+            }
+            for s in sessions_list
+        ]
+        open_session_obj = next((s for s in sessions_list if s.check_out_time is None), None)
+        active_session_dict = (
+            {
+                "id": str(open_session_obj.id),
+                "session_number": open_session_obj.session_number,
+                "check_in_time": open_session_obj.check_in_time.isoformat() if open_session_obj.check_in_time else None,
+            }
+            if open_session_obj is not None
+            else None
+        )
+        has_open_session = open_session_obj is not None or record.check_out_time is None
+
+        from app.attendance.services.policy_service import get_multi_session_policy
+        from app.models.company import Company
+        company = await self.db.get(Company, employee.company_id) if employee.company_id else None
+        allow_multiple, max_sessions = get_multi_session_policy(company)
+        can_check_in = (not has_open_session) and allow_multiple and (len(sessions_list) < max_sessions)
+        can_check_out = has_open_session
+
+        if sessions_list:
+            closed_mins = sum(
+                float(s.duration_minutes or 0.0)
+                for s in sessions_list
+                if s.check_out_time is not None
+            )
+            total_break_mins = float(break_summary.get("total_break_minutes") or 0.0)
+            total_worked_minutes = round(max(0.0, closed_mins - total_break_mins), 2)
+        else:
+            total_worked_minutes = round(max(0.0, float(record.working_hours or 0.0) * 60.0), 2)
+
         checked_out = record.check_out_time is not None
         msg = "You have not checked in yet today."
         if record.check_in_time:
@@ -118,6 +166,12 @@ class AttendanceHistoryService:
         return {
             "checked_in": True,
             "checked_out": checked_out,
+            "can_check_in": can_check_in,
+            "can_check_out": can_check_out,
+            "sessions": serialized_sessions,
+            "session_count": len(serialized_sessions),
+            "active_session": active_session_dict,
+            "total_worked_minutes": total_worked_minutes,
             "check_in_time": record.check_in_time,
             "check_out_time": record.check_out_time,
             "working_hours": record.working_hours,

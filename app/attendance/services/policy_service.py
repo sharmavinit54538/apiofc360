@@ -20,6 +20,20 @@ async def requires_daily_face(db: AsyncSession, company_id: uuid.UUID) -> bool:
     return config.get("daily_face_verification_required", True) is not False
 
 
+def get_multi_session_policy(company: Company | None) -> tuple[bool, int]:
+    """Return (allow_multiple_checkins, max_sessions_per_day) from company hr_settings."""
+    if company is None:
+        return True, 5
+    config = (company.hr_settings or {}).get("hr_config") or {}
+    allow_multiple = config.get("allow_multiple_checkins", True) is not False
+    raw_max = config.get("max_sessions_per_day", 5)
+    try:
+        max_sessions = max(1, int(raw_max))
+    except (TypeError, ValueError):
+        max_sessions = 5
+    return allow_multiple, max_sessions
+
+
 def validate_biometric_evidence(image: str | None, distance: float, liveness: float) -> None:
     """Never label an attendance row verified with incomplete provider evidence."""
     if (not image or not math.isfinite(distance) or not 0 <= distance <= 0.50

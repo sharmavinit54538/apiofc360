@@ -905,31 +905,33 @@ class LeaveService:
                 raise ConflictException(message="Leave dates overlap an active request.", code="LEAVE_DATE_OVERLAP") from None
             raise
 
-        # Notify approving manager
+        await self.session.commit()
+
+        # Notify approving manager (non-critical post-commit side effect)
         emp = await self.session.get(Employee, employee_id)
         if emp and emp.company_id:
             from app.services import notification_service
             from app.models.user import User
 
-            manager_user_id = None
-            mgr_id = emp.reporting_manager_id or emp.manager_id
-            if mgr_id:
-                mgr = await self.session.get(Employee, mgr_id)
-                if mgr and mgr.user_id:
-                    manager_user_id = mgr.user_id
+            try:
+                manager_user_id = None
+                mgr_id = emp.reporting_manager_id or emp.manager_id
+                if mgr_id:
+                    mgr = await self.session.get(Employee, mgr_id)
+                    if mgr and mgr.user_id:
+                        manager_user_id = mgr.user_id
 
-            recipient_ids = [manager_user_id] if manager_user_id else []
-            if not recipient_ids:
-                admin_res = await self.session.execute(
-                    select(User.id).where(
-                        User.company_id == emp.company_id,
-                        User.role.in_(["hr_admin", "manager"]),
-                    ).limit(5)
-                )
-                recipient_ids = list(admin_res.scalars().all())
+                recipient_ids = [manager_user_id] if manager_user_id else []
+                if not recipient_ids:
+                    admin_res = await self.session.execute(
+                        select(User.id).where(
+                            User.company_id == emp.company_id,
+                            User.role.in_(["hr_admin", "manager"]),
+                        ).limit(5)
+                    )
+                    recipient_ids = list(admin_res.scalars().all())
 
-            if recipient_ids:
-                try:
+                if recipient_ids:
                     await notification_service.notify(
                         self.session,
                         company_id=emp.company_id,
@@ -945,10 +947,17 @@ class LeaveService:
                         actor_id=emp.user_id,
                         dedupe_key=f"leave:{new_leave.id}:requested",
                     )
-                except Exception as notif_err:
-                    logger.warning("Failed to dispatch leave requested notification: %s", notif_err)
+                    await self.session.commit()
+            except Exception as notif_err:
+                logger.warning("Failed to dispatch leave requested notification: %s", notif_err, exc_info=True)
+                try:
+                    await self.session.rollback()
+                except Exception:
+                    pass
 
-        await self.session.commit()
+        refreshed = await self.repo.get_leave_by_id(new_leave.id)
+        if refreshed is not None:
+            return refreshed
         try:
             await self.session.refresh(new_leave)
         except InvalidRequestError:
@@ -1179,7 +1188,9 @@ class LeaveService:
         # A failed flush aborts the request transaction and preserves its SQLSTATE.
         await self.session.flush()
 
-        # Notify requester
+        await self.session.commit()
+
+        # Notify requester (non-critical post-commit side effect)
         if emp and emp.user_id and emp.company_id:
             from app.services import notification_service
 
@@ -1207,10 +1218,17 @@ class LeaveService:
                     actor_id=reviewer_user_id,
                     dedupe_key=f"leave:{leave.id}:{dedupe_action}",
                 )
+                await self.session.commit()
             except Exception as notif_err:
-                logger.warning("Failed to dispatch leave reviewed notification: %s", notif_err)
+                logger.warning("Failed to dispatch leave reviewed notification: %s", notif_err, exc_info=True)
+                try:
+                    await self.session.rollback()
+                except Exception:
+                    pass
 
-        await self.session.commit()
+        refreshed = await self.repo.get_leave_by_id(leave.id)
+        if refreshed is not None:
+            return refreshed
         await self.session.refresh(leave)
         return leave
 

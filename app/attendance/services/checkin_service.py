@@ -15,7 +15,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance.models.attendance import Attendance, AttendanceState
+from app.attendance.models.attendance_session import AttendanceSession
 from app.attendance.repositories.attendance_repository import AttendanceRepository
+from app.attendance.services.policy_service import get_multi_session_policy, validate_biometric_evidence
 from app.attendance.services.face_service import (
     MATCH_DISTANCE_THRESHOLD,
     FaceRecognitionService,
@@ -262,9 +264,32 @@ class AttendanceCheckInService:
                     },
                 )
 
-            # 8. One attendance per business date rule
-            from app.attendance.services.leave_punch import half_day_placeholder, merge_half_day_punch
-            placeholder = await half_day_placeholder(self.db, employee.id, company_id, business_date)
+            # 8. One attendance per business date rule (with multi-session re-entry support)
+            existing_record = await self.repo.get_record_by_date(employee.id, business_date)
+            existing_sessions: list[AttendanceSession] = []
+            if existing_record is not None:
+                allow_multiple, max_sessions = get_multi_session_policy(company)
+                if not allow_multiple:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "MULTI_SESSION_DISABLED",
+                            "message": "Multiple check-ins per day are not allowed by company policy.",
+                        },
+                    )
+                existing_sessions = await self.repo.get_sessions_for_attendance(existing_record.id)
+                if len(existing_sessions) >= max_sessions:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "MAX_SESSIONS_REACHED",
+                            "message": f"Maximum of {max_sessions} check-in sessions per day reached.",
+                        },
+                    )
+                placeholder = None
+            else:
+                from app.attendance.services.leave_punch import half_day_placeholder, merge_half_day_punch
+                placeholder = await half_day_placeholder(self.db, employee.id, company_id, business_date)
 
             # 9. Non-blocking image decode, quality check, passive + neural liveness, and embedding extraction
             live_embedding, liveness_score = await FaceRecognitionService.decode_and_extract_async(
@@ -341,53 +366,88 @@ class AttendanceCheckInService:
             uploaded_image_key = image_url
             validate_biometric_evidence(image_url, distance, liveness_score)
 
-            # 14. Insert Attendance record with shift duration snapshots (A18) inside transaction
-            record = Attendance(
+            # 14. Insert or reuse Attendance record + create AttendanceSession inside transaction
+            if existing_record is not None:
+                record = existing_record
+                # Keep original check_in_time (first check-in of the day) intact
+                record.check_out_time = None
+                record.attendance_state = AttendanceState.CHECKED_IN
+                record.punch_type = "IN"
+                record.auto_closed = False
+                record.auto_closed_at = None
+                if notes:
+                    record.notes = f"{record.notes} | Re-entry: {notes}" if record.notes else notes
+                next_session_number = (
+                    max((s.session_number for s in existing_sessions), default=0) + 1
+                )
+            else:
+                record = Attendance(
+                    id=uuid.uuid4(),
+                    employee_id=employee.id,
+                    company_id=company_id,
+                    date=business_date,
+                    check_in_time=now_dt,
+                    check_out_time=None,
+                    face_image_url=image_url,
+                    captured_face_url=image_url,
+                    status="Present",
+                    punch_type="IN",
+                    verified=True,
+                    punch_verified_by="FACE",
+                    attendance_state=AttendanceState.CHECKED_IN,
+                    notes=notes,
+                    latitude=lat_val,
+                    longitude=lng_val,
+                    location_accuracy=accuracy_val,
+                    liveness_score=liveness_score,
+                    face_distance=distance,
+                    is_late=eval_result.is_late,
+                    late_minutes=eval_result.late_minutes,
+                    shift_id=resolved.shift_id,
+                    shift_version_id=resolved.shift_version_id,
+                    shift_name=resolved.shift_name,
+                    shift_source=resolved.source,
+                    scheduled_start=resolved.start_dt,
+                    scheduled_end=resolved.end_dt,
+                    scheduled_break_minutes=resolved.break_duration_mins,
+                    scheduled_net_hours=resolved.scheduled_net_hours,
+                    night_premium_percent=resolved.night_premium_percent,
+                    is_off_day_work=eval_result.is_off_day_work,
+                    is_holiday_work=eval_result.is_holiday_work,
+                    break_duration=0.0,
+                    device_info=device_info,
+                    ip_address=ip_address,
+                )
+                record = merge_half_day_punch(placeholder, record)
+                self.db.add(record)
+                next_session_number = 1
+
+            session_row = AttendanceSession(
                 id=uuid.uuid4(),
-                employee_id=employee.id,
+                attendance_id=record.id,
                 company_id=company_id,
-                date=business_date,
+                employee_id=employee.id,
+                session_number=next_session_number,
                 check_in_time=now_dt,
                 check_out_time=None,
-                face_image_url=image_url,
-                captured_face_url=image_url,
-                status="Present",
-                punch_type="IN",
-                verified=True,
-                punch_verified_by="FACE",
-                attendance_state=AttendanceState.CHECKED_IN,
+                check_in_latitude=lat_val,
+                check_in_longitude=lng_val,
+                check_in_location_accuracy=accuracy_val,
+                check_in_device_info=device_info,
+                check_in_ip_address=ip_address,
+                check_in_image_url=image_url,
+                check_in_face_distance=distance,
+                check_in_liveness_score=liveness_score,
                 notes=notes,
-                latitude=lat_val,
-                longitude=lng_val,
-                location_accuracy=accuracy_val,
-                liveness_score=liveness_score,
-                face_distance=distance,
-                is_late=eval_result.is_late,
-                late_minutes=eval_result.late_minutes,
-                shift_id=resolved.shift_id,
-                shift_version_id=resolved.shift_version_id,
-                shift_name=resolved.shift_name,
-                shift_source=resolved.source,
-                scheduled_start=resolved.start_dt,
-                scheduled_end=resolved.end_dt,
-                scheduled_break_minutes=resolved.break_duration_mins,
-                scheduled_net_hours=resolved.scheduled_net_hours,
-                night_premium_percent=resolved.night_premium_percent,
-                is_off_day_work=eval_result.is_off_day_work,
-                is_holiday_work=eval_result.is_holiday_work,
-                break_duration=0.0,
-                device_info=device_info,
-                ip_address=ip_address,
             )
-            record = merge_half_day_punch(placeholder, record)
-            self.db.add(record)
+            self.db.add(session_row)
 
             try:
                 await self.db.flush()
             except IntegrityError as exc:
                 await self.db.rollback()
                 error_msg = str(exc.orig) if hasattr(exc, "orig") and exc.orig else str(exc)
-                if "uq_attendance_open_session" in error_msg:
+                if "uq_attendance_open_session" in error_msg or "uq_attendance_sessions_open_session" in error_msg:
                     active_details = await self.repo.get_active_session_with_details(employee.id)
                     session_info = dict(active_details) if active_details else {}
                     check_in_str = session_info.get("check_in_time") or "unknown"

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 from app.attendance.models.attendance_break import AttendanceBreak
+from app.attendance.models.attendance_session import AttendanceSession
 
 if TYPE_CHECKING:
     from app.models.employee import Employee
@@ -132,4 +133,5 @@ class Attendance(Base):
     employee: Mapped[Employee] = relationship("Employee", lazy="select")
     company: Mapped[Company | None] = relationship("Company", lazy="select")
     breaks: Mapped[list[AttendanceBreak]] = relationship("AttendanceBreak", back_populates="attendance", cascade="all, delete-orphan", lazy="select")
+    sessions: Mapped[list[AttendanceSession]] = relationship("AttendanceSession", back_populates="attendance", cascade="all, delete-orphan", order_by="AttendanceSession.session_number", lazy="select")
 

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from app.attendance.models.attendance import Attendance, AttendanceState
+from app.attendance.models.attendance_session import AttendanceSession
 from app.models.employee import Employee
 
 # Restrict Employee projections in attendance paths to non-PII operational columns
@@ -224,6 +225,63 @@ class AttendanceRepository:
         )
         res = await self.db.execute(stmt)
         return res.scalars().first()
+
+    async def get_open_attendance_session(
+        self,
+        attendance_id: uuid.UUID,
+        for_update: bool = False,
+    ) -> Optional[AttendanceSession]:
+        """Return the currently open AttendanceSession (check_out_time IS NULL) for an attendance row."""
+        stmt = (
+            select(AttendanceSession)
+            .where(
+                and_(
+                    AttendanceSession.attendance_id == attendance_id,
+                    AttendanceSession.check_out_time.is_(None),
+                )
+            )
+            .order_by(AttendanceSession.session_number.desc())
+        )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        res = await self.db.execute(stmt)
+        return res.scalars().first()
+
+    async def get_open_session_for_employee(
+        self,
+        employee_id: uuid.UUID,
+        company_id: Optional[uuid.UUID] = None,
+        for_update: bool = False,
+    ) -> Optional[AttendanceSession]:
+        """Return the currently open AttendanceSession for an employee."""
+        conditions = [
+            AttendanceSession.employee_id == employee_id,
+            AttendanceSession.check_out_time.is_(None),
+        ]
+        if company_id is not None:
+            conditions.append(AttendanceSession.company_id == company_id)
+        stmt = (
+            select(AttendanceSession)
+            .where(and_(*conditions))
+            .order_by(AttendanceSession.check_in_time.desc())
+        )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        res = await self.db.execute(stmt)
+        return res.scalars().first()
+
+    async def get_sessions_for_attendance(
+        self,
+        attendance_id: uuid.UUID,
+    ) -> list[AttendanceSession]:
+        """Return all AttendanceSession rows for a daily attendance record ordered by session_number."""
+        stmt = (
+            select(AttendanceSession)
+            .where(AttendanceSession.attendance_id == attendance_id)
+            .order_by(AttendanceSession.session_number.asc())
+        )
+        res = await self.db.execute(stmt)
+        return list(res.scalars().all())
 
     async def get_record_by_date(self, employee_id: uuid.UUID, dt: date) -> Optional[Attendance]:
         """Finds attendance record for a specific employee on a specific date."""

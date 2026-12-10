@@ -282,18 +282,61 @@ class AttendanceCheckOutService:
             checkout_image_url = await save_base64_image(image_base64, prefix="checkout")
             uploaded_image_key = checkout_image_url
 
+            # Close the currently open AttendanceSession (if present) and compute cumulative worked hours
+            open_session = await self.repo.get_open_attendance_session(record.id, for_update=True)
+            if open_session is not None:
+                open_session.check_out_time = now_dt
+                open_session.duration_minutes = round(
+                    max(0.0, elapsed_seconds(open_session.check_in_time, now_dt) / 60.0), 2
+                )
+                open_session.check_out_latitude = lat_val
+                open_session.check_out_longitude = lng_val
+                open_session.check_out_location_accuracy = accuracy_val
+                open_session.check_out_device_info = device_info
+                open_session.check_out_ip_address = ip_address
+                open_session.check_out_image_url = checkout_image_url
+                open_session.check_out_face_distance = distance
+                open_session.check_out_liveness_score = liveness_score
+                await self.db.flush()
+
+            all_sessions = await self.repo.get_sessions_for_attendance(record.id)
+            if all_sessions:
+                total_session_mins = sum(
+                    float(s.duration_minutes or 0.0)
+                    for s in all_sessions
+                    if s.check_out_time is not None
+                )
+                cumulative_net_hours = round(
+                    max(0.0, (total_session_mins / 60.0) - logged_break_hours), 2
+                )
+            else:
+                cumulative_net_hours = max(0.0, float(eval_result.working_hours or 0.0))
+
+            sched_net = float(resolved.scheduled_net_hours or 0.0)
+            if all_sessions and sched_net > 0:
+                recomputed_ot = max(0.0, round(cumulative_net_hours - sched_net, 2))
+            else:
+                recomputed_ot = max(0.0, float(eval_result.overtime_hours or 0.0))
+
+            # Re-evaluate daily status from cumulative hours (e.g., Half Day -> Present)
+            updated_status = record.status
+            if updated_status in ("Present", "Half Day", "HALF_DAY", "PRESENT"):
+                half_day_cutoff = (sched_net * 0.6) if sched_net > 0 else 4.5
+                updated_status = "Half Day" if cumulative_net_hours < half_day_cutoff else "Present"
+
             new_notes = f"{record.notes} | Checkout: {notes}" if (record.notes and notes) else (notes or record.notes)
-            comp_ot_dec = Decimal(str(max(0.0, float(eval_result.computed_overtime_hours or 0.0)))).quantize(Decimal("0.01"))
+            comp_ot_dec = Decimal(str(recomputed_ot)).quantize(Decimal("0.01"))
             upd = (
                 update(Attendance)
                 .where(and_(Attendance.id == record.id, Attendance.check_out_time.is_(None)))
                 .values(
                     check_out_time=now_dt,
                     checkout_image_url=checkout_image_url,
-                    working_hours=max(0.0, float(eval_result.working_hours or 0.0)),
+                    working_hours=cumulative_net_hours,
+                    status=updated_status,
                     is_early_checkout=eval_result.is_early_checkout,
                     early_minutes=max(0, int(eval_result.early_minutes or 0)),
-                    overtime_hours=max(0.0, float(eval_result.overtime_hours or 0.0)),
+                    overtime_hours=recomputed_ot,
                     computed_overtime_hours=comp_ot_dec,
                     attendance_state=AttendanceState.CHECKED_OUT,
                     punch_type="OUT",
