@@ -125,7 +125,7 @@ class AccountService:
                 is_email_verified=bool(user.is_verified),
                 email_verified_at=getattr(user, "email_verified_at", None),
                 account_status=str(getattr(user, "account_status", "ACTIVE") or "ACTIVE"),
-                onboarding_completed=bool(onboarding_completed) if settings.ENABLE_ONBOARDING_FLOW else True,
+                onboarding_completed=bool(onboarding_completed) if (settings.ENABLE_ONBOARDING_FLOW or str(role_val).lower() == "hr_admin") else True,
                 company_id=user.company_id,
                 company_name=company_name,
                 created_at=user.created_at or datetime.now(timezone.utc),
