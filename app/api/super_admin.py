@@ -57,9 +57,9 @@ DEFAULT_PLATFORM_SETTINGS = {
 }
 
 DEFAULT_PLANS = [
-    {"id": "plan_starter", "name": "Starter", "price": 99, "billing_cycle": "Monthly", "max_employees": 25, "is_active": True},
-    {"id": "plan_growth", "name": "Growth", "price": 299, "billing_cycle": "Monthly", "max_employees": 100, "is_active": True},
-    {"id": "plan_enterprise", "name": "Enterprise Pro", "price": 1500, "billing_cycle": "Monthly", "max_employees": 1000, "is_active": True},
+    {"id": "plan_starter", "name": "Starter", "price": 2499, "billing_cycle": "Monthly", "max_employees": 25, "is_active": True, "features": ["Core Attendance", "Leave Management", "Employee Directory"]},
+    {"id": "plan_growth", "name": "Growth", "price": 6999, "billing_cycle": "Monthly", "max_employees": 100, "is_active": True, "features": ["Everything in Starter", "Payroll Processing", "Face Attendance", "Shifts & Rosters"]},
+    {"id": "plan_enterprise", "name": "Enterprise Pro", "price": 19999, "billing_cycle": "Monthly", "max_employees": 1000, "is_active": True, "features": ["Everything in Growth", "AI Copilot", "Executive Dashboards", "Multi-Org"]},
 ]
 
 DEFAULT_ENTITLEMENTS = {
@@ -2535,3 +2535,94 @@ async def delete_super_admin_announcement(ann_id: str) -> dict[str, Any]:
     announcements = [a for a in announcements if a["id"] != ann_id]
     await _set_platform_announcements(announcements)
     return {"success": True, "message": f"Announcement {ann_id} removed."}
+
+
+# ---------------------------------------------------------------------------
+# Coupons & Discounts, Leads, and Customer Support
+# ---------------------------------------------------------------------------
+
+_COUPONS_STORE: list[dict[str, Any]] = []
+_LEADS_STORE: list[dict[str, Any]] = []
+_SUPPORT_STORE: list[dict[str, Any]] = []
+
+
+@router.get("/coupons")
+async def list_super_admin_coupons() -> dict[str, Any]:
+    """List platform promotional coupons."""
+    return {"coupons": _COUPONS_STORE}
+
+
+@router.post("/coupons")
+async def create_super_admin_coupon(payload: dict = Body(...), db: AsyncSession = Depends(get_db_session)) -> dict[str, Any]:
+    """Create a new platform coupon."""
+    new_coupon = {
+        "id": f"cpn_{uuid.uuid4().hex[:8]}",
+        "code": str(payload.get("code", "")).upper().strip(),
+        "discount_percent": int(payload.get("discount_percent", 10)),
+        "max_redemptions": int(payload.get("max_redemptions", 100)),
+        "redemptions": 0,
+        "is_active": bool(payload.get("is_active", True)),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _COUPONS_STORE.insert(0, new_coupon)
+    await record_super_admin_audit(db, action="SUPER_ADMIN_CREATE_COUPON", details=f"Created coupon {new_coupon['code']}.")
+    return {"success": True, "coupon": new_coupon}
+
+
+@router.delete("/coupons/{coupon_id}")
+async def delete_super_admin_coupon(coupon_id: str) -> dict[str, Any]:
+    """Delete a platform coupon."""
+    global _COUPONS_STORE
+    _COUPONS_STORE = [c for c in _COUPONS_STORE if c["id"] != coupon_id]
+    return {"success": True, "message": f"Coupon {coupon_id} removed."}
+
+
+@router.get("/leads")
+async def list_super_admin_leads() -> dict[str, Any]:
+    """List inbound platform leads."""
+    return {"leads": _LEADS_STORE}
+
+
+@router.post("/leads")
+async def create_super_admin_lead(payload: dict = Body(...)) -> dict[str, Any]:
+    """Create a platform lead record."""
+    new_lead = {
+        "id": f"lead_{uuid.uuid4().hex[:8]}",
+        "company_name": payload.get("company_name", ""),
+        "contact_email": payload.get("contact_email", ""),
+        "status": payload.get("status", "new"),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _LEADS_STORE.insert(0, new_lead)
+    return {"success": True, "lead": new_lead}
+
+
+@router.get("/support")
+async def list_super_admin_support_tickets() -> dict[str, Any]:
+    """List platform-level support tickets."""
+    return {"tickets": _SUPPORT_STORE}
+
+
+@router.post("/support")
+async def create_super_admin_support_ticket(payload: dict = Body(...)) -> dict[str, Any]:
+    """Create a platform-level support ticket."""
+    new_ticket = {
+        "id": f"sup_{uuid.uuid4().hex[:8]}",
+        "subject": payload.get("subject", ""),
+        "organization_name": payload.get("organization_name", ""),
+        "priority": payload.get("priority", "medium"),
+        "status": payload.get("status", "open"),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _SUPPORT_STORE.insert(0, new_ticket)
+    return {"success": True, "ticket": new_ticket}
+
+
+@router.patch("/support/{ticket_id}")
+async def update_super_admin_support_ticket(ticket_id: str, payload: dict = Body(...)) -> dict[str, Any]:
+    """Update a platform-level support ticket."""
+    for t in _SUPPORT_STORE:
+        if t["id"] == ticket_id:
+            t.update(payload)
+            return {"success": True, "ticket": t}
+    raise HTTPException(status_code=404, detail="Support ticket not found.")

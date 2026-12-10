@@ -12,7 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 class FaceStatusResponse(BaseModel):
     """Response containing face enrollment status."""
     is_enrolled: bool
+    is_face_enrolled: bool = False
     enrolled_at: Optional[str] = None
+    can_re_enroll: bool = False
 
 
 class FaceChallengeRequest(BaseModel):
@@ -36,7 +38,7 @@ class FaceEnrollRequest(BaseModel):
     """Request payload for enrolling an employee's face embedding."""
     image_base64: str = Field(..., description="Base64 encoded face image")
     allow_re_enroll: bool = Field(
-        False, description="Deprecated: re-enrollment requires HR reset or authorization"
+        False, description="Allow overwriting an existing face enrollment when true"
     )
     challenge_token: Optional[str] = Field(
         None, description="Server-issued single-use live verification challenge token"

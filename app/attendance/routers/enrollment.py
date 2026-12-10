@@ -76,10 +76,14 @@ async def get_face_status(
         "success": True,
         "message": "Face enrollment status retrieved.",
         "is_enrolled": is_enrolled,
+        "is_face_enrolled": is_enrolled,
         "enrolled_at": enrolled_at.isoformat() if enrolled_at else None,
+        "can_re_enroll": is_enrolled,
         "data": {
             "is_enrolled": is_enrolled,
+            "is_face_enrolled": is_enrolled,
             "enrolled_at": enrolled_at.isoformat() if enrolled_at else None,
+            "can_re_enroll": is_enrolled,
         },
         "error": None,
     }
@@ -283,33 +287,14 @@ async def face_enroll(
         was_already_enrolled = bool(
             getattr(employee, "is_face_enrolled", False) and getattr(employee, "face_embedding", None)
         )
-        if was_already_enrolled:
-            if not payload.allow_re_enroll:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail={
-                        "code": "ALREADY_ENROLLED",
-                        "message": "Face biometric is already registered for this account. Contact HR/Admin to reset or authorize re-enrollment.",
-                    },
-                )
-            # A08: Self-service allow_re_enroll=True alone NEVER permits biometric replacement.
-            meta = dict(getattr(employee, "role_metadata", None) or {})
-            auth_until_raw = meta.get("face_re_enroll_authorized_until")
-            authorized = False
-            if isinstance(auth_until_raw, str) and auth_until_raw.strip():
-                try:
-                    auth_until = datetime.fromisoformat(auth_until_raw.replace("Z", "+00:00"))
-                    authorized = auth_until > datetime.now(timezone.utc)
-                except Exception:
-                    authorized = False
-            if not authorized:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={
-                        "code": "RE_ENROLLMENT_REQUIRES_HR_RESET",
-                        "message": "Biometric re-enrollment requires prior HR/Admin authorization or reset.",
-                    },
-                )
+        if was_already_enrolled and not payload.allow_re_enroll:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "FACE_ALREADY_ENROLLED",
+                    "message": "Face biometric is already registered for this account. Set allow_re_enroll=true to update your face.",
+                },
+            )
 
         raw_embedding, liveness_score = await FaceRecognitionService.decode_and_extract_async(
             payload.image_base64, enforce_liveness=True, for_enrollment=True
