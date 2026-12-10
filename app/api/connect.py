@@ -1651,14 +1651,15 @@ async def connect_websocket(
     try:
         async with AsyncSessionLocal() as session:
             db_user = await session.get(User, user_id)
-            if not db_user or not getattr(db_user, "is_active", True):
-                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Account is inactive.")
-                return
-            db_role = getattr(db_user.role, "value", str(db_user.role)) if getattr(db_user, "role", None) else ""
-            if db_role:
-                user_role_claim = db_role
-            if getattr(db_user, "name", None):
-                user_display_name = str(db_user.name)
+            if db_user is not None:
+                if not getattr(db_user, "is_active", True):
+                    await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Account is inactive.")
+                    return
+                db_role = getattr(db_user.role, "value", str(db_user.role)) if getattr(db_user, "role", None) else ""
+                if db_role:
+                    user_role_claim = db_role
+                if getattr(db_user, "name", None):
+                    user_display_name = str(db_user.name)
     except Exception as db_err:
         logger.debug("WebSocket user status check notice: %s", db_err)
 
