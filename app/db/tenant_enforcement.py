@@ -314,7 +314,7 @@ def enforce_statement(state):
         all_classes, table_to_classes, reachable_cache = _tenant_registry_index()
         Company = _company_model()
         target_classes = _extract_target_classes(stmt, table_to_classes, reachable_cache)
-        if not target_classes:
+        if target_classes is None:
             target_classes = all_classes
         else:
             target_classes = _filter_redundant_classes(stmt, target_classes, tenant_id, Company)

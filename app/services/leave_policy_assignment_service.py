@@ -6,10 +6,12 @@ import logging
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import joinedload, selectinload
 
 from app.core.exceptions import BadRequestException, ConflictException, NotFoundException
 from app.models.employee import Employee
@@ -30,7 +32,10 @@ class LeavePolicyAssignmentService:
         self,
         employee_id: uuid.UUID,
         target_date: date | None = None,
-    ) -> list[EmployeeLeavePolicyAssignment]:
+        *,
+        auto_create: bool = True,
+        employee: Employee | None = None,
+    ) -> list[Any]:
         """Resolve all applicable leave policy assignments for an employee on a given date.
         
         Returns assignments ordered by priority (most specific first).
@@ -38,26 +43,56 @@ class LeavePolicyAssignmentService:
         if target_date is None:
             target_date = date.today()
 
-        employee = await self.session.get(Employee, employee_id)
+        if employee is None:
+            employee = (
+                await self.session.execute(
+                    select(Employee)
+                    .where(Employee.id == employee_id)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars().first()
         if not employee or not employee.company_id:
             return []
 
-        # Get all active assignment rules for the company
-        rules_stmt = select(LeavePolicyAssignmentRule).where(
-            LeavePolicyAssignmentRule.company_id == employee.company_id,
-            LeavePolicyAssignmentRule.is_active.is_(True),
-            or_(LeavePolicyAssignmentRule.effective_from.is_(None), LeavePolicyAssignmentRule.effective_from <= target_date),
-            or_(LeavePolicyAssignmentRule.effective_to.is_(None), LeavePolicyAssignmentRule.effective_to >= target_date),
-        ).order_by(LeavePolicyAssignmentRule.priority.desc())
+        # Get all active assignment rules for the company (eager-load LeavePolicy to avoid N+1)
+        rules_stmt = (
+            select(LeavePolicyAssignmentRule)
+            .options(joinedload(LeavePolicyAssignmentRule.leave_policy))
+            .where(
+                LeavePolicyAssignmentRule.company_id == employee.company_id,
+                LeavePolicyAssignmentRule.is_active.is_(True),
+                or_(LeavePolicyAssignmentRule.effective_from.is_(None), LeavePolicyAssignmentRule.effective_from <= target_date),
+                or_(LeavePolicyAssignmentRule.effective_to.is_(None), LeavePolicyAssignmentRule.effective_to >= target_date),
+            )
+            .order_by(LeavePolicyAssignmentRule.priority.desc())
+        )
 
         rules_result = await self.session.execute(rules_stmt)
         rules = list(rules_result.scalars().all())
+        if not rules:
+            return []
+
+        # Batch-load all active policy assignments for this employee once (eliminates N+1)
+        existing_stmt = (
+            select(EmployeeLeavePolicyAssignment)
+            .options(joinedload(EmployeeLeavePolicyAssignment.leave_policy))
+            .where(
+                EmployeeLeavePolicyAssignment.employee_id == employee_id,
+                or_(EmployeeLeavePolicyAssignment.effective_from.is_(None), EmployeeLeavePolicyAssignment.effective_from <= target_date),
+                or_(EmployeeLeavePolicyAssignment.effective_to.is_(None), EmployeeLeavePolicyAssignment.effective_to >= target_date),
+            )
+        )
+        existing_rows = list((await self.session.execute(existing_stmt)).scalars().all())
+        existing_by_key = {
+            (row.leave_policy_id, row.assignment_rule_id): row
+            for row in existing_rows
+        }
 
         matching_assignments = []
         seen_leave_types: set[str] = set()
         for rule in rules:
             if self._rule_matches_employee(rule, employee):
-                leave_policy = await self.session.get(LeavePolicy, rule.leave_policy_id)
+                leave_policy = rule.leave_policy
                 if not leave_policy:
                     continue
                 ltype = leave_policy.leave_type or leave_policy.name
@@ -65,24 +100,25 @@ class LeavePolicyAssignmentService:
                 if ltype in seen_leave_types:
                     continue
                 seen_leave_types.add(ltype)
-                
-                # Check if assignment already exists for this rule
-                existing_stmt = select(EmployeeLeavePolicyAssignment).where(
-                    EmployeeLeavePolicyAssignment.employee_id == employee_id,
-                    EmployeeLeavePolicyAssignment.leave_policy_id == rule.leave_policy_id,
-                    EmployeeLeavePolicyAssignment.assignment_rule_id == rule.id,
-                    or_(EmployeeLeavePolicyAssignment.effective_from.is_(None), EmployeeLeavePolicyAssignment.effective_from <= target_date),
-                    or_(EmployeeLeavePolicyAssignment.effective_to.is_(None), EmployeeLeavePolicyAssignment.effective_to >= target_date),
-                )
-                existing_result = await self.session.execute(existing_stmt)
-                existing = existing_result.scalars().first()
 
+                existing = existing_by_key.get((rule.leave_policy_id, rule.id))
                 if existing:
                     matching_assignments.append(existing)
-                else:
+                elif auto_create:
                     # Create assignment from rule
-                    assignment = await self._create_assignment_from_rule(employee, rule, target_date)
+                    assignment = await self._create_assignment_from_rule(
+                        employee, rule, target_date, leave_policy=leave_policy
+                    )
                     matching_assignments.append(assignment)
+                else:
+                    # Read-only projection: never write/flush during GET balance reads
+                    allocated_days = await self._calculate_allocated_days(employee, leave_policy, target_date)
+                    matching_assignments.append(
+                        SimpleNamespace(
+                            leave_policy=leave_policy,
+                            allocated_days=allocated_days,
+                        )
+                    )
 
         return matching_assignments
 
@@ -105,9 +141,11 @@ class LeavePolicyAssignmentService:
         employee: Employee,
         rule: LeavePolicyAssignmentRule,
         target_date: date,
+        leave_policy: LeavePolicy | None = None,
     ) -> EmployeeLeavePolicyAssignment:
         """Create an employee leave policy assignment from a matching rule."""
-        leave_policy = await self.session.get(LeavePolicy, rule.leave_policy_id)
+        if leave_policy is None:
+            leave_policy = await self.session.get(LeavePolicy, rule.leave_policy_id)
         if not leave_policy:
             raise NotFoundException(message=f"Leave policy {rule.leave_policy_id} not found.")
 
@@ -125,6 +163,7 @@ class LeavePolicyAssignmentService:
             effective_from=max(target_date, rule.effective_from or target_date),
             effective_to=rule.effective_to,
         )
+        assignment.leave_policy = leave_policy
         self.session.add(assignment)
         await self.session.flush()
 

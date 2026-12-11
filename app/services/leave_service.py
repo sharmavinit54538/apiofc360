@@ -23,7 +23,7 @@ from app.attendance.services.validation_service import (
 from app.models.calendar.holiday import HolidayCalendar
 from app.models.company import Company
 from app.models.employee_leave_policy import EmployeeLeavePolicy
-from app.models.leave import LeaveRequest
+from app.models.leave import LeaveBalanceTransaction, LeaveRequest, LeaveReviewEvent
 from app.models.leave_balance import LeaveBalance
 from app.services.leave_policy_assignment_service import LeavePolicyAssignmentService
 from app.models.onboarding import LeavePolicy
@@ -153,11 +153,12 @@ async def is_working_day(
     employee_id: uuid.UUID,
     check_date: date,
     leave_type: str,
+    employee: Employee | None = None,
 ) -> bool:
     """Determine if a date is a working day using the canonical roster & shift resolution service."""
     from app.attendance.services.shift_service import ShiftService
 
-    emp = await session.get(Employee, employee_id)
+    emp = employee or await LeaveRepository(session).get_employee_for_schedule(employee_id)
     if emp is not None and emp.company_id == company_id:
         resolved = await ShiftService(session).resolve_for_date(
             emp,
@@ -225,13 +226,32 @@ async def calculate_leave_duration(
     policy = policy_result.scalars().first()
 
     sandwich_enabled = policy.sandwich_rule_enabled if policy else False
-    check_holiday_clash = policy.check_holiday_roster_clash if policy else False
+
+    emp = await LeaveRepository(session).get_employee_for_schedule(employee_id)
+    workday_by_date: dict[date, bool] = {}
+    if emp is not None and emp.company_id == company_id:
+        from app.attendance.services.shift_service import ShiftService
+        resolved_days = await ShiftService(session).resolve_range(
+            emp,
+            start_date,
+            end_date,
+            respect_finalized_attendance=False,
+        )
+        for resolved in resolved_days:
+            if resolved.off_reason in {"PRE_JOINING", "POST_EXIT", "INACTIVE", "NO_SHIFT"}:
+                workday_by_date[resolved.business_date] = False
+            elif resolved.is_holiday and not resolved.is_holiday_work_override:
+                workday_by_date[resolved.business_date] = bool(sandwich_enabled)
+            elif resolved.is_off:
+                workday_by_date[resolved.business_date] = False
+            else:
+                workday_by_date[resolved.business_date] = True
 
     total_days = Decimal("0.0")
     current_date = start_date
 
     while current_date <= end_date:
-        is_workday = await is_working_day(session, company_id, employee_id, current_date, leave_type)
+        is_workday = workday_by_date.get(current_date, False)
 
         if is_workday:
             # Check if this specific date is a half-day
@@ -242,13 +262,11 @@ async def calculate_leave_duration(
             else:
                 total_days += Decimal("1.0")
         elif sandwich_enabled:
-            # Sandwich policy: count non-working days between working days
-            # Check if this non-working day is sandwiched between working days
             prev_date = current_date - timedelta(days=1)
             next_date = current_date + timedelta(days=1)
 
-            prev_workday = start_date <= prev_date <= end_date and await is_working_day(session, company_id, employee_id, prev_date, leave_type)
-            next_workday = start_date <= next_date <= end_date and await is_working_day(session, company_id, employee_id, next_date, leave_type)
+            prev_workday = start_date <= prev_date <= end_date and workday_by_date.get(prev_date, False)
+            next_workday = start_date <= next_date <= end_date and workday_by_date.get(next_date, False)
 
             if prev_workday and next_workday:
                 total_days += Decimal("1.0")
@@ -447,66 +465,107 @@ class LeaveBalanceCalculator:
         leave_type: str,
         as_of_date: date | None = None,
     ) -> LeaveBalanceDetailResponse:
-        """Calculate comprehensive leave balance with all components.
-
-        Returns:
-            LeaveBalanceDetailResponse with all balance components
-        """
+        """Calculate comprehensive leave balance for one leave type."""
         if as_of_date is None:
             as_of_date = date.today()
 
-        # Get employee for context (joining date, company, etc.)
-        employee = await self.session.get(Employee, employee_id)
+        employee = await self.repo.get_employee_for_schedule(employee_id)
         if not employee:
-            return LeaveBalanceDetailResponse(
-                leave_type=leave_type,
-                opening_balance=Decimal("0"),
-                annual_entitlement=Decimal("0"),
-                accrued_leaves=Decimal("0"),
-                carry_forward_balance=Decimal("0"),
-                manual_credits=Decimal("0"),
-                used_leaves=Decimal("0"),
-                pending_reserved_leaves=Decimal("0"),
-                expired_leaves=Decimal("0"),
-                encashment_deductions=Decimal("0"),
-                remaining_balance=Decimal("0"),
-                available_balance=Decimal("0"),
-            )
+            return self._empty_balance_detail(leave_type)
 
-        # Get the active policy assignment for this leave type
         assignment_service = LeavePolicyAssignmentService(self.session)
-        assignments = await assignment_service.resolve_applicable_policies(employee_id, as_of_date)
-        
-        # Filter assignments for the specific leave type
-        leave_assignments = [a for a in assignments if a.leave_policy.leave_type == leave_type or a.leave_policy.name == leave_type]
-        
+        assignments = await assignment_service.resolve_applicable_policies(
+            employee_id, as_of_date, auto_create=False, employee=employee
+        )
+        policies = await self.repo.get_employee_leave_policies(employee_id)
+        settings = await self._load_leave_settings(employee.company_id)
+
+        leave_year_start = self._get_leave_year_start(employee.company_id, as_of_date)
+        prev_year = leave_year_start.year - 1 if as_of_date >= leave_year_start else leave_year_start.year - 2
+        balances_by_type_year = await self._load_leave_balances(employee_id, [prev_year, leave_year_start.year])
+        pending_days = await self.repo.get_pending_leave_days_by_type(employee_id, leave_type)
+
+        return self._compute_balance_detail(
+            employee=employee,
+            leave_type=leave_type,
+            as_of_date=as_of_date,
+            leave_year_start=leave_year_start,
+            prev_year=prev_year,
+            assignments=assignments,
+            direct_policies=policies,
+            balances_by_type_year=balances_by_type_year,
+            settings=settings,
+            pending_days=pending_days,
+        )
+
+    @staticmethod
+    def _empty_balance_detail(leave_type: str) -> LeaveBalanceDetailResponse:
+        return LeaveBalanceDetailResponse(
+            leave_type=leave_type,
+            opening_balance=Decimal("0"),
+            annual_entitlement=Decimal("0"),
+            accrued_leaves=Decimal("0"),
+            carry_forward_balance=Decimal("0"),
+            manual_credits=Decimal("0"),
+            used_leaves=Decimal("0"),
+            pending_reserved_leaves=Decimal("0"),
+            expired_leaves=Decimal("0"),
+            encashment_deductions=Decimal("0"),
+            remaining_balance=Decimal("0"),
+            available_balance=Decimal("0"),
+        )
+
+    async def _load_leave_settings(self, company_id: uuid.UUID | None) -> Any:
+        if not company_id:
+            return None
+        from app.models.settings_models import LeaveSettings
+        res = await self.session.execute(select(LeaveSettings).where(LeaveSettings.company_id == company_id))
+        return res.scalars().first()
+
+    async def _load_leave_balances(
+        self, employee_id: uuid.UUID, years: list[int]
+    ) -> dict[tuple[str, int | None], LeaveBalance]:
+        stmt = select(LeaveBalance).where(
+            LeaveBalance.employee_id == employee_id,
+            LeaveBalance.year.in_(years),
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return {(row.leave_type, row.year): row for row in rows}
+
+    def _compute_balance_detail(
+        self,
+        *,
+        employee: Employee,
+        leave_type: str,
+        as_of_date: date,
+        leave_year_start: date,
+        prev_year: int,
+        assignments: list[Any],
+        direct_policies: list[EmployeeLeavePolicy],
+        balances_by_type_year: dict[tuple[str, int | None], LeaveBalance],
+        settings: Any,
+        pending_days: Decimal,
+    ) -> LeaveBalanceDetailResponse:
+        active_direct_policies = [
+            p for p in direct_policies
+            if (p.effective_from is None or p.effective_from <= as_of_date)
+            and (p.effective_to is None or p.effective_to >= as_of_date)
+        ]
+        active_direct_policies.sort(
+            key=lambda p: (p.effective_from or date.min),
+            reverse=True,
+        )
+
+        leave_assignments = [
+            a for a in assignments
+            if a.leave_policy and (a.leave_policy.leave_type == leave_type or a.leave_policy.name == leave_type)
+        ]
+
         if not leave_assignments:
-            # Fallback to EmployeeLeavePolicy direct lookup
-            policy_stmt = select(EmployeeLeavePolicy).where(
-                EmployeeLeavePolicy.employee_id == employee_id,
-                EmployeeLeavePolicy.leave_type == leave_type,
-                or_(EmployeeLeavePolicy.effective_from.is_(None), EmployeeLeavePolicy.effective_from <= as_of_date),
-                or_(EmployeeLeavePolicy.effective_to.is_(None), EmployeeLeavePolicy.effective_to >= as_of_date),
-            ).order_by(EmployeeLeavePolicy.effective_from.desc().nullslast())
-            policy_result = await self.session.execute(policy_stmt)
-            policies = list(policy_result.scalars().all())
-            
-            if not policies:
-                return LeaveBalanceDetailResponse(
-                    leave_type=leave_type,
-                    opening_balance=Decimal("0"),
-                    annual_entitlement=Decimal("0"),
-                    accrued_leaves=Decimal("0"),
-                    carry_forward_balance=Decimal("0"),
-                    manual_credits=Decimal("0"),
-                    used_leaves=Decimal("0"),
-                    pending_reserved_leaves=Decimal("0"),
-                    expired_leaves=Decimal("0"),
-                    encashment_deductions=Decimal("0"),
-                    remaining_balance=Decimal("0"),
-                    available_balance=Decimal("0"),
-                )
-            policy = policies[0]
+            matching_policies = [p for p in active_direct_policies if p.leave_type == leave_type]
+            if not matching_policies:
+                return self._empty_balance_detail(leave_type)
+            policy = matching_policies[0]
             annual_entitlement = Decimal(str(policy.total_days or 0))
             used_leaves = Decimal(str(policy.used_days or 0))
             opening_balance = Decimal("0")
@@ -514,76 +573,44 @@ class LeaveBalanceCalculator:
             accrued_leaves = Decimal("0")
             manual_credits = Decimal("0")
         else:
-            # Use the highest priority assignment
             assignment = leave_assignments[0]
             leave_policy = assignment.leave_policy
             annual_entitlement = assignment.allocated_days
             used_leaves = Decimal("0")
-            
-            # Get used days from EmployeeLeavePolicy ledger
-            policy_stmt = select(EmployeeLeavePolicy).where(
-                EmployeeLeavePolicy.employee_id == employee_id,
-                EmployeeLeavePolicy.leave_type.in_([leave_policy.leave_type, leave_policy.name]),
-                or_(EmployeeLeavePolicy.effective_from.is_(None), EmployeeLeavePolicy.effective_from <= as_of_date),
-                or_(EmployeeLeavePolicy.effective_to.is_(None), EmployeeLeavePolicy.effective_to >= as_of_date),
-            ).order_by(EmployeeLeavePolicy.effective_from.desc().nullslast())
-            policy_result = await self.session.execute(policy_stmt)
-            policies = list(policy_result.scalars().all())
-            if policies:
-                used_leaves = Decimal(str(policies[0].used_days or 0))
-            
-            # Get carry-forward from LeaveBalance ledger
-            leave_year_start = self._get_leave_year_start(employee.company_id, as_of_date)
-            prev_year = leave_year_start.year - 1 if as_of_date >= leave_year_start else leave_year_start.year - 2
-            
-            from app.models.leave_balance import LeaveBalance
-            prev_balance_stmt = select(LeaveBalance).where(
-                LeaveBalance.employee_id == employee_id,
-                LeaveBalance.leave_type == leave_type,
-                LeaveBalance.year == prev_year,
-            )
-            prev_balance_result = await self.session.execute(prev_balance_stmt)
-            prev_balance = prev_balance_result.scalars().first()
-            
+
+            matching_names = {leave_policy.leave_type, leave_policy.name}
+            matching_policies = [p for p in active_direct_policies if p.leave_type in matching_names]
+            if matching_policies:
+                used_leaves = Decimal(str(matching_policies[0].used_days or 0))
+
+            prev_balance = balances_by_type_year.get((leave_type, prev_year))
             if prev_balance and prev_balance.balance_days and prev_balance.balance_days > 0:
-                # Apply carry-forward limit from company settings
-                from app.models.settings_models import LeaveSettings
-                settings_stmt = select(LeaveSettings).where(LeaveSettings.company_id == employee.company_id)
-                settings_result = await self.session.execute(settings_stmt)
-                settings = settings_result.scalars().first()
-                
-                carry_forward_limit = Decimal(str(settings.carry_forward_limit if settings and settings.carry_forward_enabled else 0))
+                carry_forward_limit = Decimal(
+                    str(settings.carry_forward_limit if settings and settings.carry_forward_enabled else 0)
+                )
                 carry_forward_balance = min(prev_balance.balance_days, carry_forward_limit)
             else:
                 carry_forward_balance = Decimal("0")
-            
-            # Calculate accrued leaves (monthly accrual since joining or leave year start)
-            accrued_leaves = await self._calculate_accrued_leaves(employee, leave_policy, leave_type, as_of_date)
-            
-            # Get manual credits from LeaveBalance ledger
-            current_balance_stmt = select(LeaveBalance).where(
-                LeaveBalance.employee_id == employee_id,
-                LeaveBalance.leave_type == leave_type,
-                LeaveBalance.year == leave_year_start.year,
+
+            accrued_leaves = self._calculate_accrued_leaves_sync(employee, leave_policy, as_of_date)
+
+            current_balance = balances_by_type_year.get((leave_type, leave_year_start.year))
+            manual_credits = (
+                current_balance.allocated_days - annual_entitlement
+                if current_balance and current_balance.allocated_days > annual_entitlement
+                else Decimal("0")
             )
-            current_balance_result = await self.session.execute(current_balance_stmt)
-            current_balance = current_balance_result.scalars().first()
-            manual_credits = current_balance.allocated_days - annual_entitlement if current_balance and current_balance.allocated_days > annual_entitlement else Decimal("0")
             if manual_credits < 0:
                 manual_credits = Decimal("0")
-            
+
             opening_balance = carry_forward_balance
 
-        # Get pending reserved leaves
-        pending_days = await self.repo.get_pending_leave_days_by_type(employee_id, leave_type)
+        expired_leaves = Decimal("0")
+        current_balance_row = balances_by_type_year.get((leave_type, leave_year_start.year))
+        encashment_deductions = (
+            Decimal(str(current_balance_row.encashed_days or 0)) if current_balance_row else Decimal("0")
+        )
 
-        # Calculate expired leaves (leaves that expired per policy)
-        expired_leaves = await self._calculate_expired_leaves(employee_id, leave_type, as_of_date)
-
-        # Calculate encashment deductions
-        encashment_deductions = await self._calculate_encashment_deductions(employee_id, leave_type, as_of_date)
-
-        # Valid total credits = opening + annual + accrued + carry_forward + manual
         valid_total_credits = (
             opening_balance
             + annual_entitlement
@@ -592,18 +619,10 @@ class LeaveBalanceCalculator:
             + manual_credits
         )
 
-        # Remaining Balance = Valid Total Credits - Used - Expired - Encashment
         remaining_balance = valid_total_credits - used_leaves - expired_leaves - encashment_deductions
-        
-        # Apply negative balance permission check
-        from app.models.settings_models import LeaveSettings
-        settings_stmt = select(LeaveSettings).where(LeaveSettings.company_id == employee.company_id)
-        settings_result = await self.session.execute(settings_stmt)
-        settings = settings_result.scalars().first()
         if not (settings and settings.allow_negative_balance):
             remaining_balance = max(Decimal("0"), remaining_balance)
 
-        # Available Balance = Remaining - Pending Reserved
         available_balance = remaining_balance - pending_days
         if not (settings and settings.allow_negative_balance):
             available_balance = max(Decimal("0"), available_balance)
@@ -625,12 +644,35 @@ class LeaveBalanceCalculator:
 
     def _get_leave_year_start(self, company_id: uuid.UUID, as_of_date: date) -> date:
         """Get the leave year start date for a company."""
-        # Default to calendar year
-        leave_year_start = date(as_of_date.year, 1, 1)
-        
-        # TODO: Query LeaveSettings for leave_year_start_month
-        # For now, use calendar year
-        return leave_year_start
+        return date(as_of_date.year, 1, 1)
+
+    def _calculate_accrued_leaves_sync(
+        self,
+        employee: Employee,
+        leave_policy: LeavePolicy,
+        as_of_date: date,
+    ) -> Decimal:
+        """Calculate accrued leaves based on monthly accrual since joining or leave year start."""
+        if not employee.joining_date:
+            return Decimal("0")
+
+        leave_year_start = self._get_leave_year_start(employee.company_id, as_of_date)
+        accrual_start = max(employee.joining_date, leave_year_start)
+
+        if accrual_start > as_of_date:
+            return Decimal("0")
+
+        months_elapsed = (as_of_date.year - accrual_start.year) * 12 + (as_of_date.month - accrual_start.month)
+        if as_of_date.day >= accrual_start.day:
+            months_elapsed += 1
+
+        if months_elapsed <= 0:
+            return Decimal("0")
+
+        annual_days = Decimal(str(leave_policy.days_allowed))
+        monthly_accrual = annual_days / Decimal("12")
+        accrued = monthly_accrual * Decimal(str(months_elapsed))
+        return min(accrued, annual_days).quantize(Decimal("0.1"))
 
     async def _calculate_accrued_leaves(
         self,
@@ -639,33 +681,7 @@ class LeaveBalanceCalculator:
         leave_type: str,
         as_of_date: date,
     ) -> Decimal:
-        """Calculate accrued leaves based on monthly accrual since joining or leave year start."""
-        if not employee.joining_date:
-            return Decimal("0")
-        
-        leave_year_start = self._get_leave_year_start(employee.company_id, as_of_date)
-        accrual_start = max(employee.joining_date, leave_year_start)
-        
-        if accrual_start > as_of_date:
-            return Decimal("0")
-        
-        # Calculate months elapsed since accrual start
-        from dateutil.relativedelta import relativedelta
-        months_elapsed = (as_of_date.year - accrual_start.year) * 12 + (as_of_date.month - accrual_start.month)
-        
-        # Add 1 if we're past the day of month of joining
-        if as_of_date.day >= accrual_start.day:
-            months_elapsed += 1
-        
-        if months_elapsed <= 0:
-            return Decimal("0")
-        
-        annual_days = Decimal(str(leave_policy.days_allowed))
-        monthly_accrual = annual_days / Decimal("12")
-        accrued = monthly_accrual * Decimal(str(months_elapsed))
-        
-        # Cap at annual entitlement
-        return min(accrued, annual_days).quantize(Decimal("0.1"))
+        return self._calculate_accrued_leaves_sync(employee, leave_policy, as_of_date)
 
     async def _calculate_expired_leaves(
         self,
@@ -673,9 +689,6 @@ class LeaveBalanceCalculator:
         leave_type: str,
         as_of_date: date,
     ) -> Decimal:
-        """Calculate leaves that have expired per policy (e.g., unused carry-forward)."""
-        # This would be calculated from LeaveBalance ledger where expired leaves are tracked
-        # For now, return 0 - can be enhanced with expiry tracking
         return Decimal("0")
 
     async def _calculate_encashment_deductions(
@@ -684,49 +697,63 @@ class LeaveBalanceCalculator:
         leave_type: str,
         as_of_date: date,
     ) -> Decimal:
-        """Calculate leaves deducted via encashment."""
-        from app.models.leave_balance import LeaveBalance
-        employee = await self.session.get(Employee, employee_id)
+        employee = await self.repo.get_employee_for_schedule(employee_id)
         if not employee or not employee.company_id:
             return Decimal("0")
         leave_year_start = self._get_leave_year_start(employee.company_id, as_of_date)
-        # Query LeaveBalance for encashed days in current year
-        balance_stmt = select(LeaveBalance).where(
-            LeaveBalance.employee_id == employee_id,
-            LeaveBalance.leave_type == leave_type,
-            LeaveBalance.year == leave_year_start.year,
-        )
-        balance_result = await self.session.execute(balance_stmt)
-        balance = balance_result.scalars().first()
+        balances = await self._load_leave_balances(employee_id, [leave_year_start.year])
+        balance = balances.get((leave_type, leave_year_start.year))
         return Decimal(str(balance.encashed_days or 0)) if balance else Decimal("0")
 
     async def get_all_balances(self, employee_id: uuid.UUID) -> list[LeaveBalanceDetailResponse]:
-        """Get comprehensive balances for all leave types allocated to employee."""
-        # Get all active assignments for the employee
-        assignment_service = LeavePolicyAssignmentService(self.session)
-        assignments = await assignment_service.resolve_applicable_policies(employee_id)
-        
-        leave_types = set()
-        for assignment in assignments:
-            if assignment.leave_policy.leave_type:
-                leave_types.add(assignment.leave_policy.leave_type)
-            else:
-                leave_types.add(assignment.leave_policy.name)
-        
-        # Also check EmployeeLeavePolicy for any direct assignments
-        policies = await self.repo.get_employee_leave_policies(employee_id)
+        """Get comprehensive balances for all leave types allocated to employee in batched O(1) queries."""
         today = date.today()
+        employee = await self.repo.get_employee_for_schedule(employee_id)
+        if not employee:
+            return []
+
+        assignment_service = LeavePolicyAssignmentService(self.session)
+        assignments = await assignment_service.resolve_applicable_policies(
+            employee_id, today, auto_create=False, employee=employee
+        )
+        policies = await self.repo.get_employee_leave_policies(employee_id)
+
+        leave_types: set[str] = set()
+        for assignment in assignments:
+            if assignment.leave_policy:
+                leave_types.add(assignment.leave_policy.leave_type or assignment.leave_policy.name)
+
         for policy in policies:
-            if (policy.effective_from is None or policy.effective_from <= today) and \
-               (policy.effective_to is None or policy.effective_to >= today):
+            if (policy.effective_from is None or policy.effective_from <= today) and (
+                policy.effective_to is None or policy.effective_to >= today
+            ):
                 leave_types.add(policy.leave_type)
 
-        results = []
-        for leave_type in sorted(leave_types):
-            balance = await self.calculate_comprehensive_balance(employee_id, leave_type)
-            results.append(balance)
+        if not leave_types:
+            return []
 
-        return results
+        leave_year_start = self._get_leave_year_start(employee.company_id, today)
+        prev_year = leave_year_start.year - 1 if today >= leave_year_start else leave_year_start.year - 2
+
+        settings = await self._load_leave_settings(employee.company_id)
+        balances_by_type_year = await self._load_leave_balances(employee_id, [prev_year, leave_year_start.year])
+        pending_by_type = await self.repo.get_pending_leave_days_grouped(employee_id)
+
+        return [
+            self._compute_balance_detail(
+                employee=employee,
+                leave_type=leave_type,
+                as_of_date=today,
+                leave_year_start=leave_year_start,
+                prev_year=prev_year,
+                assignments=assignments,
+                direct_policies=policies,
+                balances_by_type_year=balances_by_type_year,
+                settings=settings,
+                pending_days=pending_by_type.get(leave_type, Decimal("0.0")),
+            )
+            for leave_type in sorted(leave_types)
+        ]
 
 
 class LeaveService:
@@ -773,8 +800,8 @@ class LeaveService:
         if data.start_date > data.end_date:
             raise BadRequestException(message="Start date must be before or equal to End date.")
 
-        # Get employee for company context
-        applicant = await self.session.get(Employee, employee_id)
+        # Get employee for company context (populate_existing avoids sparse auth identity-map objects)
+        applicant = await self.repo.get_employee_for_schedule(employee_id)
         if not applicant or applicant.is_deleted:
             raise NotFoundException(message="Employee profile not found.")
 
@@ -907,8 +934,9 @@ class LeaveService:
 
         await self.session.commit()
 
-        # Notify approving manager (non-critical post-commit side effect)
-        emp = await self.session.get(Employee, employee_id)
+        # Notify approving manager (atomic DB insert in savepoint + post-commit SSE broadcast)
+        emp = await self.repo.get_employee_for_schedule(employee_id)
+        created_notifications = []
         if emp and emp.company_id:
             from app.services import notification_service
             from app.models.user import User
@@ -917,7 +945,7 @@ class LeaveService:
                 manager_user_id = None
                 mgr_id = emp.reporting_manager_id or emp.manager_id
                 if mgr_id:
-                    mgr = await self.session.get(Employee, mgr_id)
+                    mgr = await self.repo.get_employee_for_schedule(mgr_id)
                     if mgr and mgr.user_id:
                         manager_user_id = mgr.user_id
 
@@ -932,7 +960,7 @@ class LeaveService:
                     recipient_ids = list(admin_res.scalars().all())
 
                 if recipient_ids:
-                    await notification_service.notify(
+                    created_notifications = await notification_service.notify(
                         self.session,
                         company_id=emp.company_id,
                         recipient_ids=recipient_ids,
@@ -946,8 +974,11 @@ class LeaveService:
                         entity={"type": "leave_request", "id": str(new_leave.id)},
                         actor_id=emp.user_id,
                         dedupe_key=f"leave:{new_leave.id}:requested",
+                        broadcast=False,
                     )
                     await self.session.commit()
+                    if created_notifications:
+                        notification_service.broadcast_notifications(created_notifications)
             except Exception as notif_err:
                 logger.warning("Failed to dispatch leave requested notification: %s", notif_err, exc_info=True)
                 try:
@@ -974,7 +1005,7 @@ class LeaveService:
         end_date: date,
     ) -> None:
         """Validate employee eligibility for leave application."""
-        emp = await self.session.get(Employee, employee_id)
+        emp = await self.repo.get_employee_for_schedule(employee_id)
         if not emp:
             raise NotFoundException(message="Employee profile not found.")
 
@@ -1020,6 +1051,11 @@ class LeaveService:
     ) -> list[LeaveRequest]:
         return await self.repo.get_leaves_for_employee(employee_id, limit=limit, offset=offset)
 
+    async def get_employee_leaves_page(
+        self, employee_id: uuid.UUID, limit: int = 100, offset: int = 0
+    ) -> tuple[list[Any], int]:
+        return await self.repo.get_leaves_for_employee_dtos_with_count(employee_id, limit=limit, offset=offset)
+
     async def count_employee_leaves(self, employee_id: uuid.UUID) -> int:
         return await self.repo.count_leaves_for_employee(employee_id)
 
@@ -1038,6 +1074,24 @@ class LeaveService:
             manager_employee_id = mgr_emp_id if mgr_emp_id else uuid.uuid4()
 
         return await self.repo.get_pending_leaves(
+            company_id, manager_employee_id=manager_employee_id, limit=limit, offset=offset
+        )
+
+    async def get_pending_leaves_page(
+        self,
+        company_id: uuid.UUID,
+        caller_user_id: uuid.UUID | None = None,
+        caller_role: str = "hr_admin",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[Any], int]:
+        """Fetch pending leaves and total count in minimal queries."""
+        manager_employee_id = None
+        if caller_role.lower() == "manager" and caller_user_id:
+            mgr_emp_id = await self.repo.get_employee_id_by_user_id(caller_user_id)
+            manager_employee_id = mgr_emp_id if mgr_emp_id else uuid.uuid4()
+
+        return await self.repo.get_pending_leave_dtos_with_count(
             company_id, manager_employee_id=manager_employee_id, limit=limit, offset=offset
         )
 
@@ -1083,8 +1137,23 @@ class LeaveService:
                 status_code=403,
             )
 
-        # Manager scope enforcement: can only review their direct reports
+        # Manager scope & permission enforcement: must be permitted to approve leave and only for direct reports
         if reviewer_role.lower() == "manager":
+            from app.models.manager import Manager
+            mgr_profile = (
+                await self.session.execute(
+                    select(Manager).where(
+                        Manager.user_id == reviewer_user_id,
+                        Manager.company_id == reviewer_company_id,
+                        Manager.is_deleted.is_(False),
+                    )
+                )
+            ).scalars().first()
+            if mgr_profile is not None and not mgr_profile.can_approve_leave:
+                raise AppException(
+                    message="You do not have permission to approve or reject leave requests.",
+                    status_code=403,
+                )
             mgr_emp_id = await self.repo.get_employee_id_by_user_id(reviewer_user_id)
             if not mgr_emp_id or (emp.reporting_manager_id != mgr_emp_id and emp.manager_id != mgr_emp_id):
                 raise AppException(
@@ -1118,6 +1187,8 @@ class LeaveService:
         )
         retroactive = attendance_period_block_reason(period) is not None
 
+        is_postgresql = getattr(getattr(getattr(self.session, "bind", None), "dialect", None), "name", None) == "postgresql"
+
         if status == "APPROVED":
             from app.services.payroll.legacy_balance_guard import assert_leave_unowned
             await assert_leave_unowned(self.session, reviewer_company_id, leave.employee_id)
@@ -1143,12 +1214,59 @@ class LeaveService:
                     message=f"Insufficient leave balance to approve this request. Remaining: {float(remaining)} days, required: {float(leave.total_days)} days."
                 )
 
-            # Deduct balance
+            # Record immutable balance debit transaction before mutating used_days (prevents duplicate deductions)
+            if is_postgresql:
+                debit_stmt = (
+                    pg_insert(LeaveBalanceTransaction.__table__)
+                    .values(
+                        id=uuid.uuid4(),
+                        company_id=reviewer_company_id,
+                        employee_id=leave.employee_id,
+                        leave_request_id=leave.id,
+                        actor_id=reviewer_user_id,
+                        operation="DEBIT",
+                        days=leave.total_days,
+                    )
+                    .on_conflict_do_nothing(constraint="uq_leave_balance_transaction_operation")
+                    .returning(LeaveBalanceTransaction.id)
+                )
+                debit_id = (await self.session.execute(debit_stmt)).scalar_one_or_none()
+                if debit_id is None:
+                    raise ConflictException(
+                        message="Leave balance has already been debited for this request.",
+                        code="LEAVE_ALREADY_REVIEWED",
+                    )
+            else:
+                existing_tx = await self.session.scalar(
+                    select(LeaveBalanceTransaction.id).where(
+                        LeaveBalanceTransaction.leave_request_id == leave.id,
+                        LeaveBalanceTransaction.operation == "DEBIT",
+                    )
+                )
+                if existing_tx is not None:
+                    raise ConflictException(
+                        message="Leave balance has already been debited for this request.",
+                        code="LEAVE_ALREADY_REVIEWED",
+                    )
+                self.session.add(
+                    LeaveBalanceTransaction(
+                        id=uuid.uuid4(),
+                        company_id=reviewer_company_id,
+                        employee_id=leave.employee_id,
+                        leave_request_id=leave.id,
+                        actor_id=reviewer_user_id,
+                        operation="DEBIT",
+                        days=leave.total_days,
+                    )
+                )
+
+            # Create attendance records BEFORE setting leave.status='APPROVED' so
+            # ShiftService does not resolve the day as an already-approved leave off-day.
+            await self._sync_attendance_for_approved_leave(leave)
+
+            # Deduct balance and transition status atomically
             policy.used_days += leave.total_days
             leave.status = "APPROVED"
-
-            # Create attendance records for approved leave
-            await self._sync_attendance_for_approved_leave(leave)
 
             # Reconcile published roster entries overlapping approved leave per org policy (R15)
             await self._reconcile_roster_on_approved_leave(
@@ -1183,14 +1301,57 @@ class LeaveService:
         else:
             raise BadRequestException(message=f"Invalid review status: {status}")
 
-        # Surface leave, balance and attendance write failures before the
-        # notification helper (which treats delivery failures as optional).
+        # Record durable audit event for the final outcome
+        if is_postgresql:
+            event_stmt = (
+                pg_insert(LeaveReviewEvent.__table__)
+                .values(
+                    id=uuid.uuid4(),
+                    company_id=reviewer_company_id,
+                    leave_request_id=leave.id,
+                    actor_id=reviewer_user_id,
+                    outcome=status,
+                    reason=leave.rejection_reason,
+                )
+                .on_conflict_do_nothing(constraint="uq_leave_review_event_outcome")
+                .returning(LeaveReviewEvent.id)
+            )
+            event_id = (await self.session.execute(event_stmt)).scalar_one_or_none()
+            if event_id is None:
+                raise ConflictException(
+                    message="Leave request review outcome has already been recorded.",
+                    code="LEAVE_ALREADY_REVIEWED",
+                )
+        else:
+            existing_event = await self.session.scalar(
+                select(LeaveReviewEvent.id).where(
+                    LeaveReviewEvent.leave_request_id == leave.id,
+                    LeaveReviewEvent.outcome == status,
+                )
+            )
+            if existing_event is not None:
+                raise ConflictException(
+                    message="Leave request review outcome has already been recorded.",
+                    code="LEAVE_ALREADY_REVIEWED",
+                )
+            self.session.add(
+                LeaveReviewEvent(
+                    id=uuid.uuid4(),
+                    company_id=reviewer_company_id,
+                    leave_request_id=leave.id,
+                    actor_id=reviewer_user_id,
+                    outcome=status,
+                    reason=leave.rejection_reason,
+                )
+            )
+
+        # Surface leave, balance, attendance, and audit write failures before notifications.
         # A failed flush aborts the request transaction and preserves its SQLSTATE.
         await self.session.flush()
 
-        await self.session.commit()
-
-        # Notify requester (non-critical post-commit side effect)
+        # Persist requester notification atomically in the same transaction (isolated via savepoint),
+        # and broadcast over SSE only after commit succeeds.
+        created_notifications = []
         if emp and emp.user_id and emp.company_id:
             from app.services import notification_service
 
@@ -1203,28 +1364,31 @@ class LeaveService:
             )
             dedupe_action = "approved" if is_approved else "rejected"
             try:
-                await notification_service.notify(
-                    self.session,
-                    company_id=emp.company_id,
-                    recipient_ids=[emp.user_id],
-                    type=f"leave.{dedupe_action}",
-                    category="leave",
-                    module="leave",
-                    title=title,
-                    body=body,
-                    link="/dashboard/leaves",
-                    priority="high" if is_approved else "normal",
-                    entity={"type": "leave_request", "id": str(leave.id)},
-                    actor_id=reviewer_user_id,
-                    dedupe_key=f"leave:{leave.id}:{dedupe_action}",
-                )
-                await self.session.commit()
+                async with self.session.begin_nested():
+                    created_notifications = await notification_service.notify(
+                        self.session,
+                        company_id=emp.company_id,
+                        recipient_ids=[emp.user_id],
+                        type=f"leave.{dedupe_action}",
+                        category="leave",
+                        module="leave",
+                        title=title,
+                        body=body,
+                        link="/dashboard/leaves",
+                        priority="high" if is_approved else "normal",
+                        entity={"type": "leave_request", "id": str(leave.id)},
+                        actor_id=reviewer_user_id,
+                        dedupe_key=f"leave:{leave.id}:{dedupe_action}",
+                        broadcast=False,
+                    )
             except Exception as notif_err:
                 logger.warning("Failed to dispatch leave reviewed notification: %s", notif_err, exc_info=True)
-                try:
-                    await self.session.rollback()
-                except Exception:
-                    pass
+
+        await self.session.commit()
+
+        if created_notifications:
+            from app.services import notification_service
+            notification_service.broadcast_notifications(created_notifications)
 
         refreshed = await self.repo.get_leave_by_id(leave.id)
         if refreshed is not None:
@@ -1244,7 +1408,8 @@ class LeaveService:
         is_postgresql = getattr(getattr(getattr(self.session, "bind", None), "dialect", None), "name", None) == "postgresql"
         while current_date <= leave.end_date:
             if not await is_working_day(
-                self.session, leave.employee.company_id, leave.employee_id, current_date, leave.leave_type
+                self.session, leave.employee.company_id, leave.employee_id, current_date, leave.leave_type,
+                employee=leave.employee,
             ):
                 current_date += timedelta(days=1)
                 continue
@@ -1408,12 +1573,55 @@ class LeaveService:
             from app.services.payroll.legacy_balance_guard import assert_leave_unowned
             await assert_leave_unowned(self.session, caller_company_id, leave.employee_id)
             leave.status = "CANCELLED"
+            # Record immutable balance restoration transaction before refunding used_days
+            should_refund = True
+            is_postgresql = getattr(getattr(getattr(self.session, "bind", None), "dialect", None), "name", None) == "postgresql"
+            if is_postgresql:
+                restore_stmt = (
+                    pg_insert(LeaveBalanceTransaction.__table__)
+                    .values(
+                        id=uuid.uuid4(),
+                        company_id=caller_company_id,
+                        employee_id=leave.employee_id,
+                        leave_request_id=leave.id,
+                        actor_id=caller_user_id,
+                        operation="RESTORATION",
+                        days=leave.total_days,
+                    )
+                    .on_conflict_do_nothing(constraint="uq_leave_balance_transaction_operation")
+                    .returning(LeaveBalanceTransaction.id)
+                )
+                restore_id = (await self.session.execute(restore_stmt)).scalar_one_or_none()
+                should_refund = restore_id is not None
+            else:
+                existing_restore = await self.session.scalar(
+                    select(LeaveBalanceTransaction.id).where(
+                        LeaveBalanceTransaction.leave_request_id == leave.id,
+                        LeaveBalanceTransaction.operation == "RESTORATION",
+                    )
+                )
+                if existing_restore is not None:
+                    should_refund = False
+                else:
+                    self.session.add(
+                        LeaveBalanceTransaction(
+                            id=uuid.uuid4(),
+                            company_id=caller_company_id,
+                            employee_id=leave.employee_id,
+                            leave_request_id=leave.id,
+                            actor_id=caller_user_id,
+                            operation="RESTORATION",
+                            days=leave.total_days,
+                        )
+                    )
+
             # Refund used_days
-            policy = await self.repo.get_employee_leave_policy_by_type_for_date(
-                leave.employee_id, leave.leave_type, target_date=leave.start_date, for_update=True
-            )
-            if policy:
-                policy.used_days = max(Decimal("0.0"), policy.used_days - leave.total_days)
+            if should_refund:
+                policy = await self.repo.get_employee_leave_policy_by_type_for_date(
+                    leave.employee_id, leave.leave_type, target_date=leave.start_date, for_update=True
+                )
+                if policy:
+                    policy.used_days = max(Decimal("0.0"), policy.used_days - leave.total_days)
 
             # Reverse attendance records
             await self._reverse_attendance_for_cancelled_leave(leave)
@@ -1437,6 +1645,9 @@ class LeaveService:
             raise BadRequestException(message=f"Cannot cancel leave request in status {leave.status}.")
 
         await self.session.commit()
+        refreshed = await self.repo.get_leave_by_id(leave.id)
+        if refreshed is not None:
+            return refreshed
         await self.session.refresh(leave)
         return leave
 

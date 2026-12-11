@@ -1555,6 +1555,32 @@ async def _authorize_ws_room_access(
     return False
 
 
+_WS_HANDSHAKE_WINDOW_SECONDS = 60
+_WS_HANDSHAKE_MAX_ATTEMPTS = 30
+_WS_MAX_SOCKETS_PER_USER = 10
+_ws_handshake_buckets: dict[str, list[float]] = {}
+
+
+def _ws_handshake_allowed(key: str) -> bool:
+    """Bounded per-key sliding-window guard to stop continuous WS reconnect storms."""
+    import time
+
+    now = time.monotonic()
+    cutoff = now - _WS_HANDSHAKE_WINDOW_SECONDS
+    if len(_ws_handshake_buckets) > 5000:
+        stale = [k for k, vals in _ws_handshake_buckets.items() if not vals or vals[-1] <= cutoff]
+        for k in stale:
+            _ws_handshake_buckets.pop(k, None)
+
+    timestamps = [ts for ts in _ws_handshake_buckets.get(key, []) if ts > cutoff]
+    if len(timestamps) >= _WS_HANDSHAKE_MAX_ATTEMPTS:
+        _ws_handshake_buckets[key] = timestamps
+        return False
+    timestamps.append(now)
+    _ws_handshake_buckets[key] = timestamps
+    return True
+
+
 def _is_allowed_ws_origin(origin: str | None) -> bool:
     """Validate WebSocket Origin header against configured allowed origins to prevent CSWSH."""
     if not origin:
@@ -1647,28 +1673,71 @@ async def connect_websocket(
     user_role_claim = str(claims.get("role") or "")
     user_display_name = str(claims.get("name") or "")
 
-    # Verify user is still active in DB and use current DB role
+    # Verify user is active, not deleted, and belongs to the token's tenant
     try:
         async with AsyncSessionLocal() as session:
             db_user = await session.get(User, user_id)
-            if db_user is not None:
-                if not getattr(db_user, "is_active", True):
-                    await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Account is inactive.")
-                    return
-                db_role = getattr(db_user.role, "value", str(db_user.role)) if getattr(db_user, "role", None) else ""
-                if db_role:
-                    user_role_claim = db_role
-                if getattr(db_user, "name", None):
-                    user_display_name = str(db_user.name)
+            if db_user is None or getattr(db_user, "is_deleted", False):
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Account not found.")
+                return
+            if not getattr(db_user, "is_active", True):
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Account is inactive.")
+                return
+            acc_status = str(getattr(db_user, "account_status", "") or "").upper()
+            if acc_status in {"SUSPENDED", "DEACTIVATED", "INACTIVE", "TERMINATED", "EXITED"}:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Account is inactive.")
+                return
+            if db_user.company_id is not None and db_user.company_id != company_id:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Tenant mismatch.")
+                return
+            db_role = getattr(db_user.role, "value", str(db_user.role)) if getattr(db_user, "role", None) else ""
+            if db_role:
+                user_role_claim = db_role
+            if getattr(db_user, "name", None):
+                user_display_name = str(db_user.name)
     except Exception as db_err:
-        logger.debug("WebSocket user status check notice: %s", db_err)
+        logger.warning("WebSocket user status check error: %s", db_err)
+        from app.core.config import settings
+        if settings.is_production:
+            await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER, reason="Service temporarily unavailable. Retry with backoff.")
+            return
+
+    client_host = websocket.client.host if websocket.client else "unknown"
+    if not _ws_handshake_allowed(f"ws:{user_id}:{client_host}"):
+        logger.warning("WEBSOCKET_RECONNECT_THROTTLED | user_id=%s client=%s", user_id, client_host)
+        await websocket.close(
+            code=status.WS_1013_TRY_AGAIN_LATER,
+            reason="Too many reconnect attempts; apply bounded exponential backoff with jitter.",
+        )
+        return
 
     ws_manager = get_connect_ws_manager()
+    if ws_manager.get_active_socket_count(user_id) >= _WS_MAX_SOCKETS_PER_USER:
+        logger.warning("WEBSOCKET_SOCKET_LIMIT | user_id=%s", user_id)
+        await websocket.close(
+            code=status.WS_1013_TRY_AGAIN_LATER,
+            reason="Maximum concurrent WebSocket connections exceeded.",
+        )
+        return
+
     if selected_subprotocol:
         await websocket.accept(subprotocol=selected_subprotocol)
     else:
         await websocket.accept()
     await ws_manager.connect(websocket, user_id, company_id)
+    await websocket.send_json({
+        "type": "connection.established",
+        "event": "connection.established",
+        "user_id": str(user_id),
+        "company_id": str(company_id),
+        "reconnect_policy": {
+            "initial_delay_ms": 1000,
+            "max_delay_ms": 30000,
+            "multiplier": 2,
+            "jitter": "full",
+            "max_attempts": 10,
+        },
+    })
 
     try:
         while True:

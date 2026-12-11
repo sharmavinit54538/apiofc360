@@ -61,10 +61,10 @@ async def _get_current_employee_id(claims: dict, db: Any) -> uuid.UUID:
 
     user_id = uuid.UUID(str(user_id_raw))
     company_id = _resolve_company_id(claims)
-    employee = await LeaveRepository(db).get_employee_by_user_id(user_id)
-    if not employee or employee.company_id != company_id:
+    scope = await LeaveRepository(db).get_employee_scope_by_user_id(user_id)
+    if not scope or scope[1] != company_id:
         raise AppException(message="Employee profile not found.", status_code=status.HTTP_404_NOT_FOUND)
-    return employee.id
+    return scope[0]
 
 
 @router.get(
@@ -145,12 +145,11 @@ async def get_history(
     employee_id = await _get_current_employee_id(claims, db)
     service = LeaveService(db)
     offset = (page - 1) * limit
-    history = await service.get_employee_leaves(employee_id, limit=limit, offset=offset)
-    total = await service.count_employee_leaves(employee_id)
+    history, total = await service.get_employee_leaves_page(employee_id, limit=limit, offset=offset)
     return APIResponse[list[LeaveRequestDetailResponse]](
         success=True,
         message="Leave history retrieved.",
-        data=[LeaveRequestDetailResponse.model_validate(l) for l in history],
+        data=history,
         meta={"total": total, "page": page, "limit": limit},
     )
 
@@ -175,14 +174,13 @@ async def get_pending(
     caller_user_id = uuid.UUID(str(claims["sub"]))
 
     service = LeaveService(db)
-    pending = await service.get_pending_leaves(
+    pending, total = await service.get_pending_leaves_page(
         company_id=company_id, caller_user_id=caller_user_id, caller_role=role, limit=limit, offset=(page - 1) * limit
     )
-    total = await service.count_pending_leaves(company_id=company_id, caller_user_id=caller_user_id, caller_role=role)
     return APIResponse[list[LeaveRequestDetailResponse]](
         success=True,
         message="Pending leaves retrieved.",
-        data=[LeaveRequestDetailResponse.model_validate(l) for l in pending],
+        data=pending,
         meta={"total": total, "page": page, "limit": limit},
     )
 

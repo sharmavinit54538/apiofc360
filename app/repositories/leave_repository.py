@@ -12,17 +12,18 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import load_only, noload, selectinload
+from sqlalchemy.orm import contains_eager, load_only, noload, selectinload
 
 from app.models.department import Department
 from app.models.leave import LeaveRequest
 from app.models.employee_leave_policy import EmployeeLeavePolicy
 from app.models.employee import Employee
 from app.models.user import User
+from app.schemas.leave import LeaveRequestDetailResponse
 
 logger = logging.getLogger(__name__)
 
-# Strictly non-PII columns required by leave workflows, list DTOs, and LeaveRequest properties.
+# Strictly non-PII columns required by leave workflows, list DTOs, ShiftService, roster reconciliation, and LeaveRequest properties.
 _LEAVE_EMPLOYEE_SAFE_COLUMNS = (
     Employee.id,
     Employee.company_id,
@@ -35,6 +36,20 @@ _LEAVE_EMPLOYEE_SAFE_COLUMNS = (
     Employee.designation,
     Employee.reporting_manager_id,
     Employee.manager_id,
+    Employee.branch_id,
+    Employee.branch,
+    Employee.work_location,
+    Employee.timezone,
+    Employee.shift_id,
+    Employee.shift,
+    Employee.joining_date,
+    Employee.probation_end_date,
+    Employee.deactivated_at,
+    Employee.is_active,
+    Employee.status,
+    Employee.employment_status,
+    Employee.is_deleted,
+    Employee.leave_group,
 )
 
 
@@ -66,9 +81,10 @@ class LeaveRepository:
             select(LeaveRequest)
             .where(LeaveRequest.id == leave_id)
             .options(*_leave_request_load_options())
+            .execution_options(populate_existing=True)
         )
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update(of=LeaveRequest)
         res = await self.session.execute(stmt)
         return res.scalar_one_or_none()
 
@@ -85,6 +101,15 @@ class LeaveRepository:
         )
         res = await self.session.execute(stmt)
         return list(res.scalars().all())
+
+    async def get_leaves_for_employee_with_count(
+        self, employee_id: uuid.UUID, limit: int = 100, offset: int = 0
+    ) -> tuple[list[LeaveRequest], int]:
+        items = await self.get_leaves_for_employee(employee_id, limit=limit, offset=offset)
+        if offset == 0 and len(items) < limit:
+            return items, len(items)
+        total = await self.count_leaves_for_employee(employee_id)
+        return items, total
 
     async def count_leaves_for_employee(self, employee_id: uuid.UUID) -> int:
         stmt = select(func.count(LeaveRequest.id)).where(LeaveRequest.employee_id == employee_id)
@@ -112,12 +137,139 @@ class LeaveRepository:
             .join(Employee, LeaveRequest.employee_id == Employee.id)
             .where(and_(*conditions))
             .order_by(LeaveRequest.start_date.asc(), LeaveRequest.created_at.asc())
-            .options(*_leave_request_load_options())
+            .options(
+                contains_eager(LeaveRequest.employee).options(*_employee_safe_options()),
+                selectinload(LeaveRequest.reviewed_by)
+                .load_only(User.id, User.name)
+                .noload(User.company),
+            )
             .limit(limit)
             .offset(offset)
         )
         res = await self.session.execute(stmt)
-        return list(res.scalars().all())
+        return list(res.scalars().unique().all())
+
+    @staticmethod
+    def _row_to_leave_detail_dto(row: Any) -> LeaveRequestDetailResponse:
+        first = row.first_name or ""
+        last = row.last_name or ""
+        emp_name = f"{first} {last}".strip() or "Employee"
+        dept_name = row.dept_rel_name or row.emp_department
+        rev_name = str(row.reviewed_by_name).strip() if row.reviewed_by_name else None
+        if rev_name == "":
+            rev_name = None
+        return LeaveRequestDetailResponse.model_construct(
+            id=row.id,
+            employee_id=row.employee_id,
+            employee_name=emp_name,
+            employee_code=row.employee_code,
+            department=dept_name,
+            leave_type=row.leave_type,
+            start_date=row.start_date,
+            end_date=row.end_date,
+            total_days=row.total_days,
+            reason=row.reason,
+            status=row.status,
+            approved_by_id=row.approved_by_id,
+            rejection_reason=row.rejection_reason,
+            reviewed_by_id=row.reviewed_by_id,
+            reviewed_by_name=rev_name,
+            reviewed_at=row.reviewed_at,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+            duration_type=row.duration_type or "FULL_DAY",
+            half_day_dates=row.half_day_dates,
+        )
+
+    @staticmethod
+    def _projected_leave_columns() -> tuple[Any, ...]:
+        return (
+            LeaveRequest.id,
+            LeaveRequest.employee_id,
+            LeaveRequest.leave_type,
+            LeaveRequest.start_date,
+            LeaveRequest.end_date,
+            LeaveRequest.total_days,
+            LeaveRequest.reason,
+            LeaveRequest.status,
+            LeaveRequest.approved_by_id,
+            LeaveRequest.rejection_reason,
+            LeaveRequest.reviewed_by_id,
+            LeaveRequest.reviewed_at,
+            LeaveRequest.created_at,
+            LeaveRequest.updated_at,
+            LeaveRequest.duration_type,
+            LeaveRequest.half_day_dates,
+            Employee.first_name,
+            Employee.last_name,
+            Employee.employee_id.label("employee_code"),
+            Employee.department.label("emp_department"),
+            Department.department_name.label("dept_rel_name"),
+            User.name.label("reviewed_by_name"),
+        )
+
+    async def get_leaves_for_employee_dtos_with_count(
+        self, employee_id: uuid.UUID, limit: int = 100, offset: int = 0
+    ) -> tuple[list[LeaveRequestDetailResponse], int]:
+        stmt = (
+            select(*self._projected_leave_columns())
+            .join(Employee, LeaveRequest.employee_id == Employee.id)
+            .outerjoin(Department, Employee.department_id == Department.id)
+            .outerjoin(User, LeaveRequest.reviewed_by_id == User.id)
+            .where(LeaveRequest.employee_id == employee_id)
+            .order_by(LeaveRequest.start_date.desc(), LeaveRequest.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = (await self.session.execute(stmt)).all()
+        items = [self._row_to_leave_detail_dto(r) for r in rows]
+        if offset == 0 and len(items) < limit:
+            return items, len(items)
+        total = await self.count_leaves_for_employee(employee_id)
+        return items, total
+
+    async def get_pending_leave_dtos_with_count(
+        self, company_id: uuid.UUID, manager_employee_id: uuid.UUID | None = None, limit: int = 100, offset: int = 0
+    ) -> tuple[list[LeaveRequestDetailResponse], int]:
+        conditions = [
+            LeaveRequest.status == "PENDING",
+            Employee.company_id == company_id,
+            Employee.is_deleted == False,
+        ]
+        if manager_employee_id:
+            conditions.append(
+                or_(
+                    Employee.reporting_manager_id == manager_employee_id,
+                    Employee.manager_id == manager_employee_id,
+                )
+            )
+        stmt = (
+            select(*self._projected_leave_columns())
+            .join(Employee, LeaveRequest.employee_id == Employee.id)
+            .outerjoin(Department, Employee.department_id == Department.id)
+            .outerjoin(User, LeaveRequest.reviewed_by_id == User.id)
+            .where(and_(*conditions))
+            .order_by(LeaveRequest.start_date.asc(), LeaveRequest.created_at.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = (await self.session.execute(stmt)).all()
+        items = [self._row_to_leave_detail_dto(r) for r in rows]
+        if offset == 0 and len(items) < limit:
+            return items, len(items)
+        total = await self.count_pending_leaves(company_id=company_id, manager_employee_id=manager_employee_id)
+        return items, total
+
+    async def get_pending_leaves_with_count(
+        self, company_id: uuid.UUID, manager_employee_id: uuid.UUID | None = None, limit: int = 100, offset: int = 0
+    ) -> tuple[list[LeaveRequest], int]:
+        items = await self.get_pending_leaves(
+            company_id=company_id, manager_employee_id=manager_employee_id, limit=limit, offset=offset
+        )
+        if offset == 0 and len(items) < limit:
+            return items, len(items)
+        total = await self.count_pending_leaves(company_id=company_id, manager_employee_id=manager_employee_id)
+        return items, total
 
     async def count_pending_leaves(self, company_id: uuid.UUID, manager_employee_id: uuid.UUID | None = None) -> int:
         conditions = [
@@ -379,6 +531,30 @@ class LeaveRepository:
         val = res.scalar()
         return Decimal(str(val or 0.0))
 
+    async def get_pending_leave_days_grouped(self, employee_id: uuid.UUID) -> dict[str, Decimal]:
+        """Sum total_days of all PENDING leave requests grouped by leave_type in one query."""
+        stmt = (
+            select(
+                LeaveRequest.leave_type,
+                func.coalesce(func.sum(LeaveRequest.total_days), Decimal("0.0")),
+            )
+            .where(
+                LeaveRequest.employee_id == employee_id,
+                LeaveRequest.status == "PENDING",
+            )
+            .group_by(LeaveRequest.leave_type)
+        )
+        res = await self.session.execute(stmt)
+        return {str(ltype): Decimal(str(total or 0.0)) for ltype, total in res.all()}
+
+    async def get_employee_scope_by_user_id(self, user_id: uuid.UUID) -> tuple[uuid.UUID, uuid.UUID | None] | None:
+        stmt = select(Employee.id, Employee.company_id).where(
+            Employee.user_id == user_id, Employee.is_deleted == False
+        )
+        res = await self.session.execute(stmt)
+        row = res.first()
+        return (row[0], row[1]) if row else None
+
     async def get_employee_id_by_user_id(self, user_id: uuid.UUID) -> uuid.UUID | None:
         stmt = select(Employee.id).where(Employee.user_id == user_id, Employee.is_deleted == False)
         res = await self.session.execute(stmt)
@@ -389,6 +565,7 @@ class LeaveRepository:
             select(Employee)
             .where(Employee.user_id == user_id, Employee.is_deleted == False)
             .options(*_employee_safe_options())
+            .execution_options(populate_existing=True)
         )
         res = await self.session.execute(stmt)
         return res.scalar_one_or_none()
@@ -398,6 +575,17 @@ class LeaveRepository:
             select(Employee)
             .where(Employee.id == employee_id, Employee.is_deleted == False)
             .options(*_employee_safe_options())
+            .execution_options(populate_existing=True)
+        )
+        res = await self.session.execute(stmt)
+        return res.scalar_one_or_none()
+
+    async def get_employee_for_schedule(self, employee_id: uuid.UUID) -> Employee | None:
+        stmt = (
+            select(Employee)
+            .where(Employee.id == employee_id)
+            .options(*_employee_safe_options())
+            .execution_options(populate_existing=True)
         )
         res = await self.session.execute(stmt)
         return res.scalar_one_or_none()

@@ -187,13 +187,22 @@ async def lifespan(app: FastAPI):
                 raise RuntimeError(f"Invalid field encryption configuration: {enc_err}") from enc_err
 
         try:
-            from app.db.database import _get_tenant_classes
+            from sqlalchemy import text
+            from app.db.database import AsyncSessionLocal, _get_tenant_classes
             from app.db.tenant_enforcement import warm_tenant_enforcement_cache
             _get_tenant_classes()
             warm_count = await asyncio.to_thread(warm_tenant_enforcement_cache)
             logger.info("Tenant class cache pre-warmed: %d classes (%d enforcement targets)", len(_get_tenant_classes()), warm_count)
+
+            # Pre-warm asyncpg connections so first concurrent burst avoids cold handshake stall
+            prewarm_n = max(1, min(settings.DB_POOL_SIZE, 5))
+            async def _warm_conn() -> None:
+                async with AsyncSessionLocal() as s:
+                    await s.execute(text("SELECT 1").execution_options(tenant_safe=True))
+            await asyncio.gather(*[_warm_conn() for _ in range(prewarm_n)])
+            logger.info("DB pool pre-warmed: %d connection(s)", prewarm_n)
         except Exception as err:
-            logger.error("Failed to pre-warm tenant class cache: %s", str(err))
+            logger.error("Failed to pre-warm tenant class cache / DB pool: %s", str(err))
 
         # Non-destructive schema drift diagnostic (verifies Alembic head + ORM columns exist)
         try:

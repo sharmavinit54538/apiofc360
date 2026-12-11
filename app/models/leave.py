@@ -31,6 +31,19 @@ class LeaveRequest(Base):
         Index("ix_leave_requests_dates", "start_date", "end_date"),
         Index("ix_leave_requests_emp_sort", "employee_id", "start_date", "created_at"),
         Index("ix_leave_requests_status_sort", "status", "start_date", "created_at"),
+        Index(
+            "ix_leave_requests_pending_emp_sort",
+            "employee_id",
+            "start_date",
+            "created_at",
+            postgresql_where=text("status = 'PENDING'"),
+        ),
+        Index(
+            "ix_leave_requests_pending_emp_type",
+            "employee_id",
+            "leave_type",
+            postgresql_where=text("status = 'PENDING'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

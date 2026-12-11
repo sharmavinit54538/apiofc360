@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Set
 import uuid
 
 from fastapi import HTTPException
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import and_, func, inspect, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
@@ -106,8 +106,10 @@ def serialize_notification(item: UserNotification) -> Dict[str, Any]:
     actor = None
     if item.actor_id:
         actor_name = None
-        if item.actor:
-            actor_name = getattr(item.actor, "name", None) or getattr(item.actor, "email", None)
+        state = inspect(item, raiseerr=False)
+        if state is None or "actor" not in state.unloaded:
+            if item.actor:
+                actor_name = getattr(item.actor, "name", None) or getattr(item.actor, "email", None)
         actor = {
             "id": str(item.actor_id),
             "name": actor_name,
@@ -248,9 +250,18 @@ async def notify(
             res = await session.execute(stmt)
             inserted_ids = list(res.scalars().all())
             if inserted_ids:
-                fetch_stmt = select(UserNotification).where(UserNotification.id.in_(inserted_ids))
+                from app.models.user import User
+                fetch_stmt = (
+                    select(UserNotification)
+                    .options(
+                        joinedload(UserNotification.actor)
+                        .load_only(User.id, User.name, User.email)
+                        .noload(User.company)
+                    )
+                    .where(UserNotification.id.in_(inserted_ids))
+                )
                 fetch_res = await session.execute(fetch_stmt)
-                created = list(fetch_res.scalars().all())
+                created = list(fetch_res.scalars().unique().all())
             else:
                 created = []
         else:
@@ -711,6 +722,18 @@ def unsubscribe(recipient_id: uuid.UUID, q: asyncio.Queue) -> None:
         _subscribers[recipient_id].discard(q)
         if not _subscribers[recipient_id]:
             del _subscribers[recipient_id]
+
+
+def broadcast_notifications(items: List[UserNotification]) -> None:
+    """Broadcast committed notification objects to active SSE subscriber queues."""
+    for obj in items:
+        try:
+            broadcast_notification(
+                obj.recipient_id,
+                {"id": str(obj.id), "data": serialize_notification(obj)},
+            )
+        except Exception as b_err:
+            logger.debug("Broadcast notification error: %s", b_err)
 
 
 def broadcast_notification(recipient_id: uuid.UUID, item: Dict[str, Any]) -> None:

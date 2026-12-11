@@ -64,6 +64,13 @@ class Employee(Base):
         Index("ix_employees_is_deleted", "is_deleted"),
         Index("ix_employees_manager_id", "manager_id"),
         Index("ix_employees_reporting_manager_id", "reporting_manager_id"),
+        Index(
+            "ix_employees_company_active_mgr",
+            "company_id",
+            "reporting_manager_id",
+            "manager_id",
+            postgresql_where=text("is_deleted = false"),
+        ),
         Index("ix_employees_company_aadhaar_blind_idx", "company_id", "aadhaar_number_blind_idx"),
         Index("ix_employees_company_pan_blind_idx", "company_id", "pan_number_blind_idx"),
         Index("ix_employees_company_uan_blind_idx", "company_id", "uan_number_blind_idx"),

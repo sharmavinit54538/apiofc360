@@ -7,6 +7,7 @@ import contextlib
 from datetime import datetime
 import json
 import logging
+import random
 from typing import Any, Iterable
 import uuid
 
@@ -15,6 +16,18 @@ from fastapi import WebSocket
 logger = logging.getLogger(__name__)
 
 CONNECT_WS_PUBSUB_CHANNEL = "ofc360:connect:ws:events"
+WS_RECONNECT_BASE_SECONDS = 0.5
+WS_RECONNECT_MAX_SECONDS = 30.0
+
+
+def compute_reconnect_backoff_seconds(
+    attempt: int,
+    base: float = WS_RECONNECT_BASE_SECONDS,
+    cap: float = WS_RECONNECT_MAX_SECONDS,
+) -> float:
+    """Compute bounded exponential backoff delay with full jitter."""
+    exp_delay = min(cap, base * (2 ** max(0, min(attempt, 10))))
+    return random.uniform(0.0, exp_delay)
 
 
 def _normalize_uuid(val: Any) -> uuid.UUID | None:
@@ -431,37 +444,51 @@ class ConnectWSManager:
             )
 
     async def _redis_pubsub_loop(self) -> None:
-        """Background listener subscribing to Redis WS Pub/Sub channel."""
+        """Background listener subscribing to Redis WS Pub/Sub channel with bounded backoff + jitter."""
         from app.core.redis_client import redis_client
 
-        if not redis_client.is_connected or redis_client._redis is None:
-            return
+        attempt = 0
+        while True:
+            if not redis_client.is_connected or redis_client._redis is None:
+                delay = compute_reconnect_backoff_seconds(attempt)
+                attempt += 1
+                await asyncio.sleep(delay)
+                continue
 
-        pubsub = None
-        try:
-            pubsub = redis_client._redis.pubsub()
-            self._pubsub = pubsub
-            await pubsub.subscribe(CONNECT_WS_PUBSUB_CHANNEL)
-            logger.info("ConnectWSManager Redis Pub/Sub listener subscribed to %s", CONNECT_WS_PUBSUB_CHANNEL)
+            pubsub = None
+            try:
+                pubsub = redis_client._redis.pubsub()
+                self._pubsub = pubsub
+                await pubsub.subscribe(CONNECT_WS_PUBSUB_CHANNEL)
+                logger.info("ConnectWSManager Redis Pub/Sub listener subscribed to %s", CONNECT_WS_PUBSUB_CHANNEL)
+                attempt = 0
 
-            while True:
-                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-                if msg and msg.get("type") == "message":
-                    await self.handle_pubsub_message(msg.get("data"))
-                else:
-                    await asyncio.sleep(0.05)
-        except asyncio.CancelledError:
-            logger.info("ConnectWSManager Redis Pub/Sub listener stopped.")
-            raise
-        except Exception as exc:
-            logger.warning("ConnectWSManager Redis Pub/Sub loop terminated: %s", exc)
-        finally:
-            self._pubsub = None
-            if pubsub is not None:
-                with contextlib.suppress(Exception):
-                    await pubsub.unsubscribe(CONNECT_WS_PUBSUB_CHANNEL)
-                with contextlib.suppress(Exception):
-                    await pubsub.close()
+                while True:
+                    msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                    if msg and msg.get("type") == "message":
+                        await self.handle_pubsub_message(msg.get("data"))
+                    else:
+                        await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                logger.info("ConnectWSManager Redis Pub/Sub listener stopped.")
+                raise
+            except Exception as exc:
+                delay = compute_reconnect_backoff_seconds(attempt)
+                attempt += 1
+                logger.warning(
+                    "ConnectWSManager Redis Pub/Sub loop interrupted (%s); reconnecting in %.2fs (attempt=%d)",
+                    exc,
+                    delay,
+                    attempt,
+                )
+                await asyncio.sleep(delay)
+            finally:
+                self._pubsub = None
+                if pubsub is not None:
+                    with contextlib.suppress(Exception):
+                        await pubsub.unsubscribe(CONNECT_WS_PUBSUB_CHANNEL)
+                    with contextlib.suppress(Exception):
+                        await pubsub.close()
 
     async def start_redis_listener(self) -> None:
         """Start background Redis Pub/Sub subscriber if Redis is connected and loop is not running."""

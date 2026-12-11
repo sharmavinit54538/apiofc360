@@ -181,11 +181,13 @@ async def reconcile_post_publish_leave(
     """Reconcile existing published/planned roster entries when leave is approved (R15)."""
     employee = (
         await db.execute(
-            select(Employee).where(
+            select(Employee)
+            .where(
                 Employee.id == employee_id,
                 Employee.company_id == company_id,
                 Employee.is_deleted.is_(False),
             )
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if employee is None:
