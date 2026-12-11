@@ -68,12 +68,12 @@ jobs:
             echo "[Deploy] Database already at head ($HEAD_REV). Skipping stop & migration."
           else
             echo "[Deploy] Pending migration ($CURRENT_REV -> $HEAD_REV). Stopping app containers..."
-            docker compose stop api celery_worker celery_beat || true
+            docker compose stop api celery_worker celery_beat jd_worker || true
             docker compose run --rm --no-deps --entrypoint "" api python scripts/run_migrations.py
           fi
 
       - name: Restart app containers
-        run: docker compose up -d --no-deps api celery_worker celery_beat
+        run: docker compose up -d --no-deps api celery_worker celery_beat jd_worker
 
       - name: Health check
         run: |
@@ -101,7 +101,7 @@ jobs:
           set -euo pipefail
           if docker image inspect "apiofc360-app:rollback" >/dev/null 2>&1; then
             docker tag "apiofc360-app:rollback" "apiofc360-app:latest"
-            docker compose up -d --no-deps api celery_worker celery_beat
+            docker compose up -d --no-deps api celery_worker celery_beat jd_worker
           fi
 
       - name: Clean up old images and build cache
