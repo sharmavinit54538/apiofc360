@@ -41,6 +41,8 @@ from app.services.jd_validator import (
     UNSAFE_LEAK_PATTERNS as _UNSAFE_LEAK_PATTERNS,
     clean_list as _clean_jd_list,
     clean_text_block as _clean_jd_text_block,
+    FRESHER_SENIOR_OWNERSHIP_RE,
+    MANDATORY_DEGREE_RE,
     validate_jd_output,
 )
 
@@ -513,6 +515,53 @@ class JDGeneratorService:
     ) -> list[str]:
         return _clean_jd_list(raw, work_mode=work_mode, verified_benefits=verified_benefits)
 
+    def _sanitize_ai_hallucinations(
+        self,
+        parsed: dict[str, Any],
+        norm: NormalizationResult,
+        payload: JobDescriptionStructuredRequest,
+        approved_qualifications: list[str] | None = None,
+    ) -> None:
+        """Strip common small-model hallucinations before strict validation."""
+        has_user_edu = bool(payload.education and (
+            (isinstance(payload.education, str) and payload.education.strip())
+            or (isinstance(payload.education, list) and any(str(e).strip() for e in payload.education))
+        ))
+        has_org_edu = bool(approved_qualifications)
+        addl_req = payload.additional_requirements or ""
+
+        quals = parsed.get("qualifications")
+        if isinstance(quals, list):
+            cleaned_quals: list[str] = []
+            for item in quals:
+                if not isinstance(item, str):
+                    continue
+                if (
+                    not has_user_edu
+                    and not has_org_edu
+                    and MANDATORY_DEGREE_RE.search(item)
+                    and not MANDATORY_DEGREE_RE.search(addl_req)
+                    and not re.search(r"\b(?:or\s+equivalent|preferred|optional|a\s+plus|advantageous)\b", item, re.I)
+                ):
+                    continue
+                # Drop qualifications that contradict recruiter-provided minimum experience
+                exp_nums = re.findall(
+                    r"\b(?:minimum|at\s+least|requires?|mandatory)\s+(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\b|\b(\d+(?:\.\d+)?)\s*\+\s*(?:years?|yrs?)\b|(?<![\d–-])\b(\d+(?:\.\d+)?)\s+(?:years?|yrs?)\s+(?:of\s+)?experience\b",
+                    item,
+                    re.I,
+                )
+                if any(float(a or b or c) != norm.experience_min for a, b, c in exp_nums):
+                    continue
+                cleaned_quals.append(item)
+            if cleaned_quals:
+                parsed["qualifications"] = cleaned_quals
+
+        resps = parsed.get("responsibilities")
+        if isinstance(resps, list) and norm.fresher_eligible and (norm.experience_max is None or norm.experience_max <= 1.0):
+            cleaned_resps = [r for r in resps if isinstance(r, str) and not FRESHER_SENIOR_OWNERSHIP_RE.search(r)]
+            if cleaned_resps:
+                parsed["responsibilities"] = cleaned_resps
+
     def _validate_ai_output(
         self,
         parsed: dict[str, Any],
@@ -524,6 +573,12 @@ class JDGeneratorService:
         approved_qualifications: list[str] | None = None,
     ) -> list[str]:
         """Validate AI JSON response for schema completeness, anti-hallucination, and rule compliance."""
+        self._sanitize_ai_hallucinations(
+            parsed,
+            norm,
+            payload,
+            approved_qualifications=approved_qualifications,
+        )
         return validate_jd_output(
             parsed,
             norm,
