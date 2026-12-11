@@ -585,15 +585,185 @@ def normalize_location(raw_location: str) -> tuple[str, list[dict[str, Any]]]:
 
 def normalize_work_mode(raw_work_mode: str | None) -> str:
     low = (raw_work_mode or "On-site").strip().lower()
-    if low in {"on-site", "onsite", "on site", "in-office", "office"}:
+    if low in {"on-site", "onsite", "on site", "on_site", "in-office", "in office", "office"}:
         return "On-site"
-    if low == "remote":
+    if low in {"remote", "wfh", "work from home"}:
         return "Remote"
     if low == "hybrid":
         return "Hybrid"
-    if low in {"field-based", "field based", "field"}:
+    if low in {"field-based", "field based", "field_based", "field"}:
         return "Field-based"
     return "On-site"
+
+
+_DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "engineering": (
+        "engineering",
+        "software",
+        "technology",
+        "tech",
+        "information technology",
+        "it",
+        "frontend",
+        "backend",
+        "full stack",
+        "fullstack",
+        "devops",
+        "developer",
+        "programmer",
+        "sde",
+        "swe",
+        "qa",
+        "quality assurance",
+        "platform",
+        "infrastructure",
+    ),
+    "human_resources": (
+        "human resources",
+        "human resource",
+        "hr",
+        "people",
+        "people ops",
+        "talent",
+        "recruiting",
+        "recruitment",
+        "l&d",
+    ),
+    "finance": (
+        "finance",
+        "accounting",
+        "accounts",
+        "accountant",
+        "payroll",
+        "audit",
+        "tax",
+        "treasury",
+        "fp&a",
+    ),
+    "sales": (
+        "sales",
+        "business development",
+        "account executive",
+        "revenue",
+        "partnerships",
+    ),
+    "marketing": (
+        "marketing",
+        "growth",
+        "brand",
+        "seo",
+        "sem",
+        "public relations",
+        "communications",
+    ),
+    "design": (
+        "design",
+        "ui/ux",
+        "ux",
+        "ui",
+        "creative",
+        "graphic",
+    ),
+    "legal": (
+        "legal",
+        "compliance",
+        "regulatory",
+        "counsel",
+    ),
+    "operations": (
+        "operations",
+        "supply chain",
+        "logistics",
+        "procurement",
+        "facilities",
+    ),
+    "support": (
+        "customer support",
+        "customer success",
+        "technical support",
+        "helpdesk",
+        "service desk",
+    ),
+    "data": (
+        "data science",
+        "data analytics",
+        "analytics",
+        "business intelligence",
+        "machine learning",
+        "artificial intelligence",
+    ),
+}
+
+_DOMAIN_DISPLAY_NAMES: dict[str, str] = {
+    "engineering": "Engineering",
+    "human_resources": "Human Resources",
+    "finance": "Finance",
+    "sales": "Sales",
+    "marketing": "Marketing",
+    "design": "Design",
+    "legal": "Legal",
+    "operations": "Operations",
+    "support": "Customer Support",
+    "data": "Data & Analytics",
+}
+
+
+def _classify_functional_domain(text: str | None) -> str | None:
+    """Classify a category, department, or title string into a canonical functional domain."""
+    clean = re.sub(r"[^a-z0-9/&+\s-]", " ", (text or "").lower()).strip()
+    if not clean:
+        return None
+    for domain, keywords in _DOMAIN_KEYWORDS.items():
+        for kw in keywords:
+            if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", clean):
+                return domain
+    return None
+
+
+def detect_category_department_mismatch(
+    category: str | None,
+    department: str | None,
+    job_title: str | None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Flag category/department/role domain inconsistencies without mutating user selections."""
+    warnings: list[str] = []
+    suggestions: list[dict[str, Any]] = []
+
+    cat_clean = (category or "").strip()
+    dept_clean = (department or "").strip()
+    title_clean = (job_title or "").strip()
+
+    cat_domain = _classify_functional_domain(cat_clean)
+    dept_domain = _classify_functional_domain(dept_clean)
+    title_domain = _classify_functional_domain(title_clean)
+
+    if cat_clean and dept_clean and cat_domain and dept_domain and cat_domain != dept_domain:
+        suggested_dept = _DOMAIN_DISPLAY_NAMES.get(cat_domain, cat_clean)
+        warnings.append(
+            f"Category '{cat_clean}' and department '{dept_clean}' belong to different functional domains; "
+            "user-selected values were preserved—please verify before publishing."
+        )
+        suggestions.append({
+            "field": "department",
+            "original": dept_clean,
+            "suggestions": [suggested_dept],
+            "reason": f"Department '{dept_clean}' appears inconsistent with category '{cat_clean}'.",
+        })
+    elif dept_clean and title_clean and dept_domain and title_domain and dept_domain != title_domain:
+        # Avoid double-warning when category already flagged mismatch against department
+        suggested_dept = _DOMAIN_DISPLAY_NAMES.get(title_domain, title_clean)
+        warnings.append(
+            f"Job title '{title_clean}' and department '{dept_clean}' appear to belong to different functional domains; "
+            "user-selected values were preserved."
+        )
+        suggestions.append({
+            "field": "department",
+            "original": dept_clean,
+            "suggestions": [suggested_dept],
+            "reason": f"Department '{dept_clean}' may not align with role '{title_clean}'.",
+        })
+
+    return warnings, suggestions
 
 
 def determine_experience_tier(min_years: float, max_years: float | None) -> tuple[str, bool]:
@@ -622,11 +792,12 @@ def normalize_jd_inputs(payload: JobDescriptionStructuredRequest) -> Normalizati
 
     work_mode = normalize_work_mode(payload.work_mode)
     dept = re.sub(r"\s+", " ", SecurityMixin.sanitize_user_input(payload.department or "", max_length=120)).strip()
+    category = re.sub(r"\s+", " ", SecurityMixin.sanitize_user_input(payload.category or "", max_length=100)).strip()
 
     norm_title, title_changes, title_warnings, title_suggestions = normalize_job_title(
         payload.job_title,
         department=dept,
-        category=payload.category,
+        category=category or None,
     )
     norm_loc, loc_changes = normalize_location(payload.location)
     norm_skills, skill_changes, skill_warnings = normalize_skill_list(payload.skills)
@@ -646,7 +817,28 @@ def normalize_jd_inputs(payload: JobDescriptionStructuredRequest) -> Normalizati
     warnings.extend(skill_warnings)
     suggestions.extend(title_suggestions)
 
+    mismatch_warnings, mismatch_suggestions = detect_category_department_mismatch(
+        category=category or None,
+        department=dept,
+        job_title=final_title,
+    )
+    warnings.extend(mismatch_warnings)
+    suggestions.extend(mismatch_suggestions)
+
     exp_tier, fresher_eligible = determine_experience_tier(payload.experience_min, payload.experience_max)
+    exp_lvl_low = (payload.experience_level or "").strip().lower()
+    if exp_lvl_low == "fresher" and float(payload.experience_min) >= 3.0:
+        warnings.append(
+            f"experience_level '{payload.experience_level}' contrasts with experience_min={payload.experience_min}; "
+            "user-selected values were preserved."
+        )
+    elif exp_lvl_low in {"senior", "lead", "principal", "staff"} and float(payload.experience_min) == 0.0 and (
+        payload.experience_max is not None and float(payload.experience_max) <= 1.0
+    ):
+        warnings.append(
+            f"experience_level '{payload.experience_level}' contrasts with 0–{payload.experience_max} years experience; "
+            "user-selected values were preserved."
+        )
 
     # Ambiguous location/work-mode check
     if work_mode == "Remote" and loc_changes == [] and norm_loc.lower() == "on-site":

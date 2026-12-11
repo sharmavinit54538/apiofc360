@@ -37,12 +37,16 @@ class AppException(Exception):
         code: str | None = None,
         errors: ErrorList | None = None,
         field: str | None = None,
+        headers: dict[str, str] | None = None,
+        retry_after: int | None = None,
     ) -> None:
         self.message = message
         self.status_code = status_code
         self.code = code
         self.errors = errors
         self.field = field
+        self.headers = headers
+        self.retry_after = retry_after
         super().__init__(message)
 
 
@@ -199,6 +203,7 @@ def error_response_content(
     errors: ErrorList | None = None,
     field: str | None = None,
     request_id: str | None = None,
+    retry_after: int | None = None,
 ) -> dict[str, Any]:
     """Build a common error response payload."""
 
@@ -215,6 +220,8 @@ def error_response_content(
         response_data["field"] = field
     if request_id is not None:
         response_data["request_id"] = request_id
+    if retry_after is not None:
+        response_data["retry_after"] = retry_after
     return response_data
 
 
@@ -258,8 +265,12 @@ async def app_exception_handler(request: Request, exc: AppException) -> JSONResp
     else:
         logger.warning(log_msg)
 
+    response_headers = dict(getattr(exc, "headers", None) or {})
+    if getattr(exc, "retry_after", None) is not None and "Retry-After" not in response_headers:
+        response_headers["Retry-After"] = str(exc.retry_after)
     response = JSONResponse(
         status_code=exc.status_code,
+        headers=response_headers or None,
         content=jsonable_encoder(
             error_response_content(
                 message=exc.message,
@@ -267,6 +278,7 @@ async def app_exception_handler(request: Request, exc: AppException) -> JSONResp
                 errors=exc.errors,
                 field=getattr(exc, "field", None),
                 request_id=req_id,
+                retry_after=getattr(exc, "retry_after", None),
             )
         ),
     )

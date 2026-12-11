@@ -153,6 +153,7 @@ class LLMProviderBase(abc.ABC):
         max_tokens: int = 2048,
         json_mode: bool = False,
         tools: list[dict] | None = None,
+        json_schema: dict[str, Any] | None = None,
     ) -> LLMResponse:
         """Send a multi-turn chat request and return the assistant response."""
 

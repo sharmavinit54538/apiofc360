@@ -245,6 +245,7 @@ class RateLimiter:
         limit: int,
         window_seconds: int = 60,
         fail_open: bool = False,
+        client_key_override: str | None = None,
     ) -> tuple[bool, int, int]:
         """
         Check endpoint-specific rate limit with sliding window using atomic Lua script.
@@ -256,7 +257,7 @@ class RateLimiter:
         if not self.enabled:
             return True, 0, limit
 
-        client_key = self._get_client_key(request)
+        client_key = client_key_override or self._get_client_key(request)
         now = time.time()
         rate_key = f"ratelimit:{scope}:{client_key}"
         ttl = window_seconds * 2
@@ -360,7 +361,14 @@ async def check_onboarding_rate_limit(request: Request) -> None:
         )
 
 
-async def rate_limit_check(scope: str, request: Request, limit: int = 30, window_seconds: int = 60) -> None:
+async def rate_limit_check(
+    scope: str,
+    request: Request,
+    limit: int = 30,
+    window_seconds: int = 60,
+    *,
+    fail_open: bool = True,
+) -> None:
     """Generic rate limit check for custom endpoints.
     
     Args:
@@ -368,14 +376,45 @@ async def rate_limit_check(scope: str, request: Request, limit: int = 30, window
         request: FastAPI Request object
         limit: Maximum requests allowed in the window
         window_seconds: Time window in seconds
+        fail_open: Whether to fail open if Redis is unavailable
     """
     allowed, retry_after, _ = await rate_limiter.check_custom_rate_limit(
-        request, scope=scope, limit=limit, window_seconds=window_seconds, fail_open=True
+        request, scope=scope, limit=limit, window_seconds=window_seconds, fail_open=fail_open
     )
     if not allowed:
         logger.warning("Rate limit exceeded for %s | key=%s | retry_after=%ds", scope, rate_limiter._get_client_key(request), retry_after)
         raise RateLimitExceeded(
             detail=f"Rate limit exceeded. Please try again in {retry_after} seconds.",
+            retry_after=retry_after,
+        )
+
+
+async def rate_limit_tenant_check(
+    scope: str,
+    request: Request,
+    company_id: str,
+    *,
+    limit: int = 60,
+    window_seconds: int = 60,
+) -> None:
+    """Enforce tenant-scoped rate limiting keyed by verified company_id."""
+    from app.core.exceptions import AppException
+
+    tenant_key = f"tenant:{company_id}"
+    allowed, retry_after, _ = await rate_limiter.check_custom_rate_limit(
+        request,
+        scope=f"{scope}:tenant",
+        limit=limit,
+        window_seconds=window_seconds,
+        fail_open=False,
+        client_key_override=tenant_key,
+    )
+    if not allowed:
+        logger.warning("Tenant rate limit exceeded for %s | tenant=%s | retry_after=%ds", scope, company_id, retry_after)
+        raise AppException(
+            message=f"Tenant rate limit exceeded. Please retry in {retry_after} seconds.",
+            code="AI_RATE_LIMITED",
+            status_code=429,
             retry_after=retry_after,
         )
 

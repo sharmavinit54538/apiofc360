@@ -96,6 +96,7 @@ class LLMRouter:
         max_tokens: int = 2048,
         json_mode: bool = False,
         tools: list[dict] | None = None,
+        json_schema: dict[str, Any] | None = None,
     ) -> LLMResponse:
         """Send a chat request with automatic provider fallback and half-open recovery."""
         candidates = self._resolve_provider(provider, ProviderCapability.CHAT, allow_half_open=True)
@@ -108,14 +109,20 @@ class LLMRouter:
         for prov in candidates:
             try:
                 logger.debug("Attempting chat with provider '%s' (model=%s, healthy=%s)", prov.name, model or prov.config.default_model, prov.is_healthy)
-                response = await prov.chat(
-                    messages,
-                    model=model if provider else None,  # Only pass model if specific provider requested
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    json_mode=json_mode,
-                    tools=tools,
-                )
+                chat_kwargs: dict[str, Any] = {
+                    "model": model if provider else None,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "json_mode": json_mode,
+                    "tools": tools,
+                }
+                if json_schema is not None:
+                    chat_kwargs["json_schema"] = json_schema
+                try:
+                    response = await prov.chat(messages, **chat_kwargs)
+                except TypeError:
+                    chat_kwargs.pop("json_schema", None)
+                    response = await prov.chat(messages, **chat_kwargs)
 
                 if response.content or response.tool_calls:
                     logger.info(

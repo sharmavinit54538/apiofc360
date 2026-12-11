@@ -348,11 +348,21 @@ async def patch_job_status(
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
-async def check_ai_jd_rate_limit(request: Request) -> None:
-    """Rate limit AI JD generation and refinement to 25 requests per minute per client."""
-    from app.core.rate_limiter import rate_limit_check
+async def check_ai_jd_rate_limit(
+    request: Request,
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
+) -> dict:
+    """Enforce authenticated user + tenant rate limits for AI JD generation and refinement."""
+    from app.core.rate_limiter import rate_limit_check, rate_limit_tenant_check
 
-    await rate_limit_check("ai_jd_generation", request, limit=25, window_seconds=60)
+    # Ensure downstream rate_limiter._get_client_key uses authenticated user_id
+    if hasattr(request, "state"):
+        request.state.user_claims = claims
+    await rate_limit_check("ai_jd_generation", request, limit=25, window_seconds=60, fail_open=False)
+    company_id = claims.get("company_id") if isinstance(claims, dict) else None
+    if company_id:
+        await rate_limit_tenant_check("ai_jd_generation", request, str(company_id), limit=60, window_seconds=60)
+    return claims
 
 
 async def _extract_company_context(db: AsyncSession, claims: dict) -> dict | None:
@@ -425,10 +435,40 @@ async def generate_description(
     generator = get_jd_generator_service()
     structured_jd = await generator.generate_structured_jd(payload, company_ctx)
     logging.getLogger(__name__).info("ai_jd_stage stage=response_build duration_ms=%.1f", (time.perf_counter() - started) * 1000)
+    msg = (
+        "AI generation unavailable; returned deterministic manual JD template."
+        if structured_jd.metadata.get("fallback_activated")
+        else "Job description generated successfully"
+    )
     return APIResponse[JobDescriptionStructuredResponse](
         success=True,
-        message="Job description generated successfully",
+        message=msg,
         data=structured_jd,
+        errors=None,
+    )
+
+
+@router.post(
+    "/manual-template",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[JobDescriptionStructuredResponse],
+    dependencies=[Depends(check_ai_jd_rate_limit)],
+    summary="Build deterministic manual job description template",
+)
+async def build_manual_job_description_template(
+    payload: JobDescriptionStructuredRequest,
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> APIResponse[JobDescriptionStructuredResponse]:
+    """Return an explicitly non-AI, recruiter-editable manual JD template."""
+    from app.services.jd_generator_service import get_jd_generator_service
+
+    company_ctx = await _extract_company_context(db, claims)
+    tpl = get_jd_generator_service().build_manual_jd_template(payload, company_ctx)
+    return APIResponse[JobDescriptionStructuredResponse](
+        success=True,
+        message="Manual job description template generated successfully",
+        data=JobDescriptionStructuredResponse(**tpl),
         errors=None,
     )
 

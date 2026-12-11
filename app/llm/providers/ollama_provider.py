@@ -445,9 +445,25 @@ class OllamaProvider(LLMProviderBase):
         max_tokens: int = 2048,
         json_mode: bool = False,
         tools: list[dict] | None = None,
+        json_schema: dict[str, Any] | None = None,
     ) -> LLMResponse:
         chosen_model = model or self.config.default_model or "llama3.1"
-        verified_model = await self.validate_or_pull_model(chosen_model)
+        try:
+            verified_model = await self.validate_or_pull_model(chosen_model)
+        except HTTPException as exc:
+            err = self._map_http_status_error(exc.status_code)
+            return LLMResponse(
+                content=err.message,
+                model=chosen_model,
+                provider="ollama",
+                finish_reason="error_fallback",
+                raw={
+                    "error": str(exc.detail),
+                    "error_code": err.code,
+                    "status_code": exc.status_code,
+                    "retryable": err.retryable,
+                },
+            )
 
         t0 = time.perf_counter()
         payload: dict[str, Any] = {
@@ -461,7 +477,9 @@ class OllamaProvider(LLMProviderBase):
                 "num_predict": max_tokens or self._num_predict,
             },
         }
-        if json_mode:
+        if json_schema is not None:
+            payload["format"] = json_schema
+        elif json_mode:
             payload["format"] = "json"
         if tools:
             payload["tools"] = tools
@@ -470,6 +488,7 @@ class OllamaProvider(LLMProviderBase):
         last_exc: Exception | None = None
         last_status: int | None = None
         last_code: str = "provider_unavailable"
+        last_retry_after: float | None = None
 
         for attempt in range(1, max_retries + 1):
             try:
@@ -479,10 +498,11 @@ class OllamaProvider(LLMProviderBase):
                     try:
                         data = res.json()
                     except Exception:
-                        raise HTTPException(
-                            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                            detail="Invalid response from Ollama server.",
-                        )
+                        last_status = 502
+                        last_code = "provider_invalid_response"
+                        last_exc = RuntimeError("Invalid JSON response from Ollama server.")
+                        logger.warning("Ollama returned non-JSON HTTP 200 body (attempt %d/%d)", attempt, max_retries)
+                        continue
 
                     message_obj = data.get("message", {}) or {}
                     content = (message_obj.get("content") or "").strip()
@@ -525,6 +545,11 @@ class OllamaProvider(LLMProviderBase):
                     logger.error("Ollama auth/permission failure HTTP %d", res.status_code)
                     break
 
+                if res.status_code == 400 and isinstance(payload.get("format"), dict):
+                    logger.warning("Ollama returned 400 for structured JSON schema format; falling back to format='json'")
+                    payload["format"] = "json"
+                    continue
+
                 if res.status_code in (404, 400):
                     self._invalidate_tags_cache()
                     logger.warning("Model %s unavailable (HTTP %d), trying fallback", verified_model, res.status_code)
@@ -532,15 +557,16 @@ class OllamaProvider(LLMProviderBase):
                         verified_model = self._fallback_model
                         payload["model"] = verified_model
                         continue
-                    raise HTTPException(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        detail=f"Model {verified_model} not installed.",
-                    )
+                    last_status = 503
+                    last_code = "model_unavailable"
+                    last_exc = RuntimeError(f"Model {verified_model} not installed.")
+                    break
 
                 if res.status_code == 429:
                     retry_after = self._parse_retry_after(res)
                     last_status = 429
                     last_code = "provider_rate_limited"
+                    last_retry_after = retry_after
                     last_exc = self._map_http_status_error(429, retry_after=retry_after)
                     logger.warning("Ollama rate limited HTTP 429 (attempt %d/%d)", attempt, max_retries)
                     if attempt < max_retries:
@@ -613,6 +639,7 @@ class OllamaProvider(LLMProviderBase):
                 "error": str(last_exc) if last_exc else "unknown",
                 "error_code": last_code,
                 "status_code": last_status or 503,
+                "retry_after": last_retry_after,
             },
             latency_ms=(time.perf_counter() - t0) * 1000,
         )

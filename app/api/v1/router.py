@@ -222,9 +222,9 @@ def get_v1_router() -> APIRouter:
         router.include_router(r)
 
     # ── Recruitment Domain Aliases ──────────────────────────────────────────
-    # Expose job openings and interview workflows under /recruitment prefix
-    # to support standard /api/v1/recruitment/jobs and /api/v1/recruitment/interviews
-    # while retaining legacy /api/v1/jobs and /api/v1/interviews endpoints.
+    # Register canonical recruitment_router before mounting jobs_router under /recruitment
+    # so /api/v1/recruitment/jobs/generate-description is not shadowed by the legacy jobs handler.
+    router.include_router(recruitment_router)
     router.include_router(jobs_router, prefix="/recruitment")
     router.include_router(interviews_router, prefix="/recruitment")
     
@@ -264,7 +264,6 @@ def get_v1_router() -> APIRouter:
         automation_router,
         scorecards_router,
         recruitment_analytics_router,
-        recruitment_router,
         ats_router,
         global_notifications_router,
         settings_api_router,

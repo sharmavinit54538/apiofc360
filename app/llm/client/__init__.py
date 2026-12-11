@@ -99,18 +99,21 @@ class LLMClient:
         json_mode: bool = False,
         provider: str | None = None,
         tools: list[dict] | None = None,
+        json_schema: dict[str, Any] | None = None,
     ) -> LLMResponse:
         """Generate a chat completion — returns full LLMResponse with metadata."""
         async with self._chat_semaphore:
-            response = await self._router.chat(
-                messages,
-                model=model,
-                provider=provider,
-                temperature=temperature if temperature is not None else 0.3,
-                max_tokens=max_tokens,
-                json_mode=json_mode,
-                tools=tools,
-            )
+            router_kwargs: dict[str, Any] = {
+                "model": model,
+                "provider": provider,
+                "temperature": temperature if temperature is not None else 0.3,
+                "max_tokens": max_tokens,
+                "json_mode": json_mode,
+                "tools": tools,
+            }
+            if json_schema is not None:
+                router_kwargs["json_schema"] = json_schema
+            response = await self._router.chat(messages, **router_kwargs)
 
         if response.total_tokens > 0:
             self._cost_tracker.record(

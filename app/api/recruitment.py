@@ -316,10 +316,41 @@ async def generate_recruitment_job_description(
     generator = get_jd_generator_service()
     structured_jd = await generator.generate_structured_jd(payload, company_ctx)
     logging.getLogger(__name__).info("ai_jd_stage stage=response_build duration_ms=%.1f", (time.perf_counter() - started) * 1000)
+    msg = (
+        "AI generation unavailable; returned deterministic manual JD template."
+        if structured_jd.metadata.get("fallback_activated")
+        else "Job description generated successfully"
+    )
     return APIResponse[JobDescriptionStructuredResponse](
         success=True,
-        message="Job description generated successfully",
+        message=msg,
         data=structured_jd,
+        errors=None,
+    )
+
+
+@router.post(
+    "/jobs/manual-template",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[JobDescriptionStructuredResponse],
+    dependencies=[Depends(check_ai_jd_rate_limit)],
+    summary="Build deterministic manual JD template under recruitment prefix",
+)
+async def build_recruitment_manual_jd_template(
+    payload: JobDescriptionStructuredRequest,
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> APIResponse[JobDescriptionStructuredResponse]:
+    """Return an explicitly non-AI, recruiter-editable manual JD template."""
+    from app.services.jd_generator_service import get_jd_generator_service
+    from app.services.jd_normalizer import extract_authorized_company_context
+
+    company_ctx = await extract_authorized_company_context(db, claims)
+    tpl = get_jd_generator_service().build_manual_jd_template(payload, company_ctx)
+    return APIResponse[JobDescriptionStructuredResponse](
+        success=True,
+        message="Manual job description template generated successfully",
+        data=JobDescriptionStructuredResponse(**tpl),
         errors=None,
     )
 

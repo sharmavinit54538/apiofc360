@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, time
 from decimal import Decimal
+import math
+import re
 from typing import Any, Dict, List, Optional
 import uuid
 
@@ -242,6 +244,72 @@ class JobCreate(BaseModel):
 # AI Job Description Generator Schemas
 # ---------------------------------------------------------------------------
 
+_CANONICAL_JD_EMPLOYMENT_TYPES: dict[str, str] = {
+    "full-time": "Full-time",
+    "full time": "Full-time",
+    "full_time": "Full-time",
+    "fulltime": "Full-time",
+    "part-time": "Part-time",
+    "part time": "Part-time",
+    "part_time": "Part-time",
+    "parttime": "Part-time",
+    "contract": "Contract",
+    "contractor": "Contract",
+    "internship": "Internship",
+    "intern": "Internship",
+    "fixed-term": "Fixed-term",
+    "fixed term": "Fixed-term",
+    "fixed_term": "Fixed-term",
+    "fixedterm": "Fixed-term",
+    "temporary": "Temporary",
+    "temp": "Temporary",
+    "freelance": "Freelance",
+}
+
+_CANONICAL_JD_WORK_MODES: dict[str, str] = {
+    "on-site": "On-site",
+    "onsite": "On-site",
+    "on site": "On-site",
+    "on_site": "On-site",
+    "in-office": "On-site",
+    "in office": "On-site",
+    "office": "On-site",
+    "remote": "Remote",
+    "wfh": "Remote",
+    "work from home": "Remote",
+    "hybrid": "Hybrid",
+    "field-based": "Field-based",
+    "field based": "Field-based",
+    "field_based": "Field-based",
+    "field": "Field-based",
+}
+
+_CANONICAL_JD_TONES: dict[str, str] = {
+    "professional": "Professional",
+    "concise": "Concise",
+    "detailed": "Detailed",
+    "technical": "Technical",
+    "fresher-friendly": "Fresher-friendly",
+    "fresher friendly": "Fresher-friendly",
+    "senior-level": "Senior-level",
+    "senior level": "Senior-level",
+    "startup": "Startup",
+    "corporate": "Corporate",
+    "formal": "Formal",
+    "friendly": "Friendly",
+    "casual": "Casual",
+}
+
+_CANONICAL_JD_LENGTHS: dict[str, str] = {
+    "short": "Short",
+    "concise": "Concise",
+    "standard": "Standard",
+    "medium": "Standard",
+    "detailed": "Detailed",
+    "long": "Detailed",
+}
+
+
 class JobDescriptionStructuredRequest(BaseModel):
     """Request payload for AI Job Description generation."""
     job_title: str = Field(..., min_length=1, max_length=200, description="Job title / role name")
@@ -259,22 +327,25 @@ class JobDescriptionStructuredRequest(BaseModel):
     salary_min: float | None = Field(None, ge=0.0, description="Minimum salary")
     salary_max: float | None = Field(None, ge=0.0, description="Maximum salary")
     currency: str | None = Field("INR", description="Salary currency")
+    include_salary: bool = Field(True, description="Whether salary information is authorized for inclusion in formatted JD")
     industry: str | None = Field(None, description="Industry domain")
     company_name: str | None = Field(None, description="Company name")
     education: list[str] | str | None = Field(None, description="Education requirements")
     company_benefits: list[str] | str | None = Field(None, description="Benefits provided by company (never invented)")
     additional_requirements: str | None = Field(None, description="Additional instructions")
+    application_instructions: str | None = Field(None, max_length=1000, description="Optional application instructions when provided")
     tone: str = Field("Professional", description="Professional, Concise, Detailed, Technical, Fresher-friendly, Senior-level, Startup, or Corporate")
     length: str = Field("Standard", description="Short, Concise, Standard, or Detailed")
     section: str | None = Field(None, description="Optional target section: overview, responsibilities, qualifications")
     auto_apply_normalizations: bool = Field(True, description="Automatically apply confident spelling/casing corrections and record in normalization_changes")
+    fallback_to_manual: bool = Field(False, description="Opt in to returning the deterministic manual JD template if AI generation fails after retries")
 
     @model_validator(mode="before")
     @classmethod
     def normalize_aliases_and_fields(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
-        
+
         d = dict(data)
         # Aliases for job_title
         if "title" in d and "job_title" not in d:
@@ -290,6 +361,12 @@ class JobDescriptionStructuredRequest(BaseModel):
             d["employment_type"] = d["employmentType"]
         if "benefits" in d and "company_benefits" not in d:
             d["company_benefits"] = d["benefits"]
+        if "applicationInstructions" in d and "application_instructions" not in d:
+            d["application_instructions"] = d["applicationInstructions"]
+        if "salaryVisible" in d and "include_salary" not in d:
+            d["include_salary"] = d["salaryVisible"]
+        elif "salary_visible" in d and "include_salary" not in d:
+            d["include_salary"] = d["salary_visible"]
 
         # Aliases for skills (strictly optional)
         if "required_skills" in d and "skills" not in d:
@@ -315,7 +392,19 @@ class JobDescriptionStructuredRequest(BaseModel):
                 d["skills"] = cleaned
 
         if "location" not in d or not str(d.get("location") or "").strip():
-            d["location"] = str(d.get("work_mode") or "On-site")
+            raw_wm = str(d.get("work_mode") or "On-site").strip()
+            d["location"] = _CANONICAL_JD_WORK_MODES.get(raw_wm.lower(), raw_wm or "On-site")
+
+        if "employment_type" in d and (d["employment_type"] is None or not str(d["employment_type"]).strip()):
+            d["employment_type"] = "Full-time"
+        if "tone" in d and (d["tone"] is None or not str(d["tone"]).strip()):
+            d["tone"] = "Professional"
+        if "length" in d and (d["length"] is None or not str(d["length"]).strip()):
+            d["length"] = "Standard"
+        if "currency" in d and (d["currency"] is None or not str(d["currency"]).strip()):
+            d["currency"] = "INR"
+        if "department" in d and d["department"] is None:
+            d["department"] = ""
 
         # Aliases for experience
         if "min_experience" in d and "experience_min" not in d:
@@ -328,7 +417,6 @@ class JobDescriptionStructuredRequest(BaseModel):
         # Parse string experience if experience_min/max not explicitly provided
         if ("experience_min" not in d or d.get("experience_min") in (0, 0.0, None)) and d.get("experience"):
             exp_str = str(d["experience"]).lower()
-            import re
             nums = re.findall(r"\d+(?:\.\d+)?", exp_str)
             if len(nums) >= 2:
                 try:
@@ -356,6 +444,67 @@ class JobDescriptionStructuredRequest(BaseModel):
     def normalize_skills_optional(cls, v: list[str]) -> list[str]:
         return [s.strip() for s in v if s and s.strip()]
 
+    @field_validator("employment_type")
+    @classmethod
+    def validate_employment_type(cls, v: str) -> str:
+        clean = (v or "").strip()
+        canonical = _CANONICAL_JD_EMPLOYMENT_TYPES.get(clean.lower())
+        if not canonical:
+            raise ValueError(
+                "employment_type must be one of: Full-time, Part-time, Contract, Internship, Fixed-term, Temporary, Freelance."
+            )
+        return canonical
+
+    @field_validator("work_mode")
+    @classmethod
+    def validate_work_mode(cls, v: str | None) -> str:
+        if v is None or not str(v).strip():
+            return "On-site"
+        clean = str(v).strip()
+        canonical = _CANONICAL_JD_WORK_MODES.get(clean.lower())
+        if not canonical:
+            raise ValueError("work_mode must be one of: On-site, Remote, Hybrid, Field-based.")
+        return canonical
+
+    @field_validator("currency")
+    @classmethod
+    def validate_currency(cls, v: str | None) -> str:
+        if v is None or not str(v).strip():
+            return "INR"
+        clean = str(v).strip().upper()
+        if not re.fullmatch(r"[A-Z]{3}", clean):
+            raise ValueError("currency must be a valid 3-letter ISO currency code (e.g., INR, USD, EUR).")
+        return clean
+
+    @field_validator("tone")
+    @classmethod
+    def validate_tone(cls, v: str) -> str:
+        clean = (v or "").strip()
+        canonical = _CANONICAL_JD_TONES.get(clean.lower())
+        if not canonical:
+            raise ValueError(
+                "tone must be one of: Professional, Concise, Detailed, Technical, Fresher-friendly, Senior-level, Startup, Corporate, Formal, Friendly, Casual."
+            )
+        return canonical
+
+    @field_validator("length")
+    @classmethod
+    def validate_length(cls, v: str) -> str:
+        clean = (v or "").strip()
+        canonical = _CANONICAL_JD_LENGTHS.get(clean.lower())
+        if not canonical:
+            raise ValueError("length must be one of: Short, Concise, Standard, Detailed.")
+        return canonical
+
+    @field_validator("experience_min", "experience_max")
+    @classmethod
+    def validate_experience_finite(cls, v: float | None) -> float | None:
+        if v is not None and (math.isnan(v) or math.isinf(v)):
+            raise ValueError("Experience years must be a finite number.")
+        if v is not None and v > 60.0:
+            raise ValueError("Experience years cannot exceed 60.")
+        return v
+
     @field_validator("experience_max")
     @classmethod
     def validate_experience_range(cls, v: float | None, info) -> float | None:
@@ -363,6 +512,13 @@ class JobDescriptionStructuredRequest(BaseModel):
             min_val = info.data.get("experience_min", 0.0)
             if v < min_val:
                 raise ValueError(f"experience_max ({v}) cannot be less than experience_min ({min_val}).")
+        return v
+
+    @field_validator("salary_min", "salary_max")
+    @classmethod
+    def validate_salary_finite(cls, v: float | None) -> float | None:
+        if v is not None and (math.isnan(v) or math.isinf(v)):
+            raise ValueError("Salary value must be a finite number.")
         return v
 
     @model_validator(mode="after")
@@ -384,6 +540,7 @@ class JobDescriptionStructuredResponse(BaseModel):
 
     job_title: str = ""
     title: str
+    category: str | None = None
     job_overview: str = ""
     summary: str
     about_role: str = ""
@@ -399,6 +556,7 @@ class JobDescriptionStructuredResponse(BaseModel):
     benefits: list[str] = Field(default_factory=list)
     company_overview: str | None = None
     additional_information: list[str] = Field(default_factory=list)
+    application_instructions: str | None = None
     formatted_jd: str = ""
     location: str
     work_mode: str
