@@ -50,6 +50,12 @@ jobs:
             docker tag "$previous_image" "apiofc360-app:rollback-${GITHUB_RUN_ID}"
           fi
 
+      - name: Free disk space before build
+        run: |
+          set -euo pipefail
+          docker image prune -af --filter "until=24h" || true
+          docker builder prune -f --keep-storage 4GB || true
+
       - name: Build new Docker image with new git hash
         run: docker compose build api
 
@@ -98,6 +104,8 @@ jobs:
             docker compose up -d --no-deps api celery_worker celery_beat
           fi
 
-      - name: Clean up old images
+      - name: Clean up old images and build cache
         if: always()
-        run: docker image prune -f
+        run: |
+          docker image prune -af --filter "until=24h" || true
+          docker builder prune -f --keep-storage 4GB || true
