@@ -282,15 +282,24 @@ SEMANTIC_EQUIVALENCE_GROUPS: dict[str, str] = {
 
 _AMBIGUOUS_NOISE_SKILLS = {"dev", "tech", "work", "misc", "other", "na", "n/a", "none", "test", "tbd"}
 
-# Prompt instruction/placeholder fragments that must NEVER appear in skills
-_PLACEHOLDER_SKILL_PATTERNS: tuple[re.Pattern[str], ...] = (
+# Prompt instruction/placeholder fragments that must NEVER appear in skills (triggers validation failure)
+_PROMPT_LEAK_SKILL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"complementary\s+role\s+skills?", re.I),
     re.compile(r"required\s+skills?\s+verbatim", re.I),
     re.compile(r"\bor\s*\[\s*\]\s*if\s+empty\b", re.I),
     re.compile(r"^\d+\s*[-–]\s*\d+\s+", re.I),
     re.compile(r"^(?:skill|item|example|placeholder)\s*\d*$", re.I),
     re.compile(r"\b(?:return\s+only|valid\s+json|json\s+schema|recruiter_input)\b", re.I),
-    re.compile(r"^(?:frontend\s+frameworks?|backend\s+frameworks?|programming\s+languages?|databases?|cloud\s+platforms?|css\s+preprocessors?|frontend\s+build\s+tools?|build\s+tools?|state\s+management\s+libraries?|testing\s+frameworks?|version\s+control\s+systems?)$", re.I),
+)
+
+# Overly generic category labels stripped quietly from AI suggestions without failing the whole response
+_GENERIC_CATEGORY_SKILL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:frontend\s+frameworks?|backend\s+frameworks?|javascript\s+frameworks?|css\s+frameworks?|ui\s+frameworks?|programming\s+languages?|databases?|cloud\s+platforms?|css\s+preprocessors?|frontend\s+build\s+tools?|build\s+tools?|state\s+management\s+libraries?|testing\s+frameworks?|version\s+control\s+systems?)$", re.I),
+)
+
+_PLACEHOLDER_SKILL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    *_PROMPT_LEAK_SKILL_PATTERNS,
+    *_GENERIC_CATEGORY_SKILL_PATTERNS,
 )
 
 # Role-domain incompatible skill hints to prevent cross-domain hallucinations
@@ -329,8 +338,16 @@ _PURE_CODING_SKILLS = {
 }
 
 
+def is_prompt_leak_skill(raw: str) -> bool:
+    """Return True only if a skill string is an echoed prompt instruction or placeholder."""
+    clean = re.sub(r"\s+", " ", (raw or "").strip())
+    if not clean or "..." in clean or clean.startswith("[") or clean.endswith("]"):
+        return True
+    return any(p.search(clean) for p in _PROMPT_LEAK_SKILL_PATTERNS)
+
+
 def is_placeholder_or_junk_skill(raw: str) -> bool:
-    """Return True if a skill string is an echoed prompt instruction, placeholder, or empty junk."""
+    """Return True if a skill string is an echoed prompt instruction, placeholder, generic category, or empty junk."""
     clean = re.sub(r"\s+", " ", (raw or "").strip())
     if not clean or len(clean) > 80:
         return True

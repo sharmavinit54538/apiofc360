@@ -8,7 +8,7 @@ from typing import Any
 from app.schemas.recruitment import JobDescriptionStructuredRequest
 from app.services.jd_normalizer import NormalizationResult
 from app.services.jd_skills_intelligence import (
-    is_placeholder_or_junk_skill,
+    is_prompt_leak_skill,
     skill_semantic_key,
 )
 
@@ -147,7 +147,7 @@ _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 
 
 def clean_text_block(text: str, verified_benefits: list[str]) -> str:
-    """Clean whitespace and strip unsafe tokens / unverified benefits deterministically."""
+    """Clean whitespace, normalize subtle phrasing, and strip unsafe tokens / unverified benefits."""
     t = re.sub(r"\s+", " ", (text or "").strip())
     for p in UNSAFE_LEAK_PATTERNS:
         t = p.sub("", t).strip()
@@ -156,6 +156,13 @@ def clean_text_block(text: str, verified_benefits: list[str]) -> str:
     for bp in UNVERIFIED_BENEFIT_PATTERNS:
         if not any(bp.search(benefit) for benefit in verified_benefits):
             t = bp.sub("", t)
+    # Gently fix colloquial "frontend framework(s) such as React" phrasing without rejecting good JDs
+    t = re.sub(
+        r"\b(modern\s+)?(frontend|ui|javascript)\s+frameworks?\s+(such\s+as|like|including)\s+(React(?:\.js|js)?)\b",
+        lambda m: f"{m.group(1) or ''}{m.group(2)} {'libraries' if m.group(0).lower().find('frameworks') != -1 else 'library'} {m.group(3)} {m.group(4)}",
+        t,
+        flags=re.I,
+    )
     return re.sub(r"\s{2,}", " ", t).strip(" ,;-")
 
 
@@ -246,7 +253,7 @@ def validate_jd_output(
     # 2. Overview & section completeness
     raw_overview = str(parsed.get("job_overview") or parsed.get("job_summary") or parsed.get("summary") or "").strip()
     overview = clean_text_block(raw_overview, verified_benefits)
-    min_overview_len = 25 if (payload.length or "").strip().lower() in {"short", "concise"} else 40
+    min_overview_len = 25 if (payload.length or "").strip().lower() in {"short", "concise"} else 30
     if len(overview) < min_overview_len:
         issues.append("job_overview is missing or too short.")
 
@@ -290,7 +297,7 @@ def validate_jd_output(
             break
 
     for s in raw_skills_strs:
-        if is_placeholder_or_junk_skill(s):
+        if is_prompt_leak_skill(s):
             issues.append("Generated skills contained internal prompt placeholder text.")
             break
 
@@ -370,11 +377,14 @@ def validate_jd_output(
     has_org_edu = bool(approved_qualifications)
     is_regulated_title = any(rt in norm.job_title.lower() for rt in _REGULATED_DEGREE_TITLES)
     if not has_user_edu and not has_org_edu and not is_regulated_title:
-        qual_blob = " ".join(qual_list)
-        if MANDATORY_DEGREE_RE.search(qual_blob) and not MANDATORY_DEGREE_RE.search(payload.additional_requirements or ""):
-            issues.append(
-                "qualifications introduced an unrequested academic degree requirement not supplied by the recruiter."
-            )
+        for qual_item in qual_list:
+            if MANDATORY_DEGREE_RE.search(qual_item) and not MANDATORY_DEGREE_RE.search(payload.additional_requirements or ""):
+                # Allow explicitly non-mandatory phrasing ("or equivalent", "preferred", "optional", "plus")
+                if not re.search(r"\b(?:or\s+equivalent|preferred|optional|a\s+plus|advantageous)\b", qual_item, re.I):
+                    issues.append(
+                        "qualifications introduced an unrequested academic degree requirement not supplied by the recruiter."
+                    )
+                    break
 
     # 8. Work mode consistency
     mode_issue = _has_work_mode_contradiction(raw_blob, norm.work_mode)
@@ -420,15 +430,14 @@ def validate_jd_output(
     # 10. Technical classification & domain relevance
     classification_errors = (
         (r"tailwind\s*css", r"(?:css\s+)?preprocessor"),
-        (r"react(?:\.js|js)?", r"(?:css\s+)?preprocessor|(?:javascript\s+|ui\s+|backend\s+|modern\s+frontend\s+)?framework"),
+        (r"react(?:\.js|js)?", r"(?:css\s+)?preprocessor|(?:javascript\s+|ui\s+|backend\s+)?framework"),
         (r"next(?:\.js|js)?", r"(?:css\s+)?preprocessor|(?:javascript\s+|ui\s+)?library"),
         (r"typescript", r"(?:css\s+)?preprocessor|(?:javascript\s+|css\s+)?framework|(?:ui\s+)?library"),
         (r"sass|scss", r"(?:utility-first\s+)?css\s+framework"),
     )
     for term, wrong_type in classification_errors:
         if re.search(
-            rf"\b(?:{term})\b[^.!?;\n]{{0,70}}\b(?:is|as|a|an)\s+(?:a\s+|an\s+)?(?:{wrong_type})\b"
-            rf"|\b(?:{wrong_type})s?\s+(?:such\s+as|like|including)\s+(?:{term})\b",
+            rf"\b(?:{term})\b[^.!?;\n]{{0,70}}\b(?:is|as|a|an)\s+(?:a\s+|an\s+)?(?:{wrong_type})\b",
             text_blob,
             re.I,
         ):
