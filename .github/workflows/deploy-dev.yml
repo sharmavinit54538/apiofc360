@@ -47,8 +47,14 @@ jobs:
           set -euo pipefail
           previous_image="$(docker compose images -q api | head -n 1 || true)"
           if [ -n "$previous_image" ]; then
-            docker tag "$previous_image" "apiofc360-app:rollback-${GITHUB_RUN_ID}"
+            docker tag "$previous_image" "apiofc360-app:rollback"
           fi
+
+      - name: Free disk space before build
+        run: |
+          set -euo pipefail
+          docker image prune -af --filter "until=24h" || true
+          docker builder prune -f --keep-storage 4GB || true
 
       - name: Build new Docker image with new git hash
         run: docker compose build api
@@ -93,11 +99,13 @@ jobs:
         if: failure()
         run: |
           set -euo pipefail
-          if docker image inspect "apiofc360-app:rollback-${GITHUB_RUN_ID}" >/dev/null 2>&1; then
-            docker tag "apiofc360-app:rollback-${GITHUB_RUN_ID}" "apiofc360-app:latest"
+          if docker image inspect "apiofc360-app:rollback" >/dev/null 2>&1; then
+            docker tag "apiofc360-app:rollback" "apiofc360-app:latest"
             docker compose up -d --no-deps api celery_worker celery_beat
           fi
 
-      - name: Clean up old images
+      - name: Clean up old images and build cache
         if: always()
-        run: docker image prune -f
+        run: |
+          docker image prune -af --filter "until=24h" || true
+          docker builder prune -f --keep-storage 4GB || true
