@@ -3,7 +3,7 @@ set -e
 
 # If running as root (UID 0), ensure upload directories exist, fix ownership, and drop privileges to appuser
 if [ "$(id -u)" = "0" ]; then
-    echo "[Entrypoint] Running as root: creating /app/uploads and subdirectories..."
+    echo "[Entrypoint] Running as root: creating /app/uploads and subdirectories..." >&2
     mkdir -p /app/uploads/face_attendance \
              /app/uploads/onboarding \
              /app/uploads/qrcodes \
@@ -12,11 +12,11 @@ if [ "$(id -u)" = "0" ]; then
              /app/uploads/logos \
              /app/uploads/documents
 
-    echo "[Entrypoint] Setting ownership of /app/uploads and subdirectories to appuser (10001:10001)..."
+    echo "[Entrypoint] Setting ownership of /app/uploads and subdirectories to appuser (10001:10001)..." >&2
     chown -R appuser:appuser /app/uploads
     chmod -R 775 /app/uploads
 
-    echo "[Entrypoint] Dropping privileges and re-executing entrypoint as appuser..."
+    echo "[Entrypoint] Dropping privileges and re-executing entrypoint as appuser..." >&2
     exec gosu appuser "$0" "$@"
 fi
 
