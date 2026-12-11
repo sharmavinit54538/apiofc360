@@ -252,6 +252,7 @@ class Settings(BaseSettings):
     OLLAMA_TEMPERATURE: float = 0.3
     OLLAMA_TOP_P: float = 0.9
     OLLAMA_NUM_PREDICT: int = 1024
+    OLLAMA_NUM_CTX: int = 4096
     OLLAMA_NUM_PARALLEL: int = 1
     OLLAMA_MAX_LOADED_MODELS: int = 1
 
@@ -261,7 +262,7 @@ class Settings(BaseSettings):
     AI_CHAT_TIMEOUT_SECONDS: int = 110
     AI_CHAT_NUM_PREDICT: int = 512
     AI_SQL_TIMEOUT_SECONDS: int = 30
-    AI_AUTO_PULL_MODELS: bool = True
+    AI_AUTO_PULL_MODELS: bool = False
     AI_DB_READONLY_URL: str = ""
     AI_HR_TOOLS_ENABLED: bool | None = Field(
         default=None,
@@ -485,7 +486,7 @@ class Settings(BaseSettings):
     LLM_MAX_RETRIES: int = 3
     LLM_RATE_LIMIT_RPM: int = 60
     LLM_DAILY_BUDGET_USD: float = 100.0
-    LLM_MAX_CONCURRENT_CHATS: int = 2
+    LLM_MAX_CONCURRENT_CHATS: int = 1
 
 
     # ── AI Agent settings ────────────────────────────────────────────────────

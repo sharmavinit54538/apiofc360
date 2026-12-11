@@ -298,6 +298,34 @@ _CANONICAL_JD_TONES: dict[str, str] = {
     "formal": "Formal",
     "friendly": "Friendly",
     "casual": "Casual",
+    "executive": "Executive",
+    "engaging": "Engaging",
+}
+
+_CANONICAL_JD_SALARY_PERIODS: dict[str, str] = {
+    "hourly": "Hourly",
+    "per hour": "Hourly",
+    "hour": "Hourly",
+    "hr": "Hourly",
+    "daily": "Daily",
+    "per day": "Daily",
+    "day": "Daily",
+    "weekly": "Weekly",
+    "per week": "Weekly",
+    "week": "Weekly",
+    "monthly": "Monthly",
+    "per month": "Monthly",
+    "month": "Monthly",
+    "annual": "Annual CTC",
+    "annually": "Annual CTC",
+    "yearly": "Annual CTC",
+    "per year": "Annual CTC",
+    "per annum": "Annual CTC",
+    "p.a.": "Annual CTC",
+    "pa": "Annual CTC",
+    "ctc": "Annual CTC",
+    "annual ctc": "Annual CTC",
+    "annual_ctc": "Annual CTC",
 }
 
 _CANONICAL_JD_LENGTHS: dict[str, str] = {
@@ -327,6 +355,7 @@ class JobDescriptionStructuredRequest(BaseModel):
     salary_min: float | None = Field(None, ge=0.0, description="Minimum salary")
     salary_max: float | None = Field(None, ge=0.0, description="Maximum salary")
     currency: str | None = Field("INR", description="Salary currency")
+    salary_period: str | None = Field(None, description="Hourly, Daily, Weekly, Monthly, or Annual CTC")
     include_salary: bool = Field(True, description="Whether salary information is authorized for inclusion in formatted JD")
     industry: str | None = Field(None, description="Industry domain")
     company_name: str | None = Field(None, description="Company name")
@@ -334,7 +363,7 @@ class JobDescriptionStructuredRequest(BaseModel):
     company_benefits: list[str] | str | None = Field(None, description="Benefits provided by company (never invented)")
     additional_requirements: str | None = Field(None, description="Additional instructions")
     application_instructions: str | None = Field(None, max_length=1000, description="Optional application instructions when provided")
-    tone: str = Field("Professional", description="Professional, Concise, Detailed, Technical, Fresher-friendly, Senior-level, Startup, or Corporate")
+    tone: str = Field("Professional", description="Professional, Corporate, Formal, Friendly, Startup, Technical, Executive, Engaging, Concise, Detailed, Fresher-friendly, or Senior-level")
     length: str = Field("Standard", description="Short, Concise, Standard, or Detailed")
     section: str | None = Field(None, description="Optional target section: overview, responsibilities, qualifications")
     auto_apply_normalizations: bool = Field(True, description="Automatically apply confident spelling/casing corrections and record in normalization_changes")
@@ -367,6 +396,10 @@ class JobDescriptionStructuredRequest(BaseModel):
             d["include_salary"] = d["salaryVisible"]
         elif "salary_visible" in d and "include_salary" not in d:
             d["include_salary"] = d["salary_visible"]
+        for sp_alias in ("salary_frequency", "salaryPeriod", "salaryFrequency", "pay_period", "pay_frequency"):
+            if sp_alias in d and "salary_period" not in d:
+                d["salary_period"] = d[sp_alias]
+                break
 
         # Aliases for skills (strictly optional)
         if "required_skills" in d and "skills" not in d:
@@ -476,6 +509,19 @@ class JobDescriptionStructuredRequest(BaseModel):
             raise ValueError("currency must be a valid 3-letter ISO currency code (e.g., INR, USD, EUR).")
         return clean
 
+    @field_validator("salary_period")
+    @classmethod
+    def validate_salary_period(cls, v: str | None) -> str | None:
+        if v is None or not str(v).strip():
+            return None
+        clean = re.sub(r"\s+", " ", str(v).strip().lower())
+        canonical = _CANONICAL_JD_SALARY_PERIODS.get(clean)
+        if not canonical:
+            raise ValueError(
+                "salary_period must be one of: Hourly, Daily, Weekly, Monthly, Annual CTC."
+            )
+        return canonical
+
     @field_validator("tone")
     @classmethod
     def validate_tone(cls, v: str) -> str:
@@ -483,7 +529,7 @@ class JobDescriptionStructuredRequest(BaseModel):
         canonical = _CANONICAL_JD_TONES.get(clean.lower())
         if not canonical:
             raise ValueError(
-                "tone must be one of: Professional, Concise, Detailed, Technical, Fresher-friendly, Senior-level, Startup, Corporate, Formal, Friendly, Casual."
+                "tone must be one of: Professional, Corporate, Formal, Friendly, Startup, Technical, Executive, Engaging, Concise, Detailed, Fresher-friendly, Senior-level, Casual."
             )
         return canonical
 
@@ -542,6 +588,7 @@ class JobDescriptionStructuredResponse(BaseModel):
     title: str
     category: str | None = None
     job_overview: str = ""
+    job_summary: str = ""
     summary: str
     about_role: str = ""
     key_responsibilities: list[str] = Field(default_factory=list)
@@ -549,11 +596,18 @@ class JobDescriptionStructuredResponse(BaseModel):
     required_skills: list[str] = Field(default_factory=list)
     preferred_skills: list[str] = Field(default_factory=list)
     recommended_skills: list[str] = Field(default_factory=list)
+    tools_and_technologies: list[str] = Field(default_factory=list)
     experience: JobDescriptionExperienceSchema = Field(default_factory=JobDescriptionExperienceSchema)
+    experience_requirements: dict[str, Any] = Field(default_factory=dict)
     education: list[str] = Field(default_factory=list)
     qualifications: list[str] = Field(default_factory=list)
+    required_qualifications: list[str] = Field(default_factory=list)
     nice_to_have: list[str] = Field(default_factory=list)
+    performance_expectations: list[str] = Field(default_factory=list)
+    employment_details: dict[str, Any] = Field(default_factory=dict)
+    compensation: dict[str, Any] | None = None
     benefits: list[str] = Field(default_factory=list)
+    career_growth: list[str] = Field(default_factory=list)
     company_overview: str | None = None
     additional_information: list[str] = Field(default_factory=list)
     application_instructions: str | None = None

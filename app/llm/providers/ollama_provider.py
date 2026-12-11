@@ -129,10 +129,11 @@ class OllamaProvider(LLMProviderBase):
         requested = _chat_read_timeout.get()
         if requested is None:
             return self._client.timeout
+        bounded_read = max(2.0, float(requested))
         return httpx.Timeout(
-            max(self._read_timeout, requested),
+            bounded_read,
             connect=self._connect_timeout,
-            read=max(self._read_timeout, requested),
+            read=bounded_read,
             write=self._write_timeout,
             pool=self._pool_timeout,
         )
@@ -475,6 +476,7 @@ class OllamaProvider(LLMProviderBase):
                 "temperature": temperature,
                 "top_p": self._top_p,
                 "num_predict": max_tokens or self._num_predict,
+                "num_ctx": int(getattr(settings, "OLLAMA_NUM_CTX", 4096) or 4096),
             },
         }
         if json_schema is not None:
@@ -484,7 +486,7 @@ class OllamaProvider(LLMProviderBase):
         if tools:
             payload["tools"] = tools
 
-        max_retries = 3
+        max_retries = 1 if _chat_read_timeout.get() is not None else 3
         last_exc: Exception | None = None
         last_status: int | None = None
         last_code: str = "provider_unavailable"

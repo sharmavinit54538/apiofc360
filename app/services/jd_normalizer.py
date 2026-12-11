@@ -14,152 +14,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.llm.response_parser.security import SecurityMixin
 from app.models.company import Company
 from app.schemas.recruitment import JobDescriptionStructuredRequest
-
-# ---------------------------------------------------------------------------
-# Canonical Mappings (Spelling, Spacing, Abbreviations, Capitalization)
-# ---------------------------------------------------------------------------
-
-CANONICAL_SKILL_MAP: dict[str, str] = {
-    "react": "React.js",
-    "reactjs": "React.js",
-    "react.js": "React.js",
-    "react js": "React.js",
-    "reacjs": "React.js",
-    "ts": "TypeScript",
-    "typescript": "TypeScript",
-    "type script": "TypeScript",
-    "typscript": "TypeScript",
-    "typescipt": "TypeScript",
-    "js": "JavaScript",
-    "javascript": "JavaScript",
-    "java script": "JavaScript",
-    "javscript": "JavaScript",
-    "javascipt": "JavaScript",
-    "python": "Python",
-    "py": "Python",
-    "python3": "Python",
-    "phyton": "Python",
-    "pyhton": "Python",
-    "pythn": "Python",
-    "node": "Node.js",
-    "nodejs": "Node.js",
-    "node.js": "Node.js",
-    "node js": "Node.js",
-    "fastapi": "FastAPI",
-    "fast api": "FastAPI",
-    "django": "Django",
-    "flask": "Flask",
-    "express": "Express.js",
-    "expressjs": "Express.js",
-    "express.js": "Express.js",
-    "postgres": "PostgreSQL",
-    "postgresql": "PostgreSQL",
-    "postgress": "PostgreSQL",
-    "postgre": "PostgreSQL",
-    "postgre sql": "PostgreSQL",
-    "psql": "PostgreSQL",
-    "docker": "Docker",
-    "doker": "Docker",
-    "k8s": "Kubernetes",
-    "kubernetes": "Kubernetes",
-    "kubernates": "Kubernetes",
-    "aws": "AWS",
-    "amazon web services": "AWS",
-    "gcp": "Google Cloud (GCP)",
-    "google cloud": "Google Cloud (GCP)",
-    "azure": "Azure",
-    "microsoft azure": "Azure",
-    "graphql": "GraphQL",
-    "graph ql": "GraphQL",
-    "rest": "REST APIs",
-    "restful": "REST APIs",
-    "rest api": "REST APIs",
-    "rest apis": "REST APIs",
-    "rest api integration": "REST API Integration",
-    "git": "Git",
-    "github": "GitHub",
-    "gitlab": "GitLab",
-    "ci/cd": "CI/CD",
-    "cicd": "CI/CD",
-    "ci cd": "CI/CD",
-    "mongodb": "MongoDB",
-    "mongo db": "MongoDB",
-    "mongo": "MongoDB",
-    "redis": "Redis",
-    "sql": "SQL",
-    "mysql": "MySQL",
-    "my sql": "MySQL",
-    "nosql": "NoSQL",
-    "nextjs": "Next.js",
-    "next.js": "Next.js",
-    "next js": "Next.js",
-    "next": "Next.js",
-    "vue": "Vue.js",
-    "vuejs": "Vue.js",
-    "vue.js": "Vue.js",
-    "vue js": "Vue.js",
-    "angular": "Angular",
-    "angularjs": "Angular",
-    "c++": "C++",
-    "cpp": "C++",
-    "c#": "C#",
-    "csharp": "C#",
-    "golang": "Go",
-    "go": "Go",
-    "java": "Java",
-    "spring": "Spring Boot",
-    "springboot": "Spring Boot",
-    "spring boot": "Spring Boot",
-    "terraform": "Terraform",
-    "kafka": "Apache Kafka",
-    "spark": "Apache Spark",
-    "tailwind": "Tailwind CSS",
-    "tailwindcss": "Tailwind CSS",
-    "tailwind css": "Tailwind CSS",
-    "tilwind css": "Tailwind CSS",
-    "redux": "Redux",
-    "html": "HTML5",
-    "html5": "HTML5",
-    "html 5": "HTML5",
-    "css": "CSS",
-    "css3": "CSS3",
-    "css 3": "CSS3",
-    "sass": "SASS/SCSS",
-    "scss": "SASS/SCSS",
-    "jira": "Jira",
-    "linux": "Linux",
-    "selenium": "Selenium",
-    "playwright": "Playwright",
-    "cypress": "Cypress",
-    "postman": "Postman",
-    "api testing": "API Testing",
-    "manual testing": "Manual Testing",
-    "automation testing": "Automation Testing",
-    "regression testing": "Regression Testing",
-    "frontend testing": "Frontend Testing",
-    "responsive design": "Responsive Web Design",
-    "responsive web design": "Responsive Web Design",
-    "figma": "Figma",
-    "excel": "Microsoft Excel",
-    "ms excel": "Microsoft Excel",
-    "microsoft excel": "Microsoft Excel",
-    "tally": "Tally ERP",
-    "tally erp": "Tally ERP",
-    "gst": "GST Compliance",
-    "crm": "CRM",
-    "seo": "SEO",
-    "sem": "SEM",
-    "power bi": "Power BI",
-    "powerbi": "Power BI",
-    "tableau": "Tableau",
-    "pytorch": "PyTorch",
-    "tensorflow": "TensorFlow",
-    "scikit-learn": "scikit-learn",
-    "sklearn": "scikit-learn",
-    "llm": "LLMs",
-    "llms": "LLMs",
-    "rag": "RAG",
-}
+from app.services.jd_skills_intelligence import (
+    CANONICAL_SKILL_MAP,
+    normalize_skill,
+    normalize_skill_list,
+)
 
 CANONICAL_TITLE_EXACT: dict[str, str] = {
     "forented dev": "Frontend Developer",
@@ -183,8 +42,12 @@ CANONICAL_TITLE_EXACT: dict[str, str] = {
     "back end developer": "Backend Developer",
     "back-end developer": "Backend Developer",
     "backend dev": "Backend Developer",
+    "backened dev": "Backend Developer",
+    "backened developer": "Backend Developer",
     "backend eng": "Backend Engineer",
     "be dev": "Backend Developer",
+    "react devloper": "React Developer",
+    "react dev": "React Developer",
     "fullstak dev": "Full Stack Developer",
     "fullstak developer": "Full Stack Developer",
     "full stack dev": "Full Stack Developer",
@@ -214,18 +77,27 @@ CANONICAL_TITLE_EXACT: dict[str, str] = {
     "ba": "Business Analyst",
     "hr exec": "HR Executive",
     "hr mgr": "HR Manager",
+    "hr manajor": "HR Manager",
+    "hr manger": "HR Manager",
     "hr manager": "HR Manager",
     "hr executive": "HR Executive",
     "tech recruiter": "Technical Recruiter",
     "data sci": "Data Scientist",
     "data analyst": "Data Analyst",
     "accountnt": "Accountant",
+    "chartered accountnt": "Chartered Accountant",
     "sales exec": "Sales Executive",
     "mktg executive": "Marketing Executive",
     "marketing exec": "Marketing Executive",
     "cs exec": "Customer Support Executive",
     "tech support": "Technical Support Engineer",
     "ops manager": "Operations Manager",
+    "cto": "Chief Technology Officer",
+    "ceo": "Chief Executive Officer",
+    "cfo": "Chief Financial Officer",
+    "coo": "Chief Operating Officer",
+    "ciso": "Chief Information Security Officer",
+    "chro": "Chief Human Resources Officer",
 }
 
 _TOKEN_TYPO_MAP: dict[str, str] = {
@@ -235,6 +107,7 @@ _TOKEN_TYPO_MAP: dict[str, str] = {
     "frontned": "Frontend",
     "front-end": "Frontend",
     "backed": "Backend",
+    "backened": "Backend",
     "backnd": "Backend",
     "back-end": "Backend",
     "fullstak": "Full Stack",
@@ -249,24 +122,48 @@ _TOKEN_TYPO_MAP: dict[str, str] = {
     "dev": "Developer",
     "mangr": "Manager",
     "manger": "Manager",
+    "manajor": "Manager",
+    "managr": "Manager",
     "mgr": "Manager",
     "exec": "Executive",
     "exective": "Executive",
     "execitive": "Executive",
+    "executve": "Executive",
     "analist": "Analyst",
     "anaylst": "Analyst",
     "accountnt": "Accountant",
     "acountant": "Accountant",
+    "chartred": "Chartered",
     "desiner": "Designer",
     "recruter": "Recruiter",
     "recriuter": "Recruiter",
+    "cyberscurity": "Cybersecurity",
+    "warehose": "Warehouse",
+    "manufactring": "Manufacturing",
+    "marketng": "Marketing",
+    "opertions": "Operations",
+    "payrol": "Payroll",
+    "teachr": "Teacher",
+    "nurs": "Nurse",
+    "doctr": "Doctor",
+    "sr": "Senior",
+    "sr.": "Senior",
+    "jr": "Junior",
+    "jr.": "Junior",
     "qa": "QA",
     "ui/ux": "UI/UX",
     "devops": "DevOps",
     "ai": "AI",
     "ml": "ML",
+    "ai/ml": "AI/ML",
     "hr": "HR",
     "it": "IT",
+    "cto": "CTO",
+    "ceo": "CEO",
+    "cfo": "CFO",
+    "coo": "COO",
+    "ciso": "CISO",
+    "chro": "CHRO",
 }
 
 _DOMAIN_WORDS_FOR_FUZZY = (
@@ -278,6 +175,7 @@ _DOMAIN_WORDS_FOR_FUZZY = (
     "manager",
     "analyst",
     "accountant",
+    "chartered",
     "executive",
     "recruiter",
     "scientist",
@@ -286,6 +184,14 @@ _DOMAIN_WORDS_FOR_FUZZY = (
     "specialist",
     "software",
     "automation",
+    "cybersecurity",
+    "marketing",
+    "operations",
+    "warehouse",
+    "manufacturing",
+    "consultant",
+    "architect",
+    "administrator",
 )
 
 _AMBIGUOUS_BROAD_TITLES: dict[str, list[str]] = {
@@ -344,9 +250,6 @@ CANONICAL_CITY_MAP: dict[str, str] = {
 
 _PRESERVED_UPPER_TOKENS = {"NCR", "USA", "US", "UK", "UAE", "EU", "CA", "NY", "TX", "APAC", "EMEA"}
 
-_AMBIGUOUS_NOISE_SKILLS = {"dev", "tech", "work", "misc", "other", "na", "n/a", "none", "test"}
-
-
 @dataclass
 class NormalizationResult:
     """Normalized request fields along with transparent audit changes & ambiguity warnings."""
@@ -360,80 +263,11 @@ class NormalizationResult:
     experience_max: float | None
     experience_tier: str
     fresher_eligible: bool
+    seniority_level: str = "Mid-Level"
+    role_domain: str | None = None
     normalization_changes: list[dict[str, Any]] = field(default_factory=list)
     validation_warnings: list[str] = field(default_factory=list)
     suggested_corrections: list[dict[str, Any]] = field(default_factory=list)
-
-
-def normalize_skill(raw_skill: str) -> str:
-    """Normalize a single skill token cleanly to standard capitalization/spelling."""
-    s = re.sub(r"\s+", " ", (raw_skill or "").strip())
-    if not s:
-        return ""
-    lower = s.lower()
-    if lower in CANONICAL_SKILL_MAP:
-        return CANONICAL_SKILL_MAP[lower]
-    compact = re.sub(r"[-_\s]+", " ", lower).strip()
-    if compact in CANONICAL_SKILL_MAP:
-        return CANONICAL_SKILL_MAP[compact]
-    # Preserve intentional mixedCase/ACRONYM spellings (e.g. FastAPI, GraphQL, AWS)
-    if any(ch.isupper() for ch in s[1:]) or s.isupper():
-        return s
-    return " ".join(part.capitalize() if not part.isupper() else part for part in s.split(" "))
-
-
-def normalize_skill_list(raw_skills: list[str]) -> tuple[list[str], list[dict[str, Any]], list[str]]:
-    """Normalize & deduplicate skills while recording changes and flagging unclear entries."""
-    result: list[str] = []
-    seen: set[str] = set()
-    changes: list[dict[str, Any]] = []
-    warnings: list[str] = []
-
-    def split_known_sequence(value: str) -> list[str]:
-        """Split only when the entire string is recognizable; preserve unknown multi-word skills."""
-        words = value.lower().split()
-        if len(words) < 2 or value.lower() in CANONICAL_SKILL_MAP:
-            return [value]
-        aliases = sorted(CANONICAL_SKILL_MAP, key=lambda item: len(item.split()), reverse=True)
-        parts: list[str] = []
-        index = 0
-        while index < len(words):
-            match = next((alias for alias in aliases if words[index:index + len(alias.split())] == alias.split()), None)
-            if match is None:
-                return [value]
-            parts.append(match)
-            index += len(match.split())
-        return parts if len(parts) > 1 else [value]
-
-    for entry in raw_skills:
-        if not entry:
-            continue
-        for token in re.split(r"[,;\r\n]+", str(entry)):
-            raw = re.sub(r"\s+", " ", token.strip())
-            if not raw:
-                continue
-            for part in split_known_sequence(raw):
-                norm = normalize_skill(part)
-                if not norm:
-                    continue
-                if norm.lower() in _AMBIGUOUS_NOISE_SKILLS:
-                    warnings.append(
-                        f"Skill '{part}' is unclear or generic; consider replacing it with a specific competency."
-                    )
-                if norm != part and not any(
-                    c["field"] == "skills" and c["original"] == part for c in changes
-                ):
-                    changes.append({
-                        "field": "skills",
-                        "original": part,
-                        "normalized": norm,
-                        "reason": "Corrected skill spelling, spacing, or canonical casing.",
-                    })
-                if norm.lower() not in seen:
-                    seen.add(norm.lower())
-                    result.append(norm)
-
-    return result, changes, warnings
 
 
 def normalize_job_title(
@@ -597,13 +431,185 @@ def normalize_work_mode(raw_work_mode: str | None) -> str:
 
 
 _DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "cybersecurity": (
+        "cybersecurity",
+        "cyber security",
+        "information security",
+        "infosec",
+        "soc analyst",
+        "penetration tester",
+        "security analyst",
+        "security engineer",
+        "ciso",
+    ),
+    "ai_data": (
+        "artificial intelligence",
+        "machine learning",
+        "deep learning",
+        "data science",
+        "data scientist",
+        "data analytics",
+        "data analyst",
+        "data engineer",
+        "business intelligence",
+        "ai/ml",
+        "ai engineer",
+        "ml engineer",
+        "nlp",
+        "llm",
+        "analytics",
+    ),
+    "human_resources": (
+        "human resources",
+        "human resource",
+        "technical recruiter",
+        "talent acquisition",
+        "people ops",
+        "people operations",
+        "hr executive",
+        "hr manager",
+        "chro",
+        "recruiting",
+        "recruitment",
+        "recruiter",
+        "hr",
+        "l&d",
+    ),
+    "support": (
+        "customer support",
+        "customer service",
+        "customer success",
+        "technical support",
+        "support executive",
+        "service desk",
+        "helpdesk",
+    ),
+    "healthcare": (
+        "healthcare",
+        "registered nurse",
+        "staff nurse",
+        "nurse",
+        "doctor",
+        "physician",
+        "clinical",
+        "pharmacist",
+        "medical",
+        "hospital",
+        "nursing",
+    ),
+    "manufacturing": (
+        "manufacturing",
+        "manufacturing engineer",
+        "production engineer",
+        "plant manager",
+        "industrial engineer",
+        "cnc",
+        "assembly",
+        "production",
+        "mechanical",
+    ),
+    "logistics": (
+        "logistics",
+        "warehouse manager",
+        "warehouse",
+        "supply chain",
+        "inventory",
+        "freight",
+        "fleet",
+        "dispatch",
+        "procurement",
+    ),
+    "education": (
+        "education",
+        "teacher",
+        "lecturer",
+        "professor",
+        "instructor",
+        "academic",
+        "curriculum",
+        "trainer",
+        "faculty",
+    ),
+    "retail": (
+        "retail",
+        "store manager",
+        "merchandiser",
+        "visual merchandising",
+        "cashier",
+        "e-commerce",
+        "ecommerce",
+    ),
+    "administration": (
+        "administration",
+        "office manager",
+        "executive assistant",
+        "administrative",
+        "receptionist",
+        "front desk",
+        "admin",
+    ),
+    "legal": (
+        "legal",
+        "general counsel",
+        "corporate counsel",
+        "attorney",
+        "lawyer",
+        "paralegal",
+        "compliance",
+        "regulatory",
+    ),
+    "finance": (
+        "finance",
+        "chartered accountant",
+        "accounting",
+        "accountant",
+        "accounts",
+        "payroll",
+        "auditor",
+        "audit",
+        "taxation",
+        "tax",
+        "treasury",
+        "fp&a",
+        "cfo",
+    ),
+    "sales": (
+        "sales",
+        "business development",
+        "account executive",
+        "account manager",
+        "revenue",
+        "partnerships",
+    ),
+    "marketing": (
+        "marketing",
+        "digital marketing",
+        "growth",
+        "brand",
+        "seo",
+        "sem",
+        "public relations",
+        "communications",
+    ),
+    "design": (
+        "ui/ux",
+        "graphic designer",
+        "product designer",
+        "ux",
+        "ui",
+        "design",
+        "creative",
+        "graphic",
+    ),
+    "operations": (
+        "operations",
+        "facilities",
+        "coo",
+    ),
     "engineering": (
-        "engineering",
-        "software",
-        "technology",
-        "tech",
+        "software engineering",
         "information technology",
-        "it",
+        "software",
         "frontend",
         "backend",
         "full stack",
@@ -617,94 +623,61 @@ _DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
         "quality assurance",
         "platform",
         "infrastructure",
+        "cto",
+        "engineering",
+        "technology",
+        "tech",
+        "it",
     ),
-    "human_resources": (
-        "human resources",
-        "human resource",
-        "hr",
-        "people",
-        "people ops",
-        "talent",
-        "recruiting",
-        "recruitment",
-        "l&d",
-    ),
-    "finance": (
-        "finance",
-        "accounting",
-        "accounts",
-        "accountant",
-        "payroll",
-        "audit",
-        "tax",
-        "treasury",
-        "fp&a",
-    ),
-    "sales": (
-        "sales",
-        "business development",
-        "account executive",
-        "revenue",
-        "partnerships",
-    ),
-    "marketing": (
-        "marketing",
-        "growth",
-        "brand",
-        "seo",
-        "sem",
-        "public relations",
-        "communications",
-    ),
-    "design": (
-        "design",
-        "ui/ux",
-        "ux",
-        "ui",
-        "creative",
-        "graphic",
-    ),
-    "legal": (
-        "legal",
-        "compliance",
-        "regulatory",
-        "counsel",
-    ),
-    "operations": (
-        "operations",
-        "supply chain",
-        "logistics",
-        "procurement",
-        "facilities",
-    ),
-    "support": (
-        "customer support",
-        "customer success",
-        "technical support",
-        "helpdesk",
-        "service desk",
-    ),
-    "data": (
-        "data science",
-        "data analytics",
-        "analytics",
-        "business intelligence",
-        "machine learning",
-        "artificial intelligence",
+    "executive": (
+        "executive management",
+        "chief executive officer",
+        "managing director",
+        "vice president",
+        "ceo",
+        "vp",
     ),
 }
 
 _DOMAIN_DISPLAY_NAMES: dict[str, str] = {
     "engineering": "Engineering",
+    "cybersecurity": "Cybersecurity",
+    "ai_data": "AI & Data Science",
     "human_resources": "Human Resources",
-    "finance": "Finance",
+    "finance": "Finance & Accounting",
     "sales": "Sales",
     "marketing": "Marketing",
     "design": "Design",
+    "healthcare": "Healthcare",
+    "manufacturing": "Manufacturing",
     "legal": "Legal",
     "operations": "Operations",
+    "administration": "Administration",
     "support": "Customer Support",
-    "data": "Data & Analytics",
+    "logistics": "Logistics",
+    "education": "Education",
+    "retail": "Retail",
+    "executive": "Executive Management",
+}
+
+_COMPATIBLE_DOMAIN_PAIRS: set[frozenset[str]] = {
+    frozenset({"engineering", "ai_data"}),
+    frozenset({"engineering", "cybersecurity"}),
+    frozenset({"engineering", "support"}),
+    frozenset({"engineering", "design"}),
+    frozenset({"engineering", "executive"}),
+    frozenset({"operations", "logistics"}),
+    frozenset({"operations", "manufacturing"}),
+    frozenset({"operations", "administration"}),
+    frozenset({"operations", "retail"}),
+    frozenset({"sales", "marketing"}),
+    frozenset({"sales", "retail"}),
+    frozenset({"finance", "legal"}),
+    frozenset({"executive", "finance"}),
+    frozenset({"executive", "operations"}),
+    frozenset({"executive", "human_resources"}),
+    frozenset({"executive", "sales"}),
+    frozenset({"executive", "marketing"}),
 }
 
 
@@ -713,11 +686,34 @@ def _classify_functional_domain(text: str | None) -> str | None:
     clean = re.sub(r"[^a-z0-9/&+\s-]", " ", (text or "").lower()).strip()
     if not clean:
         return None
+    # Match longest/most specific phrases first across all domains
+    ranked_pairs: list[tuple[int, str, str]] = []
     for domain, keywords in _DOMAIN_KEYWORDS.items():
         for kw in keywords:
-            if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", clean):
-                return domain
+            ranked_pairs.append((len(kw), domain, kw))
+    ranked_pairs.sort(key=lambda x: x[0], reverse=True)
+    for _, domain, kw in ranked_pairs:
+        if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", clean):
+            return domain
     return None
+
+
+def _domains_compatible(d1: str, d2: str, *, title_clean: str = "", category_clean: str = "", dept_clean: str = "") -> bool:
+    if d1 == d2:
+        return True
+    if frozenset({d1, d2}) in _COMPATIBLE_DOMAIN_PAIRS:
+        return True
+    combined = f"{title_clean} {category_clean} {dept_clean}".lower()
+    # Cross-functional exceptions supported in real enterprises
+    if "payroll" in combined and {d1, d2} == {"human_resources", "finance"}:
+        return True
+    if "business analyst" in combined and d1 in {"ai_data", "finance", "operations", "engineering"} and d2 in {"ai_data", "finance", "operations", "engineering"}:
+        return True
+    if "product manager" in combined and d1 in {"engineering", "design", "operations", "marketing", "executive"} and d2 in {"engineering", "design", "operations", "marketing", "executive"}:
+        return True
+    if "manufacturing engineer" in combined and {d1, d2} == {"manufacturing", "engineering"}:
+        return True
+    return False
 
 
 def detect_category_department_mismatch(
@@ -737,7 +733,13 @@ def detect_category_department_mismatch(
     dept_domain = _classify_functional_domain(dept_clean)
     title_domain = _classify_functional_domain(title_clean)
 
-    if cat_clean and dept_clean and cat_domain and dept_domain and cat_domain != dept_domain:
+    if (
+        cat_clean
+        and dept_clean
+        and cat_domain
+        and dept_domain
+        and not _domains_compatible(cat_domain, dept_domain, title_clean=title_clean, category_clean=cat_clean, dept_clean=dept_clean)
+    ):
         suggested_dept = _DOMAIN_DISPLAY_NAMES.get(cat_domain, cat_clean)
         warnings.append(
             f"Category '{cat_clean}' and department '{dept_clean}' belong to different functional domains; "
@@ -749,7 +751,13 @@ def detect_category_department_mismatch(
             "suggestions": [suggested_dept],
             "reason": f"Department '{dept_clean}' appears inconsistent with category '{cat_clean}'.",
         })
-    elif dept_clean and title_clean and dept_domain and title_domain and dept_domain != title_domain:
+    elif (
+        dept_clean
+        and title_clean
+        and dept_domain
+        and title_domain
+        and not _domains_compatible(title_domain, dept_domain, title_clean=title_clean, category_clean=cat_clean, dept_clean=dept_clean)
+    ):
         # Avoid double-warning when category already flagged mismatch against department
         suggested_dept = _DOMAIN_DISPLAY_NAMES.get(title_domain, title_clean)
         warnings.append(
@@ -764,6 +772,96 @@ def detect_category_department_mismatch(
         })
 
     return warnings, suggestions
+
+
+_TITLE_SENIORITY_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:ceo|cto|cfo|coo|ciso|chro|chief\s+\w+\s+officer)\b", re.I), "C-Level"),
+    (re.compile(r"\b(?:vp|vice\s+president|executive\s+director|managing\s+director|svp|evp)\b", re.I), "Executive"),
+    (re.compile(r"\bdirector\b", re.I), "Director"),
+    (re.compile(r"\bsenior\s+manager\b", re.I), "Senior Manager"),
+    (re.compile(r"\bmanager\b", re.I), "Manager"),
+    (re.compile(r"\b(?:lead|principal|staff|architect)\b", re.I), "Lead"),
+    (re.compile(r"\b(?:senior|sr\.?)\b", re.I), "Senior"),
+    (re.compile(r"\bintern(?:ship)?\b", re.I), "Intern"),
+    (re.compile(r"\b(?:fresher|trainee|graduate\s+engineer)\b", re.I), "Fresher"),
+    (re.compile(r"\b(?:junior|jr\.?)\b", re.I), "Junior"),
+    (re.compile(r"\bassociate\b", re.I), "Associate"),
+)
+
+_CANONICAL_SENIORITY_MAP: dict[str, str] = {
+    "intern": "Intern",
+    "fresher": "Fresher",
+    "entry-level": "Fresher",
+    "entry level": "Fresher",
+    "junior": "Junior",
+    "associate": "Associate",
+    "mid-level": "Mid-Level",
+    "mid level": "Mid-Level",
+    "mid": "Mid-Level",
+    "experienced": "Mid-Level",
+    "senior": "Senior",
+    "lead": "Lead",
+    "principal": "Lead",
+    "staff": "Lead",
+    "manager": "Manager",
+    "senior manager": "Senior Manager",
+    "director": "Director",
+    "executive": "Executive",
+    "c-level": "C-Level",
+    "c level": "C-Level",
+}
+
+
+def determine_seniority_level(
+    job_title: str,
+    experience_min: float,
+    experience_max: float | None,
+    explicit_seniority: str | None = None,
+    explicit_exp_level: str | None = None,
+) -> tuple[str, str | None]:
+    """Determine canonical seniority across 12 tiers and detect title/experience inconsistencies."""
+    title_seniority: str | None = None
+    for pat, label in _TITLE_SENIORITY_RULES:
+        if pat.search(job_title or ""):
+            title_seniority = label
+            break
+
+    explicit_raw = (explicit_seniority or explicit_exp_level or "").strip().lower()
+    explicit_norm = _CANONICAL_SENIORITY_MAP.get(explicit_raw)
+
+    resolved = explicit_norm or title_seniority
+    if not resolved:
+        upper = float(experience_max) if experience_max is not None else float(experience_min)
+        if float(experience_min) == 0.0 and upper <= 1.0:
+            resolved = "Fresher"
+        elif upper <= 2.5:
+            resolved = "Junior"
+        elif upper <= 5.0:
+            resolved = "Mid-Level"
+        elif upper <= 8.0:
+            resolved = "Senior"
+        else:
+            resolved = "Lead"
+
+    # Check title vs experience consistency
+    conflict_warning: str | None = None
+    if title_seniority in {"Senior", "Lead", "Senior Manager", "Director", "Executive", "C-Level"}:
+        if float(experience_min) == 0.0 and (experience_max is None or float(experience_max) <= 1.0) and (
+            explicit_raw in {"", "fresher", "intern", "entry-level"} or experience_max is not None
+        ):
+            conflict_warning = (
+                f"Job title '{job_title}' implies {title_seniority}-level seniority, which contrasts with "
+                f"{int(experience_min) if float(experience_min).is_integer() else experience_min}"
+                f"{f'–{int(experience_max) if float(experience_max).is_integer() else experience_max}' if experience_max is not None else '+'} years experience; "
+                "user-selected values were preserved."
+            )
+    elif title_seniority in {"Intern", "Fresher"} and float(experience_min) >= 3.0:
+        conflict_warning = (
+            f"Job title '{job_title}' implies {title_seniority}-level eligibility, which contrasts with "
+            f"minimum {experience_min} years experience; user-selected values were preserved."
+        )
+
+    return resolved, conflict_warning
 
 
 def determine_experience_tier(min_years: float, max_years: float | None) -> tuple[str, bool]:
@@ -826,6 +924,15 @@ def normalize_jd_inputs(payload: JobDescriptionStructuredRequest) -> Normalizati
     suggestions.extend(mismatch_suggestions)
 
     exp_tier, fresher_eligible = determine_experience_tier(payload.experience_min, payload.experience_max)
+    seniority_level, title_exp_conflict = determine_seniority_level(
+        final_title,
+        payload.experience_min,
+        payload.experience_max,
+        explicit_seniority=payload.seniority_level,
+        explicit_exp_level=payload.experience_level,
+    )
+    role_domain = _classify_functional_domain(final_title) or _classify_functional_domain(category or dept)
+
     exp_lvl_low = (payload.experience_level or "").strip().lower()
     if exp_lvl_low == "fresher" and float(payload.experience_min) >= 3.0:
         warnings.append(
@@ -838,6 +945,19 @@ def normalize_jd_inputs(payload: JobDescriptionStructuredRequest) -> Normalizati
         warnings.append(
             f"experience_level '{payload.experience_level}' contrasts with 0–{payload.experience_max} years experience; "
             "user-selected values were preserved."
+        )
+    elif title_exp_conflict:
+        warnings.append(title_exp_conflict)
+
+    # Salary frequency check: never invent or assume missing frequency
+    if (
+        getattr(payload, "include_salary", True)
+        and (payload.salary_min is not None or payload.salary_max is not None)
+        and not getattr(payload, "salary_period", None)
+    ):
+        warnings.append(
+            "Salary payment frequency (Hourly, Daily, Weekly, Monthly, or Annual CTC) was not specified; "
+            "please clarify before publishing."
         )
 
     # Ambiguous location/work-mode check
@@ -855,6 +975,8 @@ def normalize_jd_inputs(payload: JobDescriptionStructuredRequest) -> Normalizati
         experience_max=float(payload.experience_max) if payload.experience_max is not None else None,
         experience_tier=exp_tier,
         fresher_eligible=fresher_eligible,
+        seniority_level=seniority_level,
+        role_domain=role_domain,
         normalization_changes=changes,
         validation_warnings=warnings,
         suggested_corrections=suggestions,
@@ -906,6 +1028,10 @@ async def extract_authorized_company_context(
     culture = prof.get("culture") or prof.get("company_culture") or ""
     industry = str(prof.get("industry") or "").strip()
     website = str(prof.get("website") or "").strip()
+    mission = str(prof.get("mission") or prof.get("company_mission") or prof.get("vision") or "").strip()
+    products_and_services = _extract_string_list(
+        prof.get("products_and_services") or prof.get("products") or prof.get("services") or prof.get("offerings")
+    )
 
     # Office locations strictly from verified company data (OfficeLocation, Branch, CompanyProfile)
     from app.attendance.models.office_location import OfficeLocation
@@ -968,6 +1094,20 @@ async def extract_authorized_company_context(
             elif isinstance(val, list):
                 work_policies.extend(str(x).strip() for x in val if str(x).strip())
 
+    approved_qualifications: list[str] = []
+    for source_dict in (prof, hr_cfg):
+        for q_key in ("approved_qualifications", "education_policy", "minimum_education"):
+            for item in _extract_string_list(source_dict.get(q_key)):
+                if item not in approved_qualifications:
+                    approved_qualifications.append(item)
+
+    career_growth_policy: list[str] = []
+    for source_dict in (prof, hr_cfg):
+        for g_key in ("career_growth", "career_paths", "growth_policy"):
+            for item in _extract_string_list(source_dict.get(g_key)):
+                if item not in career_growth_policy:
+                    career_growth_policy.append(item)
+
     return {
         "company_id": str(comp.id),
         "name": company_name,
@@ -976,7 +1116,11 @@ async def extract_authorized_company_context(
         "website": website or None,
         "description": str(description).strip() or None,
         "culture": str(culture).strip() or None,
+        "mission": mission or None,
+        "products_and_services": products_and_services,
         "office_locations": locations,
         "approved_benefits": approved_benefits,
         "work_policies": work_policies,
+        "approved_qualifications": approved_qualifications,
+        "career_growth_policy": career_growth_policy,
     }
