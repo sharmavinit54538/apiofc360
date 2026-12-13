@@ -88,12 +88,15 @@ async def verify(args):
         client=get_llm_client()
         questions=await generate(client,"Frontend Developer","Build responsive accessible applications with React.",
             "Implemented keyboard navigation and virtualized rendering in a React inventory dashboard.",cfg.INTERVIEW_LANGUAGE)
+        print("PASS",len(questions),"distinct synthetic interview questions",flush=True)
+        for index, question in enumerate(questions, 1):
+            print("Q"+str(index), question["question_text"], flush=True)
         progress("Ollama answer grading")
         sample=await grade(client,"Frontend Developer",SimpleNamespace(**questions[0]),
                            "I implemented keyboard navigation with focus management and tested it with screen readers.",True,cfg.INTERVIEW_LANGUAGE)
         if sample.score is None:
             raise RuntimeError("Ollama grading failed")
-        print("PASS synthetic question generation and scoring. Check relevance manually:",questions[0]["question_text"])
+        print("PASS synthetic scoring",sample.score,"/ 10. Review the five questions for relevance.",flush=True)
     if args.video:
         progress("local voice configuration")
         from app.services.interview_media import private_path, speak, transcribe
@@ -160,6 +163,8 @@ async def verify(args):
 
 
 if __name__=="__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     parser=argparse.ArgumentParser()
     parser.add_argument("--application")
     parser.add_argument("--reviewer")
