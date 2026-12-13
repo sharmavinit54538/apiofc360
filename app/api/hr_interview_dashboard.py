@@ -17,6 +17,7 @@ from app.models.ai_interview import AIInterviewSession, AIInterviewScorecard, AI
 from app.models.recruitment import Interview, InterviewRound, Application, Job, Candidate
 from app.repositories.recruitment_repository import RecruitmentRepository
 from app.schemas.auth import APIResponse
+from app.services.ai_interview_service import tenant, AIInterviewService, require
 
 router = APIRouter(prefix="/hr/interviews", tags=["HR Interview Dashboard"])
 
@@ -39,8 +40,7 @@ async def list_hr_interviews(
     limit: int = Query(20, ge=1, le=100),
 ) -> APIResponse[dict]:
     """List all interview sessions for HR review with filtering and pagination."""
-    company_id_raw = claims.get("company_id")
-    company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+    company_id, actor_id = tenant(claims)
     
     # Build base query for Interview (traditional) and AIInterviewSession
     # We'll combine both for comprehensive view
@@ -56,6 +56,7 @@ async def list_hr_interviews(
     ai_session_query = select(AIInterviewSession).options(
         selectinload(AIInterviewSession.candidate),
         selectinload(AIInterviewSession.job),
+        selectinload(AIInterviewSession.questions),
         selectinload(AIInterviewSession.scorecard),
     )
     
@@ -83,25 +84,21 @@ async def list_hr_interviews(
         interview_query = interview_query.where(Interview.created_at <= date_to)
         ai_session_query = ai_session_query.where(AIInterviewSession.created_at <= date_to)
     
-    # Execute with pagination
-    interview_offset = (page - 1) * limit
-    ai_offset = (page - 1) * limit
-    
-    interview_query = interview_query.order_by(Interview.created_at.desc()).limit(limit).offset(interview_offset)
-    ai_session_query = ai_session_query.order_by(AIInterviewSession.created_at.desc()).limit(limit).offset(ai_offset)
-    
-    interviews_res = await db.execute(interview_query)
-    ai_sessions_res = await db.execute(ai_session_query)
-    
-    interviews = interviews_res.scalars().all()
-    ai_sessions = ai_sessions_res.scalars().all()
-    
-    # Get total counts
-    total_interviews = await db.execute(select(func.count()).select_from(Interview).where(Interview.company_id == company_id) if company_id else select(func.count()).select_from(Interview))
-    total_ai_sessions = await db.execute(select(func.count()).select_from(AIInterviewSession).where(AIInterviewSession.company_id == company_id) if company_id else select(func.count()).select_from(AIInterviewSession))
-    
-    total = (total_interviews.scalar() or 0) + (total_ai_sessions.scalar() or 0)
-    
+    # Merge both sources before applying the requested page.
+    from sqlalchemy import literal, union_all
+    traditional = interview_query.with_only_columns(Interview.id.label("id"), Interview.created_at.label("at"),
+                                                     literal("traditional").label("kind"))
+    automated = ai_session_query.with_only_columns(AIInterviewSession.id.label("id"),
+                         AIInterviewSession.created_at.label("at"), literal("ai").label("kind"))
+    combined = union_all(traditional, automated).subquery()
+    total = await db.scalar(select(func.count()).select_from(combined))
+    rows = (await db.execute(select(combined).order_by(combined.c.at.desc(),combined.c.id.desc())
+                             .offset((page-1)*limit).limit(limit))).all()
+    interviews = (await db.scalars(interview_query.where(Interview.id.in_(
+        [r.id for r in rows if r.kind=="traditional"])))).all()
+    ai_sessions = (await db.scalars(ai_session_query.where(AIInterviewSession.id.in_(
+        [r.id for r in rows if r.kind=="ai"])))).all()
+
     # Format response
     items = []
     
@@ -132,7 +129,7 @@ async def list_hr_interviews(
         scorecard = ai_sess.scorecard
         
         items.append({
-            "type": "ai_video",
+            "type": "ai_video" if ai_sess.interview_type=="VIDEO" else "ai_text",
             "id": str(ai_sess.id),
             "candidate_id": str(cand_obj.id) if cand_obj else None,
             "candidate_name": f"{cand_obj.first_name} {cand_obj.last_name}" if cand_obj else "Unknown",
@@ -143,11 +140,13 @@ async def list_hr_interviews(
             "current_question_index": ai_sess.current_question_index,
             "total_questions": len(ai_sess.questions),
             "ai_recommendation": scorecard.final_hiring_recommendation if scorecard else None,
-            "ai_score": scorecard.scores.get("Technical/Logical", 0) if scorecard and hasattr(scorecard, 'scores') else None,
+            "ai_score": (scorecard.communication_summary or {}).get("overall_score") if scorecard else None,
             "created_at": ai_sess.created_at.isoformat() if ai_sess.created_at else None,
             "updated_at": ai_sess.updated_at.isoformat() if ai_sess.updated_at else None,
         })
     
+    order = {str(r.id):i for i,r in enumerate(rows)}
+    items.sort(key=lambda item: order[item["id"]])
     return APIResponse[dict](
         success=True,
         message=f"Retrieved {len(items)} interview session(s).",
@@ -174,8 +173,7 @@ async def get_hr_interview_detail(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[dict]:
     """Get complete interview details including transcript, scores, and evidence."""
-    company_id_raw = claims.get("company_id")
-    company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+    company_id, actor_id = tenant(claims)
     
     # Check traditional interview first
     interview_res = await db.execute(
@@ -273,7 +271,7 @@ async def get_hr_interview_detail(
     scorecard = ai_session.scorecard
     
     questions_data = []
-    for q in ai_session.questions:
+    for q in sorted(ai_session.questions,key=lambda item:item.order_index):
         response = next((r for r in ai_session.responses if r.question_id == q.id), None)
         questions_data.append({
             "id": str(q.id),
@@ -285,7 +283,7 @@ async def get_hr_interview_detail(
             "response": {
                 "candidate_response": response.candidate_response if response else None,
                 "duration_seconds": response.duration_seconds if response else None,
-                "score": response.score if response else None,
+                "score": response.score if response and (response.communication_analysis or {}).get("evaluation_status") != "REVIEW_REQUIRED" else None,
                 "evaluation_feedback": response.evaluation_feedback if response else None,
                 "emotion_analysis": response.emotion_analysis if response else None,
                 "communication_analysis": response.communication_analysis if response else None,
@@ -309,7 +307,7 @@ async def get_hr_interview_detail(
         success=True,
         message="AI Interview session details retrieved.",
         data={
-            "type": "ai_video",
+            "type": "ai_video" if ai_session.interview_type=="VIDEO" else "ai_text",
             "id": str(ai_session.id),
             "candidate": {
                 "id": str(cand_obj.id) if cand_obj else None,
@@ -346,13 +344,12 @@ async def add_interview_feedback(
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Add HR feedback/notes to an interview session."""
-    company_id_raw = claims.get("company_id")
-    company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+    company_id, actor_id = tenant(claims)
     user_id_raw = claims.get("sub")
     user_id = uuid.UUID(str(user_id_raw)) if user_id_raw else None
     
     # Check traditional interview
-    interview_res = await db.execute(select(Interview).where(Interview.id == interview_id))
+    interview_res = await db.execute(select(Interview).options(selectinload(Interview.rounds)).where(Interview.id == interview_id))
     interview = interview_res.scalar_one_or_none()
     
     if interview:
@@ -373,7 +370,7 @@ async def add_interview_feedback(
         )
     
     # Check AI interview session
-    ai_session_res = await db.execute(select(AIInterviewSession).where(AIInterviewSession.id == interview_id))
+    ai_session_res = await db.execute(select(AIInterviewSession).options(selectinload(AIInterviewSession.scorecard)).where(AIInterviewSession.id == interview_id))
     ai_session = ai_session_res.scalar_one_or_none()
     
     if not ai_session:
@@ -416,8 +413,7 @@ async def override_ai_recommendation(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
     
-    company_id_raw = claims.get("company_id")
-    company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+    company_id, actor_id = tenant(claims)
     user_id_raw = claims.get("sub")
     user_id = uuid.UUID(str(user_id_raw)) if user_id_raw else None
     
@@ -436,35 +432,17 @@ async def override_ai_recommendation(
     if not ai_session.scorecard:
         raise AppException(message="No AI scorecard exists for this session.", status_code=status.HTTP_400_BAD_REQUEST)
     
+    require(ai_session.status=="COMPLETED", "Session not complete", 409)
+    require(not ai_session.scorecard.scorecard_submission_id, "Already reviewed", 409)
     # Store original AI recommendation
     original = ai_session.scorecard.final_hiring_recommendation
     ai_session.scorecard.final_hiring_recommendation = recommendation
     ai_session.scorecard.overall_justification += f"\n\n[HR Override by {user_id}] Changed from {original} to {recommendation}. Reason: {reason}"
     
-    # Update application status based on HR decision
-    from app.repositories.recruitment_repository import RecruitmentRepository
-    from app.models.recruitment import Application
-    
-    if ai_session.candidate_id:
-        app_res = await db.execute(
-            select(Application).where(
-                Application.candidate_id == ai_session.candidate_id,
-                Application.job_id == ai_session.job_id,
-            ).order_by(Application.created_at.desc()).limit(1)
-        )
-        application = app_res.scalar_one_or_none()
-        if application:
-            status_map = {
-                "STRONG_HIRE": "SELECTED",
-                "HIRE": "SELECTED",
-                "MAYBE": "UNDER_REVIEW",
-                "REJECT": "REJECTED",
-            }
-            new_status = status_map.get(recommendation, "UNDER_REVIEW")
-            await db.execute(
-                update(Application).where(Application.id == application.id).values(status=new_status)
-            )
-    
+    await db.flush()
+    if recommendation != "MAYBE":
+        await AIInterviewService(db).decision(claims, interview_id,
+            "REJECT" if recommendation=="REJECT" else "SHORTLIST",reason)
     await db.commit()
     
     return APIResponse[dict](
@@ -501,8 +479,7 @@ async def advance_candidate(
     if action == "SCHEDULE_ROUND" and not round_name:
         raise AppException(message="round_name is required for SCHEDULE_ROUND action", status_code=status.HTTP_422_UNPROCESSABLE_ENTITY)
     
-    company_id_raw = claims.get("company_id")
-    company_id = uuid.UUID(str(company_id_raw)) if company_id_raw else None
+    company_id, actor_id = tenant(claims)
     
     ai_session_res = await db.execute(
         select(AIInterviewSession).where(AIInterviewSession.id == interview_id)
@@ -515,10 +492,17 @@ async def advance_candidate(
     if company_id and ai_session.company_id != company_id:
         raise AppException(message="Interview session not found.", status_code=status.HTTP_404_NOT_FOUND)
     
+    if action in {"SHORTLIST","REJECT"}:
+        data = await AIInterviewService(db).decision(claims, interview_id, action, "HR review")
+        return APIResponse[dict](success=True,message="HR decision saved",data=data)
+    require(ai_session.status in {"COMPLETED","HUMAN_REQUESTED"}, "Session still open", 409)
     # Find the application
     from app.models.recruitment import Application
     app_res = await db.execute(
-        select(Application).where(
+        select(Application).join(Interview, Interview.application_id==Application.id)
+        .join(InterviewRound, InterviewRound.interview_id==Interview.id).where(
+            InterviewRound.id==ai_session.interview_round_id,
+            Interview.company_id==company_id, Application.company_id==company_id,
             Application.candidate_id == ai_session.candidate_id,
             Application.job_id == ai_session.job_id,
         ).order_by(Application.created_at.desc()).limit(1)
@@ -545,7 +529,7 @@ async def advance_candidate(
         repo = RecruitmentRepository(db)
         
         interview_res = await db.execute(
-            select(Interview).where(Interview.application_id == application.id)
+            select(Interview).options(selectinload(Interview.rounds)).join(InterviewRound).where(Interview.application_id == application.id, InterviewRound.id==ai_session.interview_round_id)
         )
         interview = interview_res.scalar_one_or_none()
         

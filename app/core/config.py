@@ -194,6 +194,16 @@ class Settings(BaseSettings):
     COMPANY_EMAIL_DOMAIN: str = "company.com"
     ACTIVATION_TOKEN_EXPIRE_HOURS: int = 72
     FRONTEND_BASE_URL: str = "https://ofc360.com"
+    INTERVIEW_FRONTEND_URL: str = ""
+    INTERVIEW_SEND_LOCAL_EMAIL: bool = False
+    INTERVIEW_LANGUAGE: str = "en"
+    INTERVIEW_SPEECH_PROVIDER: str = "local"
+    INTERVIEW_WHISPER_DIR: str = ""
+    INTERVIEW_MEDIA_DIR: str = "~/.ofc360/interview-media"
+    INTERVIEW_RETENTION_DAYS: int = Field(30, ge=1, le=365)
+    DEEPGRAM_API_KEY: str = Field("", repr=False)
+    ELEVENLABS_API_KEY: str = Field("", repr=False)
+    INTERVIEW_VOICE_ID: str = "21m00Tcm4TlvDq8ikWAM"
 
     # ── GitHub OAuth settings ────────────────────────────────────────────────
     GITHUB_CLIENT_ID: str = Field(default="", description="GitHub OAuth App Client ID")

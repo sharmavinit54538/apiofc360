@@ -65,6 +65,8 @@ WORKDIR /app
 
 # Install ONLY runtime shared libraries (no compilers, no cmake, no dev headers)
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    espeak-ng \
     libpq5 \
     libgl1 \
     libglib2.0-0 \

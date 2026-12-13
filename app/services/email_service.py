@@ -582,14 +582,15 @@ class EmailService:
 
     async def send_recruitment_interview_email(
         self, email: str, name: str, job_title: str, schedule_url: str
-    ) -> None:
+    ) -> bool:
         """Send interview scheduling invitation email to candidate."""
 
+        from html import escape
         html = _render_template(
             "recruitment_interview.html",
-            {"name": name, "job_title": job_title, "schedule_url": schedule_url},
+            {"name": escape(name), "job_title": escape(job_title), "schedule_url": escape(schedule_url)},
         )
-        await send_email(email, f"Interview Invitation - {job_title}", html)
+        return await send_email(email, f"Interview Invitation - {job_title}", html)
 
     async def send_recruitment_offer_email(
         self,

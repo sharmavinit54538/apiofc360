@@ -51,6 +51,7 @@ from app.api.v1.manager.leaves import router as manager_leaves_router
 from app.api.careers import router as careers_router
 from app.api.applications import router as applications_router
 from app.api.interviews import router as interviews_router
+from app.api.v1.live_interviews import router as live_interviews_router
 from app.api.offers import router as offers_router
 from app.api.exits import router as exits_router
 from app.api.calendar import router as calendar_router
@@ -225,6 +226,7 @@ def get_v1_router() -> APIRouter:
     # Register canonical recruitment_router before mounting jobs_router under /recruitment
     # so /api/v1/recruitment/jobs/generate-description is not shadowed by the legacy jobs handler.
     router.include_router(recruitment_router)
+    router.include_router(live_interviews_router)
     router.include_router(jobs_router, prefix="/recruitment")
     router.include_router(interviews_router, prefix="/recruitment")
     

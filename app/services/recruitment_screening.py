@@ -6,7 +6,7 @@ from sqlalchemy import select, func, text
 from sqlalchemy.dialects.postgresql import insert
 from app.db.database import AsyncSessionLocal
 from app.db.base import tenant_id_ctx
-from app.models.recruitment import Application, Candidate, Job
+from app.models.recruitment import Application, ApplicationDocument, Candidate, Job
 from app.models.ai_recruitment import AIResumeDocument, CandidateMatchScore
 
 
@@ -67,7 +67,10 @@ async def screen_application(application_id, company_id, candidate_id=None, job_
                 return {"status": "completed", "score_id": str(existing)}
             job = await session.scalar(select(Job).where(Job.id == application.job_id, Job.company_id == company_id))
             llm = get_llm_client()
-            path = Path(candidate.resume_path).resolve() if candidate.resume_path else None
+            attached = await session.scalar(select(ApplicationDocument).where(
+                ApplicationDocument.application_id==application.id, ApplicationDocument.document_type=="RESUME"
+            ).order_by(ApplicationDocument.uploaded_at.desc()).limit(1))
+            path = Path(attached.file_path).resolve() if attached else None
             if path:
                 if not path.is_relative_to(Path(settings.UPLOAD_DIR).resolve()) or not path.is_file():
                     raise ValueError("Resume storage path is unavailable")
@@ -80,8 +83,8 @@ async def screen_application(application_id, company_id, candidate_id=None, job_
                 raw_text = json.dumps(facts)
             result = await CandidateMatcherAgent(llm_client=llm).match(
                 resume_text=raw_text, jd_text=job.job_description or "", candidate_metadata=facts)
-            doc = AIResumeDocument(application_id=application.id, candidate_id=candidate.id,
-                file_path=str(path) if path else "", file_name=candidate.resume_name or "",
+            doc = AIResumeDocument(company_id=company_id, application_id=application.id, candidate_id=candidate.id,
+                file_path=str(path) if path else "", file_name=attached.file_name if attached else "",
                 file_size=path.stat().st_size if path else 0, file_type=path.suffix.lstrip('.') if path else "profile",
                 parse_status="COMPLETED", raw_text=raw_text, parsed_data=facts)
             session.add(doc)
@@ -89,7 +92,7 @@ async def screen_application(application_id, company_id, candidate_id=None, job_
             fields = ("overall_match_score", "skill_match_score", "experience_match_score", "education_match_score",
                       "domain_match_score", "industry_match_score", "location_match_score", "salary_match_score",
                       "availability_score", "ai_confidence_score", "matching_skills", "missing_skills", "extra_skills")
-            score = CandidateMatchScore(resume_document_id=doc.id, job_id=job.id, candidate_id=candidate.id,
+            score = CandidateMatchScore(company_id=company_id, resume_document_id=doc.id, job_id=job.id, candidate_id=candidate.id,
                 recommendation="REVIEW", **{name: getattr(result, name) for name in fields})
             session.add(score)
             await session.flush()

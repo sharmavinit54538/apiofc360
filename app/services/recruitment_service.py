@@ -21,6 +21,7 @@ from app.core.exceptions import AppException, ConflictException, DatabaseExcepti
 from app.core.security import hash_password, hash_password_async
 from app.db.database import get_db_session
 from app.models.ai_recruitment.audit import RecruitmentAuditLog
+from app.models.recruitment import Application as ApplicationModel
 from app.models.recruitment import (
     EmployeeReferralLink,
     InterviewSchedule,
@@ -96,6 +97,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_screening_tasks = set()
 ALLOWED_EXTENSIONS = {".pdf", ".doc", ".docx"}
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
 UPLOAD_DIR = os.path.join("uploads", "resumes")
@@ -105,7 +107,10 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
 def resolve_public_frontend_base() -> str:
-    """Resolve the public frontend origin; never emit localhost URLs for production QR/public links."""
+    """Keep locally generated job links on the development origin."""
+    if settings.ENVIRONMENT.lower() in {"dev","development","test","local"}:
+        from app.services.interview_engine import frontend_origin
+        return frontend_origin(settings)
     candidate = (
         os.getenv("PUBLIC_APP_URL")
         or os.getenv("VITE_PUBLIC_APP_URL")
@@ -134,7 +139,7 @@ def _validate_resume_magic_bytes(data: bytes, ext: str) -> bool:
     if ext == ".docx":
         return data.startswith(b"PK\x03\x04") or data.startswith(b"PK\x05\x06")
     if ext == ".doc":
-        return data.startswith(b"\xD0\xCF\x11\xE0") or data.startswith(b"{\\rtf") or len(data) > 0
+        return data.startswith(b"\xD0\xCF\x11\xE0") or data.startswith(b"{\\rtf") 
     return False
 
 
@@ -839,7 +844,7 @@ class RecruitmentService:
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
-        file_data = await resume_file.read()
+        file_data = await resume_file.read(MAX_FILE_SIZE_BYTES + 1)
         file_size = len(file_data)
         await resume_file.seek(0)
 
@@ -852,7 +857,7 @@ class RecruitmentService:
 
         unique_filename = f"{uuid.uuid4().hex}_{clean_name}"
         save_path = os.path.join(UPLOAD_DIR, unique_filename)
-        with open(save_path, "wb") as f:
+        with open(save_path, "xb") as f:
             f.write(file_data)
 
         company_id = job.company_id
@@ -982,24 +987,23 @@ class RecruitmentService:
             source_val,
         )
 
+        # Never reuse the request session from a detached task.
         import asyncio
-        asyncio.create_task(
-            self.screen_candidate_resume_task(
-                application_id=application.id,
-                candidate_id=candidate.id,
-                job_id=job.id,
-                resume_path=save_path,
-                resume_name=clean_name,
-                file_size=file_size,
-            )
-        )
+        from app.services.recruitment_screening import screen_application
+        if application.company_id:
+            async def screen(app_id, company_id, candidate_id, job_id):
+                try:
+                    await screen_application(app_id, company_id, candidate_id, job_id)
+                except Exception as exc:
+                    logger.error("Screening failed for application %s (%s)", app_id, type(exc).__name__)
+            task = asyncio.create_task(screen(application.id, application.company_id, candidate.id, job.id))
+            _screening_tasks.add(task)
+            task.add_done_callback(_screening_tasks.discard)
 
         try:
-            await self.email_service.send_recruitment_confirm_email(
-                email=normalized_email,
-                name=payload.first_name,
-                job_title=job.title,
-            )
+            if settings.is_production or settings.INTERVIEW_SEND_LOCAL_EMAIL:
+                await self.email_service.send_recruitment_confirm_email(
+                    email=normalized_email, name=payload.first_name, job_title=job.title)
         except Exception as mail_exc:
             logger.error("apply_to_job: confirmation email failed | exc=%s", str(mail_exc))
 
@@ -1252,99 +1256,40 @@ class RecruitmentService:
     # Interview Scheduling & Evaluation
     # ------------------------------------------------------------------
 
-    async def initiate_interview(self, user_id: uuid.UUID, app_uuid: uuid.UUID, round_names: list[str]) -> InterviewResponse:
-        logger.info("initiate_interview | user_id=%s | app_id=%s", user_id, app_uuid)
-        try:
-            app = await self.repo.get_application_by_id(app_uuid)
-            if not app:
-                raise AppException(message="Application not found.", status_code=status.HTTP_404_NOT_FOUND)
-
-            # Get candidate
-            candidate = await self.repo.get_candidate_by_id(app.candidate_id) if app.candidate_id else None
-            if not candidate:
-                raise AppException(message="Candidate not found for this application.", status_code=status.HTTP_404_NOT_FOUND)
-
-            # Create Interview parent
-            interview = await self.repo.create_interview(application_id=app_uuid, status="SCHEDULED", current_round_index=0)
-
-            # Create Rounds in order
-            for i, name in enumerate(round_names):
-                await self.repo.create_interview_round(
-                    interview_id=interview.id,
-                    round_name=name,
-                    round_order=i,
-                    status="PENDING",
-                )
-
-            await self.repo.update_application_status(app_uuid, "INTERVIEW_SCHEDULED")
-            await self.session.commit()
-
-            # Create interview schedule entries for each round with invitation tokens
-            from app.models.recruitment import InterviewSchedule, InterviewInvitation
-            import secrets
-            
-            rounds_sorted = sorted(interview.rounds, key=lambda r: r.round_order)
-            for round_obj in rounds_sorted:
-                invitation_token = secrets.token_urlsafe(32)
-                expires_at = datetime.now(timezone.utc) + timedelta(days=7)
-                
-                # Create schedule with token
-                schedule = InterviewSchedule(
-                    interview_id=interview.id,
-                    round_id=round_obj.id,
-                    interview_date=date.today() + timedelta(days=1),
-                    interview_time=time(10, 0),
-                    mode="ONLINE",
-                    meeting_url="",
-                    invitation_token=invitation_token,
-                    invitation_expires_at=expires_at,
-                )
-                self.session.add(schedule)
-                await self.session.flush()
-                
-                # Create InterviewInvitation record for candidate access
-                invitation = InterviewInvitation(
-                    company_id=app.company_id,
-                    interview_id=interview.id,
-                    candidate_id=candidate.id,
-                    round_id=round_obj.id,
-                    token=invitation_token,
-                    status="SENT",
-                    expires_at=expires_at,
-                    max_reconnects=3,
-                )
-                self.session.add(invitation)
-            
-            await self.session.commit()
-
-            # Send Interview Scheduling Invitation Email with secure token for first round
+    async def initiate_interview(self, user_id, app_uuid, round_names, company_id):
+        """Schedule ordinary human interviews separately from automated sessions."""
+        import secrets
+        from app.services.interview_engine import frontend_origin
+        from app.services.ai_interview_service import require
+        origin = frontend_origin(settings)
+        app = await self.session.scalar(select(ApplicationModel).where(
+            ApplicationModel.id==app_uuid, ApplicationModel.company_id==company_id).with_for_update())
+        require(app and app.candidate_id, "Application or candidate not found")
+        job = await self.session.scalar(select(Job).where(Job.id==app.job_id, Job.company_id==company_id))
+        require(job)
+        interview = await self.repo.create_interview(application_id=app_uuid, company_id=company_id,
+                                                     status="SCHEDULED", current_round_index=0)
+        raw = secrets.token_urlsafe(32)
+        for i, name in enumerate(round_names):
+            rnd = await self.repo.create_interview_round(interview_id=interview.id, round_name=name,
+                                                        round_order=i, status="PENDING")
+            if i==0:
+                self.session.add(InterviewSchedule(interview_id=interview.id, round_id=rnd.id,
+                    interview_date=date.today()+timedelta(days=1), interview_time=time(10,0), mode="ONLINE",
+                    invitation_token=raw, invitation_expires_at=datetime.now(timezone.utc)+timedelta(days=7)))
+        app.status = "INTERVIEW_SCHEDULED"
+        await self.session.flush()
+        full = await self.repo.get_interview_by_id(interview.id)
+        result = InterviewResponse.model_validate(full)
+        await self.session.commit()
+        result.booking_url = f"{origin}/interview/book/{raw}"
+        if settings.is_production or settings.INTERVIEW_SEND_LOCAL_EMAIL:
             try:
-                first_round = rounds_sorted[0]
-                first_invitation = await self.repo.get_interview_invitation_by_token(
-                    (await self.repo.get_interview_schedule_for_round(first_round.id)).invitation_token
-                ) if await self.repo.get_interview_schedule_for_round(first_round.id) else None
-                
-                if first_invitation:
-                    join_url = f"{settings.FRONTEND_BASE_URL}/interview/join?token={first_invitation.token}"
-                    await self.email_service.send_recruitment_interview_email(
-                        email=app.email,
-                        name=app.first_name,
-                        job_title=app.job.title,
-                        schedule_url=join_url,
-                    )
-            except Exception as mail_exc:
-                logger.error("initiate_interview: scheduling email failed | exc=%s", str(mail_exc))
-
-            # Re-fetch interview
-            full_interview = await self.repo.get_interview_by_id(interview.id)
-            return InterviewResponse.model_validate(full_interview)
-        except AppException:
-            await self.session.rollback()
-            raise
-        except SQLAlchemyError as exc:
-            await self.session.rollback()
-            logger.exception("initiate_interview: db error", exc_info=exc)
-            raise DatabaseException() from exc
+                result.email_sent = bool(await self.email_service.send_recruitment_interview_email(
+                    email=app.email, name=app.first_name, job_title=job.title, schedule_url=result.booking_url))
+            except Exception as exc:
+                logger.warning("Scheduling email delivery failed (%s)",type(exc).__name__)
+        return result
 
     async def book_interview_schedule_by_token(
         self, payload: InterviewScheduleCreate
@@ -1387,9 +1332,7 @@ class RecruitmentService:
             # Update schedule with candidate's chosen time and mark invitation as used
             sched.interview_date = payload.interview_date
             sched.interview_time = payload.interview_time
-            sched.mode = payload.mode
-            sched.meeting_url = payload.meeting_url
-            sched.office_address = payload.office_address
+            # The organizer controls the meeting destination and mode.
             sched.invitation_used_at = datetime.now(timezone.utc)
             
             await self.session.commit()
@@ -3376,142 +3319,31 @@ class RecruitmentService:
     # Candidate Interview Invitation & Session Management
     # ------------------------------------------------------------------
 
-    async def validate_interview_invitation(self, token: str) -> InterviewJoinResponse:
-        """Validate interview invitation token and return join details."""
-        invitation = await self.repo.get_interview_invitation_by_token(token)
-        if not invitation:
-            raise AppException(message="Invalid invitation token.", status_code=status.HTTP_404_NOT_FOUND)
-        
-        if invitation.status == "EXPIRED" or invitation.expires_at < datetime.now(timezone.utc):
-            invitation.status = "EXPIRED"
-            await self.session.commit()
-            raise AppException(message="Invitation has expired.", status_code=status.HTTP_410_GONE)
-        
-        if invitation.status in ("COMPLETED", "CANCELLED"):
-            raise AppException(message=f"Invitation is {invitation.status.lower()}.", status_code=status.HTTP_409_CONFLICT)
-        
-        # Get interview and round details
-        interview = await self.repo.get_interview_by_id(invitation.interview_id)
-        if not interview:
-            raise AppException(message="Interview not found.", status_code=status.HTTP_404_NOT_FOUND)
-        
-        round_obj = await self.repo.get_interview_round_by_id(invitation.round_id) if invitation.round_id else None
-        if not round_obj:
-            raise AppException(message="Interview round not found.", status_code=status.HTTP_404_NOT_FOUND)
-        
-        application = await self.repo.get_application_by_id(interview.application_id)
-        job = application.job if application else None
-        candidate = await self.repo.get_candidate_by_id(invitation.candidate_id)
-        
-        # Check if device check and consent are required
-        schedule = await self.repo.get_interview_schedule_for_round(round_obj.id)
-        
-        return InterviewJoinResponse(
-            interview_id=interview.id,
-            round_id=round_obj.id,
-            round_name=round_obj.round_name,
-            round_order=round_obj.round_order,
-            job_title=job.title if job else "Unknown Position",
-            company_name=job.company.name if job and job.company else "Unknown Company",
-            candidate_name=f"{candidate.first_name} {candidate.last_name}" if candidate else "Candidate",
-            scheduled_date=schedule.interview_date if schedule else date.today(),
-            scheduled_time=schedule.interview_time.strftime("%H:%M:%S") if schedule and schedule.interview_time else "10:00:00",
-            mode=schedule.mode if schedule else "ONLINE",
-            meeting_url=schedule.meeting_url if schedule else None,
-            expires_at=invitation.expires_at,
-            requires_device_check=not invitation.device_check_completed,
-            requires_consent=not invitation.consent_given,
-            grace_period_ends_at=invitation.grace_period_ends_at,
-        )
-
-    async def complete_interview_device_check(
-        self,
-        token: str,
-        has_camera: bool,
-        has_microphone: bool,
-        camera_test_passed: bool,
-        microphone_test_passed: bool,
-        browser_info: str,
-    ) -> dict:
-        """Record candidate device check results."""
-        invitation = await self.repo.get_interview_invitation_by_token(token)
-        if not invitation:
-            raise AppException(message="Invalid invitation token.", status_code=status.HTTP_404_NOT_FOUND)
-        
-        if not has_camera or not has_microphone or not camera_test_passed or not microphone_test_passed:
-            raise AppException(message="Camera and microphone are required for the interview.", status_code=status.HTTP_400_BAD_REQUEST)
-        
-        invitation.device_check_completed = True
-        await self.session.commit()
-        
-        return {"device_check_completed": True, "message": "Device check passed. You may proceed."}
-
-    async def record_interview_consent(self, token: str, consent_given: bool) -> dict:
-        """Record candidate consent for interview recording."""
-        invitation = await self.repo.get_interview_invitation_by_token(token)
-        if not invitation:
-            raise AppException(message="Invalid invitation token.", status_code=status.HTTP_404_NOT_FOUND)
-        
-        if not consent_given:
-            raise AppException(message="Consent is required to proceed with the interview.", status_code=status.HTTP_400_BAD_REQUEST)
-        
-        invitation.consent_given = True
-        invitation.consent_at = datetime.now(timezone.utc)
-        await self.session.commit()
-        
-        return {"consent_given": True, "message": "Consent recorded. You may now start the interview."}
-
-    async def start_candidate_interview_session(self, token: str) -> dict:
-        """Start the candidate interview session and return first question."""
-        invitation = await self.repo.get_interview_invitation_by_token(token)
-        if not invitation:
-            raise AppException(message="Invalid invitation token.", status_code=status.HTTP_404_NOT_FOUND)
-        
-        if not invitation.device_check_completed:
-            raise AppException(message="Device check must be completed first.", status_code=status.HTTP_400_BAD_REQUEST)
-        
-        if not invitation.consent_given:
-            raise AppException(message="Consent must be given first.", status_code=status.HTTP_400_BAD_REQUEST)
-        
-        if invitation.status == "STARTED":
-            raise AppException(message="Interview session already started.", status_code=status.HTTP_409_CONFLICT)
-        
-        if invitation.status == "COMPLETED":
-            raise AppException(message="Interview already completed.", status_code=status.HTTP_409_CONFLICT)
-        
-        # Create AI Interview Session
+    async def validate_interview_invitation(self, token):
         from app.services.ai_interview_service import AIInterviewService
-        ai_service = AIInterviewService(self.session)
-        
-        session = await ai_service.initialize_session(
-            candidate_id=invitation.candidate_id,
-            job_id=invitation.interview.job_id if invitation.interview else None,
-            interview_type="VIDEO",
-            company_id=invitation.company_id,
-            round_id=invitation.round_id,
-        )
-        
-        # Link AI session to invitation
-        invitation.status = "STARTED"
-        invitation.started_at = datetime.now(timezone.utc)
-        invitation.grace_period_ends_at = datetime.now(timezone.utc) + timedelta(minutes=30)
-        
-        # Start the session to get first question
-        question = await ai_service.start_session(session.id)
-        
-        await self.session.commit()
-        
-        return {
-            "ai_session_id": str(session.id),
-            "invitation_id": str(invitation.id),
-            "first_question": {
-                "id": str(question.id),
-                "text": question.question_text,
-                "type": question.question_type,
-                "difficulty": question.difficulty,
-            } if question else None,
-            "message": "Interview started. Good luck!",
-        }
+        b = await AIInterviewService(self.session).load(token)
+        return InterviewJoinResponse(interview_id=b.parent.id, round_id=b.round.id, round_name=b.round.round_name,
+            round_order=b.round.round_order, job_title=b.job.title, company_name=b.company.name,
+            candidate_name=f"{b.app.first_name} {b.app.last_name}", scheduled_date=b.inv.sent_at.date(),
+            scheduled_time=b.inv.sent_at.strftime("%H:%M:%S"), mode="ONLINE", meeting_url=None,
+            expires_at=b.inv.expires_at, requires_device_check=not b.inv.device_check_completed,
+            requires_consent=not b.inv.consent_given, grace_period_ends_at=b.inv.grace_period_ends_at)
+
+    async def complete_interview_device_check(self, token, has_camera, has_microphone,
+                                               camera_test_passed, microphone_test_passed, browser_info):
+        from app.services.ai_interview_service import AIInterviewService
+        await AIInterviewService(self.session).prepare(token, "device_check",
+            all((has_camera, has_microphone, camera_test_passed, microphone_test_passed)))
+        return {"device_check_completed": True}
+
+    async def record_interview_consent(self, token, consent_given):
+        from app.services.ai_interview_service import AIInterviewService
+        await AIInterviewService(self.session).prepare(token,"consent",consent_given)
+        return {"consent_given":True}
+
+    async def start_candidate_interview_session(self, token):
+        from app.services.ai_interview_service import AIInterviewService
+        return await AIInterviewService(self.session).start(token)
 
     # ------------------------------------------------------------------
     # Import/Export candidates/jobs
