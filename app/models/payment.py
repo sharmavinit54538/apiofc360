@@ -7,7 +7,7 @@ from decimal import Decimal
 from enum import Enum
 import uuid
 
-from sqlalchemy import Index, String, DateTime, func, Text, Float, Integer, ForeignKey, JSON, Numeric, text
+from sqlalchemy import BigInteger, Index, String, DateTime, func, Text, Float, Integer, ForeignKey, JSON, Numeric, text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -93,7 +93,7 @@ class PaymentTransaction(Base):
     )
     total_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     amount: Mapped[float] = mapped_column(Float, nullable=False)
-    amount_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    amount_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
     currency: Mapped[str] = mapped_column(String(10), nullable=False, default="INR", server_default=text("'INR'"))
 
     status: Mapped[str] = mapped_column(String(50), nullable=False, default=PaymentStatus.CREATED.value, server_default=text("'CREATED'"), index=True)

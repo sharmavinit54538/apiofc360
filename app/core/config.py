@@ -241,6 +241,23 @@ class Settings(BaseSettings):
         description="Total/read timeout in seconds for Razorpay API calls",
     )
 
+    # ── SaaS Billing, Entitlements & Indian Tax Invoice settings ────────────
+    BILLING_ENABLED: bool = Field(default=True, description="Master toggle for SaaS billing & Razorpay endpoints")
+    BILLING_DEFAULT_TRIAL_DAYS: int = Field(default=14, ge=0, le=365, description="Default organization trial duration in days")
+    BILLING_GRACE_PERIOD_DAYS: int = Field(default=7, ge=0, le=90, description="Configurable grace period in days after renewal/expiry failure")
+    BILLING_CHECKOUT_SESSION_TTL_MINUTES: int = Field(default=30, ge=5, le=1440, description="Checkout session expiry duration in minutes")
+    BILLING_RAZORPAY_SUBSCRIPTIONS_ENABLED: bool = Field(default=False, description="Whether Razorpay Subscriptions recurring billing is enabled on merchant account")
+    BILLING_ENFORCE_ENTITLEMENTS: bool = Field(default=True, description="Enforce backend employee seat limits and module entitlements")
+    BILLING_SUPPLIER_LEGAL_NAME: str = Field(default="EquinoxSphere Technologies Pvt. Ltd.", description="Supplier legal name on tax invoices")
+    BILLING_SUPPLIER_GSTIN: str = Field(default="", description="Supplier GSTIN (leave empty if unregistered)")
+    BILLING_SUPPLIER_STATE_CODE: str = Field(default="27", description="Supplier 2-digit Indian GST state code (e.g., 27 for Maharashtra)")
+    BILLING_SUPPLIER_STATE_NAME: str = Field(default="Maharashtra", description="Supplier state name for place of supply")
+    BILLING_SUPPLIER_ADDRESS: str = Field(default="India", description="Supplier registered billing address")
+    BILLING_SUPPLIER_EMAIL: str = Field(default="billing@ofc360.com", description="Supplier billing support email")
+    BILLING_SAC_CODE: str = Field(default="998314", description="SAC code for SaaS/IT infrastructure services")
+    BILLING_INVOICE_PREFIX: str = Field(default="OFC360/INV", description="Sequential tax invoice number prefix")
+    BILLING_CREDIT_NOTE_PREFIX: str = Field(default="OFC360/CN", description="Sequential credit note number prefix")
+
 
 
     # ── Ollama / LLM settings ────────────────────────────────────────────────
@@ -705,16 +722,22 @@ class Settings(BaseSettings):
 
         if key_id and key_id.startswith("rzp_test_") and mode == "live":
             cfg_logger.critical("Razorpay configuration mismatch: RAZORPAY_MODE=live but RAZORPAY_KEY_ID uses rzp_test_ prefix.")
+            if self.is_production and self.BILLING_ENABLED:
+                raise ValueError("RAZORPAY_MODE=live conflicts with rzp_test_ key prefix in production.")
         elif key_id and key_id.startswith("rzp_live_") and mode == "test":
             cfg_logger.critical("Razorpay configuration mismatch: RAZORPAY_MODE=test but RAZORPAY_KEY_ID uses rzp_live_ prefix.")
+            if self.is_production and self.BILLING_ENABLED:
+                raise ValueError("RAZORPAY_MODE=test conflicts with rzp_live_ key prefix in production.")
 
-        if self.is_production:
+        if self.is_production and self.BILLING_ENABLED:
             if not key_id or not key_secret:
                 cfg_logger.warning("Razorpay credentials (RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET) are not configured in production.")
             if not webhook_secret:
                 cfg_logger.warning("RAZORPAY_WEBHOOK_SECRET is not configured in production; webhook verification will fail.")
             if key_id.startswith("rzp_test_"):
                 cfg_logger.warning("Razorpay is configured with a TEST key prefix (rzp_test_) while ENVIRONMENT=%s.", self.ENVIRONMENT)
+            if self.RAZORPAY_CURRENCY.upper() != "INR":
+                cfg_logger.warning("RAZORPAY_CURRENCY is '%s' instead of primary currency INR.", self.RAZORPAY_CURRENCY)
         return self
 
     @model_validator(mode="after")

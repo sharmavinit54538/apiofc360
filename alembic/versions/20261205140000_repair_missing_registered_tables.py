@@ -58,6 +58,34 @@ _POST_20261205140000_TABLES = {
     # Created by 20261209090000 and 20261209150000.
     "visitor_idempotency_keys",
     "job_requisition_approval_history",
+    # Created by 20261210143000.
+    "attendance_sessions",
+    # Created by 20261215160000.
+    "billing_platform_policies",
+    "billing_plans",
+    "billing_plan_prices",
+    "billing_customers",
+    "billing_coupons",
+    "billing_checkout_sessions",
+    "billing_subscriptions",
+    "billing_subscription_items",
+    "billing_subscription_events",
+    "billing_orders",
+    "billing_payments",
+    "billing_payment_attempts",
+    "billing_invoices",
+    "billing_invoice_items",
+    "billing_refunds",
+    "billing_credit_notes",
+    "billing_disputes",
+    "billing_webhook_events",
+    "billing_coupon_redemptions",
+    "billing_entitlements",
+    "billing_usage",
+    "billing_idempotency_keys",
+    "billing_reconciliation_runs",
+    "billing_audit_logs",
+    "billing_notification_logs",
 }
 
 

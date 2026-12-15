@@ -1011,16 +1011,42 @@ class RazorpayService:
             )
         return is_valid
 
+    def verify_subscription_signature(
+        self,
+        razorpay_payment_id: str,
+        razorpay_subscription_id: str,
+        razorpay_signature: str,
+    ) -> bool:
+        """Cryptographically verify a Razorpay Subscription payment signature.
+
+        Per Razorpay Subscriptions API specification, the signed payload is:
+        ``razorpay_payment_id + "|" + razorpay_subscription_id`` using RAZORPAY_KEY_SECRET.
+        """
+        key_sec = self.key_secret
+        if not key_sec:
+            logger.error("Cannot verify subscription signature: RAZORPAY_KEY_SECRET is not configured.")
+            return False
+
+        if not razorpay_payment_id or not razorpay_subscription_id or not razorpay_signature:
+            return False
+
+        msg = f"{razorpay_payment_id}|{razorpay_subscription_id}".encode("utf-8")
+        expected_signature = hmac.new(key_sec.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+        is_valid = hmac.compare_digest(expected_signature, razorpay_signature.strip())
+        if not is_valid:
+            logger.warning(
+                "Subscription signature verification failed for subscription %s and payment %s",
+                razorpay_subscription_id,
+                razorpay_payment_id,
+            )
+        return is_valid
+
     def verify_webhook_signature(self, body_bytes: bytes, signature_header: str) -> bool:
         """Cryptographically verify the incoming Razorpay webhook signature header."""
         secret = self.webhook_secret
         if not secret:
-            if settings.is_production:
-                logger.error("Cannot verify webhook signature in production: RAZORPAY_WEBHOOK_SECRET is not configured.")
-                return False
-            secret = self.key_secret
-        if not secret:
-            logger.error("Cannot verify webhook signature: Webhook secret is not configured.")
+            logger.error("Cannot verify webhook signature: RAZORPAY_WEBHOOK_SECRET is not configured.")
             return False
 
         if not signature_header or not body_bytes:
@@ -1028,6 +1054,315 @@ class RazorpayService:
 
         expected_signature = hmac.new(secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected_signature, signature_header.strip())
+
+    @staticmethod
+    def sanitize_payment_method_details(payment: Dict[str, Any]) -> Dict[str, Any]:
+        """Extract strictly masked non-sensitive payment method display metadata."""
+        method = str(payment.get("method") or "").strip().lower()
+        details: Dict[str, Any] = {"method": method or "unknown"}
+        if method == "card" and isinstance(payment.get("card"), dict):
+            card = payment["card"]
+            details.update(
+                {
+                    "network": card.get("network"),
+                    "type": card.get("type"),
+                    "last4": str(card.get("last4") or "")[-4:] or None,
+                    "issuer": card.get("issuer"),
+                }
+            )
+        elif method == "upi":
+            vpa = str(payment.get("vpa") or "")
+            if "@" in vpa:
+                local, _, handle = vpa.partition("@")
+                masked_local = f"{local[:2]}***" if len(local) > 2 else "***"
+                details["vpa_masked"] = f"{masked_local}@{handle}"
+        elif method == "netbanking":
+            details["bank"] = payment.get("bank")
+        elif method == "wallet":
+            details["wallet"] = payment.get("wallet")
+        elif method == "emi":
+            details["emi"] = True
+        return {k: v for k, v in details.items() if v is not None}
+
+    async def _request_async(
+        self,
+        method: str,
+        path: str,
+        *,
+        operation: str,
+        json_body: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+        receipt: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Shared async Razorpay REST request executor with safe error classification."""
+        self.validate_configuration()
+        url = f"{self.api_base_url}{path}"
+        try:
+            async with self._build_async_client() as client:
+                resp = await client.request(
+                    method,
+                    url,
+                    json=json_body,
+                    params=params,
+                    headers=headers,
+                    auth=(self.key_id, self.key_secret),
+                )
+        except (httpx.TimeoutException, httpx.NetworkError, OSError) as exc:
+            self._classify_and_raise_gateway_error(operation=operation, exc=exc, receipt=receipt)
+            raise AssertionError("Unreachable")
+
+        if resp.status_code in {200, 201}:
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise AppException(
+                    message="Payment gateway returned an unexpected response format.",
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    code="RAZORPAY_INVALID_RESPONSE",
+                )
+            return data
+
+        self._classify_and_raise_gateway_error(
+            operation=operation,
+            http_status=resp.status_code,
+            error_payload=self._extract_error_payload(resp),
+            receipt=receipt,
+        )
+        raise AssertionError("Unreachable")
+
+    async def capture_payment_async(self, payment_id: str, amount_paise: int, currency: str = "INR") -> Dict[str, Any]:
+        """Capture an authorized Razorpay payment."""
+        clean_currency = self._validate_order_inputs(amount_paise, currency)
+        return await self._request_async(
+            "POST",
+            f"/payments/{payment_id}/capture",
+            operation="payment_capture",
+            json_body={"amount": amount_paise, "currency": clean_currency},
+        )
+
+    async def fetch_order_payments_async(self, order_id: str) -> List[Dict[str, Any]]:
+        """List all payments attempted for a Razorpay order."""
+        data = await self._request_async("GET", f"/orders/{order_id}/payments", operation="order_payments_fetch")
+        items = data.get("items")
+        return items if isinstance(items, list) else []
+
+    async def create_customer_async(
+        self,
+        *,
+        name: str,
+        email: Optional[str] = None,
+        contact: Optional[str] = None,
+        gstin: Optional[str] = None,
+        notes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Create a Razorpay Customer record for recurring subscriptions or invoicing."""
+        body: Dict[str, Any] = {
+            "name": (name or "OFC360 Organization")[:50],
+            "fail_existing": "0",
+            "notes": self.sanitize_notes(notes),
+        }
+        if email:
+            body["email"] = email[:255]
+        if contact:
+            body["contact"] = contact[:15]
+        if gstin:
+            body["gstin"] = gstin.upper()[:15]
+        return await self._request_async("POST", "/customers", operation="customer_create", json_body=body)
+
+    async def create_razorpay_plan_async(
+        self,
+        *,
+        period: str,
+        interval: int,
+        item_name: str,
+        amount_paise: int,
+        currency: str = "INR",
+        description: Optional[str] = None,
+        notes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Create a Razorpay Subscription Plan for recurring billing."""
+        clean_currency = self._validate_order_inputs(amount_paise, currency)
+        body = {
+            "period": period,
+            "interval": interval,
+            "item": {
+                "name": item_name[:120],
+                "amount": amount_paise,
+                "currency": clean_currency,
+                "description": (description or item_name)[:255],
+            },
+            "notes": self.sanitize_notes(notes),
+        }
+        return await self._request_async("POST", "/plans", operation="plan_create", json_body=body)
+
+    async def create_subscription_async(
+        self,
+        *,
+        razorpay_plan_id: str,
+        total_count: int,
+        quantity: int = 1,
+        customer_id: Optional[str] = None,
+        start_at: Optional[int] = None,
+        notes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Create a Razorpay recurring subscription."""
+        body: Dict[str, Any] = {
+            "plan_id": razorpay_plan_id,
+            "total_count": max(1, int(total_count)),
+            "quantity": max(1, int(quantity)),
+            "customer_notify": 1,
+            "notes": self.sanitize_notes(notes),
+        }
+        if customer_id:
+            body["customer_id"] = customer_id
+        if start_at:
+            body["start_at"] = int(start_at)
+        return await self._request_async("POST", "/subscriptions", operation="subscription_create", json_body=body)
+
+    async def fetch_subscription_async(self, subscription_id: str) -> Dict[str, Any]:
+        """Fetch a Razorpay subscription."""
+        return await self._request_async("GET", f"/subscriptions/{subscription_id}", operation="subscription_fetch")
+
+    async def cancel_subscription_async(self, subscription_id: str, *, cancel_at_cycle_end: bool = True) -> Dict[str, Any]:
+        """Cancel a Razorpay subscription immediately or at cycle end."""
+        return await self._request_async(
+            "POST",
+            f"/subscriptions/{subscription_id}/cancel",
+            operation="subscription_cancel",
+            json_body={"cancel_at_cycle_end": 1 if cancel_at_cycle_end else 0},
+        )
+
+    async def pause_subscription_async(self, subscription_id: str) -> Dict[str, Any]:
+        """Pause a Razorpay subscription."""
+        return await self._request_async(
+            "POST",
+            f"/subscriptions/{subscription_id}/pause",
+            operation="subscription_pause",
+            json_body={"pause_at": "now"},
+        )
+
+    async def resume_subscription_async(self, subscription_id: str) -> Dict[str, Any]:
+        """Resume a paused Razorpay subscription."""
+        return await self._request_async(
+            "POST",
+            f"/subscriptions/{subscription_id}/resume",
+            operation="subscription_resume",
+            json_body={"resume_at": "now"},
+        )
+
+    async def update_subscription_async(self, subscription_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """Update a Razorpay subscription (plan, quantity, schedule_change_at)."""
+        return await self._request_async(
+            "PATCH",
+            f"/subscriptions/{subscription_id}",
+            operation="subscription_update",
+            json_body=updates,
+        )
+
+    async def refund_payment_async(
+        self,
+        payment_id: str,
+        *,
+        amount_paise: Optional[int] = None,
+        speed: str = "normal",
+        receipt: Optional[str] = None,
+        notes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Issue an async refund with receipt reconciliation on ambiguous network/5xx failure."""
+        self.validate_configuration()
+        clean_receipt = self.sanitize_receipt(receipt) if receipt else None
+        clean_notes = self.sanitize_notes(notes)
+        refund_data: Dict[str, Any] = {
+            "speed": "optimum" if speed == "optimum" else "normal",
+            "notes": clean_notes,
+        }
+        if amount_paise is not None:
+            if isinstance(amount_paise, bool) or not isinstance(amount_paise, int) or amount_paise <= 0:
+                raise AppException(
+                    message="Refund amount in paise must be a positive integer.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    code="INVALID_REFUND_AMOUNT",
+                )
+            refund_data["amount"] = amount_paise
+        if clean_receipt:
+            refund_data["receipt"] = clean_receipt
+
+        try:
+            return await self._request_async(
+                "POST",
+                f"/payments/{payment_id}/refund",
+                operation="refund",
+                json_body=refund_data,
+                receipt=clean_receipt,
+            )
+        except AppException as exc:
+            if clean_receipt and exc.code in {"RAZORPAY_GATEWAY_TIMEOUT", "RAZORPAY_NETWORK_ERROR", "RAZORPAY_GATEWAY_ERROR"}:
+                # Reconcile existing refunds on the payment by receipt before failing
+                try:
+                    existing = await self.list_payment_refunds_async(payment_id)
+                    for item in existing:
+                        if item.get("receipt") == clean_receipt:
+                            logger.info("Recovered Razorpay refund %s via receipt %s", item.get("id"), clean_receipt)
+                            return item
+                except Exception:
+                    pass
+            raise
+
+    async def fetch_refund_async(self, refund_id: str) -> Dict[str, Any]:
+        """Fetch a single Razorpay refund."""
+        return await self._request_async("GET", f"/refunds/{refund_id}", operation="refund_fetch")
+
+    async def list_payment_refunds_async(self, payment_id: str) -> List[Dict[str, Any]]:
+        """List refunds associated with a Razorpay payment."""
+        data = await self._request_async("GET", f"/payments/{payment_id}/refunds", operation="refund_list")
+        items = data.get("items")
+        return items if isinstance(items, list) else []
+
+    async def list_orders_async(self, *, from_ts: Optional[int] = None, to_ts: Optional[int] = None, count: int = 50, skip: int = 0) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {"count": min(max(1, count), 100), "skip": max(0, skip)}
+        if from_ts:
+            params["from"] = int(from_ts)
+        if to_ts:
+            params["to"] = int(to_ts)
+        data = await self._request_async("GET", "/orders", operation="orders_list", params=params)
+        items = data.get("items")
+        return items if isinstance(items, list) else []
+
+    async def list_payments_async(self, *, from_ts: Optional[int] = None, to_ts: Optional[int] = None, count: int = 50, skip: int = 0) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {"count": min(max(1, count), 100), "skip": max(0, skip)}
+        if from_ts:
+            params["from"] = int(from_ts)
+        if to_ts:
+            params["to"] = int(to_ts)
+        data = await self._request_async("GET", "/payments", operation="payments_list", params=params)
+        items = data.get("items")
+        return items if isinstance(items, list) else []
+
+    async def list_refunds_async(self, *, from_ts: Optional[int] = None, to_ts: Optional[int] = None, count: int = 50, skip: int = 0) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {"count": min(max(1, count), 100), "skip": max(0, skip)}
+        if from_ts:
+            params["from"] = int(from_ts)
+        if to_ts:
+            params["to"] = int(to_ts)
+        data = await self._request_async("GET", "/refunds", operation="refunds_list", params=params)
+        items = data.get("items")
+        return items if isinstance(items, list) else []
+
+    async def list_subscriptions_async(self, *, count: int = 50, skip: int = 0) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {"count": min(max(1, count), 100), "skip": max(0, skip)}
+        data = await self._request_async("GET", "/subscriptions", operation="subscriptions_list", params=params)
+        items = data.get("items")
+        return items if isinstance(items, list) else []
+
+    async def list_settlements_async(self, *, from_ts: Optional[int] = None, to_ts: Optional[int] = None, count: int = 50, skip: int = 0) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {"count": min(max(1, count), 100), "skip": max(0, skip)}
+        if from_ts:
+            params["from"] = int(from_ts)
+        if to_ts:
+            params["to"] = int(to_ts)
+        data = await self._request_async("GET", "/settlements", operation="settlements_list", params=params)
+        items = data.get("items")
+        return items if isinstance(items, list) else []
 
     def refund_payment(
         self,
