@@ -63,6 +63,7 @@ try:
             "app.workers.announcement_tasks",
             "app.workers.roster_tasks",
             "app.workers.interview_tasks",
+            "app.workers.billing_tasks",
         ],
     )
 
@@ -126,12 +127,14 @@ try:
             Queue("resume_parsing", durable=True),
             Queue("notifications", durable=True),
             Queue("jd_generation", durable=True),
+            Queue("billing", durable=True),
         ),
         task_routes={
             "app.workers.payroll_tasks.*": {"queue": "payroll"},
             "app.workers.resume_tasks.*": {"queue": "resume_parsing"},
             "app.workers.notification_tasks.*": {"queue": "notifications"},
             "app.workers.jd_generation_tasks.*": {"queue": "jd_generation"},
+            "app.workers.billing_tasks.*": {"queue": "billing"},
         },
         task_default_queue="default",
         beat_schedule={
@@ -158,6 +161,18 @@ try:
             "dispatch-upcoming-shift-reminders": {
                 "task": "app.workers.roster_tasks.dispatch_shift_reminders",
                 "schedule": 300.0,
+            },
+            "retry-billing-webhooks": {
+                "task": "app.workers.billing_tasks.retry_billing_webhooks",
+                "schedule": 60.0,
+            },
+            "reconcile-razorpay-payments": {
+                "task": "app.workers.billing_tasks.reconcile_razorpay_payments",
+                "schedule": 900.0,
+            },
+            "process-subscription-lifecycle": {
+                "task": "app.workers.billing_tasks.process_subscription_lifecycle",
+                "schedule": 1800.0,
             },
         },
     )
