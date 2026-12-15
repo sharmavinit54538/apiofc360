@@ -87,13 +87,15 @@ async def verify(args):
         progress("Ollama question generation")
         client=get_llm_client()
         questions=await generate(client,"Frontend Developer","Build responsive accessible applications with React.",
-            "Implemented keyboard navigation and virtualized rendering in a React inventory dashboard.",cfg.INTERVIEW_LANGUAGE)
+            "Implemented keyboard navigation and virtualized rendering in a React inventory dashboard.",cfg.INTERVIEW_LANGUAGE, compact=True)
         print("PASS",len(questions),"distinct synthetic interview questions",flush=True)
         for index, question in enumerate(questions, 1):
             print("Q"+str(index), question["question_text"], flush=True)
         progress("Ollama answer grading")
-        sample=await grade(client,"Frontend Developer",SimpleNamespace(**questions[0]),
-                           "I implemented keyboard navigation with focus management and tested it with screen readers.",True,cfg.INTERVIEW_LANGUAGE)
+        sample=await grade(client,"Frontend Developer",SimpleNamespace(
+            question_text="How did you test keyboard navigation?",
+            expected_answer="keyboard interaction, focus management, screen readers"),
+            "I implemented keyboard navigation with focus management and tested it with screen readers.",True,"en")
         if sample.score is None:
             raise RuntimeError("Ollama grading failed")
         print("PASS synthetic scoring",sample.score,"/ 10. Review the five questions for relevance.",flush=True)

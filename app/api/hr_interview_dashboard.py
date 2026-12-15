@@ -84,6 +84,16 @@ async def list_hr_interviews(
         interview_query = interview_query.where(Interview.created_at <= date_to)
         ai_session_query = ai_session_query.where(AIInterviewSession.created_at <= date_to)
     
+    # An AI-only lifecycle is scaffolding for the sessions, not a second
+    # interview. Preserve mixed and traditional interviews, even when filtered.
+    ai_round = select(AIInterviewSession.id).where(
+        AIInterviewSession.company_id == company_id,
+        AIInterviewSession.interview_round_id == InterviewRound.id,
+    ).exists()
+    interview_query = interview_query.where(
+        ~Interview.rounds.any() | Interview.rounds.any(~ai_round)
+    )
+
     # Merge both sources before applying the requested page.
     from sqlalchemy import literal, union_all
     traditional = interview_query.with_only_columns(Interview.id.label("id"), Interview.created_at.label("at"),

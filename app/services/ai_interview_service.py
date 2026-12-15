@@ -66,6 +66,13 @@ def public_question(q, total):
 
 def public_state(b):
     run = b.run
+    video = run.interview_type == "VIDEO"
+    preparing = video and run.status == "SCHEDULED"
+    notice = (
+        f"I consent to recording my video answers, speech transcription ({settings.INTERVIEW_SPEECH_PROVIDER}), "
+        f"AI-assisted evaluation and HR review. Recordings expire in {settings.INTERVIEW_RETENTION_DAYS} days."
+        if video else "The hiring team reviews your text answers with AI assistance. No audio or video is recorded."
+    )
     idx = run.current_question_index
     total = len(b.questions)
     current = None
@@ -80,10 +87,9 @@ def public_state(b):
                 interview_type=run.interview_type, total_questions=total, current_question_index=idx,
                 answered_count=idx, estimated_duration_minutes=total*3,
                 current_question=current, next_question=current, completed=status=="COMPLETED",
-                requires_device_check=not b.inv.device_check_completed, requires_consent=not b.inv.consent_given,
-                expires_at=b.inv.expires_at.isoformat(), consent_text=(
-                    "I consent to AI processing of my answers for review by the hiring team. "
-                    "Audio and video require additional consent before recording."))
+                requires_device_check=preparing and not b.inv.device_check_completed,
+                requires_consent=preparing and not b.inv.consent_given,
+                consent_given=b.inv.consent_given, expires_at=b.inv.expires_at.isoformat(), consent_text=notice)
 
 
 class AIInterviewService:
@@ -123,6 +129,12 @@ class AIInterviewService:
         require(read, "Upload a text PDF or DOCX for this interview", 422)
         return await asyncio.to_thread(read, str(path))
 
+    async def ensure_no_active_invite(self, cid, application_id):
+        active = await self.db.scalar(select(Invite.id).join(Interview, Interview.id==Invite.interview_id).where(
+            Interview.application_id==application_id, Interview.company_id==cid, Invite.company_id==cid,
+            Invite.token.like("ai:%"), Invite.expires_at > now(), Invite.status.in_(["SENT","OPENED","STARTED"])))
+        require(not active, "A live invitation already exists. Revoke it before inviting again.", 409)
+
     async def invite(self, claims, application_id, mode="TEXT", existing_round=None):
         cid, actor = tenant(claims)
         base = frontend_origin(settings)
@@ -133,18 +145,17 @@ class AIInterviewService:
         job = await self.one(Job, id=app.job_id, company_id=cid, is_deleted=False)
         await self.one(Candidate, id=app.candidate_id, company_id=cid)
         require(app.status not in {"HIRED","REJECTED","WITHDRAWN","EMPLOYEE_CREATED"}, "Application closed", 409)
+        # Avoid spending model time on duplicates. Repeat under the application lock below.
+        await self.ensure_no_active_invite(cid, application_id)
         resume = await self.resume(app)
         candidate_id, job_id, mail, name, title = app.candidate_id, job.id, app.email, app.first_name, job.title
         jd = " ".join([job.job_description or "", job.requirements or "", job.responsibilities or ""])
         await self.db.commit()  # Release the connection before model inference.
-        items = await generate(get_llm_client(), title, jd, resume, settings.INTERVIEW_LANGUAGE)
+        items = await generate(get_llm_client(), title, jd, resume, settings.INTERVIEW_LANGUAGE, compact=True)
         app = await self.one(Application, lock=True, id=application_id, company_id=cid,
                              candidate_id=candidate_id, job_id=job_id, email=mail)
         require(app.status not in {"HIRED","REJECTED","WITHDRAWN","EMPLOYEE_CREATED"}, "Application closed", 409)
-        active = await self.db.scalar(select(Invite.id).join(Interview, Interview.id==Invite.interview_id).where(
-            Interview.application_id==app.id, Interview.company_id==cid, Invite.company_id==cid,
-            Invite.token.like("ai:%"), Invite.expires_at > now(), Invite.status.in_(["SENT","OPENED","STARTED"])))
-        require(not active, "A live invitation already exists. Revoke it before inviting again.", 409)
+        await self.ensure_no_active_invite(cid, application_id)
         if existing_round:
             rnd = await self.one(InterviewRound, id=existing_round, lock=True)
             parent = await self.one(Interview, id=rnd.interview_id, application_id=app.id, company_id=cid)
@@ -168,8 +179,8 @@ class AIInterviewService:
         await self.db.flush()
         for idx, data in enumerate(items):
             self.db.add(Question(id=uuid.uuid4(), interview_session_id=run.id, order_index=idx, **data))
+        self.db.add(event(run, "INVITED", actor, mode=mode, previous_status=app.status))
         app.status = "INTERVIEW_SCHEDULED"
-        self.db.add(event(run, "INVITED", actor, mode=mode))
         result = dict(session_id=str(run.id), status=run.status, interview_type=mode,
                       questions_count=len(items), invite_url=f"{base}/ai-interview/{raw}", email_sent=False)
         await self.db.commit()
@@ -217,19 +228,23 @@ class AIInterviewService:
 
     async def prepare(self, token, action, accepted, sid=None):
         b = await self.load(token, sid, lock=True)
-        require(b.run.interview_type=="VIDEO" and b.run.status=="SCHEDULED", "Video preparation is unavailable", 409)
-        require(accepted, "A successful device check and explicit video consent are required", 422)
-        if action=="device_check":
+        require(b.run.status == "SCHEDULED", "Preparation is closed", 409)
+        video = b.run.interview_type == "VIDEO"
+        if action == "device_check":
+            require(video, "Text interviews do not require devices", 409)
+            require(accepted, "Camera and microphone checks must pass", 422)
             b.inv.device_check_completed = True
         else:
-            require(b.inv.device_check_completed, "Check camera and microphone first", 409)
-            if b.inv.consent_given:
-                view = public_state(b)
-                await self.db.commit()
-                return view
-            b.inv.consent_given, b.inv.consent_at = True, now()
-            self.db.add(event(b.run, "MEDIA_CONSENT", version="video-v1",
-                              speech=settings.INTERVIEW_SPEECH_PROVIDER, retention_days=settings.INTERVIEW_RETENTION_DAYS))
+            require(action == "consent" and accepted, "Explicit consent required", 422)
+            require(not video or b.inv.device_check_completed, "Check camera and microphone first", 409)
+            if not b.inv.consent_given:
+                b.inv.consent_given, b.inv.consent_at = True, now()
+                if video:
+                    self.db.add(event(b.run, "MEDIA_CONSENT", version="video-v1",
+                                      speech=settings.INTERVIEW_SPEECH_PROVIDER,
+                                      retention_days=settings.INTERVIEW_RETENTION_DAYS))
+                else:
+                    self.db.add(event(b.run, "TEXT_CONSENT", version="text-v1"))
         view = public_state(b)
         await self.db.commit()
         return view
@@ -252,6 +267,42 @@ class AIInterviewService:
         view["first_question"] = view["current_question"]
         await self.db.commit()
         return view
+
+    async def revoke(self, claims, sid):
+        cid, actor = tenant(claims)
+        run = await self.one(Run, id=sid, company_id=cid)
+        inv = await self.one(Invite, lock=True, company_id=cid, candidate_id=run.candidate_id,
+                             round_id=run.interview_round_id)
+        run = await self.one(Run, lock=True, id=sid, company_id=cid)
+        require(run.status in {"SCHEDULED", "IN_PROGRESS"}, "Cannot revoke a closed session", 409)
+        parent = await self.one(Interview, id=inv.interview_id, company_id=cid, lock=True)
+        app = await self.one(Application, id=parent.application_id, candidate_id=run.candidate_id,
+                             job_id=run.job_id, company_id=cid, lock=True)
+        rnd = await self.one(InterviewRound, lock=True, id=inv.round_id, interview_id=parent.id)
+        run.status = inv.status = rnd.status = "CANCELLED"
+        remaining = (await self.db.scalars(select(InterviewRound).where(
+            InterviewRound.interview_id == parent.id, InterviewRound.id != rnd.id,
+            InterviewRound.status.in_(["PENDING", "SCHEDULED", "IN_PROGRESS", "HOLD", "REVIEW"])
+        ).order_by(InterviewRound.round_order))).all()
+        if parent.status in {"SCHEDULED", "IN_PROGRESS"}:
+            if remaining:
+                current = next((r for r in remaining if r.status == "IN_PROGRESS"), remaining[0])
+                parent.current_round_index = current.round_order
+                parent.status = "SCHEDULED" if current.status in {"PENDING", "SCHEDULED"} else current.status
+            else:
+                parent.status = "CANCELLED"
+        if parent.status == "CANCELLED" and app.status == "INTERVIEW_SCHEDULED":
+            other = await self.db.scalar(select(Interview.id).where(
+                Interview.company_id == cid, Interview.application_id == app.id, Interview.id != parent.id,
+                Interview.status.in_(["SCHEDULED", "IN_PROGRESS", "REVIEW", "HOLD"])).limit(1))
+            if not other:
+                invited = await self.one(Event, company_id=cid, entity_type="AI_INTERVIEW",
+                                         entity_id=str(sid), action="INVITED", optional=True)
+                prior = (invited.after_state or {}).get("previous_status") if invited else None
+                app.status = prior if prior and prior != "INTERVIEW_SCHEDULED" else "APPLIED"
+        self.db.add(event(run, "REVOKED", actor, application_status=app.status))
+        await self.db.commit()
+        return {"status": "CANCELLED"}
 
     async def request_human(self, token, reason):
         b = await self.load(token, lock=True)

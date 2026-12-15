@@ -16,6 +16,9 @@ __pycache__/
 htmlcov/
 uploads/
 storage/payslips/
+models/whisper*/
+.venv-*/
+scratch/
 tests/
 *.log
 README.md

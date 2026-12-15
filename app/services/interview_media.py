@@ -183,3 +183,33 @@ async def save_video(db, cfg, b, qid, data, duration):
     except OSError:
         raise HTTPException(503, "Recording storage unavailable. No answer committed.") from None
     return path
+
+
+async def expire_recordings(db, *, apply=False):
+    """Claim only expired local AI clips. Concurrent workers skip locked batches."""
+    from sqlalchemy import func, select
+    from app.core.config import settings
+    from app.models.interview_recording import InterviewRecording as Clip
+
+    query = select(Clip).where(
+        Clip.storage_provider == "local", Clip.storage_bucket == "private",
+        Clip.status == "COMPLETED", Clip.consent_version == "video-v1",
+        Clip.media_type == "VIDEO", Clip.expires_at <= datetime.now(timezone.utc),
+    )
+    if not apply:
+        return await db.scalar(select(func.count()).select_from(query.subquery()))
+    count = 0
+    while True:
+        batch = (await db.scalars(query.limit(100).with_for_update(skip_locked=True))).all()
+        if not batch:
+            return count
+        for row in batch:
+            key = Path(row.storage_key)
+            qid, nonce = uuid.UUID(key.stem), uuid.UUID(key.parent.name)
+            if row.storage_key != f"{row.company_id}/{row.session_id}/{nonce}/{qid}.webm":
+                raise RuntimeError("Invalid recording key")
+            path = private_path(settings, row.storage_key)
+            await asyncio.to_thread(path.unlink, missing_ok=True)
+            row.status = "EXPIRED"
+        await db.commit()
+        count += len(batch)

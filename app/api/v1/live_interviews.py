@@ -14,7 +14,7 @@ from app.core.rate_limiter import rate_limit_check
 from app.core.rbac import require_tenant_admin
 from app.db.database import get_db_session
 from app.models.interview_recording import InterviewRecording, RecordingAccessLog
-from app.services.ai_interview_service import AIInterviewService, Invite, Run, event, now, require, tenant
+from app.services.ai_interview_service import AIInterviewService, Invite, Run, now, require, tenant
 from app.services.interview_media import private_path
 
 
@@ -85,12 +85,7 @@ async def invite(body: InviteBody, claims: HR, api: Service):
 
 @router.get("/sessions/{token}")
 async def session(token: str, api: Service):
-    data = await api.state(token)
-    if data["interview_type"]=="VIDEO":
-        data["consent_text"] = (
-            f"I consent to recording my video answers, speech transcription ({settings.INTERVIEW_SPEECH_PROVIDER}), "
-            f"AI-assisted evaluation and HR review. Recordings expire in {settings.INTERVIEW_RETENTION_DAYS} days.")
-    return ok(data)
+    return ok(await api.state(token))
 
 
 @router.post("/sessions/{token}/device-check")
@@ -152,15 +147,7 @@ async def decision(sid: uuid.UUID, body: DecisionBody, claims: HR, api: Service)
 
 @router.post("/results/{sid}/revoke")
 async def revoke(sid: uuid.UUID, claims: HR, api: Service):
-    cid,actor = tenant(claims)
-    run = await api.one(Run, id=sid, company_id=cid)
-    inv = await api.one(Invite, lock=True, company_id=cid, candidate_id=run.candidate_id, round_id=run.interview_round_id)
-    run = await api.one(Run, lock=True, id=sid, company_id=cid)
-    require(run.status in {"SCHEDULED","IN_PROGRESS"}, "Cannot revoke a closed session", 409)
-    run.status = inv.status = "CANCELLED"
-    api.db.add(event(run, "REVOKED", actor))
-    await api.db.commit()
-    return ok({"status":"CANCELLED"})
+    return ok(await api.revoke(claims, sid))
 
 
 @router.get("/recordings/{clip_id}")
