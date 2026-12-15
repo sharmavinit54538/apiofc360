@@ -36,6 +36,10 @@ router = APIRouter(
     dependencies=[Depends(require_super_admin)],
 )
 
+from app.api.super_admin_billing import router as super_admin_billing_router
+
+router.include_router(super_admin_billing_router)
+
 # Redis key prefixes for platform-wide data
 PLATFORM_SETTINGS_KEY = "platform:settings"
 PLATFORM_ANNOUNCEMENTS_KEY = "platform:announcements"
@@ -1928,49 +1932,150 @@ async def update_super_admin_subscription(
 
 
 @router.get("/plans")
-async def get_super_admin_plans() -> list[dict[str, Any]]:
-    """Get platform subscription plans."""
-    return await _get_platform_plans()
+async def get_super_admin_plans(db: AsyncSession = Depends(get_db_session)) -> list[dict[str, Any]]:
+    """Get platform subscription plans from PostgreSQL."""
+    from app.db.base import tenant_id_ctx
+    from app.services.billing_service import ensure_billing_plans_synced, serialize_billing_plan
+
+    tenant_id_ctx.set(None)
+    plans = await ensure_billing_plans_synced(db)
+    await db.commit()
+    return [serialize_billing_plan(p) for p in plans]
 
 
 @router.post("/plans")
-async def create_super_admin_plan(payload: dict = Body(...)) -> dict[str, Any]:
-    """Create subscription plan."""
-    plans = await _get_platform_plans()
-    plan_id = payload.get("id") or f"plan_{uuid.uuid4().hex[:8]}"
-    plan = {
-        "id": plan_id,
-        "name": payload.get("name", "New Plan"),
-        "price": payload.get("price", 0),
-        "billing_cycle": payload.get("billing_cycle", "Monthly"),
-        "max_employees": payload.get("max_employees", 0),
-        "is_active": payload.get("is_active", True),
-    }
-    plans.append(plan)
-    await _set_platform_plans(plans)
-    return {"success": True, "plan": plan, "message": "Plan created successfully."}
+async def create_super_admin_plan(
+    payload: dict = Body(...),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Create or upsert a PostgreSQL subscription plan with minor-unit paise pricing."""
+    from decimal import Decimal
+    from app.db.base import tenant_id_ctx
+    from app.models.billing import BillingPlan, BillingPlanPrice
+    from app.models.subscription_plan import SubscriptionPlan
+    from app.services.billing_service import serialize_billing_plan
+
+    tenant_id_ctx.set(None)
+    code = str(payload.get("code") or payload.get("plan_code") or payload.get("id") or f"plan_{uuid.uuid4().hex[:8]}").strip().lower()
+    legacy_id = str(payload.get("id") or f"plan_{code}")
+    name = str(payload.get("name") or "Custom Plan").strip()
+    monthly_price = Decimal(str(payload.get("monthly_price") if payload.get("monthly_price") is not None else payload.get("price", 0)))
+    per_emp = Decimal(str(payload.get("per_employee_monthly_price") or payload.get("per_employee_rate") or 0))
+    base_paise = int((monthly_price * Decimal("100")).to_integral_value())
+    per_emp_paise = int((per_emp * Decimal("100")).to_integral_value())
+    yearly_discount = Decimal(str(payload.get("yearly_discount_percent") or 20))
+    tax_rate = Decimal(str(payload.get("tax_rate_percent") or 18))
+
+    plan = BillingPlan(
+        legacy_plan_id=legacy_id,
+        code=code,
+        name=name,
+        description=str(payload.get("description") or ""),
+        plan_type=str(payload.get("plan_type") or ("free" if base_paise == 0 else "standard")),
+        is_active=bool(payload.get("is_active", True)),
+        is_popular=bool(payload.get("is_popular", False)),
+        is_custom=bool(payload.get("is_custom", False)),
+        is_trial_eligible=bool(payload.get("is_trial_eligible", True)),
+        trial_days=int(payload.get("trial_days") or 14),
+        included_employees=int(payload.get("included_employees") or payload.get("max_employees") or 25),
+        min_employees=int(payload.get("min_employees") or 1),
+        max_employees=payload.get("max_employees"),
+        entitlements_json=dict(payload.get("entitlements") or {}),
+        features_json=list(payload.get("features") or []),
+    )
+    db.add(plan)
+    await db.flush()
+    for cycle in ("monthly", "yearly"):
+        db.add(
+            BillingPlanPrice(
+                plan_id=plan.id,
+                gateway_mode="all",
+                currency="INR",
+                billing_cycle=cycle,
+                base_amount_paise=base_paise,
+                per_employee_amount_paise=per_emp_paise,
+                yearly_discount_percent=yearly_discount if cycle == "yearly" else Decimal("0.00"),
+                tax_rate_percent=tax_rate,
+                is_active=True,
+            )
+        )
+    db.add(
+        SubscriptionPlan(
+            plan_id=legacy_id,
+            code=code,
+            name=name,
+            description=str(payload.get("description") or ""),
+            base_monthly_price=monthly_price,
+            per_employee_monthly_price=per_emp,
+            included_employees=plan.included_employees,
+            min_employees=plan.min_employees,
+            max_employees=plan.max_employees or 100000,
+            yearly_discount_percent=yearly_discount,
+            tax_rate_percent=tax_rate,
+            is_active=plan.is_active,
+            features=plan.features_json,
+        )
+    )
+    await record_super_admin_audit(db, action="SUPER_ADMIN_CREATE_PLAN", details=f"Created billing plan {code}.")
+    await db.commit()
+    await db.refresh(plan)
+    return {"success": True, "plan": serialize_billing_plan(plan), "message": "Plan created successfully."}
 
 
 @router.patch("/plans/{plan_id}")
-async def update_super_admin_plan(plan_id: str, payload: dict = Body(...)) -> dict[str, Any]:
-    """Update subscription plan."""
-    plans = await _get_platform_plans()
-    for i, plan in enumerate(plans):
-        if plan["id"] == plan_id:
-            plans[i].update(payload)
-            plans[i]["id"] = plan_id  # Ensure ID doesn't change
-            await _set_platform_plans(plans)
-            return {"success": True, "plan": plans[i], "message": f"Plan {plan_id} updated."}
-    raise HTTPException(status_code=404, detail=f"Plan {plan_id} not found.")
+async def update_super_admin_plan(
+    plan_id: str,
+    payload: dict = Body(...),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Update subscription plan and pricing schedule in PostgreSQL."""
+    from decimal import Decimal
+    from app.db.base import tenant_id_ctx
+    from app.services.billing_service import resolve_billing_plan, serialize_billing_plan
+
+    tenant_id_ctx.set(None)
+    plan = await resolve_billing_plan(db, plan_id=plan_id, plan_code=plan_id, allow_inactive=True)
+    for field in ("name", "description", "is_active", "is_popular", "is_custom", "is_trial_eligible", "trial_days", "included_employees", "min_employees", "max_employees"):
+        if field in payload:
+            setattr(plan, field, payload[field])
+    if "features" in payload and isinstance(payload["features"], list):
+        plan.features_json = payload["features"]
+    if "entitlements" in payload and isinstance(payload["entitlements"], dict):
+        plan.entitlements_json = payload["entitlements"]
+
+    for price in plan.prices or []:
+        if "monthly_price" in payload or "price" in payload:
+            mp = Decimal(str(payload.get("monthly_price") if payload.get("monthly_price") is not None else payload.get("price")))
+            price.base_amount_paise = int((mp * Decimal("100")).to_integral_value())
+        if "per_employee_monthly_price" in payload:
+            pe = Decimal(str(payload["per_employee_monthly_price"]))
+            price.per_employee_amount_paise = int((pe * Decimal("100")).to_integral_value())
+        if "yearly_discount_percent" in payload and price.billing_cycle == "yearly":
+            price.yearly_discount_percent = Decimal(str(payload["yearly_discount_percent"]))
+        if "tax_rate_percent" in payload:
+            price.tax_rate_percent = Decimal(str(payload["tax_rate_percent"]))
+
+    await record_super_admin_audit(db, action="SUPER_ADMIN_UPDATE_PLAN", details=f"Updated billing plan {plan.code}.")
+    await db.commit()
+    await db.refresh(plan)
+    return {"success": True, "plan": serialize_billing_plan(plan), "message": f"Plan {plan.code} updated."}
 
 
 @router.delete("/plans/{plan_id}")
-async def delete_super_admin_plan(plan_id: str) -> dict[str, Any]:
-    """Delete subscription plan."""
-    plans = await _get_platform_plans()
-    plans = [p for p in plans if p["id"] != plan_id]
-    await _set_platform_plans(plans)
-    return {"success": True, "message": f"Plan {plan_id} deactivated."}
+async def delete_super_admin_plan(
+    plan_id: str,
+    db: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Deactivate subscription plan cleanly without deleting historical invoices or subscriptions."""
+    from app.db.base import tenant_id_ctx
+    from app.services.billing_service import resolve_billing_plan
+
+    tenant_id_ctx.set(None)
+    plan = await resolve_billing_plan(db, plan_id=plan_id, plan_code=plan_id, allow_inactive=True)
+    plan.is_active = False
+    await record_super_admin_audit(db, action="SUPER_ADMIN_DEACTIVATE_PLAN", details=f"Deactivated billing plan {plan.code}.")
+    await db.commit()
+    return {"success": True, "message": f"Plan {plan.code} deactivated."}
 
 
 @router.get("/entitlements")
@@ -2547,34 +2652,120 @@ _SUPPORT_STORE: list[dict[str, Any]] = []
 
 
 @router.get("/coupons")
-async def list_super_admin_coupons() -> dict[str, Any]:
-    """List platform promotional coupons."""
-    return {"coupons": _COUPONS_STORE}
+async def list_super_admin_coupons(db: AsyncSession = Depends(get_db_session)) -> dict[str, Any]:
+    """List persistent DB-backed promotional coupons."""
+    from sqlalchemy import desc
+    from app.db.base import tenant_id_ctx
+    from app.models.billing import BillingCoupon
+
+    tenant_id_ctx.set(None)
+    coupons = (
+        await db.execute(
+            select(BillingCoupon)
+            .where(BillingCoupon.is_deleted.is_(False))
+            .order_by(desc(BillingCoupon.created_at))
+        )
+    ).scalars().all()
+    return {
+        "coupons": [
+            {
+                "id": str(c.id),
+                "code": c.code,
+                "description": c.description,
+                "discount_type": c.discount_type,
+                "discount_percent": float(c.discount_percent) if c.discount_percent is not None else None,
+                "discount_amount_paise": c.discount_amount_paise,
+                "max_discount_paise": c.max_discount_paise,
+                "min_order_paise": c.min_order_paise,
+                "applicable_plan_codes": c.applicable_plan_codes,
+                "applicable_cycles": c.applicable_cycles,
+                "max_redemptions": c.max_redemptions,
+                "max_redemptions_per_company": c.max_redemptions_per_company,
+                "redemptions": c.redemption_count,
+                "is_active": c.is_active,
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+            }
+            for c in coupons
+        ]
+    }
 
 
 @router.post("/coupons")
 async def create_super_admin_coupon(payload: dict = Body(...), db: AsyncSession = Depends(get_db_session)) -> dict[str, Any]:
-    """Create a new platform coupon."""
-    new_coupon = {
-        "id": f"cpn_{uuid.uuid4().hex[:8]}",
-        "code": str(payload.get("code", "")).upper().strip(),
-        "discount_percent": int(payload.get("discount_percent", 10)),
-        "max_redemptions": int(payload.get("max_redemptions", 100)),
-        "redemptions": 0,
-        "is_active": bool(payload.get("is_active", True)),
-        "created_at": datetime.now(timezone.utc).isoformat(),
+    """Create a persistent DB-backed platform promotional coupon."""
+    from decimal import Decimal
+    from app.db.base import tenant_id_ctx
+    from app.models.billing import BillingCoupon
+
+    tenant_id_ctx.set(None)
+    code = str(payload.get("code", "")).upper().strip()
+    if len(code) < 2:
+        raise HTTPException(status_code=400, detail="Coupon code must be at least 2 characters.")
+
+    existing = (
+        await db.execute(select(BillingCoupon).where(BillingCoupon.code == code))
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(status_code=409, detail=f"Coupon '{code}' already exists.")
+
+    discount_type = str(payload.get("discount_type") or "percentage").strip().lower()
+    if discount_type not in {"percentage", "fixed_paise"}:
+        discount_type = "percentage"
+
+    coupon = BillingCoupon(
+        code=code,
+        description=payload.get("description"),
+        discount_type=discount_type,
+        discount_percent=Decimal(str(payload["discount_percent"])) if payload.get("discount_percent") is not None else (Decimal("10.00") if discount_type == "percentage" else None),
+        discount_amount_paise=int(payload["discount_amount_paise"]) if payload.get("discount_amount_paise") is not None else None,
+        max_discount_paise=int(payload["max_discount_paise"]) if payload.get("max_discount_paise") is not None else None,
+        min_order_paise=int(payload["min_order_paise"]) if payload.get("min_order_paise") is not None else None,
+        applicable_plan_codes=list(payload.get("applicable_plan_codes") or []),
+        applicable_cycles=list(payload.get("applicable_cycles") or []),
+        max_redemptions=int(payload["max_redemptions"]) if payload.get("max_redemptions") is not None else None,
+        max_redemptions_per_company=int(payload.get("max_redemptions_per_company") or 1),
+        is_active=bool(payload.get("is_active", True)),
+    )
+    db.add(coupon)
+    await record_super_admin_audit(db, action="SUPER_ADMIN_CREATE_COUPON", details=f"Created coupon {coupon.code}.")
+    await db.commit()
+    await db.refresh(coupon)
+    return {
+        "success": True,
+        "coupon": {
+            "id": str(coupon.id),
+            "code": coupon.code,
+            "discount_type": coupon.discount_type,
+            "discount_percent": float(coupon.discount_percent) if coupon.discount_percent is not None else None,
+            "discount_amount_paise": coupon.discount_amount_paise,
+            "max_redemptions": coupon.max_redemptions,
+            "redemptions": coupon.redemption_count,
+            "is_active": coupon.is_active,
+            "created_at": coupon.created_at.isoformat() if coupon.created_at else None,
+        },
     }
-    _COUPONS_STORE.insert(0, new_coupon)
-    await record_super_admin_audit(db, action="SUPER_ADMIN_CREATE_COUPON", details=f"Created coupon {new_coupon['code']}.")
-    return {"success": True, "coupon": new_coupon}
 
 
 @router.delete("/coupons/{coupon_id}")
-async def delete_super_admin_coupon(coupon_id: str) -> dict[str, Any]:
-    """Delete a platform coupon."""
-    global _COUPONS_STORE
-    _COUPONS_STORE = [c for c in _COUPONS_STORE if c["id"] != coupon_id]
-    return {"success": True, "message": f"Coupon {coupon_id} removed."}
+async def delete_super_admin_coupon(coupon_id: str, db: AsyncSession = Depends(get_db_session)) -> dict[str, Any]:
+    """Deactivate/soft-delete a DB-backed coupon without breaking redemption audit links."""
+    from app.db.base import tenant_id_ctx
+    from app.models.billing import BillingCoupon
+
+    tenant_id_ctx.set(None)
+    coupon = None
+    try:
+        coupon = await db.get(BillingCoupon, uuid.UUID(coupon_id))
+    except ValueError:
+        coupon = (await db.execute(select(BillingCoupon).where(BillingCoupon.code == coupon_id.upper()))).scalar_one_or_none()
+
+    if coupon is None:
+        raise HTTPException(status_code=404, detail=f"Coupon '{coupon_id}' not found.")
+    coupon.is_active = False
+    coupon.is_deleted = True
+    await record_super_admin_audit(db, action="SUPER_ADMIN_DELETE_COUPON", details=f"Deactivated coupon {coupon.code}.")
+    await db.commit()
+    return {"success": True, "message": f"Coupon {coupon.code} removed."}
 
 
 @router.get("/leads")
