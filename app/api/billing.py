@@ -1,311 +1,1375 @@
-"""Billing & Subscription API Router for OFC360 Enterprise Platform."""
+"""Canonical OFC360 SaaS Billing, Checkout, Subscription, GST Invoice & Webhook API routes."""
 
-import logging
-import re
-from typing import Annotated, Any, Dict, List, Optional
-import uuid
+from __future__ import annotations
+
 from datetime import datetime, timezone
+import logging
+from typing import Any, Dict, List, Optional
+import uuid
 
-from fastapi import APIRouter, Depends, Query, status, HTTPException
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm.attributes import flag_modified
 
+from app.core.config import settings
+from app.core.exceptions import AppException
+from app.core.rate_limiter import rate_limit_check
+from app.db.base import tenant_id_ctx
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
-from app.models.company import Company
-from app.models.user import User
-from app.models.audit_log import AuditLog
-from app.schemas.auth import APIResponse
-from app.schemas.settings_schemas import (
-    SubscriptionResponseData,
-    PaymentMethodResponseData,
-    AddPaymentMethodPayload,
-    InvoiceItem,
-    InvoicesPaginationData,
+from app.middleware.auth import get_current_user_claims, get_current_user_claims_optional
+from app.models.billing import (
+    BillingCheckoutSession,
+    BillingCreditNote,
+    BillingInvoice,
+    BillingInvoiceItem,
+    BillingPayment,
+    BillingPaymentAttempt,
+    BillingPaymentStatus,
+    BillingPlan,
+    BillingRefund,
+    BillingSubscription,
+    CheckoutSessionStatus,
 )
+from app.models.company import Company
+from app.schemas.auth import APIResponse
+from app.schemas.billing_schemas import (
+    BillingProfileUpdateRequest,
+    CancelSubscriptionRequest,
+    ChangePlanRequest,
+    CheckoutOrderRequest,
+    CheckoutQuoteRequest,
+    CouponValidateRequest,
+    CreateRecurringSubscriptionRequest,
+    StartTrialRequest,
+    VerifyOrderPaymentRequest,
+    VerifySubscriptionPaymentRequest,
+)
+from app.services.billing_service import (
+    calculate_authoritative_quote,
+    cancel_subscription,
+    change_subscription_plan,
+    create_checkout_order,
+    create_recurring_subscription,
+    ensure_billing_plans_synced,
+    get_or_create_billing_customer,
+    record_billing_audit,
+    resolve_billing_plan,
+    resume_subscription,
+    serialize_billing_plan,
+    serialize_quote,
+    start_free_trial,
+    validate_coupon_for_company,
+    verify_checkout_payment,
+    verify_recurring_subscription_payment,
+)
+from app.services.billing_webhook_service import ingest_razorpay_webhook
+from app.services.entitlement_service import (
+    evaluate_effective_subscription_status,
+    get_entitlement_snapshot,
+    get_platform_policy,
+)
+from app.services.gst_invoice_service import (
+    derive_state_code,
+    format_inr,
+    generate_invoice_pdf_bytes,
+    normalize_gstin,
+)
+from app.services.razorpay_service import razorpay_service
+from app.workers.billing_tasks import dispatch_billing_webhook_processing
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/billing", tags=["Billing & Subscriptions"])
 
+BILLING_VIEW_ROLES = frozenset(
+    {"super_admin", "org_owner", "finance_admin", "finance_controller", "cfo", "tax_auditor"}
+)
+BILLING_MANAGE_ROLES = frozenset(
+    {"super_admin", "org_owner", "finance_admin", "finance_controller", "cfo"}
+)
 
-def check_admin_or_manager(claims: dict):
-    """Verify administrator or manager privileges."""
-    role = str(claims.get("role") or "").lower()
-    if not role or role not in ["super_admin", "hr_admin", "manager", "executive", "it_admin"]:
-        from app.core.exceptions import AppException
+
+def _extract_permissions(claims: Dict[str, Any]) -> set[str]:
+    raw = claims.get("permissions")
+    if isinstance(raw, (list, tuple, set)):
+        return {str(p).strip().lower() for p in raw if p}
+    return set()
+
+
+def require_billing_viewer(claims: Dict[str, Any]) -> None:
+    """Enforce read access for Organization Owner, Super Admin, and explicitly authorized Finance roles."""
+    role = str(claims.get("role") or "").strip().lower()
+    perms = _extract_permissions(claims)
+    if role in BILLING_VIEW_ROLES or "billing:view" in perms or "billing:manage" in perms:
+        return
+    raise AppException(
+        message="Access denied. Organization Owner or Finance billing permission required.",
+        status_code=status.HTTP_403_FORBIDDEN,
+        code="BILLING_VIEW_FORBIDDEN",
+    )
+
+
+def require_billing_manager(claims: Dict[str, Any]) -> None:
+    """Enforce mutating billing access strictly for Organization Owner, Finance Managers, and Super Admin."""
+    role = str(claims.get("role") or "").strip().lower()
+    perms = _extract_permissions(claims)
+    if role in BILLING_MANAGE_ROLES or "billing:manage" in perms:
+        return
+    raise AppException(
+        message="Access denied. Only Organization Owner or authorized Finance roles can manage billing or purchases.",
+        status_code=status.HTTP_403_FORBIDDEN,
+        code="BILLING_MANAGE_FORBIDDEN",
+    )
+
+
+# Preserve backwards-compatible symbol name imported elsewhere, now strictly hardened.
+check_admin_or_manager = require_billing_manager
+
+
+def _resolve_company_id(claims: Dict[str, Any]) -> uuid.UUID:
+    raw = claims.get("company_id")
+    if not raw:
         raise AppException(
-            message="Access denied. Administrator privileges required.",
-            status_code=status.HTTP_403_FORBIDDEN
+            message="User is not associated with an organization.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="NO_ORGANIZATION",
         )
-
-
-async def create_billing_audit_log(session: AsyncSession, claims: dict, action: str, details: str):
-    """Record an immutable audit log for billing events."""
-    user_id_str = claims.get("sub")
-    co_id_str = claims.get("company_id")
-    user_id = uuid.UUID(user_id_str) if user_id_str else None
-    company_id = uuid.UUID(co_id_str) if co_id_str else None
-    email = claims.get("email")
-
-    audit = AuditLog(
-        user_id=user_id,
-        company_id=company_id,
-        action=action,
-        email=email,
-        ip_address=claims.get("ip_address", "127.0.0.1"),
-        user_agent="FastAPI Billing Module",
-        details=details
-    )
-    session.add(audit)
     try:
-        await session.commit()
-    except Exception:
-        await session.rollback()
+        return uuid.UUID(str(raw))
+    except ValueError as exc:
+        raise AppException(
+            message="Invalid organization context.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="INVALID_ORGANIZATION",
+        ) from exc
 
 
-# ===========================================================================
-# 1. Subscription Endpoint
-# ===========================================================================
+def _resolve_user_id(claims: Dict[str, Any]) -> Optional[uuid.UUID]:
+    raw = claims.get("sub")
+    if not raw:
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except ValueError:
+        return None
 
-@router.get("/subscription")
-async def get_subscription(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> APIResponse[Dict[str, Any]]:
-    """Return the authenticated company's current active subscription."""
-    co_id_str = claims.get("company_id")
-    if not co_id_str:
-        raise HTTPException(status_code=403, detail="No company association found.")
 
-    company_id = uuid.UUID(co_id_str)
-    stmt = select(Company).where(Company.id == company_id)
-    res = await session.execute(stmt)
-    company = res.scalar_one_or_none()
-    if not company:
-        raise HTTPException(status_code=404, detail="Company not found.")
+def _active_mode() -> str:
+    return razorpay_service.mode if razorpay_service.mode in {"test", "live"} else "test"
 
-    hr_settings = company.hr_settings or {}
-    billing = hr_settings.get("billing") or {}
-    subscription_data = billing.get("subscription")
 
-    # Count used seats dynamically
-    count_stmt = select(func.count(User.id)).where(
-        User.company_id == company_id,
-        User.is_deleted == False
-    )
-    count_res = await session.execute(count_stmt)
-    used_seats = count_res.scalar() or 0
-
-    if not subscription_data:
-        subscription_data = {
-            "subscription_id": None, "plan_name": None, "plan_code": None,
-            "status": "none", "billing_cycle": None, "price": None,
-            "currency": None, "start_date": None, "current_period_start": None,
-            "current_period_end": None, "next_billing_date": None,
-            "cancel_at_period_end": False, "cancelled_at": None,
-            "used_seats": used_seats, "total_seats": billing.get("seats"), "features": [],
-        }
-    else:
-        subscription_data = {**subscription_data, "used_seats": used_seats}
-
-    return APIResponse[Dict[str, Any]](
-        success=True,
-        message="Subscription details retrieved successfully.",
-        data=subscription_data,
-        errors=None,
+async def _rate_limit_billing(
+    request: Request,
+    company_id: uuid.UUID,
+    scope: str,
+    limit: int = 20,
+    window_seconds: int = 60,
+) -> None:
+    await rate_limit_check(
+        f"billing_{scope}:{company_id}",
+        request,
+        limit=limit,
+        window_seconds=window_seconds,
+        fail_open=True,
     )
 
 
-# ===========================================================================
-# 2. Payment Methods Endpoints
-# ===========================================================================
-
-@router.get("/payment-methods")
-async def get_payment_methods(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> APIResponse[List[Dict[str, Any]]]:
-    """
-    Return payment methods belonging ONLY to the authenticated company.
-    Guaranteed: NO raw card numbers, CVV, or payment credentials exposed.
-    """
-    co_id_str = claims.get("company_id")
-    if not co_id_str:
-        raise HTTPException(status_code=403, detail="No company association found.")
-
-    company_id = uuid.UUID(co_id_str)
-    stmt = select(Company).where(Company.id == company_id)
-    res = await session.execute(stmt)
-    company = res.scalar_one_or_none()
-    if not company:
-        raise HTTPException(status_code=404, detail="Company not found.")
-
-    hr_settings = company.hr_settings or {}
-    billing = hr_settings.get("billing") or {}
-    pms = billing.get("payment_methods")
-
-    if pms is None:
-        pms = []
-
-    # Ensure sensitive credentials are never present
-    sanitized = []
-    for pm in pms:
-        sanitized.append({
-            "id": str(pm.get("id")),
-            "type": pm.get("type", "card"),
-            "brand": pm.get("brand", "visa"),
-            "last4": str(pm.get("last4", "0000")),
-            "expiry_month": int(pm.get("expiry_month", 12)),
-            "expiry_year": int(pm.get("expiry_year", 2030)),
-            "is_default": bool(pm.get("is_default", False)),
-            "created_at": pm.get("created_at") or datetime.now(timezone.utc).isoformat(),
-        })
-
-    return APIResponse[List[Dict[str, Any]]](
-        success=True,
-        message="Payment methods retrieved successfully.",
-        data=sanitized,
-        errors=None,
-    )
-
-
-@router.post("/payment-methods")
-async def add_payment_method(
-    payload: AddPaymentMethodPayload,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> APIResponse[Dict[str, Any]]:
-    """
-    Safely attach a new payment method to the authenticated company.
-    Accepts safe tokenized / display parameters; never accepts raw card numbers/CVV.
-    """
-    check_admin_or_manager(claims)
-    co_id_str = claims.get("company_id")
-    if not co_id_str:
-        raise HTTPException(status_code=403, detail="No company association found.")
-
-    company_id = uuid.UUID(co_id_str)
-    stmt = select(Company).where(Company.id == company_id)
-    res = await session.execute(stmt)
-    company = res.scalar_one_or_none()
-    if not company:
-        raise HTTPException(status_code=404, detail="Company not found.")
-
-    hr_settings = company.hr_settings or {}
-    billing = hr_settings.get("billing") or {}
-    pms = billing.get("payment_methods") or []
-
-    new_pm_id = payload.payment_method_id or f"pm_{uuid.uuid4().hex[:12]}"
-    now_iso = datetime.now(timezone.utc).isoformat()
-
-    # If new method is default, remove default flag from others
-    if payload.make_default:
-        for pm in pms:
-            pm["is_default"] = False
-
-    new_pm = {
-        "id": new_pm_id,
-        "type": payload.type.lower(),
-        "brand": (payload.brand or "visa").lower(),
-        "last4": str(payload.last4 or "4242"),
-        "expiry_month": int(payload.expiry_month or 12),
-        "expiry_year": int(payload.expiry_year or 2030),
-        "is_default": bool(payload.make_default),
-        "created_at": now_iso,
+def _serialize_invoice(
+    inv: BillingInvoice,
+    items: Optional[List[BillingInvoiceItem]] = None,
+    credit_notes: Optional[List[BillingCreditNote]] = None,
+) -> Dict[str, Any]:
+    return {
+        "id": str(inv.id),
+        "invoice_number": inv.invoice_number,
+        "razorpay_invoice_id": inv.razorpay_invoice_id,
+        "document_source": inv.document_source,
+        "status": inv.status,
+        "currency": inv.currency,
+        "subtotal_paise": inv.subtotal_paise,
+        "discount_paise": inv.discount_paise,
+        "taxable_paise": inv.taxable_paise,
+        "cgst_paise": inv.cgst_paise,
+        "sgst_paise": inv.sgst_paise,
+        "igst_paise": inv.igst_paise,
+        "tax_paise": inv.tax_paise,
+        "total_paise": inv.total_paise,
+        "amount_paid_paise": inv.amount_paid_paise,
+        "total_formatted": format_inr(inv.total_paise),
+        "sac_code": inv.sac_code,
+        "tax_treatment": inv.tax_treatment,
+        "supplier_snapshot": inv.supplier_snapshot_json or {},
+        "customer_snapshot": inv.customer_snapshot_json or {},
+        "period_start": inv.period_start.isoformat() if inv.period_start else None,
+        "period_end": inv.period_end.isoformat() if inv.period_end else None,
+        "issued_at": inv.issued_at.isoformat() if inv.issued_at else None,
+        "paid_at": inv.paid_at.isoformat() if inv.paid_at else None,
+        "download_url": f"/api/v1/billing/invoices/{inv.id}/download",
+        "items": [
+            {
+                "id": str(it.id),
+                "description": it.description,
+                "sac_code": it.sac_code,
+                "quantity": it.quantity,
+                "unit_amount_paise": it.unit_amount_paise,
+                "discount_paise": it.discount_paise,
+                "taxable_paise": it.taxable_paise,
+                "cgst_rate_percent": float(it.cgst_rate_percent),
+                "sgst_rate_percent": float(it.sgst_rate_percent),
+                "igst_rate_percent": float(it.igst_rate_percent),
+                "tax_paise": it.tax_paise,
+                "total_paise": it.total_paise,
+            }
+            for it in (items if items is not None else (inv.items or []))
+        ],
+        "credit_notes": [
+            {
+                "id": str(cn.id),
+                "credit_note_number": cn.credit_note_number,
+                "total_paise": cn.total_paise,
+                "taxable_paise": cn.taxable_paise,
+                "tax_paise": cn.tax_paise,
+                "reason": cn.reason,
+                "issued_at": cn.issued_at.isoformat() if cn.issued_at else None,
+            }
+            for cn in (credit_notes or [])
+        ],
     }
-    pms.append(new_pm)
 
-    billing["payment_methods"] = pms
-    billing["paymentMethod"] = f"{new_pm['brand'].capitalize()} ending in •••• {new_pm['last4']}"
-    hr_settings["billing"] = billing
-    company.hr_settings = hr_settings
 
-    flag_modified(company, "hr_settings")
+def _serialize_payment(
+    pay: BillingPayment,
+    invoice: Optional[BillingInvoice] = None,
+) -> Dict[str, Any]:
+    return {
+        "id": str(pay.id),
+        "order_id": pay.razorpay_order_id,
+        "razorpay_order_id": pay.razorpay_order_id,
+        "razorpay_payment_id": pay.razorpay_payment_id,
+        "razorpay_subscription_id": pay.razorpay_subscription_id,
+        "gateway_mode": pay.gateway_mode,
+        "status": pay.status,
+        "amount_paise": pay.amount_paise,
+        "refunded_paise": pay.refunded_paise,
+        "amount_formatted": format_inr(pay.amount_paise),
+        "currency": pay.currency,
+        "method": pay.method,
+        "method_details": pay.method_details_json or {},
+        "failure_code": pay.failure_code,
+        "failure_reason": pay.failure_reason,
+        "verified_via": pay.verified_via,
+        "authorized_at": pay.authorized_at.isoformat() if pay.authorized_at else None,
+        "captured_at": pay.captured_at.isoformat() if pay.captured_at else None,
+        "created_at": pay.created_at.isoformat() if pay.created_at else None,
+        "invoice_id": str(invoice.id) if invoice else None,
+        "invoice_number": invoice.invoice_number if invoice else None,
+    }
+
+
+def _serialize_customer(cust: Any) -> Dict[str, Any]:
+    return {
+        "id": str(cust.id),
+        "company_id": str(cust.company_id),
+        "gateway_mode": cust.gateway_mode,
+        "razorpay_customer_id": cust.razorpay_customer_id,
+        "legal_name": cust.legal_name,
+        "billing_email": cust.billing_email,
+        "billing_contact_name": cust.billing_contact_name,
+        "billing_phone": cust.billing_phone,
+        "address_line1": cust.address_line1,
+        "address_line2": cust.address_line2,
+        "city": cust.city,
+        "state": cust.state,
+        "state_code": cust.state_code,
+        "postal_code": cust.postal_code,
+        "country": cust.country,
+        "gstin": cust.gstin,
+        "place_of_supply_state_code": cust.place_of_supply_state_code,
+        "tax_exempt": bool(cust.tax_exempt),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Plans & Quote
+# ---------------------------------------------------------------------------
+
+
+@router.get("/plans", response_model=APIResponse[Dict[str, Any]])
+async def list_billing_plans(
+    session: AsyncSession = Depends(get_db_session),
+    claims: Optional[Dict[str, Any]] = Depends(get_current_user_claims_optional),
+) -> APIResponse[Dict[str, Any]]:
+    """Return active DB-backed OFC360 subscription plans and safe publishable gateway metadata."""
+    plans = await ensure_billing_plans_synced(session)
+    policy = await get_platform_policy(session)
     await session.commit()
 
-    await create_billing_audit_log(
-        session, claims, "PAYMENT_METHOD_ADDED",
-        f"Added {new_pm['brand'].upper()} card ending in {new_pm['last4']} for company {company.name}."
-    )
-
     return APIResponse[Dict[str, Any]](
         success=True,
-        message="Payment method added successfully.",
-        data=new_pm,
-        errors=None,
-    )
-
-
-# ===========================================================================
-# 3. Invoices Endpoint
-# ===========================================================================
-
-@router.get("/invoices")
-async def get_invoices(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-    page: int = Query(1, ge=1, description="Page number"),
-    page_size: int = Query(20, ge=1, le=100, description="Items per page"),
-) -> APIResponse[Dict[str, Any]]:
-    """Return paginated billing invoices scoped strictly to authenticated company."""
-    co_id_str = claims.get("company_id")
-    if not co_id_str:
-        raise HTTPException(status_code=403, detail="No company association found.")
-
-    company_id = uuid.UUID(co_id_str)
-    stmt = select(Company).where(Company.id == company_id)
-    res = await session.execute(stmt)
-    company = res.scalar_one_or_none()
-    if not company:
-        raise HTTPException(status_code=404, detail="Company not found.")
-
-    hr_settings = company.hr_settings or {}
-    billing = hr_settings.get("billing") or {}
-    raw_invoices = billing.get("invoices")
-
-    if raw_invoices is None:
-        raw_invoices = []
-
-    normalized_invoices = []
-    for inv in raw_invoices:
-        inv_id = str(inv.get("id", f"INV-{uuid.uuid4().hex[:6]}"))
-        # Parse amount cleanly if formatted as string
-        amt = inv.get("amount", 0.0)
-        if isinstance(amt, str):
-            clean_amt = re.sub(r"[^\d\.]", "", amt)
-            try:
-                amt = float(clean_amt)
-            except Exception:
-                amt = 0.0
-
-        normalized_invoices.append({
-            "id": inv_id,
-            "invoice_number": inv.get("invoice_number") or inv.get("invoiceNumber") or inv_id,
-            "status": str(inv.get("status", "paid")).lower(),
-            "amount": float(amt),
-            "currency": inv.get("currency", "INR"),
-            "invoice_date": inv.get("invoice_date") or inv.get("date"),
-            "due_date": inv.get("due_date"),
-            "paid_at": inv.get("paid_at"),
-            "pdf_url": inv.get("pdf_url") or inv.get("pdfUrl") or f"/api/v1/billing/invoices/{inv_id}/pdf",
-        })
-
-    total = len(normalized_invoices)
-    total_pages = (total + page_size - 1) // page_size if page_size > 0 else 1
-    offset = (page - 1) * page_size
-    items = normalized_invoices[offset : offset + page_size]
-
-    return APIResponse[Dict[str, Any]](
-        success=True,
-        message="Invoices retrieved successfully.",
+        message="Subscription plans retrieved.",
         data={
-            "items": items,
-            "page": page,
-            "page_size": page_size,
-            "total": total,
-            "pages": total_pages,
+            "plans": [serialize_billing_plan(p) for p in plans if p.is_active],
+            "billing_enabled": bool(settings.BILLING_ENABLED),
+            "gateway_mode": _active_mode(),
+            "razorpay_key_id": razorpay_service.key_id or None,
+            "recurring_subscriptions_enabled": bool(
+                policy.recurring_subscriptions_enabled or settings.BILLING_RAZORPAY_SUBSCRIPTIONS_ENABLED
+            ),
+            "trial_days": int(policy.trial_days or settings.BILLING_DEFAULT_TRIAL_DAYS),
+            "currency": settings.RAZORPAY_CURRENCY or "INR",
         },
-        errors=None,
     )
+
+
+@router.get("/plans/{plan_id}", response_model=APIResponse[Dict[str, Any]])
+async def get_billing_plan(
+    plan_id: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Return a single plan by UUID, legacy ID, or code."""
+    plan = await resolve_billing_plan(session, plan_id=plan_id, plan_code=plan_id)
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Subscription plan retrieved.",
+        data=serialize_billing_plan(plan),
+    )
+
+
+@router.post("/checkout/quote", response_model=APIResponse[Dict[str, Any]])
+async def preview_checkout_quote(
+    payload: CheckoutQuoteRequest,
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Calculate authoritative server-side pricing, coupon discount, and Indian GST breakdown."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    await _rate_limit_billing(request, company_id, "quote", limit=40, window_seconds=60)
+
+    company = (await session.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
+    if company is None:
+        raise AppException(message="Organization not found.", status_code=status.HTTP_404_NOT_FOUND, code="COMPANY_NOT_FOUND")
+
+    quote = await calculate_authoritative_quote(
+        session,
+        company=company,
+        plan_id=payload.plan_id,
+        plan_code=payload.plan_code,
+        billing_cycle=payload.billing_cycle,
+        employee_count=payload.employee_count,
+        coupon_code=payload.coupon_code,
+        apply_proration=payload.apply_proration,
+    )
+    await session.commit()
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Checkout quote calculated.",
+        data=serialize_quote(quote),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Checkout Order & Verification
+# ---------------------------------------------------------------------------
+
+
+@router.post("/checkout/order", response_model=APIResponse[Dict[str, Any]])
+async def create_billing_checkout_order(
+    payload: CheckoutOrderRequest,
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+) -> APIResponse[Dict[str, Any]]:
+    """Create a tenant-isolated checkout session and Razorpay Order with authoritative server pricing."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    await _rate_limit_billing(request, company_id, "checkout_order", limit=15, window_seconds=60)
+
+    if payload.organization_id and payload.organization_id != str(company_id):
+        raise AppException(
+            message="Cannot initiate checkout for another organization.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="CROSS_TENANT_ACCESS_DENIED",
+        )
+
+    result = await create_checkout_order(
+        session,
+        company_id=company_id,
+        user_id=_resolve_user_id(claims),
+        actor_role=str(claims.get("role") or ""),
+        actor_email=str(claims.get("email") or ""),
+        plan_id=payload.plan_id,
+        plan_code=payload.plan_code,
+        billing_cycle=payload.billing_cycle,
+        employee_count=payload.employee_count,
+        coupon_code=payload.coupon_code,
+        expected_amount_paise=payload.expected_amount_paise,
+        checkout_reference=payload.checkout_reference,
+        idempotency_key=idempotency_key,
+        apply_proration=payload.apply_proration,
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Checkout order created.",
+        data=result,
+    )
+
+
+@router.get("/checkout/{session_id}/status", response_model=APIResponse[Dict[str, Any]])
+async def get_checkout_session_status(
+    session_id: uuid.UUID,
+    sync: bool = Query(default=False, description="When true, query Razorpay order payments for recovery."),
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Retrieve checkout session status; optionally recover uncertain payments after browser refresh."""
+    require_billing_viewer(claims)
+    company_id = _resolve_company_id(claims)
+
+    chk = (
+        await session.execute(
+            select(BillingCheckoutSession).where(
+                BillingCheckoutSession.id == session_id,
+                BillingCheckoutSession.company_id == company_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if chk is None:
+        raise AppException(
+            message="Checkout session not found.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="CHECKOUT_SESSION_NOT_FOUND",
+        )
+
+    payment = (
+        await session.execute(
+            select(BillingPayment)
+            .where(BillingPayment.checkout_session_id == chk.id, BillingPayment.company_id == company_id)
+            .order_by(desc(BillingPayment.created_at))
+        )
+    ).scalars().first()
+
+    # Optional recovery from Razorpay order payments after refresh / interrupted callback
+    if (
+        sync
+        and payment is not None
+        and payment.status in {BillingPaymentStatus.CREATED.value, BillingPaymentStatus.AUTHORIZED.value}
+        and chk.razorpay_order_id
+    ):
+        try:
+            order_payments = await razorpay_service.fetch_order_payments_async(chk.razorpay_order_id)
+            captured = next(
+                (p for p in order_payments if p.get("status") == "captured" and p.get("captured") is True),
+                None,
+            )
+            if captured:
+                from app.services.billing_service import finalize_captured_payment
+
+                _, payment, _, _ = await finalize_captured_payment(
+                    session,
+                    payment=payment,
+                    provider_payment=captured,
+                    source="checkout_status_recovery",
+                    actor_user_id=_resolve_user_id(claims),
+                )
+                await session.commit()
+        except Exception as exc:
+            logger.warning("Checkout recovery sync failed for session=%s: %s", session_id, type(exc).__name__)
+
+    sub = None
+    inv = None
+    if payment and payment.subscription_id:
+        sub = await session.get(BillingSubscription, payment.subscription_id)
+    if payment:
+        inv = (
+            await session.execute(select(BillingInvoice).where(BillingInvoice.payment_id == payment.id))
+        ).scalar_one_or_none()
+
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Checkout session status retrieved.",
+        data={
+            "session_id": str(chk.id),
+            "status": chk.status,
+            "checkout_mode": chk.checkout_mode,
+            "gateway_mode": chk.gateway_mode,
+            "razorpay_order_id": chk.razorpay_order_id,
+            "razorpay_subscription_id": chk.razorpay_subscription_id,
+            "amount_paise": chk.total_amount_paise,
+            "currency": chk.currency,
+            "expires_at": chk.expires_at.isoformat() if chk.expires_at else None,
+            "completed_at": chk.completed_at.isoformat() if chk.completed_at else None,
+            "payment_id": str(payment.id) if payment else None,
+            "payment_status": payment.status if payment else None,
+            "razorpay_payment_id": payment.razorpay_payment_id if payment else None,
+            "failure_reason": payment.failure_reason if payment else chk.failure_reason,
+            "subscription_id": str(sub.id) if sub else None,
+            "subscription_status": sub.status if sub else None,
+            "invoice_id": str(inv.id) if inv else None,
+            "invoice_number": inv.invoice_number if inv else None,
+        },
+    )
+
+
+@router.post("/payments/verify", response_model=APIResponse[Dict[str, Any]])
+async def verify_billing_payment(
+    payload: VerifyOrderPaymentRequest,
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Verify Razorpay Checkout payment signature + live provider capture status and activate entitlements."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    await _rate_limit_billing(request, company_id, "verify_payment", limit=30, window_seconds=60)
+
+    result = await verify_checkout_payment(
+        session,
+        company_id=company_id,
+        razorpay_order_id=payload.razorpay_order_id,
+        razorpay_payment_id=payload.razorpay_payment_id,
+        razorpay_signature=payload.razorpay_signature,
+        actor_user_id=_resolve_user_id(claims),
+        auto_capture_authorized=payload.auto_capture,
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message=result.get("message") or "Payment verification processed.",
+        data=result,
+    )
+
+
+@router.get("/payments", response_model=APIResponse[Dict[str, Any]])
+async def list_billing_payments(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    payment_status: Optional[str] = Query(default=None, alias="status"),
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """List tenant-isolated billing payments for the current organization."""
+    require_billing_viewer(claims)
+    company_id = _resolve_company_id(claims)
+    mode = _active_mode()
+
+    filters = [
+        BillingPayment.company_id == company_id,
+        BillingPayment.gateway_mode == mode,
+    ]
+    if payment_status:
+        filters.append(BillingPayment.status == payment_status.strip().upper())
+
+    total = (
+        await session.execute(select(func.count(BillingPayment.id)).where(*filters))
+    ).scalar() or 0
+
+    rows = (
+        await session.execute(
+            select(BillingPayment)
+            .where(*filters)
+            .order_by(desc(BillingPayment.created_at))
+            .offset(offset)
+            .limit(limit)
+        )
+    ).scalars().all()
+
+    pay_ids = [r.id for r in rows]
+    inv_map: Dict[uuid.UUID, BillingInvoice] = {}
+    if pay_ids:
+        invs = (
+            await session.execute(
+                select(BillingInvoice).where(BillingInvoice.payment_id.in_(pay_ids))
+            )
+        ).scalars().all()
+        for inv in invs:
+            if inv.payment_id:
+                inv_map[inv.payment_id] = inv
+
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Billing transactions retrieved.",
+        data={
+            "items": [_serialize_payment(p, inv_map.get(p.id)) for p in rows],
+            "total": int(total),
+            "limit": limit,
+            "offset": offset,
+        },
+    )
+
+
+@router.get("/payments/{payment_id}", response_model=APIResponse[Dict[str, Any]])
+async def get_billing_payment_detail(
+    payment_id: str,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Retrieve single payment detail with attempts and refunds for the authenticated organization."""
+    require_billing_viewer(claims)
+    company_id = _resolve_company_id(claims)
+
+    clean = payment_id.strip()
+    predicates = [
+        BillingPayment.razorpay_payment_id == clean,
+        BillingPayment.razorpay_order_id == clean,
+    ]
+    try:
+        predicates.append(BillingPayment.id == uuid.UUID(clean))
+    except ValueError:
+        pass
+
+    pay = (
+        await session.execute(
+            select(BillingPayment).where(BillingPayment.company_id == company_id, or_(*predicates))
+        )
+    ).scalar_one_or_none()
+    if pay is None:
+        raise AppException(message="Payment not found.", status_code=status.HTTP_404_NOT_FOUND, code="PAYMENT_NOT_FOUND")
+
+    inv = (
+        await session.execute(select(BillingInvoice).where(BillingInvoice.payment_id == pay.id))
+    ).scalar_one_or_none()
+    attempts = (
+        await session.execute(
+            select(BillingPaymentAttempt)
+            .where(BillingPaymentAttempt.payment_id == pay.id)
+            .order_by(desc(BillingPaymentAttempt.created_at))
+        )
+    ).scalars().all()
+    refunds = (
+        await session.execute(
+            select(BillingRefund)
+            .where(BillingRefund.payment_id == pay.id)
+            .order_by(desc(BillingRefund.created_at))
+        )
+    ).scalars().all()
+
+    data = _serialize_payment(pay, inv)
+    data["attempts"] = [
+        {
+            "id": str(a.id),
+            "status": a.status,
+            "error_code": a.error_code,
+            "error_description": a.error_description,
+            "source": a.source,
+            "created_at": a.created_at.isoformat() if a.created_at else None,
+        }
+        for a in attempts
+    ]
+    data["refunds"] = [
+        {
+            "id": str(r.id),
+            "razorpay_refund_id": r.razorpay_refund_id,
+            "amount_paise": r.amount_paise,
+            "status": r.status,
+            "reason": r.reason,
+            "processed_at": r.processed_at.isoformat() if r.processed_at else None,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in refunds
+    ]
+    return APIResponse[Dict[str, Any]](success=True, message="Payment details retrieved.", data=data)
+
+
+# ---------------------------------------------------------------------------
+# Subscriptions, Trials & Lifecycle Actions
+# ---------------------------------------------------------------------------
+
+
+@router.get("/subscription", response_model=APIResponse[Dict[str, Any]])
+async def get_organization_subscription(
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Return authoritative organization subscription, usage, entitlements, latest invoice, and outstanding items."""
+    require_billing_viewer(claims)
+    company_id = _resolve_company_id(claims)
+    mode = _active_mode()
+
+    company = (await session.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
+    if company is None:
+        raise AppException(message="Organization not found.", status_code=status.HTTP_404_NOT_FOUND, code="COMPANY_NOT_FOUND")
+
+    policy = await get_platform_policy(session)
+    sub = (
+        await session.execute(
+            select(BillingSubscription)
+            .where(
+                BillingSubscription.company_id == company_id,
+                BillingSubscription.gateway_mode == mode,
+            )
+            .order_by(desc(BillingSubscription.created_at))
+        )
+    ).scalars().first()
+
+    ent_snap = await get_entitlement_snapshot(session, company_id)
+    customer = await get_or_create_billing_customer(session, company=company, gateway_mode=mode)
+
+    latest_invoice = (
+        await session.execute(
+            select(BillingInvoice)
+            .where(BillingInvoice.company_id == company_id, BillingInvoice.gateway_mode == mode)
+            .order_by(desc(BillingInvoice.issued_at))
+        )
+    ).scalars().first()
+
+    outstanding = (
+        await session.execute(
+            select(BillingPayment)
+            .where(
+                BillingPayment.company_id == company_id,
+                BillingPayment.gateway_mode == mode,
+                BillingPayment.status.in_(
+                    [BillingPaymentStatus.AUTHORIZED.value, BillingPaymentStatus.FAILED.value]
+                ),
+            )
+            .order_by(desc(BillingPayment.created_at))
+        )
+    ).scalars().first()
+
+    recent_payments = (
+        await session.execute(
+            select(BillingPayment)
+            .where(BillingPayment.company_id == company_id, BillingPayment.gateway_mode == mode)
+            .order_by(desc(BillingPayment.created_at))
+            .limit(5)
+        )
+    ).scalars().all()
+
+    sub_payload: Optional[Dict[str, Any]] = None
+    if sub is not None:
+        eff_status = evaluate_effective_subscription_status(
+            sub, grace_period_days=int(policy.grace_period_days or settings.BILLING_GRACE_PERIOD_DAYS)
+        )
+        plan = sub.plan or await session.get(BillingPlan, sub.plan_id)
+        pending_plan = await session.get(BillingPlan, sub.pending_plan_id) if sub.pending_plan_id else None
+        sub_payload = {
+            "id": str(sub.id),
+            "status": sub.status,
+            "effective_status": eff_status,
+            "billing_mode": sub.billing_mode,
+            "billing_cycle": sub.billing_cycle,
+            "razorpay_subscription_id": sub.razorpay_subscription_id,
+            "plan_id": plan.legacy_plan_id if plan else None,
+            "plan_uuid": str(sub.plan_id),
+            "plan_code": plan.code if plan else ent_snap["plan_code"],
+            "plan_name": plan.name if plan else "OFC360",
+            "seat_limit": sub.seat_limit,
+            "included_employees": sub.included_employees,
+            "extra_employees": sub.extra_employees,
+            "currency": sub.currency,
+            "unit_amount_paise": sub.unit_amount_paise,
+            "mrr_paise": sub.mrr_paise,
+            "arr_paise": sub.arr_paise,
+            "trial_starts_at": sub.trial_starts_at.isoformat() if sub.trial_starts_at else None,
+            "trial_ends_at": sub.trial_ends_at.isoformat() if sub.trial_ends_at else None,
+            "current_period_start": sub.current_period_start.isoformat() if sub.current_period_start else None,
+            "current_period_end": sub.current_period_end.isoformat() if sub.current_period_end else None,
+            "next_billing_at": sub.next_billing_at.isoformat() if sub.next_billing_at else None,
+            "grace_period_ends_at": sub.grace_period_ends_at.isoformat() if sub.grace_period_ends_at else None,
+            "cancel_at_period_end": bool(sub.cancel_at_period_end),
+            "cancelled_at": sub.cancelled_at.isoformat() if sub.cancelled_at else None,
+            "cancellation_reason": sub.cancellation_reason,
+            "pending_downgrade": (
+                {
+                    "plan_code": pending_plan.code if pending_plan else None,
+                    "plan_name": pending_plan.name if pending_plan else None,
+                    "billing_cycle": sub.pending_billing_cycle,
+                    "seat_limit": sub.pending_seat_limit,
+                }
+                if sub.pending_plan_id
+                else None
+            ),
+        }
+
+    await session.commit()
+
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Subscription summary retrieved.",
+        data={
+            "subscription": sub_payload,
+            "trial_eligible": sub is None,
+            "gateway_mode": mode,
+            "recurring_subscriptions_enabled": bool(
+                policy.recurring_subscriptions_enabled or settings.BILLING_RAZORPAY_SUBSCRIPTIONS_ENABLED
+            ),
+            "entitlements": ent_snap,
+            "profile": _serialize_customer(customer),
+            "latest_invoice": _serialize_invoice(latest_invoice) if latest_invoice else None,
+            "outstanding_payment": _serialize_payment(outstanding) if outstanding else None,
+            "recent_transactions": [_serialize_payment(p) for p in recent_payments],
+        },
+    )
+
+
+@router.post("/trial/start", response_model=APIResponse[Dict[str, Any]])
+async def activate_trial(
+    payload: StartTrialRequest,
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Start organization's one-time free trial if eligible."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    await _rate_limit_billing(request, company_id, "start_trial", limit=5, window_seconds=60)
+
+    sub = await start_free_trial(
+        session,
+        company_id=company_id,
+        plan_code=payload.plan_code,
+        actor_user_id=_resolve_user_id(claims),
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Free trial activated.",
+        data={
+            "subscription_id": str(sub.id),
+            "status": sub.status,
+            "trial_ends_at": sub.trial_ends_at.isoformat() if sub.trial_ends_at else None,
+            "seat_limit": sub.seat_limit,
+        },
+    )
+
+
+@router.post("/subscription/create", response_model=APIResponse[Dict[str, Any]])
+async def create_recurring_billing_subscription(
+    payload: CreateRecurringSubscriptionRequest,
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Create a Razorpay recurring subscription when recurring mode is enabled for the merchant."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    await _rate_limit_billing(request, company_id, "create_sub", limit=10, window_seconds=60)
+
+    result = await create_recurring_subscription(
+        session,
+        company_id=company_id,
+        user_id=_resolve_user_id(claims),
+        plan_id=payload.plan_id,
+        plan_code=payload.plan_code,
+        billing_cycle=payload.billing_cycle,
+        employee_count=payload.employee_count,
+        total_count=payload.total_count,
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Recurring subscription created.",
+        data=result,
+    )
+
+
+@router.post("/subscription/verify", response_model=APIResponse[Dict[str, Any]])
+async def verify_recurring_billing_subscription(
+    payload: VerifySubscriptionPaymentRequest,
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Verify Razorpay subscription checkout using documented payment_id|subscription_id signature."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    await _rate_limit_billing(request, company_id, "verify_sub", limit=20, window_seconds=60)
+
+    result = await verify_recurring_subscription_payment(
+        session,
+        company_id=company_id,
+        razorpay_payment_id=payload.razorpay_payment_id,
+        razorpay_subscription_id=payload.razorpay_subscription_id,
+        razorpay_signature=payload.razorpay_signature,
+        actor_user_id=_resolve_user_id(claims),
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message=result.get("message") or "Subscription payment verified.",
+        data=result,
+    )
+
+
+@router.post("/subscription/change-plan", response_model=APIResponse[Dict[str, Any]])
+async def change_organization_plan(
+    payload: ChangePlanRequest,
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Handle subscription plan upgrades (returns authoritative quote for checkout) or scheduled downgrades."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    await _rate_limit_billing(request, company_id, "change_plan", limit=15, window_seconds=60)
+
+    result = await change_subscription_plan(
+        session,
+        company_id=company_id,
+        target_plan_code=payload.target_plan_code,
+        target_billing_cycle=payload.billing_cycle,
+        target_employee_count=payload.employee_count,
+        actor_user_id=_resolve_user_id(claims),
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Plan change evaluated.",
+        data=result,
+    )
+
+
+@router.post("/subscription/cancel", response_model=APIResponse[Dict[str, Any]])
+async def cancel_organization_subscription(
+    payload: CancelSubscriptionRequest,
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Cancel organization subscription either immediately or at the end of the current cycle."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    await _rate_limit_billing(request, company_id, "cancel_sub", limit=10, window_seconds=60)
+
+    sub = await cancel_subscription(
+        session,
+        company_id=company_id,
+        immediate=payload.immediate,
+        reason=payload.reason,
+        actor_user_id=_resolve_user_id(claims),
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Subscription cancellation processed.",
+        data={
+            "subscription_id": str(sub.id),
+            "status": sub.status,
+            "cancel_at_period_end": bool(sub.cancel_at_period_end),
+            "cancelled_at": sub.cancelled_at.isoformat() if sub.cancelled_at else None,
+            "current_period_end": sub.current_period_end.isoformat() if sub.current_period_end else None,
+        },
+    )
+
+
+@router.post("/subscription/resume", response_model=APIResponse[Dict[str, Any]])
+async def resume_organization_subscription(
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Resume a paused subscription or revert scheduled end-of-cycle cancellation."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    await _rate_limit_billing(request, company_id, "resume_sub", limit=10, window_seconds=60)
+
+    sub = await resume_subscription(
+        session,
+        company_id=company_id,
+        actor_user_id=_resolve_user_id(claims),
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Subscription resumed.",
+        data={
+            "subscription_id": str(sub.id),
+            "status": sub.status,
+            "cancel_at_period_end": bool(sub.cancel_at_period_end),
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# GST Tax Invoices & PDF Download
+# ---------------------------------------------------------------------------
+
+
+@router.get("/invoices", response_model=APIResponse[Dict[str, Any]])
+async def list_billing_invoices(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """List tenant-isolated Indian GST invoices for the organization."""
+    require_billing_viewer(claims)
+    company_id = _resolve_company_id(claims)
+    mode = _active_mode()
+
+    filters = [
+        BillingInvoice.company_id == company_id,
+        BillingInvoice.gateway_mode == mode,
+    ]
+    total = (await session.execute(select(func.count(BillingInvoice.id)).where(*filters))).scalar() or 0
+    invs = (
+        await session.execute(
+            select(BillingInvoice)
+            .where(*filters)
+            .order_by(desc(BillingInvoice.issued_at))
+            .offset(offset)
+            .limit(limit)
+        )
+    ).scalars().all()
+
+    inv_ids = [i.id for i in invs]
+    cn_map: Dict[uuid.UUID, List[BillingCreditNote]] = {}
+    if inv_ids:
+        cns = (
+            await session.execute(select(BillingCreditNote).where(BillingCreditNote.invoice_id.in_(inv_ids)))
+        ).scalars().all()
+        for cn in cns:
+            cn_map.setdefault(cn.invoice_id, []).append(cn)
+
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Invoices retrieved.",
+        data={
+            "items": [_serialize_invoice(inv, credit_notes=cn_map.get(inv.id, [])) for inv in invs],
+            "total": int(total),
+            "limit": limit,
+            "offset": offset,
+        },
+    )
+
+
+async def _load_company_invoice(
+    session: AsyncSession,
+    company_id: uuid.UUID,
+    invoice_id_or_number: str,
+) -> BillingInvoice:
+    clean = invoice_id_or_number.strip()
+    predicates = [BillingInvoice.invoice_number == clean]
+    try:
+        predicates.append(BillingInvoice.id == uuid.UUID(clean))
+    except ValueError:
+        pass
+    inv = (
+        await session.execute(
+            select(BillingInvoice).where(BillingInvoice.company_id == company_id, or_(*predicates))
+        )
+    ).scalar_one_or_none()
+    if inv is None:
+        raise AppException(message="Invoice not found.", status_code=status.HTTP_404_NOT_FOUND, code="INVOICE_NOT_FOUND")
+    return inv
+
+
+@router.get("/invoices/{invoice_id}", response_model=APIResponse[Dict[str, Any]])
+async def get_billing_invoice_detail(
+    invoice_id: str,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Return full GST invoice details, line items, and credit notes."""
+    require_billing_viewer(claims)
+    company_id = _resolve_company_id(claims)
+    inv = await _load_company_invoice(session, company_id, invoice_id)
+    cns = (
+        await session.execute(select(BillingCreditNote).where(BillingCreditNote.invoice_id == inv.id))
+    ).scalars().all()
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Invoice retrieved.",
+        data=_serialize_invoice(inv, credit_notes=cns),
+    )
+
+
+async def _stream_invoice_pdf(
+    invoice_id: str,
+    claims: Dict[str, Any],
+    session: AsyncSession,
+) -> StreamingResponse:
+    require_billing_viewer(claims)
+    company_id = _resolve_company_id(claims)
+    inv = await _load_company_invoice(session, company_id, invoice_id)
+    items = (
+        await session.execute(
+            select(BillingInvoiceItem)
+            .where(BillingInvoiceItem.invoice_id == inv.id)
+            .order_by(BillingInvoiceItem.sort_order)
+        )
+    ).scalars().all()
+    payment = (
+        await session.get(BillingPayment, inv.payment_id) if inv.payment_id else None
+    )
+    pdf_bytes = generate_invoice_pdf_bytes(inv, items, payment=payment)
+    safe_filename = f"OFC360-{inv.invoice_number.replace('/', '-')}.pdf"
+    return StreamingResponse(
+        iter([pdf_bytes]),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_filename}"',
+            "Content-Length": str(len(pdf_bytes)),
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/invoices/{invoice_id}/download")
+async def download_billing_invoice_pdf(
+    invoice_id: str,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Generate and download GST Tax Invoice PDF."""
+    return await _stream_invoice_pdf(invoice_id, claims, session)
+
+
+@router.get("/invoices/{invoice_id}/pdf")
+async def download_billing_invoice_pdf_alias(
+    invoice_id: str,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Download alias for legacy /pdf callers."""
+    return await _stream_invoice_pdf(invoice_id, claims, session)
+
+
+# ---------------------------------------------------------------------------
+# Billing Profile, Usage, Entitlements, Coupons & Sanitized Methods
+# ---------------------------------------------------------------------------
+
+
+@router.get("/profile", response_model=APIResponse[Dict[str, Any]])
+async def get_billing_profile(
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Return organization billing contact and GST tax profile."""
+    require_billing_viewer(claims)
+    company_id = _resolve_company_id(claims)
+    company = (await session.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
+    if company is None:
+        raise AppException(message="Organization not found.", status_code=status.HTTP_404_NOT_FOUND, code="COMPANY_NOT_FOUND")
+    cust = await get_or_create_billing_customer(session, company=company)
+    await session.commit()
+    return APIResponse[Dict[str, Any]](success=True, message="Billing profile retrieved.", data=_serialize_customer(cust))
+
+
+@router.patch("/profile", response_model=APIResponse[Dict[str, Any]])
+async def update_billing_profile(
+    payload: BillingProfileUpdateRequest,
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Update legal billing details and validated GSTIN for Indian GST invoicing."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    await _rate_limit_billing(request, company_id, "profile_patch", limit=20, window_seconds=60)
+
+    company = (await session.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
+    if company is None:
+        raise AppException(message="Organization not found.", status_code=status.HTTP_404_NOT_FOUND, code="COMPANY_NOT_FOUND")
+    cust = await get_or_create_billing_customer(session, company=company)
+
+    before_state = _serialize_customer(cust)
+    updates = payload.model_dump(exclude_unset=True)
+
+    # Prevent non-super-admin buyers from self-granting tax exemption
+    role = str(claims.get("role") or "").strip().lower()
+    if "tax_exempt" in updates and role != "super_admin":
+        raise AppException(
+            message="Tax exemption status can only be verified and updated by Platform Administration.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="TAX_EXEMPT_FORBIDDEN",
+        )
+
+    if "gstin" in updates:
+        updates["gstin"] = normalize_gstin(updates["gstin"])
+        derived = derive_state_code(updates.get("state_code") or cust.state_code, updates["gstin"])
+        if derived:
+            updates.setdefault("state_code", derived)
+            updates.setdefault("place_of_supply_state_code", derived)
+    elif "state_code" in updates or "place_of_supply_state_code" in updates:
+        derived = derive_state_code(updates.get("state_code"), cust.gstin)
+        if derived and not updates.get("place_of_supply_state_code"):
+            updates["place_of_supply_state_code"] = derived
+
+    for k, v in updates.items():
+        if hasattr(cust, k):
+            setattr(cust, k, v)
+
+    await record_billing_audit(
+        session,
+        company_id=company_id,
+        action="BILLING_PROFILE_UPDATED",
+        resource_type="billing_customer",
+        resource_id=str(cust.id),
+        actor_user_id=_resolve_user_id(claims),
+        actor_role=role,
+        actor_email=str(claims.get("email") or ""),
+        before_state=before_state,
+        after_state=_serialize_customer(cust),
+        ip_address=request.client.host if request.client else None,
+        gateway_mode=cust.gateway_mode,
+    )
+    await session.commit()
+    return APIResponse[Dict[str, Any]](success=True, message="Billing profile updated.", data=_serialize_customer(cust))
+
+
+@router.get("/usage", response_model=APIResponse[Dict[str, Any]])
+async def get_billing_usage(
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Return real metered employee, job, AI request, and storage usage against active limits."""
+    require_billing_viewer(claims)
+    company_id = _resolve_company_id(claims)
+    snap = await get_entitlement_snapshot(session, company_id)
+    await session.commit()
+    return APIResponse[Dict[str, Any]](success=True, message="Usage metrics retrieved.", data=snap)
+
+
+@router.get("/entitlements", response_model=APIResponse[Dict[str, Any]])
+async def get_billing_entitlements(
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Return backend-enforced feature entitlements and seat limits."""
+    require_billing_viewer(claims)
+    company_id = _resolve_company_id(claims)
+    snap = await get_entitlement_snapshot(session, company_id)
+    await session.commit()
+    return APIResponse[Dict[str, Any]](success=True, message="Entitlements retrieved.", data=snap)
+
+
+@router.post("/coupons/validate", response_model=APIResponse[Dict[str, Any]])
+async def validate_billing_coupon(
+    payload: CouponValidateRequest,
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Validate coupon eligibility and return updated authoritative quote."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    await _rate_limit_billing(request, company_id, "coupon_validate", limit=20, window_seconds=60)
+
+    company = (await session.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
+    if company is None:
+        raise AppException(message="Organization not found.", status_code=status.HTTP_404_NOT_FOUND, code="COMPANY_NOT_FOUND")
+
+    quote = await calculate_authoritative_quote(
+        session,
+        company=company,
+        plan_id=payload.plan_id,
+        plan_code=payload.plan_code,
+        billing_cycle=payload.billing_cycle,
+        employee_count=payload.employee_count,
+        coupon_code=payload.coupon_code,
+    )
+    await session.commit()
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Coupon is valid.",
+        data={
+            "valid": True,
+            "coupon_code": quote.coupon.code if quote.coupon else payload.coupon_code.strip().upper(),
+            "discount_amount_paise": quote.coupon_discount_paise,
+            "quote": serialize_quote(quote),
+        },
+    )
+
+
+@router.get("/payment-methods", response_model=APIResponse[List[Dict[str, Any]]])
+async def list_verified_payment_methods(
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[List[Dict[str, Any]]]:
+    """Return masked payment method metadata observed from verified Razorpay transactions (PCI DSS compliant)."""
+    require_billing_viewer(claims)
+    company_id = _resolve_company_id(claims)
+    mode = _active_mode()
+    payments = (
+        await session.execute(
+            select(BillingPayment)
+            .where(
+                BillingPayment.company_id == company_id,
+                BillingPayment.gateway_mode == mode,
+                BillingPayment.status.in_(
+                    [
+                        BillingPaymentStatus.CAPTURED.value,
+                        BillingPaymentStatus.PARTIALLY_REFUNDED.value,
+                        BillingPaymentStatus.REFUNDED.value,
+                    ]
+                ),
+            )
+            .order_by(desc(BillingPayment.captured_at))
+            .limit(10)
+        )
+    ).scalars().all()
+
+    seen: set[str] = set()
+    methods: List[Dict[str, Any]] = []
+    for p in payments:
+        details = p.method_details_json or {}
+        fingerprint = f"{p.method}:{details.get('last4') or details.get('vpa') or details.get('bank') or details.get('wallet')}"
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        methods.append(
+            {
+                "method": p.method,
+                "details": details,
+                "last_used_at": p.captured_at.isoformat() if p.captured_at else None,
+            }
+        )
+    return APIResponse[List[Dict[str, Any]]](
+        success=True,
+        message="Sanitized payment methods retrieved.",
+        data=methods,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Canonical Public HTTPS Razorpay Webhook
+# ---------------------------------------------------------------------------
+
+
+@router.post("/webhooks/razorpay")
+async def receive_razorpay_webhook(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+    x_razorpay_signature: Optional[str] = Header(default=None, alias="X-Razorpay-Signature"),
+    x_razorpay_event_id: Optional[str] = Header(default=None, alias="X-Razorpay-Event-Id"),
+) -> Dict[str, Any]:
+    """Public HTTPS Razorpay webhook endpoint (/api/v1/billing/webhooks/razorpay).
+
+    Exempt from browser JWT & CSRF checks; strictly verified via HMAC-SHA256 on raw request body
+    using RAZORPAY_WEBHOOK_SECRET, deduplicated via X-Razorpay-Event-Id, persisted durably first,
+    then dispatched asynchronously.
+    """
+    tenant_id_ctx.set(None)
+    body_bytes = await request.body()
+
+    safe_headers = {
+        k.lower(): v
+        for k, v in request.headers.items()
+        if k.lower() in {"x-razorpay-event-id", "content-type", "user-agent"}
+    }
+
+    event_row, is_duplicate = await ingest_razorpay_webhook(
+        session,
+        body_bytes=body_bytes,
+        signature_header=x_razorpay_signature,
+        event_id_header=x_razorpay_event_id,
+        headers_subset=safe_headers,
+    )
+    await session.commit()
+
+    if not is_duplicate:
+        try:
+            await dispatch_billing_webhook_processing(event_row.id)
+        except Exception as exc:
+            # Event is already durably stored; scheduled retry task will process it cleanly.
+            logger.error(
+                "Webhook dispatch deferred to retry queue | event_row=%s | err=%s",
+                event_row.id,
+                type(exc).__name__,
+            )
+
+    return {
+        "received": True,
+        "duplicate": is_duplicate,
+        "event_id": event_row.event_id or str(event_row.id),
+        "event_type": event_row.event_type,
+        "status": event_row.status,
+    }

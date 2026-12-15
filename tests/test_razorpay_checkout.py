@@ -28,7 +28,7 @@ def checkout(monkeypatch):
         tax_rate_percent=18, is_active=True, features=[], description="", is_popular=False,
     )
     company = payments.Company(id=uuid.uuid4(), name="Example", hr_settings={})
-    claims = {"company_id": str(company.id), "role": "hr_admin", "sub": str(uuid.uuid4())}
+    claims = {"company_id": str(company.id), "role": "org_owner", "sub": str(uuid.uuid4())}
     gateway = payments.razorpay_service
     monkeypatch.setattr(gateway, "resolve_plan", AsyncMock(return_value=plan))
 

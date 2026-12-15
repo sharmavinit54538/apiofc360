@@ -433,6 +433,8 @@ class RateLimitMiddleware:
     EXCLUDED_PATHS = {
         "/health", "/health/ready", "/", "/favicon.ico",
         "/docs", "/redoc", "/openapi.json", "/api/v1/openapi.json", "/api/v2/openapi.json",
+        "/api/v1/billing/webhooks/razorpay", "/billing/webhooks/razorpay",
+        "/api/v1/payments/webhook", "/payments/webhook",
     }
 
     # Specific path rate limits: path_suffix -> (limit, window_seconds, scope)

@@ -200,10 +200,24 @@ async def get_settings_summary(
         "total_audit_events": total_audits,
         "security_compliance_score": 98,
         "active_integrations": connected_integrations,
-        "current_plan": "Enterprise AI Tier",
+        "current_plan": "No Active Plan",
         "system_status": "All Systems Operational",
         "last_security_audit": datetime.now().strftime("%Y-%m-%d %H:%M UTC"),
     }
+
+    if company_id:
+        from app.models.billing import BillingPlan, BillingSubscription
+
+        active_sub = (
+            await session.execute(
+                select(BillingSubscription)
+                .where(BillingSubscription.company_id == company_id)
+                .order_by(desc(BillingSubscription.created_at))
+            )
+        ).scalars().first()
+        if active_sub:
+            plan_obj = active_sub.plan or await session.get(BillingPlan, active_sub.plan_id)
+            summary_data["current_plan"] = plan_obj.name if plan_obj else active_sub.status
 
     return APIResponse[Dict[str, Any]](
         success=True,
@@ -875,42 +889,101 @@ async def get_billing(
     claims: Annotated[dict, Depends(get_current_user_claims)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[Dict[str, Any]]:
+    from app.api.billing import require_billing_viewer
+    from app.models.billing import (
+        BillingInvoice,
+        BillingPayment,
+        BillingPaymentStatus,
+        BillingPlan,
+        BillingSubscription,
+    )
+    from app.services.entitlement_service import get_entitlement_snapshot
+    from app.services.gst_invoice_service import format_inr
+
+    require_billing_viewer(claims)
     co_id_str = claims.get("company_id")
     if not co_id_str:
         raise HTTPException(status_code=403, detail="No company association found.")
-        
+
     company_id = uuid.UUID(co_id_str)
     stmt = select(Company).where(Company.id == company_id)
     res = await session.execute(stmt)
     company = res.scalar_one_or_none()
     if not company:
         raise HTTPException(status_code=404, detail="Company not found.")
-        
-    hr_settings = company.hr_settings or {}
-    billing = hr_settings.get("billing")
-    if not billing:
-        billing = {
-            "currentPlan": "Enterprise AI Tier",
-            "billingCycle": "Annual",
-            "amount": "₹ 49,999 / mo",
-            "nextBillingDate": "2026-12-31",
-            "seats": 350,
-            "paymentMethod": "Visa ending in •••• 4821",
-            "invoices": [
-                {"id": "INV-2026-001", "date": "2026-01-01", "amount": "₹ 5,99,988", "status": "Paid", "pdfUrl": "#"},
-                {"id": "INV-2025-012", "date": "2025-01-01", "amount": "₹ 5,99,988", "status": "Paid", "pdfUrl": "#"},
-            ]
-        }
-        
-    count_stmt = select(func.count(User.id)).where(User.company_id == company_id, User.is_deleted == False)
-    count_res = await session.execute(count_stmt)
-    used_seats = count_res.scalar() or 0
-    billing["usedSeats"] = used_seats
-    
+
+    sub = (
+        await session.execute(
+            select(BillingSubscription)
+            .where(BillingSubscription.company_id == company_id)
+            .order_by(desc(BillingSubscription.created_at))
+        )
+    ).scalars().first()
+    plan = (sub.plan or await session.get(BillingPlan, sub.plan_id)) if sub else None
+    ent = await get_entitlement_snapshot(session, company_id)
+
+    latest_pay = (
+        await session.execute(
+            select(BillingPayment)
+            .where(
+                BillingPayment.company_id == company_id,
+                BillingPayment.status.in_(
+                    [
+                        BillingPaymentStatus.CAPTURED.value,
+                        BillingPaymentStatus.PARTIALLY_REFUNDED.value,
+                        BillingPaymentStatus.REFUNDED.value,
+                    ]
+                ),
+            )
+            .order_by(desc(BillingPayment.captured_at))
+        )
+    ).scalars().first()
+    invoices = (
+        await session.execute(
+            select(BillingInvoice)
+            .where(BillingInvoice.company_id == company_id)
+            .order_by(desc(BillingInvoice.issued_at))
+            .limit(12)
+        )
+    ).scalars().all()
+
+    method_label: Optional[str] = None
+    if latest_pay:
+        details = latest_pay.method_details_json or {}
+        if details.get("last4"):
+            method_label = f"{(details.get('network') or 'Card').title()} ending in •••• {details['last4']}"
+        elif details.get("vpa"):
+            method_label = f"UPI ({details['vpa']})"
+        elif latest_pay.method:
+            method_label = latest_pay.method.upper()
+
+    billing_data: Dict[str, Any] = {
+        "currentPlan": plan.name if plan else "No Active Plan",
+        "planCode": plan.code if plan else None,
+        "status": sub.status if sub else "NONE",
+        "billingCycle": sub.billing_cycle.title() if sub else None,
+        "amount": format_inr(sub.unit_amount_paise) if sub else None,
+        "nextBillingDate": sub.next_billing_at.strftime("%Y-%m-%d") if sub and sub.next_billing_at else None,
+        "seats": ent.get("max_employees", 0),
+        "usedSeats": ent.get("used_employees", 0),
+        "paymentMethod": method_label,
+        "invoices": [
+            {
+                "id": str(inv.id),
+                "invoiceNumber": inv.invoice_number,
+                "date": inv.issued_at.strftime("%Y-%m-%d") if inv.issued_at else None,
+                "amount": format_inr(inv.total_paise),
+                "status": inv.status.title(),
+                "pdfUrl": f"/api/v1/billing/invoices/{inv.id}/download",
+            }
+            for inv in invoices
+        ],
+    }
+
     return APIResponse[Dict[str, Any]](
         success=True,
         message="Billing details retrieved.",
-        data=billing,
+        data=billing_data,
         errors=None,
     )
 
@@ -921,47 +994,14 @@ async def update_billing(
     claims: Annotated[dict, Depends(get_current_user_claims)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[Dict[str, Any]]:
-    check_admin_or_manager(claims)
-    co_id_str = claims.get("company_id")
-    if not co_id_str:
-        raise HTTPException(status_code=403, detail="No company association found.")
-        
-    company_id = uuid.UUID(co_id_str)
-    stmt = select(Company).where(Company.id == company_id)
-    res = await session.execute(stmt)
-    company = res.scalar_one_or_none()
-    if not company:
-        raise HTTPException(status_code=404, detail="Company not found.")
-        
-    hr_settings = company.hr_settings or {}
-    billing = hr_settings.get("billing") or {
-        "currentPlan": "Enterprise AI Tier",
-        "billingCycle": "Annual",
-        "amount": "₹ 49,999 / mo",
-        "nextBillingDate": "2026-12-31",
-        "seats": 350,
-        "paymentMethod": "Visa ending in •••• 4821",
-        "invoices": []
-    }
-    
-    billing.update(payload.model_dump(exclude_unset=True))
-    hr_settings["billing"] = billing
-    company.hr_settings = hr_settings
-    
-    from sqlalchemy.orm.attributes import flag_modified
-    flag_modified(company, "hr_settings")
-    await session.commit()
-    
-    await create_audit_log(
-        session, claims, "BILLING_UPDATED", 
-        "Updated subscription and billing cycle configurations."
-    )
-    
-    return APIResponse[Dict[str, Any]](
-        success=True,
-        message="Billing settings updated successfully.",
-        data=billing,
-        errors=None,
+    from app.api.billing import require_billing_manager
+    from app.core.exceptions import AppException
+
+    require_billing_manager(claims)
+    raise AppException(
+        message="Direct plan or payment mutation via /settings/billing is disabled. Use /api/v1/billing checkout and profile endpoints.",
+        status_code=status.HTTP_403_FORBIDDEN,
+        code="SETTINGS_BILLING_MUTATION_FORBIDDEN",
     )
 
 

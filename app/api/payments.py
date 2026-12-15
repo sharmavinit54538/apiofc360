@@ -14,8 +14,10 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.api.billing import check_admin_or_manager
+from app.api.billing import check_admin_or_manager, require_billing_manager, require_billing_viewer
 from app.core.exceptions import AppException, DatabaseException
+from app.core.rate_limiter import rate_limit_check
+from app.db.base import tenant_id_ctx
 from app.db.database import DatabaseUnavailableError, get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.models.company import Company
@@ -320,6 +322,7 @@ async def create_order(
     claims: Annotated[dict, Depends(get_current_user_claims)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
     x_idempotency_key: Annotated[Optional[str], Header(alias="X-Idempotency-Key")] = None,
+    request: Request = None,
 ) -> APIResponse[CreateOrderResponseData]:
     """Create a Razorpay payment order for a selected subscription plan.
 
@@ -327,7 +330,7 @@ async def create_order(
     server-side, enforces duplicate-order prevention, reconciles ambiguous failures,
     and stores full transaction breakdown without activating the subscription prematurely.
     """
-    check_admin_or_manager(claims)
+    require_billing_manager(claims)
     co_id_str = claims.get("company_id")
     if not co_id_str:
         raise AppException(
@@ -337,6 +340,8 @@ async def create_order(
         )
 
     company_id = uuid.UUID(str(co_id_str))
+    if request is not None:
+        await rate_limit_check(f"payments_create_order:{company_id}", request, limit=15, window_seconds=60, fail_open=True)
     if payload.organization_id and uuid.UUID(payload.organization_id) != company_id:
         raise AppException(
             message="Requested organization does not match authenticated company.",
@@ -588,11 +593,13 @@ async def verify_payment(
     payload: VerifyPaymentPayload,
     claims: Annotated[dict, Depends(get_current_user_claims)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    request: Request = None,
 ) -> APIResponse[Dict[str, Any]]:
     """Verify completed Razorpay payment using HMAC-SHA256 signature + provider status.
 
     Activates subscription ONLY after cryptographic signature and gateway capture verification succeed.
     """
+    require_billing_manager(claims)
     co_id_str = claims.get("company_id")
     if not co_id_str:
         raise AppException(
@@ -600,6 +607,8 @@ async def verify_payment(
             status_code=status.HTTP_403_FORBIDDEN,
         )
     company_id = uuid.UUID(str(co_id_str))
+    if request is not None:
+        await rate_limit_check(f"payments_verify:{company_id}", request, limit=30, window_seconds=60, fail_open=True)
 
     transaction = (
         await session.execute(
@@ -756,6 +765,7 @@ async def handle_razorpay_webhook(
     x_razorpay_signature: Annotated[Optional[str], Header(alias="X-Razorpay-Signature")] = None,
 ) -> Dict[str, Any]:
     """Handle server-to-server Razorpay webhooks with signature verification and idempotency."""
+    tenant_id_ctx.set(None)
     body_bytes = await request.body()
     if not x_razorpay_signature:
         logger.warning("Razorpay webhook received without X-Razorpay-Signature header.")
@@ -881,6 +891,7 @@ async def get_payment_history(
     page_size: int = Query(20, ge=1, le=100, description="Items per page"),
 ) -> APIResponse[PaymentHistoryPaginationData]:
     """Return paginated list of payment transactions strictly for the authenticated company."""
+    require_billing_viewer(claims)
     co_id_str = claims.get("company_id")
     if not co_id_str:
         raise AppException(
@@ -927,6 +938,7 @@ async def get_payment_details(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[PaymentTransactionResponseData]:
     """Fetch details of a single payment transaction by internal ID, Razorpay payment ID, or order ID."""
+    require_billing_viewer(claims)
     co_id_str = claims.get("company_id")
     if not co_id_str:
         raise AppException(

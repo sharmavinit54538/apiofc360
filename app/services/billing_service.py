@@ -1554,7 +1554,11 @@ async def verify_checkout_payment(
     problem = _validate_provider_payment_for_ledger(payment, rzp_payment, razorpay_payment_id)
     if problem:
         rzp_status = str(rzp_payment.get("status") or "").lower() if rzp_payment else ""
-        if rzp_status == "authorized":
+        is_hard_mismatch = any(
+            marker in problem.lower()
+            for marker in ("does not match", "refunded")
+        )
+        if rzp_status == "authorized" and not is_hard_mismatch:
             payment.status = BillingPaymentStatus.AUTHORIZED.value
             payment.razorpay_payment_id = razorpay_payment_id
             payment.authorized_at = datetime.now(timezone.utc)
@@ -1568,14 +1572,24 @@ async def verify_checkout_payment(
                 checkout_session_id=payment.checkout_session_id,
                 order_id=payment.order_id,
                 payment_id=payment.id,
-                status=payment.status,
-                error_code="AWAITING_CAPTURE" if rzp_status == "authorized" else "PROVIDER_CONFIRMATION_PENDING",
+                status="MISMATCH" if is_hard_mismatch else payment.status,
+                error_code=(
+                    "PROVIDER_MISMATCH"
+                    if is_hard_mismatch
+                    else ("AWAITING_CAPTURE" if rzp_status == "authorized" else "PROVIDER_CONFIRMATION_PENDING")
+                ),
                 error_description=problem,
                 source="verify_api",
                 provider_payload_json=rzp_payment or None,
             )
         )
         await session.commit()
+        if is_hard_mismatch:
+            raise AppException(
+                message=problem,
+                status_code=status.HTTP_409_CONFLICT,
+                code="PAYMENT_VERIFICATION_MISMATCH",
+            )
         return _build_verify_response(payment, None, None, message=problem, reason=problem)
 
     _, payment, sub, inv = await finalize_captured_payment(
