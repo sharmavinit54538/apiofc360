@@ -14,6 +14,7 @@ import re
 from typing import Any
 
 from app.core.config import settings
+from app.core.interview_paths import log_path
 
 
 # Precompiled regex patterns for high performance log sanitization.
@@ -109,7 +110,7 @@ def mask_sensitive_data(text: str) -> str:
     if not isinstance(text, str) or not text:
         return text
 
-    sanitized = _BCRYPT_PATTERN.sub("[MASKED_PASSWORD_HASH]", text)
+    sanitized = _BCRYPT_PATTERN.sub("[MASKED_PASSWORD_HASH]", log_path(text))
     sanitized = _ARGON2_PATTERN.sub("[MASKED_PASSWORD_HASH]", sanitized)
     sanitized = _PBKDF2_PATTERN.sub("[MASKED_PASSWORD_HASH]", sanitized)
     sanitized = _URI_CREDS_PATTERN.sub(r"\1[MASKED]\3", sanitized)

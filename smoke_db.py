@@ -1,6 +1,6 @@
 import asyncio
 import os
-os.environ["DATABASE_URL"] = "postgresql+asyncpg://postgres:Bindu%40134366@localhost:5432/equnixsphere_prod"
+# Use the same DATABASE_URL or POSTGRES_* settings as the application.
 os.environ["ENVIRONMENT"] = "testing"
 
 import app.db.database as db_mod  # noqa: E402

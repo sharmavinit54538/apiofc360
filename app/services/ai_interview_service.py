@@ -191,7 +191,7 @@ class AIInterviewService:
                 result["email_sent"] = bool(await send_email(mail, "Interview invitation",
                     f'<p>Hello {escape(name)},</p><p>You are invited to an AI-assisted interview for '
                     f'{escape(title)}. Your private link expires in seven days.</p>'
-                    f'<p><a href="{escape(result["invite_url"])}">Open interview</a></p>'))
+                    f'<p><a href="{escape(result["invite_url"])}">{escape(result["invite_url"])}</a></p>'))
             except Exception as exc:
                 log.warning("Interview email delivery failed (%s)", type(exc).__name__)
         if not result["email_sent"]:
@@ -356,7 +356,7 @@ class AIInterviewService:
         status = "COMPLETED" if evaluation.score is not None else "REVIEW_REQUIRED"
         row = Answer(id=uuid.uuid4(), interview_session_id=run.id, question_id=q.id, candidate_response=text,
                      duration_seconds=duration, score=evaluation.score if evaluation.score is not None else 0,
-                     evaluation_feedback=evaluation.feedback, communication_analysis={"evaluation_status":status})
+                     evaluation_feedback=evaluation.feedback, communication_analysis={"evaluation_status":status, "evidence":evaluation.evidence})
         self.db.add(row)
         answers.append(row)
         run.current_question_index += 1
@@ -391,7 +391,7 @@ class AIInterviewService:
             raise
         return result
 
-    async def batch_results(self, runs):
+    async def batch_results(self, runs, *, at=None):
         if not runs:
             return []
         cid = runs[0].company_id
@@ -401,6 +401,9 @@ class AIInterviewService:
             return (await self.db.scalars(select(model).where(condition).filter_by(**scope))).all()
 
         round_ids = [r.interview_round_id for r in runs]
+        at = at or now()
+        expired = set(await self.db.scalars(select(Invite.round_id).where(
+            Invite.round_id.in_(round_ids), Invite.company_id == cid, Invite.token.like("ai:%"), Invite.expires_at <= at)))
         rounds = {x.id:x for x in await fetch(InterviewRound, InterviewRound.id.in_(round_ids))}
         parents = {x.id:x for x in await fetch(Interview, Interview.id.in_(
             [r.interview_id for r in rounds.values()]), company_id=cid)}
@@ -424,7 +427,10 @@ class AIInterviewService:
             answers = {a.question_id:a for a in replies if a.interview_session_id==run.id}
             logs = [x for x in events if x.entity_id==str(run.id)]
             clips = [v for v in videos if v.session_id==run.id]
-            results.append(self.format_result(run,app,job,cards.get(run.id),qs,answers,logs,clips))
+            item = self.format_result(run,app,job,cards.get(run.id),qs,answers,logs,clips)
+            if run.status in {"SCHEDULED", "IN_PROGRESS"} and rnd.id in expired:
+                item["status"] = "EXPIRED"
+            results.append(item)
         return results
 
     async def result(self, run):
@@ -442,6 +448,7 @@ class AIInterviewService:
                 reviewed = (a.communication_analysis or {}).get("evaluation_status")=="COMPLETED"
                 transcript.append(dict(question_id=str(q.id), question=q.question_text, answer=a.candidate_response,
                                        category=q.question_type, score=a.score if reviewed else None,
+                                       evidence=(a.communication_analysis or {}).get("evidence") if reviewed else None,
                                        feedback=a.evaluation_feedback, timestamp=a.created_at.isoformat()))
         score = (card.communication_summary or {}).get("overall_score") if card else None
         return dict(id=str(run.id), application_id=str(app.id), candidate_id=str(app.candidate_id),
