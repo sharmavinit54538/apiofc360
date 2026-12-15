@@ -6,13 +6,14 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, StrictBool, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.rate_limiter import rate_limit_check
 from app.core.rbac import require_tenant_admin
 from app.db.database import get_db_session
+from app.models.recruitment import Application, Interview, Job
 from app.models.interview_recording import InterviewRecording, RecordingAccessLog
 from app.services.ai_interview_service import AIInterviewService, Invite, Run, now, require, tenant
 from app.services.interview_media import private_path
@@ -122,16 +123,34 @@ async def human(token: str, body: HumanBody, api: Service):
 
 @router.get("/results")
 async def results(claims: HR, api: Service, job_id: uuid.UUID | None=None, page: int=Query(1,ge=1),
-                  limit: int=Query(50,ge=1,le=100)):
+                  limit: int=Query(50,ge=1,le=100),
+                  status: Literal["SCHEDULED","IN_PROGRESS","COMPLETED","EXPIRED","CANCELLED","HUMAN_REQUESTED"] | None=None,
+                  search: str | None=Query(None,max_length=120)):
     cid,_ = tenant(claims)
     query = select(Run).join(Invite, Invite.round_id==Run.interview_round_id).where(
         Run.company_id==cid, Invite.company_id==cid, Invite.candidate_id==Run.candidate_id,
         Invite.token.like("ai:%"))
     if job_id:
         query = query.where(Run.job_id==job_id)
+    at = now()
+    if status == "EXPIRED":
+        query = query.where(Run.status.in_(["SCHEDULED", "IN_PROGRESS"]), Invite.expires_at <= at)
+    elif status:
+        query = query.where(Run.status == status)
+        if status in {"SCHEDULED", "IN_PROGRESS"}:
+            query = query.where(Invite.expires_at > at)
+    term = (search or "").strip()
+    if term:
+        require("\x00" not in term, "Invalid search", 422)
+        query = (query.join(Interview, and_(Interview.id == Invite.interview_id, Interview.company_id == cid))
+                 .join(Application, and_(Application.id == Interview.application_id, Application.company_id == cid,
+                                         Application.candidate_id == Run.candidate_id, Application.job_id == Run.job_id))
+                 .join(Job, and_(Job.id == Run.job_id, Job.company_id == cid))
+                 .where(or_(func.concat_ws(" ", Application.first_name, Application.last_name)
+                            .icontains(term, autoescape=True), Job.title.icontains(term, autoescape=True))))
     count = await api.db.scalar(select(func.count()).select_from(query.subquery()))
     rows = (await api.db.scalars(query.order_by(Run.created_at.desc(), Run.id.desc()).offset((page-1)*limit).limit(limit))).all()
-    return ok(dict(items=await api.batch_results(rows), total=count, page=page, limit=limit))
+    return ok(dict(items=await api.batch_results(rows, at=at), total=count, page=page, limit=limit))
 
 
 @router.get("/results/{sid}")

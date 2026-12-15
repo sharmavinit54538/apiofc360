@@ -582,8 +582,12 @@ def configure_logging() -> None:
         if not any(isinstance(existing, PIIRedactionFilter) for existing in handler.filters):
             handler.addFilter(PIIRedactionFilter())
 
+    from app.core.interview_paths import InterviewLogFilter
+
     for uv_logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         uv_logger = logging.getLogger(uv_logger_name)
+        if not any(isinstance(f, InterviewLogFilter) for f in uv_logger.filters):
+            uv_logger.addFilter(InterviewLogFilter())
         if uv_logger.handlers or uv_logger.propagate:
             if uv_logger.level == logging.NOTSET or uv_logger.level > log_level:
                 uv_logger.setLevel(log_level)

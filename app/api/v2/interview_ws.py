@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from app.api.v1.live_interviews import ConsentBody, DeviceBody
 from app.core.config import settings
+from app.core.rate_limiter import rate_limit_check
 from app.db.database import AsyncSessionLocal
 from app.services.ai_interview_service import AIInterviewService, require
 from app.services.interview_engine import frontend_origin
@@ -106,7 +107,8 @@ async def handle(ws, token, api):
             if isinstance(exc,HTTPException) and exc.status_code in (403,404,410):
                 await ws.close(code=1008)
                 return
-            await ws.send_json(dict(type="error",message=exc.detail if isinstance(exc,HTTPException) else "Invalid event"))
+            await ws.send_json(dict(type="error",status=exc.status_code if isinstance(exc, HTTPException) else 422,
+                                    message=exc.detail if isinstance(exc,HTTPException) else "Invalid event"))
     await ws.close(code=1000)
 
 
@@ -116,6 +118,7 @@ async def interview_websocket(websocket: WebSocket, token: str):
         await websocket.close(code=1008)
         return
     try:
+        await rate_limit_check("ai_interview_ws", websocket, limit=30, window_seconds=60)
         async with AsyncSessionLocal() as db:
             await handle(websocket,token,AIInterviewService(db))
     except WebSocketDisconnect:

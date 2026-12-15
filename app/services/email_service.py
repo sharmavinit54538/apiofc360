@@ -282,6 +282,9 @@ async def send_email(
             "to=%s subject=%r error=%s",
             to_email, subject, last_exc,
         )
+        # Private interview links grant access to the candidate session.
+        if "/ai-interview/" in html_content:
+            return False
         # Print plain-text version to console for easy dev debugging
         print(
             f"\n{'='*60}\n"

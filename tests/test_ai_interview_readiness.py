@@ -101,3 +101,50 @@ async def test_cleanup_rejects_unexpected_key_without_deleting_files():
     with pytest.raises((ValueError, RuntimeError)):
         await expire_recordings(db, apply=True)
     db.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_repeating_question_does_not_earn_credit():
+    llm = provider(score=10, evidence="React application", feedback="Great")
+    result = await engine.grade(llm, "Developer", QUESTION, QUESTION.question_text, False, "en")
+    assert result.score is None
+    llm.chat_full.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_grade_carries_evidence_from_answer_into_review():
+    llm = provider(score=8, feedback="Handles errors", evidence=RELEVANT)
+    result = await engine.grade(llm, "Developer", QUESTION, RELEVANT, False, "en")
+    options = llm.chat_full.await_args.kwargs["json_schema"]["properties"]["evidence"]["enum"]
+    assert options == ["", RELEVANT]
+    assert result.evidence == RELEVANT
+
+
+@pytest.mark.parametrize("path,secret", [
+    ("/api/v1/ai-interview/sessions/private-link/answer", "private-link"),
+    ("/api/v2/interview-ws/session/private-link", "private-link"),
+    ("/ai-interview/" + "x"*43, "x"*43),
+    ("/api/v1/ai-interview/results?page=1&search=Sensitive%20Name&limit=20", "Sensitive"),
+    ("/join?invitation_token=private-link", "private-link"),
+])
+def test_access_log_redacts_interview_data_and_preserves_uvicorn_args(path, secret):
+    import logging
+    from app.core.interview_paths import InterviewLogFilter
+    record = logging.LogRecord("uvicorn.access", logging.INFO, "", 1, '%s - "%s %s HTTP/%s" %d',
+                               ("localhost", "GET", path, "1.1", 200), None)
+    record.color_message = "WebSocket " + path
+    assert InterviewLogFilter().filter(record)
+    assert len(record.args) == 5 and record.args[-1] == 200
+    assert secret not in record.getMessage() + record.color_message
+    assert "[redacted]" in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_failed_dev_email_does_not_print_private_link(monkeypatch, capsys):
+    from app.services import email_service as mail
+    monkeypatch.setattr(mail, "settings", NS(ENVIRONMENT="local", DEBUG=True, is_production=False))
+    monkeypatch.setattr(mail, "_send_via_smtp", Mock(side_effect=OSError("test failure")))
+    delivered = await mail.send_email("user@example.invalid", "Invitation",
+                                      "<p>https://example.invalid/ai-interview/private-token</p>")
+    assert not delivered
+    assert "private-token" not in capsys.readouterr().out
