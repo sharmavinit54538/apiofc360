@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.api.billing import check_admin_or_manager
 from app.core.exceptions import AppException, DatabaseException
 from app.db.database import DatabaseUnavailableError, get_db_session
 from app.middleware.auth import get_current_user_claims
@@ -163,6 +164,7 @@ async def activate_subscription_for_company(
     else:
         subscription.plan = plan_dict["name"]
         subscription.access_status = "ACTIVE"
+        subscription.access_type = "FULL"
         subscription.payment_status = "PAID"
         subscription.access_source = "RAZORPAY_PAYMENT"
         subscription.access_granted_by = "System (Razorpay)"
@@ -264,7 +266,7 @@ async def _credit_capture(
         transaction.razorpay_order_id,
         float(transaction.total_amount if transaction.total_amount is not None else transaction.amount),
         transaction.currency,
-        employee_count=transaction.employee_count,
+        employee_count=max(transaction.employee_count or 0, metadata.get("included_employees") or 0),
     )
     transaction.razorpay_payment_id = payment["id"]
     transaction.status = PaymentStatus.CAPTURED.value
@@ -325,6 +327,7 @@ async def create_order(
     server-side, enforces duplicate-order prevention, reconciles ambiguous failures,
     and stores full transaction breakdown without activating the subscription prematurely.
     """
+    check_admin_or_manager(claims)
     co_id_str = claims.get("company_id")
     if not co_id_str:
         raise AppException(
@@ -361,12 +364,27 @@ async def create_order(
             plan_id=payload.plan_id,
             plan_code=payload.plan_code,
         )
+        if plan.is_custom:
+            raise AppException(
+                message="Please contact sales for a custom plan.",
+                status_code=400, code="CUSTOM_PLAN_REQUIRES_SALES",
+            )
         pricing = razorpay_service.calculate_pricing(
             plan,
             employee_count=payload.resolved_employee_count,
             billing_cycle=payload.billing_cycle,
         )
 
+        if payload.expected_amount_paise is not None and payload.expected_amount_paise != pricing.amount_paise:
+            raise AppException(
+                message="Pricing has changed. Refresh the page and review the new total before paying.",
+                status_code=409, code="PRICE_CHANGED",
+            )
+        if pricing.amount_paise > 2_147_483_647:  # payment_transactions.amount_paise is INTEGER
+            raise AppException(
+                message="Please contact sales for an order of this size.",
+                status_code=400, code="ORDER_AMOUNT_TOO_LARGE",
+            )
         raw_idem = (x_idempotency_key or payload.checkout_reference or "").strip()[:120]
         if raw_idem:
             existing_txn = (
@@ -389,13 +407,19 @@ async def create_order(
                     or existing_txn.billing_cycle != pricing.billing_cycle
                     or int(existing_txn.employee_count or pricing.employee_count) != pricing.employee_count
                     or existing_txn.amount_paise != pricing.amount_paise
+                    or existing_txn.gateway_mode != razorpay_service.detected_mode
                 ):
                     raise AppException(
                         message="Idempotency key already used for a different checkout configuration.",
                         status_code=status.HTTP_409_CONFLICT,
                         code="IDEMPOTENCY_KEY_CONFLICT",
                     )
-                if existing_txn.status in {PaymentStatus.CREATED.value, PaymentStatus.PENDING.value}:
+                if existing_txn.status != PaymentStatus.CREATED.value:
+                    raise AppException(
+                        message="This order has already been attempted. Check payment history.",
+                        status_code=409, code="CHECKOUT_ALREADY_ATTEMPTED",
+                    )
+                if existing_txn.status == PaymentStatus.CREATED.value:
                     logger.info(
                         "Returning existing idempotent Razorpay order %s for company=%s checkout_ref=%s",
                         existing_txn.razorpay_order_id,
@@ -446,9 +470,14 @@ async def create_order(
         notes=notes,
     )
     razorpay_order_id = str(order_data.get("id") or "").strip()
-    if not razorpay_order_id:
+    if (
+        not razorpay_order_id.startswith("order_")
+        or order_data.get("amount") != pricing.amount_paise
+        or order_data.get("currency") != pricing.currency
+        or order_data.get("receipt") != receipt
+    ):
         raise AppException(
-            message="Failed to retrieve order ID from payment gateway.",
+            message="Payment gateway order did not match the requested purchase.",
             status_code=status.HTTP_502_BAD_GATEWAY,
             code="RAZORPAY_INVALID_RESPONSE",
         )
@@ -502,7 +531,12 @@ async def create_order(
                     )
                 )
             ).scalar_one_or_none()
-            if winner is not None and winner.amount_paise == pricing.amount_paise and winner.plan_id == pricing.plan_id:
+            if (
+                winner is not None and winner.status == PaymentStatus.CREATED.value
+                and winner.amount_paise == pricing.amount_paise and winner.plan_id == pricing.plan_id
+                and winner.employee_count == pricing.employee_count and winner.billing_cycle == pricing.billing_cycle
+                and winner.gateway_mode == razorpay_service.detected_mode
+            ):
                 return APIResponse[CreateOrderResponseData](
                     success=True,
                     message="Razorpay payment order retrieved idempotently.",
@@ -581,7 +615,7 @@ async def verify_payment(
         raise AppException(message="This order does not belong to your organization.", status_code=403)
 
     if not razorpay_service.verify_payment_signature(
-        razorpay_order_id=payload.razorpay_order_id,
+        razorpay_order_id=transaction.razorpay_order_id,
         razorpay_payment_id=payload.razorpay_payment_id,
         razorpay_signature=payload.razorpay_signature,
     ):

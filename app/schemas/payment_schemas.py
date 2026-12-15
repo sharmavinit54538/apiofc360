@@ -44,6 +44,10 @@ def _parse_strict_employee_count(value: Any, field_name: str) -> Optional[int]:
 class CreateOrderPayload(BaseModel):
     """Payload to initiate a Razorpay payment order (all amounts calculated server-side)."""
 
+    expected_amount_paise: Optional[int] = Field(
+        default=None, strict=True, ge=100,
+        description="Total reviewed by the buyer. Used only to detect a price change.",
+    )
     plan_id: Optional[str] = Field(
         default=None,
         max_length=100,
