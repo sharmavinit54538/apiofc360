@@ -462,6 +462,9 @@ class EmployeeService:
             )
             company_obj = result.scalar_one_or_none()
             company_name = company_obj.name if company_obj else "Our Company"
+            if company_obj is not None:
+                from app.services.entitlement_service import assert_can_add_employees
+                await assert_can_add_employees(self.session, company_id, additional_count=1)
 
             # Check: personal_email unique globally
             personal_email = str(payload.personal_email).strip().lower()
