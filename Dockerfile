@@ -65,6 +65,9 @@ WORKDIR /app
 
 # Install ONLY runtime shared libraries (no compilers, no cmake, no dev headers)
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    espeak-ng \
+    libgomp1 \
     libpq5 \
     libgl1 \
     libglib2.0-0 \
@@ -85,11 +88,12 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 COPY . /app
 
 # Smoke test imports in the final runtime container and compile bytecode
-RUN python -c "import dlib, face_recognition, face_recognition_models, cv2, numpy, fastapi; from greenlet import getcurrent; assert face_recognition.face_locations is not None; print('[Runtime] Smoke test PASSED: All biometrics, web modules, and greenlet load cleanly.')"
+RUN python -c "import dlib, face_recognition, face_recognition_models, cv2, numpy, fastapi, faster_whisper; from greenlet import getcurrent; assert face_recognition.face_locations is not None; print('[Runtime] Smoke test PASSED: All biometrics, web modules, and greenlet load cleanly.')"
 RUN python -m compileall app
 
 # Create non-root system user and ensure application files are owned by appuser
 RUN useradd -m -u 10001 appuser && \
+    install -d -m 0700 -o appuser -g appuser /var/lib/ofc360/interview-media && \
     mkdir -p /app/uploads && \
     chown -R appuser:appuser /app
 

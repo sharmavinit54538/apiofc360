@@ -62,6 +62,7 @@ try:
             "app.workers.jd_generation_tasks",
             "app.workers.announcement_tasks",
             "app.workers.roster_tasks",
+            "app.workers.interview_tasks",
         ],
     )
 
@@ -134,6 +135,10 @@ try:
         },
         task_default_queue="default",
         beat_schedule={
+            "expire-ai-interview-recordings": {
+                "task": "app.workers.interview_tasks.expire_recordings",
+                "schedule": 3600.0,
+            },
             "execute-durable-automation": {
                 "task": "app.workers.automation_tasks.drain",
                 "schedule": 15.0,
@@ -205,6 +210,7 @@ def check_celery_broker_connectivity(timeout_seconds: float = 2.0) -> dict[str, 
             ssl_opts = _redis_ssl_options(str(broker_url)) or {}
             client = sync_redis.Redis.from_url(
                 str(broker_url),
+                protocol=2,
                 socket_connect_timeout=min(float(timeout_seconds), 1.5),
                 socket_timeout=min(float(timeout_seconds), 1.5),
                 **ssl_opts,

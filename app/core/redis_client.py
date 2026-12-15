@@ -52,6 +52,7 @@ class RedisClient:
             import redis.asyncio as aioredis  # type: ignore
             self._redis = aioredis.from_url(
                 self._url,
+                protocol=2,  # Also works with local Redis versions predating HELLO.
                 decode_responses=True,
                 socket_connect_timeout=5.0,
                 socket_timeout=5.0,

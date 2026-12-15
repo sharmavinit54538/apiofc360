@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import uuid
 
 from sqlalchemy import (
-    DateTime, ForeignKey, Index, Integer, String, Text, func, text, JSON, Boolean, Enum
+    DateTime, ForeignKey, Index, Integer, String, Text, func, text, JSON, Boolean, Enum as DBEnum
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -67,8 +67,8 @@ class InterviewRecording(Base):
     job_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False)
 
     # Recording details
-    media_type: Mapped[MediaType] = mapped_column(Enum("AUDIO", "VIDEO", "SCREEN", "COMBINED", name="mediatype", native_enum=False), nullable=False, default=MediaType.AUDIO)
-    status: Mapped[RecordingStatus] = mapped_column(Enum("PENDING", "RECORDING", "PROCESSING", "COMPLETED", "FAILED", "EXPIRED", "DELETED", name="recordingstatus", native_enum=False), nullable=False, default=RecordingStatus.PENDING)
+    media_type: Mapped[MediaType] = mapped_column(DBEnum("AUDIO", "VIDEO", "SCREEN", "COMBINED", name="mediatype", native_enum=False), nullable=False, default=MediaType.AUDIO)
+    status: Mapped[RecordingStatus] = mapped_column(DBEnum("PENDING", "RECORDING", "PROCESSING", "COMPLETED", "FAILED", "EXPIRED", "DELETED", name="recordingstatus", native_enum=False), nullable=False, default=RecordingStatus.PENDING)
     format: Mapped[str] = mapped_column(String(20), nullable=False)  # mp4, webm, wav, mp3
     codec: Mapped[str | None] = mapped_column(String(50), nullable=True)  # vp8, vp9, h264, opus, etc.
     
@@ -181,7 +181,7 @@ class RecordingAccessLog(Base):
     accessed_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     
     # Access details
-    action: Mapped[RecordingAction] = mapped_column(Enum("VIEW", "DOWNLOAD", "STREAM", "DELETE", "SHARE", name="recordingaction", native_enum=False), nullable=False)
+    action: Mapped[RecordingAction] = mapped_column(DBEnum("VIEW", "DOWNLOAD", "STREAM", "DELETE", "SHARE", name="recordingaction", native_enum=False), nullable=False)
     ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(Text, nullable=True)
     access_method: Mapped[str | None] = mapped_column(String(50), nullable=True)  # DIRECT_URL, SIGNED_URL, CDN, API

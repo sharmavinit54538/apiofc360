@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from app.core.interview_paths import log_path
 
 from app.middleware.request_id import get_current_request_id
 
@@ -20,6 +21,7 @@ def _log_request(
     request_id: str,
 ) -> None:
     """Emit structured request access and latency log to the application logger."""
+    path = log_path(path)
     is_quiet = path in _QUIET_PATHS or method == "OPTIONS"
 
     if elapsed_ms > 500:

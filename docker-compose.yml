@@ -83,6 +83,8 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
+      - INTERVIEW_WHISPER_DIR=/opt/models/whisper
+      - INTERVIEW_MEDIA_DIR=/var/lib/ofc360/interview-media
       - RUN_MIGRATIONS=false
       - USE_CELERY=true
       - ENVIRONMENT=${ENVIRONMENT:-local}
@@ -97,6 +99,11 @@ services:
         condition: service_healthy
     volumes:
       - uploads_data:/app/uploads
+      - interview_media:/var/lib/ofc360/interview-media
+      - type: bind
+        source: ${INTERVIEW_WHISPER_DIR:-./models/whisper-small}
+        target: /opt/models/whisper
+        read_only: true
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--max-time", "5", "http://127.0.0.1:8000/health/ready"]
       interval: 30s
@@ -106,16 +113,17 @@ services:
     deploy:
       resources:
         limits:
-          memory: 768M
+          memory: ${OFC360_API_MEMORY:-2048M}
 
   # Celery Background Worker
   celery_worker:
-    image: apiofc360-app:latest
+    image: ${OFC360_API_IMAGE:-apiofc360-app:latest}
     container_name: ofc360_celery_worker
     restart: always
     init: true
     command: celery -A app.workers.celery_app worker -Q default,resume_parsing,notifications --concurrency=1 --max-tasks-per-child=50 --loglevel=info
     environment:
+      - INTERVIEW_MEDIA_DIR=/var/lib/ofc360/interview-media
       - RUN_MIGRATIONS=false
       - USE_CELERY=true
       - ENVIRONMENT=${ENVIRONMENT:-local}
@@ -132,6 +140,7 @@ services:
         condition: service_started
     volumes:
       - uploads_data:/app/uploads
+      - interview_media:/var/lib/ofc360/interview-media
     healthcheck:
       test: ["CMD-SHELL", "celery -A app.workers.celery_app inspect ping -d celery@$$HOSTNAME"]
       interval: 30s
@@ -176,7 +185,7 @@ services:
 
   # Celery Beat Scheduler
   celery_beat:
-    image: apiofc360-app:latest
+    image: ${OFC360_API_IMAGE:-apiofc360-app:latest}
     container_name: ofc360_celery_beat
     restart: always
     init: true
@@ -213,3 +222,4 @@ volumes:
   redis_data:
   ollama_data:
   uploads_data:
+  interview_media:

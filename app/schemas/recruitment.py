@@ -1113,6 +1113,8 @@ class InterviewJoinResponse(BaseModel):
 
 
 class InterviewResponse(BaseModel):
+    booking_url: str | None = None
+    email_sent: bool = False
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID

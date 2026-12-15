@@ -3,7 +3,7 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Form, Query, status
+from fastapi import Body, HTTPException, APIRouter, Depends, Form, Query, status
 from app.core.exceptions import AppException
 
 from app.core.rbac import require_tenant_admin
@@ -30,14 +30,22 @@ async def send_interview(
     id: uuid.UUID,
     claims: Annotated[dict, Depends(require_tenant_admin)],
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
-    round_names: list[str] = Query(..., description="Order list of round names, e.g. Technical Round 1, System Design, HR"),
+    round_names: list[str] | None = Query(None),
+    body: dict | None = Body(None),
 ) -> APIResponse[InterviewResponse]:
     """Create interview record, configured rounds, and send invitation email. Admin and HR only."""
-    user_id = uuid.UUID(claims["sub"])
-    interview = await service.initiate_interview(user_id, id, round_names)
+    from app.services.ai_interview_service import tenant
+    company_id, user_id = tenant(claims)
+    names = round_names or (body or {}).get("round_names")
+    if isinstance(names, str):
+        names = [names]
+    if (not isinstance(names, list) or not 1 <= len(names) <= 10 or
+            not all(isinstance(n,str) and 1 <= len(n.strip()) <= 100 for n in names)):
+        raise HTTPException(422,"Supply one to ten round names")
+    interview = await service.initiate_interview(user_id, id, [n.strip() for n in names], company_id)
     return APIResponse[InterviewResponse](
         success=True,
-        message="Interview invitation sent and rounds initialized.",
+        message="Invitation sent." if interview.email_sent else "Interview created. Copy the booking URL.",
         data=interview,
         errors=None,
     )
@@ -259,3 +267,59 @@ async def start_interview_session(
         data=result,
         errors=None,
     )
+
+
+# Public scheduling and AI are separate invitation types.
+from datetime import datetime, timedelta, timezone
+from pydantic import BaseModel
+from app.models.recruitment import InterviewSchedule, Interview, InterviewRound, Application, Job
+from app.models.company import Company
+from app.services.ai_interview_service import AIInterviewService, now, require
+
+
+class BookingBody(BaseModel):
+    slot_id: str | None = None
+    start_time: datetime | None = None
+    timezone: str | None = None
+
+
+async def _booking(token, service, body=None):
+    api = AIInterviewService(service.session)
+    schedule = await api.one(InterviewSchedule, invitation_token=token, lock=body is not None)
+    require(schedule.invitation_expires_at and schedule.invitation_expires_at>now(), "Booking expired",410)
+    parent = await api.one(Interview, id=schedule.interview_id)
+    require(parent.company_id and parent.status not in {"COMPLETED","CANCELLED","REJECTED"}, "Interview closed",410)
+    rnd = await api.one(InterviewRound,id=schedule.round_id,interview_id=parent.id)
+    app = await api.one(Application,id=parent.application_id,company_id=parent.company_id)
+    company = await api.one(Company,id=parent.company_id)
+    job = await api.one(Job,id=app.job_id,company_id=parent.company_id)
+    start = datetime.combine(schedule.interview_date, schedule.interview_time,
+                             tzinfo=timezone(timedelta(hours=5,minutes=30)))
+    slot = dict(id=str(schedule.id),slot_id=str(schedule.id),start_time=start.isoformat(),
+                end_time=(start+timedelta(minutes=45)).isoformat(),timezone="Asia/Kolkata",
+                meeting_url=schedule.meeting_url,office_address=schedule.office_address)
+    if body is not None:
+        require(body.slot_id or body.start_time,"Select an offered slot",422)
+        require((not body.slot_id or body.slot_id==str(schedule.id))
+                and (not body.start_time or body.start_time==start), "Slot unavailable",409)
+        if not schedule.invitation_used_at:
+            require(start>now(), "Slot passed. Please contact HR.",409)
+            schedule.invitation_used_at=now()
+            await service.session.commit()
+    booked = bool(schedule.invitation_used_at)
+    return {"success": True, "data":dict(candidate_name=f"{app.first_name} {app.last_name}",
+        job_title=job.title,company_name=company.name,round_name=rnd.round_name,mode=schedule.mode,duration_minutes=45,
+        status="BOOKED" if booked else "PENDING" if start>now() else "EXPIRED",
+        available_slots=[] if booked or start<=now() else [slot], booked_slot=slot if booked else None)}
+
+
+@router.get("/interview-booking/{token}")
+async def booking(token: str, service: Annotated[RecruitmentService, Depends(get_recruitment_service)]):
+    return await _booking(token, service)
+
+
+@router.post("/interview-booking/{token}/confirm")
+@router.post("/interview-booking/{token}/book")
+async def confirm_booking(token: str, body: BookingBody,
+                          service: Annotated[RecruitmentService, Depends(get_recruitment_service)]):
+    return await _booking(token, service, body)

@@ -419,6 +419,7 @@ class RecruitmentRepository:
                 and_(
                     InterviewSchedule.interview_date == check_date,
                     InterviewSchedule.interview_time == check_time,
+                    InterviewSchedule.invitation_used_at.is_not(None),
                 )
             )
         )
@@ -432,6 +433,7 @@ class RecruitmentRepository:
                     InterviewSchedule.round_id == round_id,
                     InterviewSchedule.interview_date == check_date,
                     InterviewSchedule.interview_time == check_time,
+                    InterviewSchedule.invitation_used_at.is_not(None),
                 )
             )
         )
@@ -442,7 +444,7 @@ class RecruitmentRepository:
         result = await self.session.execute(
             select(InterviewSchedule).where(
                 InterviewSchedule.invitation_token == token
-            ).options(
+            ).with_for_update().options(
                 selectinload(InterviewSchedule.interview),
                 selectinload(InterviewSchedule.round),
             )

@@ -11,6 +11,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import require_admin_or_manager
+from app.services.ai_interview_service import tenant
+from app.models.recruitment import Application
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.schemas.auth import APIResponse
@@ -81,15 +83,19 @@ async def generate_interview_questions(
     from app.models.ai_recruitment import AIResumeDocument, AIRecruitmentInterviewSession
     from app.models.recruitment import Job
 
+    cid, _ = tenant(claims)
     # Load resume and job
     doc_res = await db.execute(
-        select(AIResumeDocument).where(AIResumeDocument.id == body.resume_document_id)
+        select(AIResumeDocument).join(Application, Application.id==AIResumeDocument.application_id).where(
+            AIResumeDocument.id == body.resume_document_id, AIResumeDocument.company_id==cid,
+            Application.company_id==cid, Application.job_id==body.job_id,
+            Application.candidate_id==AIResumeDocument.candidate_id)
     )
     doc = doc_res.scalar_one_or_none()
     if not doc or doc.parse_status != "COMPLETED":
         raise HTTPException(status_code=404, detail="Parsed resume document not found")
 
-    job_res = await db.execute(select(Job).where(Job.id == body.job_id, Job.is_deleted == False))
+    job_res = await db.execute(select(Job).where(Job.id == body.job_id, Job.company_id==cid, Job.is_deleted == False))
     job = job_res.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -107,7 +113,7 @@ async def generate_interview_questions(
 
     # Create session record
     session = AIRecruitmentInterviewSession(
-        application_id=doc.application_id or uuid.uuid4(),
+        application_id=doc.application_id,
         job_id=body.job_id,
         interview_type="TEXT",
         difficulty=body.difficulty,
@@ -149,7 +155,10 @@ async def submit_and_evaluate(
     from datetime import datetime, timezone
 
     session_res = await db.execute(
-        select(AIRecruitmentInterviewSession).where(AIRecruitmentInterviewSession.id == body.session_id)
+        select(AIRecruitmentInterviewSession).join(Application,
+            Application.id==AIRecruitmentInterviewSession.application_id).where(
+            AIRecruitmentInterviewSession.id == body.session_id, Application.company_id==tenant(claims)[0],
+            Application.job_id==AIRecruitmentInterviewSession.job_id)
     )
     session_rec = session_res.scalar_one_or_none()
     if not session_rec:
@@ -159,6 +168,8 @@ async def submit_and_evaluate(
     if not raw_questions:
         raise HTTPException(status_code=422, detail="No questions found in session")
 
+    if session_rec.status=="COMPLETED" or len(body.answers)!=len(raw_questions):
+        raise HTTPException(409, "Provide one answer per question for an open session")
     # Reconstruct question objects
     questions = [
         InterviewQuestion(
@@ -258,7 +269,10 @@ async def get_interview_session(
     from app.models.ai_recruitment import AIRecruitmentInterviewSession
 
     result = await db.execute(
-        select(AIRecruitmentInterviewSession).where(AIRecruitmentInterviewSession.id == session_id)
+        select(AIRecruitmentInterviewSession).join(Application,
+            Application.id==AIRecruitmentInterviewSession.application_id).where(
+            AIRecruitmentInterviewSession.id == session_id, Application.company_id==tenant(claims)[0],
+            Application.job_id==AIRecruitmentInterviewSession.job_id)
     )
     session = result.scalar_one_or_none()
     if not session:

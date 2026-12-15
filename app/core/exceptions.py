@@ -19,6 +19,7 @@ from sqlalchemy.exc import (
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.field_encryption import FieldEncryptionError
+from app.core.interview_paths import log_path
 from app.db.database import DatabaseUnavailableError, _sanitize_db_error
 
 logger = logging.getLogger(__name__)
@@ -257,7 +258,7 @@ async def app_exception_handler(request: Request, exc: AppException) -> JSONResp
     user_id, role = _extract_user_and_role(request)
 
     req_id = _resolve_request_id(request)
-    log_msg = f"AppException on {request.method} {request.url.path} | RequestID: {req_id} | User: {user_id} | Role: {role} | Status: {exc.status_code} | Msg: {exc.message}"
+    log_msg = f"AppException on {request.method} {log_path(request.url.path)} | RequestID: {req_id} | User: {user_id} | Role: {role} | Status: {exc.status_code} | Msg: {exc.message}"
     if exc.status_code >= status.HTTP_500_INTERNAL_SERVER_ERROR:
         logger.error(log_msg)
     elif exc.status_code in (401, 403, 404):
@@ -380,7 +381,7 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
     logger.warning(
         "422 Validation error | %s %s | user=%s | role=%s | errors=%d | body=%s | details=%s",
         request.method,
-        request.url.path,
+        log_path(request.url.path),
         user_id,
         role,
         len(errors),
@@ -424,7 +425,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
     user_id, role = _extract_user_and_role(request)
 
     req_id = _resolve_request_id(request)
-    log_msg = f"HTTPException on {request.method} {request.url.path} | RequestID: {req_id} | User: {user_id} | Role: {role} | Status: {status_code} | Msg: {message}"
+    log_msg = f"HTTPException on {request.method} {log_path(request.url.path)} | RequestID: {req_id} | User: {user_id} | Role: {role} | Status: {status_code} | Msg: {message}"
     if status_code >= status.HTTP_500_INTERNAL_SERVER_ERROR:
         logger.error(log_msg)
     elif status_code in (401, 403, 404):
@@ -537,7 +538,7 @@ async def field_encryption_exception_handler(request: Request, exc: FieldEncrypt
     logger.error(
         "Field encryption error on %s %s | User: %s | Role: %s | error=%s",
         request.method,
-        request.url.path,
+        log_path(request.url.path),
         user_id,
         role,
         str(exc),
@@ -586,7 +587,7 @@ async def database_exception_handler(request: Request, exc: Exception) -> JSONRe
     logger.error(
         "Database error on %s %s | RequestID: %s | User: %s | Role: %s | Type: %s | Detail: %s",
         request.method,
-        request.url.path,
+        log_path(request.url.path),
         req_id,
         user_id,
         role,
@@ -617,7 +618,7 @@ async def database_exception_handler(request: Request, exc: Exception) -> JSONRe
                 logger.critical(
                     "Database schema mismatch detected on %s %s (sqlstate=%s, request_id=%s). Verify Alembic migrations are at head.",
                     request.method,
-                    request.url.path,
+                    log_path(request.url.path),
                     sqlstate,
                     req_id,
                 )
@@ -643,7 +644,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     logger.exception(
         "Unhandled error on %s %s | RequestID: %s | User: %s | Role: %s",
         request.method,
-        request.url.path,
+        log_path(request.url.path),
         req_id,
         user_id,
         role,
