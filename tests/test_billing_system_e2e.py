@@ -390,6 +390,18 @@ async def e2e_env(monkeypatch):
             is_active=True,
             is_verified=True,
         )
+        mgr_a = User(
+            id=uuid.uuid4(),
+            company_id=co_a_id,
+            name="Manager Alpha",
+            email=f"mgra_{suffix}@alpha.test",
+            phone=mk_phone(6),
+            password_hash="x",
+            role=UserRole.MANAGER,
+            account_status="ACTIVE",
+            is_active=True,
+            is_verified=True,
+        )
         emp_a = User(
             id=uuid.uuid4(),
             company_id=co_a_id,
@@ -432,7 +444,7 @@ async def e2e_env(monkeypatch):
             )
             s.add(existing_sa)
 
-        s.add_all([hr_a, exec_a, it_a, emp_a, hr_b])
+        s.add_all([hr_a, exec_a, it_a, mgr_a, emp_a, hr_b])
 
         coupon = BillingCoupon(
             code=f"SAVE20_{suffix}".upper(),
@@ -448,16 +460,15 @@ async def e2e_env(monkeypatch):
 
     def tok(user: User) -> str:
         role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
-        return create_access_token(
-            str(user.id),
-            claims={
-                "role": role_val,
-                "permissions": (["billing:manage"] if user in (hr_a, hr_b) else
-                                ["billing:refund"] if user == existing_sa else []),
-                "company_id": str(user.company_id) if user.company_id else None,
-                "email": user.email,
-            },
-        )
+        # Match production TokenService: tenant tokens carry role + company_id with no extra permissions array.
+        claims: Dict[str, Any] = {
+            "role": role_val,
+            "company_id": str(user.company_id) if user.company_id else None,
+            "email": user.email,
+        }
+        if user == existing_sa:
+            claims["permissions"] = ["billing:refund"]
+        return create_access_token(str(user.id), claims=claims)
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -472,14 +483,37 @@ async def e2e_env(monkeypatch):
                 "hr_a": tok(hr_a),
                 "exec_a": tok(exec_a),
                 "it_a": tok(it_a),
+                "mgr_a": tok(mgr_a),
                 "emp_a": tok(emp_a),
                 "hr_b": tok(hr_b),
                 "super_admin": tok(existing_sa),
             },
-            "users": {"hr_a": hr_a, "exec_a": exec_a, "it_a": it_a, "emp_a": emp_a, "hr_b": hr_b, "sa": existing_sa},
+            "users": {"hr_a": hr_a, "exec_a": exec_a, "it_a": it_a, "mgr_a": mgr_a, "emp_a": emp_a, "hr_b": hr_b, "sa": existing_sa},
         }
 
     app.dependency_overrides.clear()
+    # Mark any FakeRazorpayGateway subscriptions/orders from this test org inactive so reruns stay isolated
+    async with SessionMaker() as cleanup_session:
+        subs = (
+            await cleanup_session.execute(
+                select(BillingSubscription).where(
+                    BillingSubscription.company_id.in_([co_a_id, co_b_id]),
+                )
+            )
+        ).scalars().all()
+        for s_row in subs:
+            s_row.status = BillingSubscriptionStatus.CANCELLED.value
+        orders = (
+            await cleanup_session.execute(
+                select(BillingPayment).where(
+                    BillingPayment.company_id.in_([co_a_id, co_b_id]),
+                    BillingPayment.status.in_([BillingPaymentStatus.CREATED.value, BillingPaymentStatus.AUTHORIZED.value]),
+                )
+            )
+        ).scalars().all()
+        for p_row in orders:
+            p_row.status = BillingPaymentStatus.FAILED.value
+        await cleanup_session.commit()
     await engine.dispose()
 
 
@@ -492,13 +526,19 @@ async def test_01_rbac_and_settings_security_fixes(e2e_env):
     client: httpx.AsyncClient = e2e_env["client"]
     tokens = e2e_env["tokens"]
 
-    # Unauthorized roles (IT Admin & Employee) strictly blocked from all billing endpoints
-    for role_key in ("it_a", "emp_a"):
+    # Unauthorized roles (Manager, IT Admin & Employee) strictly blocked from all billing endpoints
+    dummy_uuid = str(uuid.uuid4())
+    for role_key in ("mgr_a", "it_a", "emp_a"):
         hdr = _auth(tokens[role_key])
         assert (await client.get("/api/v1/billing/subscription", headers=hdr)).status_code == 403
         assert (await client.get("/api/v1/billing/payments", headers=hdr)).status_code == 403
         assert (await client.get("/api/v1/billing/invoices", headers=hdr)).status_code == 403
-        assert (await client.get("/api/v1/settings/billing", headers=hdr)).status_code == 403
+        assert (await client.get("/api/v1/billing/profile", headers=hdr)).status_code == 403
+        assert (await client.patch("/api/v1/billing/profile", headers=hdr, json={"legal_name": "Nope"})).status_code == 403
+        assert (await client.get("/api/v1/billing/payment-methods", headers=hdr)).status_code == 403
+        assert (await client.get("/api/v1/billing/refunds", headers=hdr)).status_code == 403
+        assert (await client.post("/api/v1/billing/refunds/request", headers=hdr, json={"payment_id": dummy_uuid, "reason": "Unauthorized refund request"})).status_code == 403
+        assert (await client.post("/api/v1/billing/checkout/quote", headers=hdr, json={"plan_code": "starter_hr", "billing_cycle": "monthly"})).status_code == 403
         assert (
             await client.post(
                 "/api/v1/billing/checkout/order",
@@ -506,7 +546,15 @@ async def test_01_rbac_and_settings_security_fixes(e2e_env):
                 json={"plan_code": "starter_hr", "billing_cycle": "monthly"},
             )
         ).status_code == 403
+        assert (await client.post("/api/v1/billing/trial/start", headers=hdr, json={"plan_code": "starter_hr"})).status_code == 403
+        assert (await client.post("/api/v1/billing/subscription/cancel", headers=hdr, json={"immediate": False})).status_code == 403
+        assert (await client.post("/api/v1/billing/subscription/change-plan", headers=hdr, json={"target_plan_code": "business_hr", "billing_cycle": "monthly"})).status_code == 403
+        assert (await client.get("/api/v1/settings/billing", headers=hdr)).status_code == 403
+        assert (await client.put("/api/v1/settings/billing", headers=hdr, json={"planName": "Enterprise"})).status_code == 403
         assert (await client.get("/api/v1/super-admin/billing/overview", headers=hdr)).status_code == 403
+        # Normal non-billing endpoints keep working cleanly for Manager, IT Admin, and Employee
+        assert (await client.get("/api/v1/settings/notifications", headers=hdr)).status_code == 200
+        assert (await client.get("/api/v1/settings/mfa/status", headers=hdr)).status_code == 200
 
     # Allowed company roles (hr_admin & executive) can read subscription & plans, no mocked Enterprise AI Tier
     for role_key in ("hr_a", "exec_a"):
@@ -1065,3 +1113,115 @@ async def test_08_retry_counter_survives_worker_rollback(e2e_env):
         await retry_due_webhook_events(session)
         event = await session.get(BillingWebhookEvent, eid)
         assert event.status == "DEAD_LETTER" and event.attempt_count == 2
+
+
+@pytest.mark.asyncio
+async def test_09_hr_admin_refund_requests_cancel_resume_and_audit_logs(e2e_env):
+    client: httpx.AsyncClient = e2e_env["client"]
+    gateway: FakeRazorpayGateway = e2e_env["gateway"]
+    SessionMaker = e2e_env["SessionMaker"]
+    tokens = e2e_env["tokens"]
+    users = e2e_env["users"]
+    co_a = e2e_env["co_a"]
+    hdr_a = _auth(tokens["hr_a"])
+    hdr_b = _auth(tokens["hr_b"])
+
+    # Create and verify payment as HR Admin (using standard HR Admin JWT without permissions array)
+    ord_res = await client.post(
+        "/api/v1/billing/checkout/order",
+        headers=hdr_a,
+        json={"plan_code": "starter_hr", "billing_cycle": "monthly", "employee_count": 50},
+    )
+    assert ord_res.status_code == 200
+    order = ord_res.json()["data"]
+    pid = f"pay_aud_{uuid.uuid4().hex[:10]}"
+    gateway.register_payment(payment_id=pid, order_id=order["razorpay_order_id"], amount_paise=order["amount_paise"])
+    ver = await client.post(
+        "/api/v1/billing/payments/verify",
+        headers=hdr_a,
+        json={
+            "razorpay_order_id": order["razorpay_order_id"],
+            "razorpay_payment_id": pid,
+            "razorpay_signature": _sign_order_payment(order["razorpay_order_id"], pid),
+        },
+    )
+    assert ver.status_code == 200
+    pay_uuid = ver.json()["data"]["payment_id"]
+
+    # HR Admin can view payment methods and request refund subject to backend policy
+    pm_res = await client.get("/api/v1/billing/payment-methods", headers=hdr_a)
+    assert pm_res.status_code == 200
+
+    # Cross-tenant refund request is rejected with 403 or 404 (RLS)
+    assert (
+        await client.post(
+            "/api/v1/billing/refunds/request",
+            headers=hdr_b,
+            json={"payment_id": pay_uuid, "reason": "Cross tenant probe"},
+        )
+    ).status_code in (403, 404)
+
+    # Restricted roles & read-only executive cannot request refunds
+    for denied in ("mgr_a", "emp_a", "it_a", "exec_a"):
+        assert (
+            await client.post(
+                "/api/v1/billing/refunds/request",
+                headers=_auth(tokens[denied]),
+                json={"payment_id": pay_uuid, "reason": "Unauthorized role request"},
+            )
+        ).status_code == 403
+
+    # Over-refund request blocked
+    assert (
+        await client.post(
+            "/api/v1/billing/refunds/request",
+            headers=hdr_a,
+            json={"payment_id": pay_uuid, "amount_paise": order["amount_paise"] + 500, "reason": "Too much"},
+        )
+    ).status_code == 409
+
+    # Valid HR Admin refund request succeeds idempotently in REQUESTED state
+    rf_key = f"req_{uuid.uuid4().hex[:8]}"
+    rf_req = await client.post(
+        "/api/v1/billing/refunds/request",
+        headers=hdr_a,
+        json={"payment_id": pay_uuid, "amount_paise": 50000, "reason": "Seat downgrade adjustment", "idempotency_key": rf_key},
+    )
+    assert rf_req.status_code == 200
+    assert rf_req.json()["data"]["status"] == "REQUESTED"
+    rf_dup = await client.post(
+        "/api/v1/billing/refunds/request",
+        headers=hdr_a,
+        json={"payment_id": pay_uuid, "amount_paise": 50000, "reason": "Seat downgrade adjustment", "idempotency_key": rf_key},
+    )
+    assert rf_dup.status_code == 200
+    assert rf_dup.json()["data"]["id"] == rf_req.json()["data"]["id"]
+
+    rf_list = await client.get("/api/v1/billing/refunds", headers=hdr_a)
+    assert rf_list.status_code == 200
+    assert any(r["id"] == rf_req.json()["data"]["id"] for r in rf_list.json()["data"])
+
+    # HR Admin cancel & resume cycle
+    can_res = await client.post("/api/v1/billing/subscription/cancel", headers=hdr_a, json={"immediate": False, "reason": "Budget pause"})
+    assert can_res.status_code == 200
+    assert can_res.json()["data"]["cancel_at_period_end"] is True
+    res_res = await client.post("/api/v1/billing/subscription/resume", headers=hdr_a)
+    assert res_res.status_code == 200
+    assert res_res.json()["data"]["cancel_at_period_end"] is False
+
+    # Every financial operation recorded complete audit metadata (user ID, company ID, role, action, timestamp)
+    async with SessionMaker() as s:
+        logs = (
+            await s.execute(
+                select(BillingAuditLog).where(
+                    BillingAuditLog.company_id == co_a,
+                    BillingAuditLog.actor_user_id == users["hr_a"].id,
+                )
+            )
+        ).scalars().all()
+        actions = {log.action for log in logs}
+        assert {"CHECKOUT_ORDER_CREATED", "PAYMENT_CAPTURED", "REFUND_REQUESTED", "SUBSCRIPTION_CANCELLED", "SUBSCRIPTION_RESUMED"}.issubset(actions)
+        for log in logs:
+            assert log.actor_role == "hr_admin"
+            assert log.company_id == co_a
+            assert log.created_at is not None

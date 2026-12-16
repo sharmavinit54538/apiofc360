@@ -756,6 +756,8 @@ async def create_checkout_order(
     checkout_reference: Optional[str] = None,
     idempotency_key: Optional[str] = None,
     apply_proration: bool = False,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a server-authoritative checkout session, Razorpay order, and pending ledger rows."""
     if not settings.BILLING_ENABLED:
@@ -920,7 +922,16 @@ async def create_checkout_order(
     await session.commit()
     rzp_order = await razorpay_service.create_order_async(
         amount_paise=chk_session.total_amount_paise, currency=chk_session.currency, receipt=receipt, notes=notes)
-    return await attach_order(session, session_uuid, rzp_order, user_id, actor_role, actor_email)
+    return await attach_order(
+        session,
+        session_uuid,
+        rzp_order,
+        user_id,
+        actor_role,
+        actor_email,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
 
 
 async def find_pending_checkout(session, company_id, mode):
@@ -943,7 +954,17 @@ async def recover_open_order(session, chk):
     return False
 
 
-async def attach_order(session, session_uuid, rzp_order, user_id, actor_role, actor_email):
+async def attach_order(
+    session: AsyncSession,
+    session_uuid: uuid.UUID,
+    rzp_order: Dict[str, Any],
+    user_id: Optional[uuid.UUID],
+    actor_role: Optional[str],
+    actor_email: Optional[str],
+    *,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
+):
     chk_session = await session.get(BillingCheckoutSession, session_uuid, with_for_update=True, populate_existing=True)
     company_id, mode = chk_session.company_id, chk_session.gateway_mode
     company = await session.get(Company, company_id)
@@ -1003,6 +1024,8 @@ async def attach_order(session, session_uuid, rzp_order, user_id, actor_role, ac
         actor_email=actor_email,
         after_state={"razorpay_order_id": rzp_order_id, "amount_paise": chk_session.total_amount_paise, "plan_code": plan.code},
         gateway_mode=mode,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     await session.commit()
     return _serialize_checkout_order_response(chk_session, order_row, payment_row, plan, company)
@@ -1309,6 +1332,10 @@ async def finalize_captured_payment(
     source: str,
     razorpay_signature: Optional[str] = None,
     actor_user_id: Optional[uuid.UUID] = None,
+    actor_role: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
     event_time: Any = None,
 ) -> Tuple[bool, BillingPayment, Optional[BillingSubscription], Optional[BillingInvoice]]:
     """Idempotently credit a captured Razorpay payment and activate entitlements."""
@@ -1442,6 +1469,8 @@ async def finalize_captured_payment(
         resource_type="billing_payment",
         resource_id=str(payment.id),
         actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        actor_email=actor_email,
         after_state={
             "razorpay_payment_id": rzp_payment_id,
             "amount_paise": payment.amount_paise,
@@ -1450,6 +1479,8 @@ async def finalize_captured_payment(
             "source": source,
         },
         gateway_mode=payment.gateway_mode,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
 
     # Dispatch notifications (never fails financial transaction)
@@ -1503,6 +1534,10 @@ async def verify_checkout_payment(
     razorpay_payment_id: str,
     razorpay_signature: str,
     actor_user_id: Optional[uuid.UUID] = None,
+    actor_role: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
     auto_capture_authorized: bool = False,
 ) -> Dict[str, Any]:
     """Cryptographically verify order payment signature + live Razorpay payment state."""
@@ -1535,6 +1570,20 @@ async def verify_checkout_payment(
                 error_description="HMAC-SHA256 signature verification failed.",
                 source="verify_api",
             )
+        )
+        await record_billing_audit(
+            session,
+            company_id=company_id,
+            action="PAYMENT_VERIFICATION_FAILED",
+            resource_type="billing_payment",
+            resource_id=str(payment.id),
+            actor_user_id=actor_user_id,
+            actor_role=actor_role,
+            actor_email=actor_email,
+            after_state={"razorpay_order_id": razorpay_order_id, "razorpay_payment_id": razorpay_payment_id, "reason": "INVALID_SIGNATURE"},
+            gateway_mode=payment.gateway_mode,
+            ip_address=ip_address,
+            user_agent=user_agent,
         )
         await session.commit()
         raise AppException(message="Payment verification failed: Invalid signature.", status_code=400, code="INVALID_PAYMENT_SIGNATURE")
@@ -1635,6 +1684,10 @@ async def verify_checkout_payment(
         source="verify_api",
         razorpay_signature=razorpay_signature,
         actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        actor_email=actor_email,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     session.add(
         BillingPaymentAttempt(
@@ -1712,6 +1765,10 @@ async def start_free_trial(
     company_id: uuid.UUID,
     plan_code: Optional[str] = None,
     actor_user_id: Optional[uuid.UUID] = None,
+    actor_role: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
 ) -> BillingSubscription:
     """Provision an organization's free trial if eligible and not previously used."""
     policy = await get_platform_policy(session)
@@ -1782,8 +1839,12 @@ async def start_free_trial(
         resource_type="billing_subscription",
         resource_id=str(sub.id),
         actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        actor_email=actor_email,
         after_state={"plan_code": plan.code, "trial_days": days, "trial_ends_at": trial_end.isoformat()},
         gateway_mode=mode,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     await send_billing_email(
         session,
@@ -1807,6 +1868,10 @@ async def create_recurring_subscription(
     *,
     company_id: uuid.UUID,
     user_id: Optional[uuid.UUID],
+    actor_role: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
     plan_id: Optional[str] = None,
     plan_code: Optional[str] = None,
     billing_cycle: str = "monthly",
@@ -1903,6 +1968,27 @@ async def create_recurring_subscription(
         expires_at=now + timedelta(minutes=int(policy.checkout_session_ttl_minutes or 30)),
     )
     session.add(chk_session)
+    await session.flush()
+    await record_billing_audit(
+        session,
+        company_id=company_id,
+        action="RECURRING_SUBSCRIPTION_CREATED",
+        resource_type="billing_checkout_session",
+        resource_id=str(chk_session.id),
+        actor_user_id=user_id,
+        actor_role=actor_role,
+        actor_email=actor_email,
+        after_state={
+            "razorpay_subscription_id": rzp_sub_id,
+            "plan_code": quote.plan.code,
+            "billing_cycle": quote.billing_cycle,
+            "employee_count": quote.employee_count,
+            "total_amount_paise": quote.total_amount_paise,
+        },
+        gateway_mode=mode,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
     await session.commit()
     return {
         "session_id": str(chk_session.id),
@@ -1922,6 +2008,10 @@ async def verify_recurring_subscription_payment(
     razorpay_subscription_id: str,
     razorpay_signature: str,
     actor_user_id: Optional[uuid.UUID] = None,
+    actor_role: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Verify Razorpay Subscription payment using documented payment_id|subscription_id HMAC."""
     if not razorpay_service.verify_subscription_signature(
@@ -1980,6 +2070,10 @@ async def verify_recurring_subscription_payment(
         source="subscription_verify_api",
         razorpay_signature=razorpay_signature,
         actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        actor_email=actor_email,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     await session.commit()
     return _build_verify_response(payment, sub, inv, message="Recurring subscription verified and activated.")
@@ -1993,6 +2087,10 @@ async def change_subscription_plan(
     target_billing_cycle: str,
     target_employee_count: Optional[int] = None,
     actor_user_id: Optional[uuid.UUID] = None,
+    actor_role: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Handle upgrade (checkout required) or downgrade (scheduled or seat-validated)."""
     mode = _active_mode()
@@ -2060,6 +2158,20 @@ async def change_subscription_plan(
                     payload_json={"pending_plan_code": target_plan.code, "effective_at": sub.current_period_end.isoformat(), "seat_limit": new_seats},
                 )
             )
+            await record_billing_audit(
+                session,
+                company_id=company_id,
+                action="SUBSCRIPTION_DOWNGRADE_SCHEDULED",
+                resource_type="billing_subscription",
+                resource_id=str(sub.id),
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                actor_email=actor_email,
+                after_state={"pending_plan_code": target_plan.code, "pending_billing_cycle": cycle, "pending_seat_limit": new_seats},
+                gateway_mode=mode,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
             await session.commit()
             return {
                 "action": "downgrade_scheduled",
@@ -2068,6 +2180,22 @@ async def change_subscription_plan(
                 "pending_billing_cycle": cycle,
                 "pending_seat_limit": new_seats,
             }
+
+    await record_billing_audit(
+        session,
+        company_id=company_id,
+        action="PLAN_CHANGE_CHECKOUT_QUOTED",
+        resource_type="billing_subscription",
+        resource_id=str(sub.id),
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        actor_email=actor_email,
+        after_state={"target_plan_code": target_plan.code, "target_billing_cycle": cycle, "target_seats": new_seats, "total_amount_paise": quote.total_amount_paise},
+        gateway_mode=mode,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+    await session.commit()
 
     # Upgrades (or immediate cycle change) require verified payment checkout
     return {
@@ -2083,6 +2211,10 @@ async def cancel_subscription(
     immediate: bool = False,
     reason: Optional[str] = None,
     actor_user_id: Optional[uuid.UUID] = None,
+    actor_role: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
 ) -> BillingSubscription:
     mode = _active_mode()
     sub = (
@@ -2103,7 +2235,7 @@ async def cancel_subscription(
         await razorpay_service.cancel_subscription_async(sub.razorpay_subscription_id, cancel_at_cycle_end=not immediate)
 
     now = datetime.now(timezone.utc)
-    sub.cancellation_reason = (reason or "Requested by Organization Owner").strip()[:500]
+    sub.cancellation_reason = (reason or "Requested by HR Admin").strip()[:500]
     if immediate or sub.status == BillingSubscriptionStatus.TRIALING.value:
         sub.cancel_at_period_end = False
         sub.cancelled_at = now
@@ -2140,8 +2272,12 @@ async def cancel_subscription(
         resource_type="billing_subscription",
         resource_id=str(sub.id),
         actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        actor_email=actor_email,
         after_state={"immediate": immediate, "status": sub.status, "cancel_at_period_end": sub.cancel_at_period_end},
         gateway_mode=mode,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     plan = await session.get(BillingPlan, sub.plan_id)
     await send_billing_email(
@@ -2166,6 +2302,10 @@ async def resume_subscription(
     *,
     company_id: uuid.UUID,
     actor_user_id: Optional[uuid.UUID] = None,
+    actor_role: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
 ) -> BillingSubscription:
     mode = _active_mode()
     sub = (
@@ -2211,8 +2351,197 @@ async def resume_subscription(
         raise AppException(message="Subscription is already active and not pending cancellation.", status_code=409, code="SUBSCRIPTION_NOT_RESUMABLE")
 
     await sync_company_entitlements(session, company_id, gateway_mode=mode)
+    await record_billing_audit(
+        session,
+        company_id=company_id,
+        action="SUBSCRIPTION_RESUMED",
+        resource_type="billing_subscription",
+        resource_id=str(sub.id),
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        actor_email=actor_email,
+        after_state={"status": sub.status, "cancel_at_period_end": sub.cancel_at_period_end},
+        gateway_mode=mode,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
     await session.commit()
     return sub
+
+
+async def _validate_refundable_balance(
+    session: AsyncSession,
+    *,
+    payment: BillingPayment,
+    amount_paise: Optional[int],
+) -> int:
+    """Validate payment capture status, requested amount, and non-conflicting pending refunds."""
+    if payment.status not in {BillingPaymentStatus.CAPTURED.value, BillingPaymentStatus.PARTIALLY_REFUNDED.value}:
+        raise AppException(message=f"Payment in status '{payment.status}' cannot be refunded.", status_code=409, code="PAYMENT_NOT_REFUNDABLE")
+    if not payment.razorpay_payment_id:
+        raise AppException(message="Payment has no Razorpay payment ID.", status_code=409, code="MISSING_PROVIDER_PAYMENT_ID")
+
+    refundable_paise = int(payment.amount_paise) - int(payment.refunded_paise or 0)
+    req_amount = refundable_paise if amount_paise is None else int(amount_paise)
+    if req_amount <= 0 or req_amount > refundable_paise:
+        raise AppException(
+            message=f"Refund amount ({req_amount} paise) exceeds refundable balance ({refundable_paise} paise).",
+            status_code=409,
+            code="REFUND_EXCEEDS_BALANCE",
+        )
+
+    pending_sum = (
+        await session.execute(
+            select(func.coalesce(func.sum(BillingRefund.amount_paise), 0)).where(
+                BillingRefund.payment_id == payment.id,
+                BillingRefund.status.in_([RefundStatus.REQUESTED.value, RefundStatus.APPROVED.value, RefundStatus.PENDING.value]),
+            )
+        )
+    ).scalar() or 0
+    if int(pending_sum) + req_amount > refundable_paise:
+        raise AppException(message="Pending refunds would exceed remaining refundable balance.", status_code=409, code="REFUND_PENDING_CONFLICT")
+    return req_amount
+
+
+async def list_organization_refunds(
+    session: AsyncSession,
+    *,
+    company_id: uuid.UUID,
+    payment_id: Optional[uuid.UUID] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> List[BillingRefund]:
+    """List tenant-scoped billing refund requests and processed refunds."""
+    stmt = (
+        select(BillingRefund)
+        .where(
+            BillingRefund.company_id == company_id,
+            BillingRefund.gateway_mode == _active_mode(),
+        )
+        .order_by(BillingRefund.created_at.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    if payment_id is not None:
+        stmt = stmt.where(BillingRefund.payment_id == payment_id)
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def request_organization_refund(
+    session: AsyncSession,
+    *,
+    company_id: uuid.UUID,
+    payment_id: uuid.UUID,
+    amount_paise: Optional[int],
+    reason: str,
+    idempotency_key: Optional[str],
+    actor_user_id: Optional[uuid.UUID],
+    actor_role: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> BillingRefund:
+    """Create a tenant refund request (REQUESTED) subject to backend refund policy for admin review."""
+    clean_reason = (reason or "").strip()
+    if len(clean_reason) < 3:
+        raise AppException(message="A clear refund reason is required.", status_code=400, code="REFUND_REASON_REQUIRED")
+
+    policy = await get_platform_policy(session)
+    policy_meta = policy.metadata_json or {}
+    if policy_meta.get("self_serve_refunds_enabled", True) is False:
+        raise AppException(
+            message="Self-serve refund requests are disabled by backend refund policy.",
+            status_code=403,
+            code="REFUND_POLICY_FORBIDDEN",
+        )
+
+    payment = (
+        await session.execute(
+            select(BillingPayment)
+            .where(BillingPayment.id == payment_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if payment is None:
+        raise AppException(message="Payment not found.", status_code=404, code="PAYMENT_NOT_FOUND")
+    if payment.company_id != company_id:
+        raise AppException(message="This payment does not belong to your organization.", status_code=403, code="CROSS_TENANT_ACCESS_DENIED")
+    if payment.gateway_mode != _active_mode():
+        raise AppException(message="Refund mode mismatch.", status_code=409, code="GATEWAY_MODE_MISMATCH")
+
+    now = datetime.now(timezone.utc)
+    refund_window_days = int(policy_meta.get("refund_window_days", 30) or 0)
+    captured_ts = payment.captured_at or payment.created_at
+    if refund_window_days > 0 and captured_ts and (now - captured_ts) > timedelta(days=refund_window_days):
+        raise AppException(
+            message=f"Refund requests must be submitted within {refund_window_days} days of payment capture.",
+            status_code=409,
+            code="REFUND_WINDOW_EXPIRED",
+        )
+
+    idem = (idempotency_key or "").strip() or _request_digest(
+        {"tenant_refund": True, "company": company_id, "payment": payment.id, "amount": amount_paise, "reason": clean_reason}
+    )
+    if len(idem) > 120:
+        raise AppException(message="Invalid refund key.", status_code=400, code="INVALID_KEY")
+    existing = await session.scalar(select(BillingRefund).where(BillingRefund.idempotency_key == idem))
+    if existing:
+        if (
+            existing.company_id != company_id
+            or existing.payment_id != payment.id
+            or (amount_paise is not None and existing.amount_paise != amount_paise)
+            or existing.reason != clean_reason
+        ):
+            raise AppException(message="Refund key conflict.", status_code=409, code="IDEMPOTENCY_KEY_CONFLICT")
+        return existing
+
+    req_amount = await _validate_refundable_balance(session, payment=payment, amount_paise=amount_paise)
+    invoice = (await session.execute(select(BillingInvoice).where(BillingInvoice.payment_id == payment.id))).scalar_one_or_none()
+
+    refund_row = BillingRefund(
+        company_id=company_id,
+        payment_id=payment.id,
+        invoice_id=invoice.id if invoice else None,
+        gateway_mode=payment.gateway_mode,
+        razorpay_refund_id=None,
+        idempotency_key=idem,
+        amount_paise=req_amount,
+        currency=payment.currency,
+        speed="normal",
+        reason=clean_reason,
+        status=RefundStatus.REQUESTED.value,
+        requested_by=actor_user_id,
+        approved_by=None,
+        approved_at=None,
+        processed_at=None,
+        apply_entitlement_action="none",
+        provider_payload_json={"source": "organization_request", "refund_policy_notes": policy.refund_policy_notes},
+    )
+    session.add(refund_row)
+    await session.flush()
+
+    await record_billing_audit(
+        session,
+        company_id=company_id,
+        action="REFUND_REQUESTED",
+        resource_type="billing_refund",
+        resource_id=str(refund_row.id),
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        actor_email=actor_email,
+        after_state={
+            "payment_id": str(payment.id),
+            "amount_paise": req_amount,
+            "reason": clean_reason,
+            "status": refund_row.status,
+        },
+        gateway_mode=payment.gateway_mode,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+    await session.commit()
+    return refund_row
 
 
 async def initiate_super_admin_refund(
@@ -2257,31 +2586,7 @@ async def initiate_super_admin_refund(
                 or existing.speed != speed):
             raise AppException(message="Refund key conflict.", status_code=409, code="IDEMPOTENCY_KEY_CONFLICT")
         return existing
-    if payment.status not in {BillingPaymentStatus.CAPTURED.value, BillingPaymentStatus.PARTIALLY_REFUNDED.value}:
-        raise AppException(message=f"Payment in status '{payment.status}' cannot be refunded.", status_code=409, code="PAYMENT_NOT_REFUNDABLE")
-    if not payment.razorpay_payment_id:
-        raise AppException(message="Payment has no Razorpay payment ID.", status_code=409, code="MISSING_PROVIDER_PAYMENT_ID")
-
-    refundable_paise = int(payment.amount_paise) - int(payment.refunded_paise or 0)
-    req_amount = refundable_paise if amount_paise is None else int(amount_paise)
-    if req_amount <= 0 or req_amount > refundable_paise:
-        raise AppException(
-            message=f"Refund amount ({req_amount} paise) exceeds refundable balance ({refundable_paise} paise).",
-            status_code=409,
-            code="REFUND_EXCEEDS_BALANCE",
-        )
-
-    # Also guard pending refunds in flight so total pending + processed <= amount_paise
-    pending_sum = (
-        await session.execute(
-            select(func.coalesce(func.sum(BillingRefund.amount_paise), 0)).where(
-                BillingRefund.payment_id == payment.id,
-                BillingRefund.status.in_([RefundStatus.REQUESTED.value, RefundStatus.APPROVED.value, RefundStatus.PENDING.value]),
-            )
-        )
-    ).scalar() or 0
-    if int(pending_sum) + req_amount > refundable_paise:
-        raise AppException(message="Pending refunds would exceed remaining refundable balance.", status_code=409, code="REFUND_PENDING_CONFLICT")
+    req_amount = await _validate_refundable_balance(session, payment=payment, amount_paise=amount_paise)
 
     invoice = (
         await session.execute(select(BillingInvoice).where(BillingInvoice.payment_id == payment.id))

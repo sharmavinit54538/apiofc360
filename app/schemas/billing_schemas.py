@@ -148,6 +148,13 @@ class BillingProfileUpdateRequest(BaseModel):
         return clean
 
 
+class TenantRefundRequest(BaseModel):
+    payment_id: uuid.UUID
+    amount_paise: Optional[int] = Field(default=None, strict=True, gt=0)
+    reason: str = Field(..., min_length=3, max_length=500)
+    idempotency_key: Optional[str] = Field(default=None, max_length=120)
+
+
 class SuperAdminRefundRequest(BaseModel):
     payment_id: uuid.UUID
     amount_paise: Optional[int] = Field(default=None, strict=True, gt=0)

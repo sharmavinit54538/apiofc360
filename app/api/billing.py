@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.exceptions import AppException
 from app.core.rate_limiter import rate_limit_check
+from app.core.rbac import normalize_operational_role
 from app.db.base import tenant_id_ctx
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims, get_current_user_claims_optional
@@ -42,6 +43,7 @@ from app.schemas.billing_schemas import (
     CouponValidateRequest,
     CreateRecurringSubscriptionRequest,
     StartTrialRequest,
+    TenantRefundRequest,
     VerifyOrderPaymentRequest,
     VerifySubscriptionPaymentRequest,
 )
@@ -55,7 +57,9 @@ from app.services.billing_service import (
     create_recurring_subscription,
     ensure_billing_plans_synced,
     get_or_create_billing_customer,
+    list_organization_refunds,
     record_billing_audit,
+    request_organization_refund,
     resolve_billing_plan,
     resume_subscription,
     serialize_billing_plan,
@@ -84,11 +88,13 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/billing", tags=["Billing & Subscriptions"])
 
+RESTRICTED_BILLING_ROLES = frozenset({"manager", "employee", "it_admin", "recruiter", "intern"})
+
 BILLING_VIEW_ROLES = frozenset(
     {
         "super_admin",
-        "org_owner",
         "hr_admin",
+        "org_owner",
         "executive",
         "finance_admin",
         "finance_controller",
@@ -96,7 +102,7 @@ BILLING_VIEW_ROLES = frozenset(
         "tax_auditor",
     }
 )
-BILLING_MANAGE_ROLES = frozenset({"org_owner"})
+BILLING_MANAGE_ROLES = frozenset({"hr_admin", "org_owner", "finance_admin"})
 
 
 def _extract_permissions(claims: Dict[str, Any]) -> set[str]:
@@ -106,27 +112,52 @@ def _extract_permissions(claims: Dict[str, Any]) -> set[str]:
     return set()
 
 
+def _normalized_billing_role(claims: Dict[str, Any]) -> str:
+    norm = normalize_operational_role(claims)
+    if norm:
+        return norm
+    return str(claims.get("role") or "").strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _request_ip_ua(request: Request) -> tuple[Optional[str], Optional[str]]:
+    ip = request.client.host if request.client else None
+    ua = (request.headers.get("user-agent") or "").strip()[:255] or None
+    return ip, ua
+
+
 def require_billing_viewer(claims: Dict[str, Any]) -> None:
-    """Enforce read access for Organization Owner, Super Admin, and explicitly authorized Finance roles."""
-    role = str(claims.get("role") or "").strip().lower()
+    """Enforce read access for HR Admin, Executive, Finance, and Super Admin; deny Manager/Employee/IT Admin."""
+    role = _normalized_billing_role(claims)
+    if role in RESTRICTED_BILLING_ROLES:
+        raise AppException(
+            message="Access denied. Manager, Employee, and IT Admin roles do not have access to organization billing.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="BILLING_VIEW_FORBIDDEN",
+        )
     perms = _extract_permissions(claims)
     if role in BILLING_VIEW_ROLES or "billing:view" in perms or "billing:manage" in perms:
         return
     raise AppException(
-        message="Access denied. Organization Billing view permission required (Employee and IT Admin roles restricted).",
+        message="Access denied. Organization billing view permission required.",
         status_code=status.HTTP_403_FORBIDDEN,
         code="BILLING_VIEW_FORBIDDEN",
     )
 
 
 def require_billing_manager(claims: Dict[str, Any]) -> None:
-    """Only owners or explicitly delegated billing managers may mutate tenant billing."""
-    role = str(claims.get("role") or "").strip().lower()
+    """Grant full organization billing management to HR Admin without requiring ORG_OWNER or extra claims."""
+    role = _normalized_billing_role(claims)
+    if role in RESTRICTED_BILLING_ROLES:
+        raise AppException(
+            message="Access denied. Manager, Employee, and IT Admin roles cannot purchase plans or manage billing.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="BILLING_MANAGE_FORBIDDEN",
+        )
     perms = _extract_permissions(claims)
     if role in BILLING_MANAGE_ROLES or "billing:manage" in perms:
         return
     raise AppException(
-        message="Access denied. Employee, IT Admin, and unauthorized roles cannot purchase plans or manage billing.",
+        message="Access denied. HR Admin authorization is required to manage organization billing.",
         status_code=status.HTTP_403_FORBIDDEN,
         code="BILLING_MANAGE_FORBIDDEN",
     )
@@ -405,11 +436,12 @@ async def create_billing_checkout_order(
             code="CROSS_TENANT_ACCESS_DENIED",
         )
 
+    ip_address, user_agent = _request_ip_ua(request)
     result = await create_checkout_order(
         session,
         company_id=company_id,
         user_id=_resolve_user_id(claims),
-        actor_role=str(claims.get("role") or ""),
+        actor_role=_normalized_billing_role(claims),
         actor_email=str(claims.get("email") or ""),
         plan_id=payload.plan_id,
         plan_code=payload.plan_code,
@@ -420,6 +452,8 @@ async def create_billing_checkout_order(
         checkout_reference=payload.checkout_reference,
         idempotency_key=idempotency_key,
         apply_proration=payload.apply_proration,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     return APIResponse[Dict[str, Any]](
         success=True,
@@ -446,12 +480,16 @@ async def pending_checkout(
 @router.get("/checkout/{session_id}/status", response_model=APIResponse[Dict[str, Any]])
 async def get_checkout_session_status(
     session_id: uuid.UUID,
+    request: Request,
     sync: bool = Query(default=False, description="When true, query Razorpay order payments for recovery."),
     claims: Dict[str, Any] = Depends(get_current_user_claims),
     session: AsyncSession = Depends(get_db_session),
 ) -> APIResponse[Dict[str, Any]]:
     """Retrieve checkout session status; optionally recover uncertain payments after browser refresh."""
-    require_billing_viewer(claims)
+    if sync:
+        require_billing_manager(claims)
+    else:
+        require_billing_viewer(claims)
     company_id = _resolve_company_id(claims)
 
     chk = (
@@ -498,8 +536,18 @@ async def get_checkout_session_status(
             if len(captured) > 1:
                 raise AppException(message="Multiple captures require review.", status_code=409, code="AMBIGUOUS_CAPTURE")
             if captured:
-                await finalize_captured_payment(session, payment=payment, provider_payment=captured[0],
-                    source="checkout_status_recovery", actor_user_id=_resolve_user_id(claims))
+                ip_address, user_agent = _request_ip_ua(request)
+                await finalize_captured_payment(
+                    session,
+                    payment=payment,
+                    provider_payment=captured[0],
+                    source="checkout_status_recovery",
+                    actor_user_id=_resolve_user_id(claims),
+                    actor_role=_normalized_billing_role(claims),
+                    actor_email=str(claims.get("email") or ""),
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                )
             elif any(p.get("status") == "authorized" for p in order_payments):
                 payment.status = "AUTHORIZED"
             elif order_payments and all(p.get("status") == "failed" for p in order_payments):
@@ -557,6 +605,7 @@ async def verify_billing_payment(
     company_id = _resolve_company_id(claims)
     await _rate_limit_billing(request, company_id, "verify_payment", limit=30, window_seconds=60)
 
+    ip_address, user_agent = _request_ip_ua(request)
     result = await verify_checkout_payment(
         session,
         company_id=company_id,
@@ -564,6 +613,10 @@ async def verify_billing_payment(
         razorpay_payment_id=payload.razorpay_payment_id,
         razorpay_signature=payload.razorpay_signature,
         actor_user_id=_resolve_user_id(claims),
+        actor_role=_normalized_billing_role(claims),
+        actor_email=str(claims.get("email") or ""),
+        ip_address=ip_address,
+        user_agent=user_agent,
         auto_capture_authorized=payload.auto_capture,
     )
     return APIResponse[Dict[str, Any]](
@@ -851,11 +904,16 @@ async def activate_trial(
     company_id = _resolve_company_id(claims)
     await _rate_limit_billing(request, company_id, "start_trial", limit=5, window_seconds=60)
 
+    ip_address, user_agent = _request_ip_ua(request)
     sub = await start_free_trial(
         session,
         company_id=company_id,
         plan_code=payload.plan_code,
         actor_user_id=_resolve_user_id(claims),
+        actor_role=_normalized_billing_role(claims),
+        actor_email=str(claims.get("email") or ""),
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     return APIResponse[Dict[str, Any]](
         success=True,
@@ -884,10 +942,15 @@ async def create_recurring_billing_subscription(
     company_id = _resolve_company_id(claims)
     await _rate_limit_billing(request, company_id, "create_sub", limit=10, window_seconds=60)
 
+    ip_address, user_agent = _request_ip_ua(request)
     result = await create_recurring_subscription(
         session,
         company_id=company_id,
         user_id=_resolve_user_id(claims),
+        actor_role=_normalized_billing_role(claims),
+        actor_email=str(claims.get("email") or ""),
+        ip_address=ip_address,
+        user_agent=user_agent,
         plan_id=payload.plan_id,
         plan_code=payload.plan_code,
         billing_cycle=payload.billing_cycle,
@@ -913,6 +976,7 @@ async def verify_recurring_billing_subscription(
     company_id = _resolve_company_id(claims)
     await _rate_limit_billing(request, company_id, "verify_sub", limit=20, window_seconds=60)
 
+    ip_address, user_agent = _request_ip_ua(request)
     result = await verify_recurring_subscription_payment(
         session,
         company_id=company_id,
@@ -920,6 +984,10 @@ async def verify_recurring_billing_subscription(
         razorpay_subscription_id=payload.razorpay_subscription_id,
         razorpay_signature=payload.razorpay_signature,
         actor_user_id=_resolve_user_id(claims),
+        actor_role=_normalized_billing_role(claims),
+        actor_email=str(claims.get("email") or ""),
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     return APIResponse[Dict[str, Any]](
         success=True,
@@ -940,6 +1008,7 @@ async def change_organization_plan(
     company_id = _resolve_company_id(claims)
     await _rate_limit_billing(request, company_id, "change_plan", limit=15, window_seconds=60)
 
+    ip_address, user_agent = _request_ip_ua(request)
     result = await change_subscription_plan(
         session,
         company_id=company_id,
@@ -947,6 +1016,10 @@ async def change_organization_plan(
         target_billing_cycle=payload.billing_cycle,
         target_employee_count=payload.employee_count,
         actor_user_id=_resolve_user_id(claims),
+        actor_role=_normalized_billing_role(claims),
+        actor_email=str(claims.get("email") or ""),
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     return APIResponse[Dict[str, Any]](
         success=True,
@@ -967,12 +1040,17 @@ async def cancel_organization_subscription(
     company_id = _resolve_company_id(claims)
     await _rate_limit_billing(request, company_id, "cancel_sub", limit=10, window_seconds=60)
 
+    ip_address, user_agent = _request_ip_ua(request)
     sub = await cancel_subscription(
         session,
         company_id=company_id,
         immediate=payload.immediate,
         reason=payload.reason,
         actor_user_id=_resolve_user_id(claims),
+        actor_role=_normalized_billing_role(claims),
+        actor_email=str(claims.get("email") or ""),
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     return APIResponse[Dict[str, Any]](
         success=True,
@@ -998,10 +1076,15 @@ async def resume_organization_subscription(
     company_id = _resolve_company_id(claims)
     await _rate_limit_billing(request, company_id, "resume_sub", limit=10, window_seconds=60)
 
+    ip_address, user_agent = _request_ip_ua(request)
     sub = await resume_subscription(
         session,
         company_id=company_id,
         actor_user_id=_resolve_user_id(claims),
+        actor_role=_normalized_billing_role(claims),
+        actor_email=str(claims.get("email") or ""),
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     return APIResponse[Dict[str, Any]](
         success=True,
@@ -1204,7 +1287,7 @@ async def update_billing_profile(
     updates = payload.model_dump(exclude_unset=True)
 
     # Prevent non-super-admin buyers from self-granting tax exemption
-    role = str(claims.get("role") or "").strip().lower()
+    role = _normalized_billing_role(claims)
     if "tax_exempt" in updates and role != "super_admin":
         raise AppException(
             message="Tax exemption status can only be verified and updated by Platform Administration.",
@@ -1235,6 +1318,7 @@ async def update_billing_profile(
         if hasattr(cust, k):
             setattr(cust, k, v)
 
+    ip_address, user_agent = _request_ip_ua(request)
     await record_billing_audit(
         session,
         company_id=company_id,
@@ -1246,7 +1330,8 @@ async def update_billing_profile(
         actor_email=str(claims.get("email") or ""),
         before_state=before_state,
         after_state=_serialize_customer(cust),
-        ip_address=request.client.host if request.client else None,
+        ip_address=ip_address,
+        user_agent=user_agent,
         gateway_mode=cust.gateway_mode,
     )
     await session.commit()
@@ -1364,6 +1449,82 @@ async def list_verified_payment_methods(
         success=True,
         message="Sanitized payment methods retrieved.",
         data=methods,
+    )
+
+
+def _serialize_tenant_refund(refund: BillingRefund) -> Dict[str, Any]:
+    return {
+        "id": str(refund.id),
+        "payment_id": str(refund.payment_id),
+        "invoice_id": str(refund.invoice_id) if refund.invoice_id else None,
+        "amount_paise": int(refund.amount_paise),
+        "currency": refund.currency,
+        "reason": refund.reason,
+        "status": refund.status,
+        "razorpay_refund_id": refund.razorpay_refund_id,
+        "requested_by": str(refund.requested_by) if refund.requested_by else None,
+        "approved_at": refund.approved_at.isoformat() if refund.approved_at else None,
+        "processed_at": refund.processed_at.isoformat() if refund.processed_at else None,
+        "created_at": refund.created_at.isoformat() if refund.created_at else None,
+    }
+
+
+@router.get("/refunds", response_model=APIResponse[List[Dict[str, Any]]])
+async def list_billing_refunds(
+    payment_id: Optional[uuid.UUID] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[List[Dict[str, Any]]]:
+    """List tenant-scoped refund requests and refund statuses."""
+    require_billing_viewer(claims)
+    company_id = _resolve_company_id(claims)
+    rows = await list_organization_refunds(
+        session,
+        company_id=company_id,
+        payment_id=payment_id,
+        limit=limit,
+        offset=offset,
+    )
+    return APIResponse[List[Dict[str, Any]]](
+        success=True,
+        message="Organization refunds retrieved.",
+        data=[_serialize_tenant_refund(row) for row in rows],
+    )
+
+
+@router.post("/refunds/request", response_model=APIResponse[Dict[str, Any]])
+async def create_organization_refund_request(
+    payload: TenantRefundRequest,
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+    header_idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+) -> APIResponse[Dict[str, Any]]:
+    """Submit an organization refund request subject to backend refund policy."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    await _rate_limit_billing(request, company_id, "refund_request", limit=10, window_seconds=60)
+
+    ip_address, user_agent = _request_ip_ua(request)
+    refund_row = await request_organization_refund(
+        session,
+        company_id=company_id,
+        payment_id=payload.payment_id,
+        amount_paise=payload.amount_paise,
+        reason=payload.reason,
+        idempotency_key=payload.idempotency_key or header_idempotency_key,
+        actor_user_id=_resolve_user_id(claims),
+        actor_role=_normalized_billing_role(claims),
+        actor_email=str(claims.get("email") or ""),
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Refund request submitted for review.",
+        data=_serialize_tenant_refund(refund_row),
     )
 
 
