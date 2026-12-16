@@ -818,6 +818,7 @@ async def test_03_webhooks_dedup_dlq_replay_and_reconciliation(e2e_env):
             payload_hash=hashlib.sha256(dl_evt_id.encode()).hexdigest(),
             event_type="payment.dispute.created",
             razorpay_payment_id=pid,
+            signature_verified=True,
             raw_payload_json=dl_payload,
             status=WebhookEventStatus.DEAD_LETTER.value,
             attempt_count=5,
@@ -968,10 +969,10 @@ async def test_05_trials_lifecycle_cancel_resume_and_entitlement_enforcement(e2e
     t2 = await client.post("/api/v1/billing/trial/start", headers=hdr_b, json={"plan_code": "starter_hr"})
     assert t2.status_code == 409
 
-    # 2. Enforce backend seat limit & disabled feature (starter_hr has recruitment=False)
+    # 2. Enforce backend seat limit & disabled feature (starter_hr excludes advanced analytics)
     async with SessionMaker() as s:
         with pytest.raises(Exception) as exc_rec:
-            await assert_feature_enabled(s, co_b, "recruitment")
+            await assert_feature_enabled(s, co_b, "advanced_analytics")
         assert getattr(exc_rec.value, "status_code", None) == 403
 
         # Simulate tight seat limit = 0 to prove backend blocks adding employees beyond cap
@@ -989,7 +990,7 @@ async def test_05_trials_lifecycle_cancel_resume_and_entitlement_enforcement(e2e
         sub_b.trial_ends_at = datetime.now(timezone.utc) - timedelta(hours=2)
         await s.commit()
         stats = await process_subscription_expirations_and_reminders(s)
-        assert stats["expired"] >= 1
+        assert stats["trials_expired"] >= 1
         await s.refresh(sub_b)
         assert sub_b.status == BillingSubscriptionStatus.EXPIRED.value
 
@@ -997,3 +998,70 @@ async def test_05_trials_lifecycle_cancel_resume_and_entitlement_enforcement(e2e
     csv_res = await client.get("/api/v1/super-admin/billing/export/transactions.csv", headers=_auth(tokens["super_admin"]))
     assert csv_res.status_code == 200
     assert "text/csv" in csv_res.headers["content-type"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,cycle", [("upi", "monthly"), ("card", "annual"), ("netbanking", "monthly")])
+async def test_06_recover_using_fresh_session_and_replay(e2e_env, method, cycle):
+    client, gateway = e2e_env["client"], e2e_env["gateway"]
+    headers = _auth(e2e_env["tokens"]["hr_a"])
+    payload = {"plan_code": "starter_hr", "employees": 62, "billing_cycle": cycle}
+    legacy = await client.post("/api/v1/payments/create-order", headers=headers, json=payload)
+    assert legacy.status_code == 200
+    order = legacy.json()["data"]
+    pending = (await client.get("/api/v1/billing/checkout/pending", headers=headers)).json()["data"]
+    assert pending["checkout"]["session_id"] == order["session_id"]
+    status_url = f"/api/v1/billing/checkout/{order['session_id']}/status?sync=true"
+    assert (await client.get(status_url, headers=_auth(e2e_env["tokens"]["hr_b"]))).status_code == 404
+    assert (await client.post("/api/v1/billing/checkout/order", headers=headers,
+                              json={"plan_code": "business_hr"})).status_code == 409
+    oid, pid = order["order_id"], "pay_" + uuid.uuid4().hex[:14]
+    entity = gateway.register_payment(payment_id=pid, order_id=oid, amount_paise=order["amount"]+1, method=method)
+    assert (await client.get(status_url, headers=headers)).status_code == 409
+    entity["amount"] = order["amount"]
+    recovered = await client.get(status_url, headers=headers)
+    assert recovered.status_code == 200
+    result = recovered.json()["data"]
+    assert result["payment_status"] == "CAPTURED" and result["invoice_id"]
+    callback = {"razorpay_order_id": oid, "razorpay_payment_id": pid, "razorpay_signature": _sign_order_payment(oid, pid)}
+    verified = await client.post("/api/v1/payments/verify", headers=headers, json=callback)
+    assert verified.json()["data"]["invoice_id"] == result["invoice_id"]
+    for kind in ("payment.captured", "payment.failed", "payment.authorized"):
+        raw = json.dumps({"event": kind, "payload": {"payment": {"entity": entity}}}).encode()
+        r = await client.post("/api/v1/payments/webhook", content=raw, headers={"X-Razorpay-Signature": _sign_webhook(raw)})
+        assert r.status_code == 200
+    assert (await client.get(status_url, headers=headers)).json()["data"]["payment_status"] == "CAPTURED"
+    assert (await client.get("/api/v1/billing/invoices", headers=headers)).json()["data"]["total"] == 1
+    assert (await client.get("/api/v1/payments/history", headers=headers)).json()["data"]["total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_07_concurrent_order_reservation_timeout_and_denial(e2e_env):
+    client, gateway = e2e_env["client"], e2e_env["gateway"]
+    headers = _auth(e2e_env["tokens"]["hr_a"])
+    url = "/api/v1/billing/checkout/order"
+    payload = {"plan_code": "starter_hr", "employee_count": 50}
+    assert (await client.post(url, headers=_auth(e2e_env["tokens"]["exec_a"]), json=payload)).status_code == 403
+    gateway.fail_next_order_timeout = True
+    responses = await asyncio.gather(*(client.post(url, headers=headers, json=payload) for _ in range(2)))
+    assert sorted(r.status_code for r in responses) == [200, 409]
+    assert len(gateway.orders) == 1
+
+
+@pytest.mark.asyncio
+async def test_08_retry_counter_survives_worker_rollback(e2e_env):
+    async with e2e_env["SessionMaker"]() as session:
+        event = BillingWebhookEvent(gateway_mode="test", provider="razorpay", event_id=uuid.uuid4().hex,
+            payload_hash=uuid.uuid4().hex, event_type="payment.captured", signature_verified=True,
+            raw_payload_json={}, status="RECEIVED", attempt_count=0, max_attempts=2)
+        session.add(event)
+        await session.commit()
+        eid = event.id
+        failed = await process_webhook_event(session, eid)
+        assert failed.status == "RETRY_SCHEDULED" and failed.attempt_count == 1
+        failed.next_retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await session.commit()
+    async with e2e_env["SessionMaker"]() as session:
+        await retry_due_webhook_events(session)
+        event = await session.get(BillingWebhookEvent, eid)
+        assert event.status == "DEAD_LETTER" and event.attempt_count == 2

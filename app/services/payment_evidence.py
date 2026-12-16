@@ -28,7 +28,7 @@ def capture_problem(transaction, payment: dict, payment_id: str) -> str | None:
     return None
 
 
-def collections_summary(transactions, months: list[str]) -> dict:
+def collections_summary(transactions, months: list[str], *, refunds=None) -> dict:
     """Never combine currencies or backdate receipts to a tenant creation date.
 
     Older CAPTURED records without validated provider evidence need reconciliation;
@@ -37,8 +37,20 @@ def collections_summary(transactions, months: list[str]) -> dict:
     totals = {}
     trend = {}
     unverified = 0
+    by_payment = {}
+    for refund in refunds or []:
+        by_payment.setdefault(refund.payment_id, {})[refund.id] = {
+            "amount_paise": refund.amount_paise, "status": "processed",
+            "occurred_at": (refund.processed_at or refund.created_at).isoformat(),
+        }
     for txn in transactions:
-        metadata = txn.payment_metadata or {}
+        if refunds is None:
+            metadata = txn.payment_metadata or {}
+        else:
+            metadata = {"capture": {"validated": txn.captured_at is not None and txn.status in
+                                     {"CAPTURED", "REFUNDED", "PARTIALLY_REFUNDED"},
+                                     "occurred_at": txn.captured_at.isoformat() if txn.captured_at else None},
+                        "refunds": by_payment.get(txn.id, {})}
         capture = metadata.get("capture") or {}
         if not capture.get("validated"):
             if txn.status in {"CAPTURED", "REFUNDED"}:

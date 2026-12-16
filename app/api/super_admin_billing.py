@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-from datetime import datetime, time, timezone
+from datetime import timedelta, datetime, time, timezone
 from io import StringIO
 import logging
 from typing import Any, Dict, List, Optional
@@ -21,6 +21,7 @@ from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.models.billing import (
     BillingAuditLog,
+    BillingCheckoutSession,
     BillingInvoice,
     BillingPayment,
     BillingPaymentStatus,
@@ -62,7 +63,7 @@ router = APIRouter(
 def _resolve_mode(mode: Optional[str]) -> str:
     if mode and mode.strip().lower() in {"test", "live"}:
         return mode.strip().lower()
-    return razorpay_service.mode if razorpay_service.mode in {"test", "live"} else "test"
+    return razorpay_service.detected_mode if razorpay_service.detected_mode in {"test", "live"} else "test"
 
 
 def _parse_date_bounds(
@@ -168,7 +169,7 @@ async def get_super_admin_billing_overview(
     tax_collected_paise = sum(int(i.tax_paise or 0) for i in invs)
 
     gateway_fees_paise = sum(int(p.fee_paise or 0) for p in captured_payments)
-    settled_funds_paise = sum(int(p.net_settlement_paise or 0) for p in captured_payments)
+    after_fees = gross_captured_paise - gateway_fees_paise if all(p.fee_paise is not None for p in captured_payments) else None
 
     # Renewal rate, churn, trial-to-paid
     ever_trialed = [s for s in subs if s.trial_starts_at is not None]
@@ -181,7 +182,6 @@ async def get_super_admin_billing_overview(
     renewal_rate = round(100.0 - churn_rate, 2) if denom > 0 else 0.0
 
     # Revenue by plan
-    sub_by_id = {s.id: s for s in subs}
     plan_revenue: Dict[str, Dict[str, Any]] = {}
     for p in plans.values():
         plan_revenue[p.code] = {
@@ -195,10 +195,14 @@ async def get_super_admin_billing_overview(
         pl = plans.get(s.plan_id)
         if pl and pl.code in plan_revenue:
             plan_revenue[pl.code]["active_subscriptions"] += 1
-            plan_revenue[pl.code]["mrr_paise"] += int(s.mrr_paise or 0)
+            if s in recurring:
+                plan_revenue[pl.code]["mrr_paise"] += int(s.mrr_paise or 0)
+    checkout_plans = dict((await session.execute(
+        select(BillingCheckoutSession.id, BillingCheckoutSession.plan_id).where(
+            BillingCheckoutSession.id.in_([p.checkout_session_id for p in captured_payments]))
+    )).all())
     for pay in captured_payments:
-        s = sub_by_id.get(pay.subscription_id) if pay.subscription_id else None
-        pl = plans.get(s.plan_id) if s else None
+        pl = plans.get(checkout_plans.get(pay.checkout_session_id))
         if pl and pl.code in plan_revenue:
             plan_revenue[pl.code]["captured_revenue_paise"] += int(pay.amount_paise or 0)
 
@@ -234,7 +238,11 @@ async def get_super_admin_billing_overview(
                 "refunded_paise": refunded_paise,
                 "net_collected_paise": net_collected_paise,
                 "gateway_fees_paise": gateway_fees_paise,
-                "settled_funds_paise": settled_funds_paise,
+                "settled_funds_paise": None,
+                "estimated_after_fees_paise": after_fees,
+                "invoiced_paise": sum(i.total_paise for i in invs),
+                "expiring_subscriptions": sum(1 for sub in active_subs if sub.current_period_end
+                    and datetime.now(timezone.utc) < sub.current_period_end <= datetime.now(timezone.utc) + timedelta(days=7)),
                 "active_subscriptions": len(active_subs),
                 "free_trials": len(trial_subs),
                 "paid_organizations": paid_orgs,

@@ -253,12 +253,16 @@ async def _next_document_number(
 ) -> str:
     now = datetime.now(timezone.utc)
     month_prefix = f"{prefix.rstrip('/')}/{now.strftime('%Y%m')}-"
-    count_stmt = select(func.count(model_cls.id)).where(column_attr.like(f"{month_prefix}%"))
-    seq = int((await session.execute(count_stmt)).scalar() or 0) + 1
-    candidate = f"{month_prefix}{seq:05d}"
-    exists = (await session.execute(select(model_cls.id).where(column_attr == candidate))).scalar_one_or_none()
-    if exists is not None:
-        candidate = f"{month_prefix}{seq:05d}-{uuid.uuid4().hex[:4].upper()}"
+    from sqlalchemy import Integer
+    # Seller document numbers are global, even when a tenant-scoped session issues the invoice.
+    await session.execute(select(func.pg_advisory_xact_lock(func.hashtext(month_prefix))))
+    # Core connection avoids tenant ORM criteria on a strictly scalar global counter.
+    connection = await session.connection()
+    column = model_cls.__table__.c[column_attr.key]
+    seq = await connection.scalar(select(func.max(func.cast(
+        func.substring(column, "-([0-9]+)$"), Integer
+    ))).where(func.left(column, len(month_prefix)) == month_prefix))
+    candidate = f"{month_prefix}{int(seq or 0) + 1:05d}"
     return candidate
 
 
@@ -315,7 +319,7 @@ async def ensure_invoice_for_payment(
     snap = pricing_snapshot or {}
     t_snap = tax_snapshot or {}
     base_paise = int(snap.get("base_amount_paise") or payment.amount_paise)
-    discount_paise = int(snap.get("discount_amount_paise") or 0) + int(snap.get("coupon_discount_paise") or 0)
+    discount_paise = int(snap.get("discount_amount_paise") or 0)
     taxable_paise = int(snap.get("taxable_amount_paise") or max(0, base_paise - discount_paise))
     cgst_paise = int(t_snap.get("cgst_paise") or 0)
     sgst_paise = int(t_snap.get("sgst_paise") or 0)
@@ -328,6 +332,8 @@ async def ensure_invoice_for_payment(
         igst_paise = tax_paise
         taxable_paise = max(0, total_paise - tax_paise)
 
+    if taxable_paise + tax_paise != total_paise or base_paise - discount_paise != taxable_paise:
+        raise ValueError("Invoice and captured amount do not reconcile")
     customer_snap = {
         "legal_name": customer.legal_name if customer else company.name,
         "billing_email": customer.billing_email if customer else None,
@@ -623,6 +629,8 @@ def generate_invoice_pdf_bytes(
     )
     story.append(sum_tbl)
     story.append(Spacer(1, 12))
-    story.append(Paragraph(f"<b>Terms & Statutory Notice:</b> {invoice.notes or supplier.get('terms') or ''}", styles["Normal"]))
+    from xml.sax.saxutils import escape
+    terms = escape(invoice.notes or supplier.get("terms") or "")
+    story.append(Paragraph(f"<b>Terms</b> {terms}", styles["Normal"]))
     doc.build(story)
     return buffer.getvalue()

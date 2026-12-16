@@ -592,7 +592,7 @@ async def database_exception_handler(request: Request, exc: Exception) -> JSONRe
         user_id,
         role,
         type(exc).__name__,
-        _sanitize_db_error(exc),
+        "billing query redacted" if any(p in request.url.path for p in ("/billing", "/payments")) else _sanitize_db_error(exc),
     )
     if isinstance(exc, IntegrityError):
         status_code, code, message = _classify_integrity_error(exc)

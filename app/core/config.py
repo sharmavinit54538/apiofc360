@@ -730,6 +730,11 @@ class Settings(BaseSettings):
                 raise ValueError("RAZORPAY_MODE=test conflicts with rzp_live_ key prefix in production.")
 
         if self.is_production and self.BILLING_ENABLED:
+            if self.ENVIRONMENT.lower() in {"production", "prod"}:
+                if (not key_id.startswith("rzp_live_") or mode != "live" or not key_secret or not webhook_secret
+                        or self.RAZORPAY_API_BASE_URL.rstrip("/") != "https://api.razorpay.com/v1"
+                        or self.RAZORPAY_CURRENCY.upper() != "INR"):
+                    raise ValueError("Production billing requires explicit live mode, valid gateway configuration and INR")
             if not key_id or not key_secret:
                 cfg_logger.warning("Razorpay credentials (RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET) are not configured in production.")
             if not webhook_secret:

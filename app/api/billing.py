@@ -165,7 +165,7 @@ def _resolve_user_id(claims: Dict[str, Any]) -> Optional[uuid.UUID]:
 
 
 def _active_mode() -> str:
-    return razorpay_service.mode if razorpay_service.mode in {"test", "live"} else "test"
+    return razorpay_service.detected_mode if razorpay_service.detected_mode in {"test", "live"} else "test"
 
 
 async def _rate_limit_billing(
@@ -322,6 +322,7 @@ async def list_billing_plans(
             "billing_enabled": bool(settings.BILLING_ENABLED),
             "gateway_mode": _active_mode(),
             "razorpay_key_id": razorpay_service.key_id or None,
+            "key_id": razorpay_service.key_id or None,
             "recurring_subscriptions_enabled": bool(
                 policy.recurring_subscriptions_enabled or settings.BILLING_RAZORPAY_SUBSCRIPTIONS_ENABLED
             ),
@@ -771,7 +772,7 @@ async def get_organization_subscription(
     sub_payload: Optional[Dict[str, Any]] = None
     if sub is not None:
         eff_status = evaluate_effective_subscription_status(
-            sub, grace_period_days=int(policy.grace_period_days or settings.BILLING_GRACE_PERIOD_DAYS)
+            sub, grace_days=int(policy.grace_period_days)
         )
         plan = sub.plan or await session.get(BillingPlan, sub.plan_id)
         pending_plan = await session.get(BillingPlan, sub.pending_plan_id) if sub.pending_plan_id else None
@@ -1020,6 +1021,7 @@ async def resume_organization_subscription(
 
 @router.get("/invoices", response_model=APIResponse[Dict[str, Any]])
 async def list_billing_invoices(
+    invoice_status: Optional[str] = Query(default=None, alias="status"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     claims: Dict[str, Any] = Depends(get_current_user_claims),
@@ -1034,6 +1036,8 @@ async def list_billing_invoices(
         BillingInvoice.company_id == company_id,
         BillingInvoice.gateway_mode == mode,
     ]
+    if invoice_status:
+        filters.append(BillingInvoice.status == invoice_status.strip().lower())
     total = (await session.execute(select(func.count(BillingInvoice.id)).where(*filters))).scalar() or 0
     invs = (
         await session.execute(
@@ -1208,8 +1212,13 @@ async def update_billing_profile(
             code="TAX_EXEMPT_FORBIDDEN",
         )
 
+    if "country" in updates and (updates["country"] or "").upper() != cust.country:
+        raise AppException(message="Billing country change requires review.", status_code=403, code="TAX_REVIEW_REQUIRED")
     if "gstin" in updates:
-        updates["gstin"] = normalize_gstin(updates["gstin"])
+        try:
+            updates["gstin"] = normalize_gstin(updates["gstin"])
+        except ValueError as exc:
+            raise AppException(message="Invalid GSTIN.", status_code=422, code="INVALID_GSTIN") from exc
         derived = derive_state_code(updates.get("state_code") or cust.state_code, updates["gstin"])
         if derived:
             updates.setdefault("state_code", derived)
@@ -1219,6 +1228,9 @@ async def update_billing_profile(
         if derived and not updates.get("place_of_supply_state_code"):
             updates["place_of_supply_state_code"] = derived
 
+    gstin = updates.get("gstin", cust.gstin)
+    if gstin and updates.get("state_code", cust.state_code) != gstin[:2]:
+        raise AppException(message="GSTIN and state do not match.", status_code=422, code="GST_STATE_MISMATCH")
     for k, v in updates.items():
         if hasattr(cust, k):
             setattr(cust, k, v)

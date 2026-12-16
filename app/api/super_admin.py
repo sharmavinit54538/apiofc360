@@ -25,7 +25,8 @@ from app.models.user import OFFICIAL_SUPER_ADMIN_EMAIL, User, UserRole
 from app.models.audit_log import AuditLog, create_audit_entry
 from app.models.refresh_token import RefreshToken
 from app.models.subscription import Subscription
-from app.models.payment import PaymentTransaction
+from app.models.billing import BillingPayment, BillingRefund, BillingSubscription, BillingInvoice
+from app.services.billing_service import _active_mode
 from app.services.payment_evidence import collections_summary
 
 logger = logging.getLogger(__name__)
@@ -317,52 +318,35 @@ async def get_super_admin_statistics(db: AsyncSession = Depends(get_db_session))
         inactive_users = max(0, total_users - active_users)
 
         # Query subscriptions and companies for actual plans and financials
-        subs_res = await db.execute(select(Subscription))
-        all_subs = subs_res.scalars().all()
-
-        companies_res = await db.execute(select(Company))
-        all_companies = companies_res.scalars().all()
-
-        plan_counts: Dict[str, int] = {"Starter": 0, "Growth": 0, "Enterprise": 0}
-        total_mrr = 0.0
-        trial_orgs = 0
-        suspended_orgs = 0
-
+        from decimal import Decimal
+        mode = _active_mode()
+        subs = (await db.scalars(select(BillingSubscription).where(
+            BillingSubscription.gateway_mode == mode).order_by(BillingSubscription.created_at))).all()
+        all_subs = list({sub.company_id: sub for sub in subs}.values())
+        plan_counts = {}
+        trial_orgs = suspended_orgs = expired_orgs = 0
         now = datetime.now(timezone.utc)
         recurring_by_currency = {}
-        expired_orgs = 0
-        sub_by_company = {s.company_id: s for s in all_subs}
-        for company in all_companies:
-            sub = sub_by_company.get(company.id)
-            plan_name = (sub.plan if sub else None) or "Starter"
-            if sub:
-                sub_status = (sub.access_status or "").upper()
-                expiry = sub.access_expires_at
-                if expiry and expiry.tzinfo is None:
-                    expiry = expiry.replace(tzinfo=timezone.utc)
-                expired = bool(expiry and expiry <= now)
-                expired_orgs += int(expired)
-                suspended_orgs += int(sub_status in {"SUSPENDED", "CANCELLED", "CANCELED"})
-                trial_orgs += int(sub_status == "TRIAL")
-                if (sub_status == "ACTIVE" and not expired
-                        and (sub.payment_status or "").upper() == "PAID"
-                        and (sub.access_type or "").upper() != "COMPLIMENTARY"):
-                    currency = (((company.hr_settings or {}).get("billing") or {}).get("subscription") or {}).get("currency") or "UNKNOWN"
-                    currency = currency.upper()
-                    recurring_by_currency[currency] = recurring_by_currency.get(currency, 0.0) + float(sub.mrr or 0)
-            elif not company.onboarding_completed:
-                trial_orgs += 1
-            norm_plan = "Enterprise" if "enterprise" in plan_name.lower() else ("Growth" if "growth" in plan_name.lower() else "Starter")
-            plan_counts[norm_plan] += 1
+        for sub in all_subs:
+            name = sub.plan.name
+            plan_counts[name] = plan_counts.get(name, 0) + 1
+            expired = sub.status == "EXPIRED" or bool(sub.current_period_end and sub.current_period_end <= now)
+            expired_orgs += int(expired)
+            suspended_orgs += int(sub.status in {"HALTED", "PAUSED", "CANCELLED"})
+            trial_orgs += int(sub.status == "TRIALING" and not expired)
+            if sub.status == "ACTIVE" and not expired and sub.razorpay_subscription_id and sub.billing_mode == "razorpay_recurring":
+                recurring_by_currency[sub.currency] = recurring_by_currency.get(sub.currency, Decimal(0)) + Decimal(sub.mrr_paise) / 100
 
         # Calendar months, not 30-day approximations that duplicate/skip months.
         month_index = now.year * 12 + now.month - 1
         months_list = [f"{index // 12:04d}-{index % 12 + 1:02d}" for index in range(month_index - 5, month_index + 1)]
-        transactions = (await db.execute(select(PaymentTransaction))).scalars().all()
-        collections = collections_summary(transactions, months_list)
+        transactions = (await db.scalars(select(BillingPayment).where(BillingPayment.gateway_mode == mode))).all()
+        refunds = (await db.scalars(select(BillingRefund).where(BillingRefund.gateway_mode == mode,
+                                                               BillingRefund.status == "PROCESSED"))).all()
+        collections = collections_summary(transactions, months_list, refunds=refunds)
         # Legacy scalar contracts are explicitly INR; other currencies remain separate.
-        total_mrr = recurring_by_currency.get("INR", 0.0)
-        arr = total_mrr * 12.0
+        total_mrr = recurring_by_currency.get("INR", Decimal(0))
+        arr = total_mrr * 12
         inr = collections["by_currency"].get("INR", {"collections": 0.0, "refunds": 0.0, "net_collections": 0.0})
         total_revenue = inr["net_collections"]
 
@@ -417,8 +401,8 @@ async def get_super_admin_statistics(db: AsyncSession = Depends(get_db_session))
             "total_super_admins": total_super_admins,
             "active_users": active_users,
             "inactive_users": inactive_users,
-            "paid_organizations": len([s for s in all_subs if s.payment_status == "PAID"]),
-            "complimentary_organizations": len([s for s in all_subs if s.access_type == "COMPLIMENTARY"]),
+            "paid_organizations": sum(s.status == "ACTIVE" and s.unit_amount_paise > 0 for s in all_subs),
+            "complimentary_organizations": sum(s.billing_mode == "complimentary" for s in all_subs),
             "free_organizations": max(0, total_orgs - len(all_subs)),
             "trial_organizations": trial_orgs,
             "suspended_organizations": suspended_orgs,
@@ -1799,136 +1783,37 @@ async def remove_super_admin_hr_admin_org(
 
 @router.get("/subscriptions")
 async def get_super_admin_subscriptions(db: AsyncSession = Depends(get_db_session)) -> list[dict[str, Any]]:
-    """Get subscriptions across all tenant companies from PostgreSQL."""
-    try:
-        res = await db.execute(select(Company))
-        companies = res.scalars().all()
-
-        subs_res = await db.execute(select(Subscription))
-        subs_map = {s.company_id: s for s in subs_res.scalars().all()}
-
-        subs = []
-        for c in companies:
-            sub = subs_map.get(c.id)
-            cp = c.company_profile or {}
-            hs = c.hr_settings or {}
-            billing = hs.get("billing") or {}
-
-            emp_cnt = (
-                await db.execute(
-                    select(func.count(Employee.id)).where(
-                        Employee.company_id == c.id,
-                        (Employee.is_deleted.is_(False) | Employee.is_deleted.is_(None)),
-                    )
-                )
-            ).scalar() or 0
-
-            plan_name = sub.plan if sub else (cp.get("plan") or "Starter")
-            mrr_val = float(sub.mrr or 0.0) if sub else float(cp.get("mrr") or 0.0)
-            status_val = "Active" if (sub and sub.access_status == "ACTIVE") or c.onboarding_completed else "Past_Due"
-
-            subs.append({
-                "id": str(sub.id) if sub else f"sub_{c.id.hex[:10]}",
-                "companyId": str(c.id),
-                "companyName": c.name,
-                "plan": plan_name,
-                "billingCycle": billing.get("billingCycle", "Monthly"),
-                "amount": mrr_val,
-                "nextBillingDate": billing.get("nextBillingDate", (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%Y-%m-%d")),
-                "status": status_val,
-                "activeLicenses": emp_cnt,
-                "maxLicenses": billing.get("seats", max(emp_cnt + 20, 50)),
-                "autoRenew": billing.get("autoRenew", True),
-            })
-
-        return subs
-    except Exception as exc:
-        logger.error("Error fetching super admin subscriptions: %s", exc)
-        return []
+    rows = (await db.execute(select(BillingSubscription, Company.name)
+        .join(Company, Company.id == BillingSubscription.company_id)
+        .where(BillingSubscription.gateway_mode == _active_mode())
+        .order_by(BillingSubscription.created_at.desc()))).all()
+    usage = dict((await db.execute(select(Employee.company_id, func.count(Employee.id))
+        .where(Employee.is_deleted.is_not(True)).group_by(Employee.company_id))).all())
+    return [{
+        "id": str(sub.id), "companyId": str(sub.company_id), "companyName": name,
+        "plan": sub.plan.name, "billingCycle": sub.billing_cycle, "status": sub.status,
+        "amount": sub.unit_amount_paise / 100, "maxLicenses": sub.seat_limit,
+        "activeLicenses": usage.get(sub.company_id, 0),
+        "nextBillingDate": sub.next_billing_at.isoformat() if sub.next_billing_at else None,
+        "autoRenew": bool(sub.razorpay_subscription_id and sub.status == "ACTIVE"
+                          and sub.billing_mode == "razorpay_recurring" and not sub.cancel_at_period_end),
+    } for sub, name in rows]
 
 
 @router.get("/subscriptions/{sub_id}")
-async def get_super_admin_subscription_detail(
-    sub_id: str,
-    db: AsyncSession = Depends(get_db_session),
-) -> dict[str, Any]:
-    """Get single subscription detail."""
-    try:
-        s_uuid = uuid.UUID(sub_id)
-        sub = await db.get(Subscription, s_uuid)
-    except Exception:
-        sub = None
-
-    if not sub:
+async def get_super_admin_subscription_detail(sub_id: uuid.UUID, db: AsyncSession = Depends(get_db_session)):
+    sub = await db.get(BillingSubscription, sub_id)
+    if not sub or sub.gateway_mode != _active_mode():
         raise HTTPException(status_code=404, detail="Subscription not found.")
-
-    return {
-        "id": str(sub.id),
-        "companyId": str(sub.company_id),
-        "plan": sub.plan,
-        "access_status": sub.access_status,
-        "payment_status": sub.payment_status,
-        "mrr": sub.mrr,
-        "created_at": sub.created_at.isoformat() if sub.created_at else None,
-    }
+    return {"id": str(sub.id), "companyId": str(sub.company_id), "plan": sub.plan.name,
+            "access_status": sub.status, "billing_cycle": sub.billing_cycle, "seat_limit": sub.seat_limit,
+            "mrr": sub.mrr_paise / 100 if sub.razorpay_subscription_id else None,
+            "created_at": sub.created_at.isoformat()}
 
 
-@router.patch("/subscriptions/{sub_or_org_id}")
-async def update_super_admin_subscription(
-    sub_or_org_id: str,
-    payload: dict = Body(...),
-    db: AsyncSession = Depends(get_db_session),
-) -> dict[str, Any]:
-    """Update subscription tier or license limits."""
-    try:
-        if len(sub_or_org_id) == 36:
-            target_uuid = uuid.UUID(sub_or_org_id)
-            sub = await db.get(Subscription, target_uuid)
-            if not sub:
-                sub = (await db.execute(select(Subscription).where(Subscription.company_id == target_uuid))).scalars().first()
-        else:
-            sub = None
-    except Exception:
-        sub = None
-
-    if sub:
-        if "plan" in payload:
-            sub.plan = payload["plan"]
-        if "amount" in payload:
-            sub.mrr = float(payload["amount"])
-        if "status" in payload:
-            sub.access_status = "ACTIVE" if payload["status"].lower() == "active" else "SUSPENDED"
-        sub.updated_at = datetime.now(timezone.utc)
-        await db.commit()
-
-        await record_super_admin_audit(
-            db,
-            action="SUPER_ADMIN_UPDATE_SUBSCRIPTION",
-            details=f"Updated subscription {sub_or_org_id}.",
-            company_id=sub.company_id,
-        )
-        return {"success": True, "message": "Subscription updated."}
-
-    # Otherwise update company hr_settings
-    try:
-        c_uuid = uuid.UUID(sub_or_org_id)
-        company = await db.get(Company, c_uuid)
-        if company:
-            hs = dict(company.hr_settings or {})
-            billing = dict(hs.get("billing") or {})
-            if "plan" in payload:
-                billing["plan"] = payload["plan"]
-            if "amount" in payload:
-                billing["mrr"] = float(payload["amount"])
-            hs["billing"] = billing
-            company.hr_settings = hs
-            flag_modified(company, "hr_settings")
-            await db.commit()
-            return {"success": True, "message": "Subscription updated on company profile."}
-    except Exception:
-        pass
-
-    raise HTTPException(status_code=404, detail="Subscription or organization not found.")
+@router.patch("/subscriptions/{sub_or_org_id}", deprecated=True)
+async def update_super_admin_subscription(sub_or_org_id: str, payload: dict = Body(...)):
+    raise HTTPException(status_code=409, detail="Direct billing overrides are disabled. Use verified billing changes.")
 
 
 @router.get("/plans")
@@ -1963,8 +1848,8 @@ async def create_super_admin_plan(
     per_emp = Decimal(str(payload.get("per_employee_monthly_price") or payload.get("per_employee_rate") or 0))
     base_paise = int((monthly_price * Decimal("100")).to_integral_value())
     per_emp_paise = int((per_emp * Decimal("100")).to_integral_value())
-    yearly_discount = Decimal(str(payload.get("yearly_discount_percent") or 20))
-    tax_rate = Decimal(str(payload.get("tax_rate_percent") or 18))
+    yearly_discount = Decimal(str(payload.get("yearly_discount_percent", 20)))
+    tax_rate = Decimal(str(payload.get("tax_rate_percent", 18)))
 
     plan = BillingPlan(
         legacy_plan_id=legacy_id,
@@ -2043,7 +1928,18 @@ async def update_super_admin_plan(
     if "entitlements" in payload and isinstance(payload["entitlements"], dict):
         plan.entitlements_json = payload["entitlements"]
 
-    for price in plan.prices or []:
+    from app.models.billing import BillingPlanPrice
+    for previous in list(plan.prices or []):
+        if not previous.is_active or not {"price", "monthly_price", "per_employee_monthly_price",
+                                         "yearly_discount_percent", "tax_rate_percent"}.intersection(payload):
+            continue
+        previous.is_active = False
+        previous.effective_to = datetime.now(timezone.utc)
+        price = BillingPlanPrice(plan_id=plan.id, gateway_mode=previous.gateway_mode,
+            currency=previous.currency, billing_cycle=previous.billing_cycle,
+            base_amount_paise=previous.base_amount_paise, per_employee_amount_paise=previous.per_employee_amount_paise,
+            yearly_discount_percent=previous.yearly_discount_percent, tax_rate_percent=previous.tax_rate_percent)
+        db.add(price)
         if "monthly_price" in payload or "price" in payload:
             mp = Decimal(str(payload.get("monthly_price") if payload.get("monthly_price") is not None else payload.get("price")))
             price.base_amount_paise = int((mp * Decimal("100")).to_integral_value())
@@ -2104,18 +2000,20 @@ async def update_super_admin_entitlements(payload: dict = Body(...), db: AsyncSe
 async def get_super_admin_payments(db: AsyncSession = Depends(get_db_session)) -> list[dict[str, Any]]:
     """Return recorded gateway transactions; no subscription-derived receipts."""
     rows = (await db.execute(
-        select(PaymentTransaction, Company.name).join(Company, Company.id == PaymentTransaction.company_id)
-        .order_by(PaymentTransaction.created_at.desc())
+        select(BillingPayment, Company.name, BillingInvoice.invoice_number)
+        .join(Company, Company.id == BillingPayment.company_id)
+        .outerjoin(BillingInvoice, BillingInvoice.payment_id == BillingPayment.id)
+        .where(BillingPayment.gateway_mode == _active_mode()).order_by(BillingPayment.created_at.desc())
     )).all()
     return [{
         "id": str(txn.id), "amount": txn.amount_paise / 100, "currency": txn.currency,
-        "gateway": "Razorpay", "invoice_number": None, "status": txn.status,
+        "gateway": "Razorpay", "invoice_number": invoice_number, "status": txn.status,
         "organization_name": name, "companyName": name,
-        "payment_date": ((txn.payment_metadata or {}).get("capture") or {}).get("occurred_at"),
+        "payment_date": txn.captured_at.isoformat() if txn.captured_at else None,
         "created_at": txn.created_at.isoformat(),
-        "refunds": list(((txn.payment_metadata or {}).get("refunds") or {}).values()),
+        "refunded_paise": txn.refunded_paise,
         "order_id": txn.razorpay_order_id, "payment_id": txn.razorpay_payment_id,
-    } for txn, name in rows]
+    } for txn, name, invoice_number in rows]
 
 
 # ─── 7. Security, Events & Sessions ─────────────────────────────────

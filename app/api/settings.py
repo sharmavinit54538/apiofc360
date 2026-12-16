@@ -6,7 +6,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query, status, HTTPException, File, UploadFile
 from pydantic import BaseModel, Field, ConfigDict
-from sqlalchemy import func, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppException
@@ -889,7 +889,7 @@ async def get_billing(
     claims: Annotated[dict, Depends(get_current_user_claims)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[Dict[str, Any]]:
-    from app.api.billing import require_billing_viewer
+    from app.api.billing import require_billing_viewer, _active_mode
     from app.models.billing import (
         BillingInvoice,
         BillingPayment,
@@ -915,7 +915,7 @@ async def get_billing(
     sub = (
         await session.execute(
             select(BillingSubscription)
-            .where(BillingSubscription.company_id == company_id)
+            .where(BillingSubscription.company_id == company_id, BillingSubscription.gateway_mode == _active_mode())
             .order_by(desc(BillingSubscription.created_at))
         )
     ).scalars().first()
@@ -927,6 +927,7 @@ async def get_billing(
             select(BillingPayment)
             .where(
                 BillingPayment.company_id == company_id,
+                BillingPayment.gateway_mode == _active_mode(),
                 BillingPayment.status.in_(
                     [
                         BillingPaymentStatus.CAPTURED.value,
@@ -941,7 +942,7 @@ async def get_billing(
     invoices = (
         await session.execute(
             select(BillingInvoice)
-            .where(BillingInvoice.company_id == company_id)
+            .where(BillingInvoice.company_id == company_id, BillingInvoice.gateway_mode == _active_mode())
             .order_by(desc(BillingInvoice.issued_at))
             .limit(12)
         )

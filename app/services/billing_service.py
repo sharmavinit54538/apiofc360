@@ -653,6 +653,12 @@ async def calculate_authoritative_quote(
         gst_enabled=bool(supplier.get("gst_enabled", True)),
     )
 
+    if customer.country != "IN" and not customer.tax_exempt:
+        raise AppException(message="International tax treatment requires review.", status_code=409, code="TAX_REVIEW_REQUIRED")
+    if settings.is_production and supplier.get("gst_enabled") and (
+        not supplier.get("gstin") or not supplier.get("state_code") or not gst.place_of_supply_state_code
+    ):
+        raise AppException(message="Complete the tax profile before checkout.", status_code=409, code="TAX_PROFILE_REQUIRED")
     if gst.total_paise < 100:
         raise AppException(
             message="Payable total must be at least INR 1.00 (100 paise) for online gateway payment.",
@@ -833,7 +839,7 @@ async def create_checkout_order(
         if current.razorpay_subscription_id:
             raise AppException(message="Manage the existing mandate first.", status_code=409, code="ACTIVE_MANDATE")
         if (current.plan_id == quote.plan.id and current.billing_cycle == quote.billing_cycle
-                and current.seat_limit == quote.employee_count and not current.pending_plan_id
+                and current.seat_limit == quote.employee_count and not current.pending_plan_id and not current.cancel_at_period_end
                 and (current.metadata_json or {}).get("pricing_version", str(quote.price.id)) == str(quote.price.id)
                 and current.current_period_end > datetime.now(timezone.utc) + timedelta(days=7)):
             raise AppException(message="Already subscribed. Manual renewal opens seven days before expiry.", status_code=409, code="ALREADY_SUBSCRIBED")
@@ -1212,7 +1218,7 @@ async def activate_subscription_after_capture(
     # Sync legacy Subscription table & Company.hr_settings["billing"] for backward compatibility
     legacy_sub = (
         await session.execute(
-            select(Subscription).where(Subscription.company_id == company.id).execution_options(bypass_tenant=True)
+            select(Subscription).where(Subscription.company_id == company.id).order_by(Subscription.updated_at.desc()).limit(1).execution_options(bypass_tenant=True)
         )
     ).scalar_one_or_none()
     mrr_inr = float((Decimal(mrr_paise) / Decimal("100")).quantize(Decimal("0.01")))
@@ -1568,6 +1574,7 @@ async def verify_checkout_payment(
     if (
         rzp_payment
         and auto_capture_authorized
+        and rzp_payment.get("id") == razorpay_payment_id
         and rzp_payment.get("status") == "authorized"
         and rzp_payment.get("captured") is False
         and rzp_payment.get("order_id") == payment.razorpay_order_id
@@ -1708,11 +1715,12 @@ async def start_free_trial(
 ) -> BillingSubscription:
     """Provision an organization's free trial if eligible and not previously used."""
     policy = await get_platform_policy(session)
-    trial_days = int(policy.trial_days or settings.BILLING_DEFAULT_TRIAL_DAYS)
+    trial_days = int(policy.trial_days)
     if trial_days <= 0:
         raise AppException(message="Free trials are currently disabled.", status_code=400, code="TRIAL_DISABLED")
 
     mode = _active_mode()
+    await session.execute(select(Company.id).where(Company.id == company_id).with_for_update())
     prior_sub = (
         await session.execute(
             select(BillingSubscription).where(
@@ -1828,7 +1836,8 @@ async def create_recurring_subscription(
         employee_count=employee_count,
         gateway_mode=mode,
     )
-    rzp_plan_id = quote.price.razorpay_plan_id
+    # Seat quantity and tax can differ even for the same catalog price.
+    rzp_plan_id = None
     if not rzp_plan_id:
         rzp_plan = await razorpay_service.create_razorpay_plan_async(
             period="yearly" if quote.billing_cycle == "yearly" else "monthly",
@@ -1841,7 +1850,6 @@ async def create_recurring_subscription(
         rzp_plan_id = str(rzp_plan.get("id") or "")
         if not rzp_plan_id.startswith("plan_"):
             raise AppException(message="Gateway failed to provision subscription plan.", status_code=502, code="RAZORPAY_PLAN_CREATE_FAILED")
-        quote.price.razorpay_plan_id = rzp_plan_id
         await session.flush()
 
     customer = await get_or_create_billing_customer(session, company=company, gateway_mode=mode)
@@ -1889,7 +1897,7 @@ async def create_recurring_subscription(
         tax_amount_paise=quote.tax_amount_paise,
         total_amount_paise=quote.total_amount_paise,
         pricing_snapshot_json=serialize_quote(quote),
-        tax_snapshot_json={"tax_treatment": quote.tax_treatment},
+        tax_snapshot_json={**serialize_quote(quote), "tax_paise": quote.tax_amount_paise},
         status=CheckoutSessionStatus.SUBSCRIPTION_CREATED.value,
         razorpay_subscription_id=rzp_sub_id,
         expires_at=now + timedelta(minutes=int(policy.checkout_session_ttl_minutes or 30)),
@@ -2221,6 +2229,8 @@ async def initiate_super_admin_refund(
 ) -> BillingRefund:
     """Super Admin-only refund initiation with refundable balance guard and idempotency."""
     clean_reason = (reason or "").strip()
+    if entitlement_action not in {"none", "cancel_immediately"}:
+        raise AppException(message="Schedule a specific plan change separately.", status_code=400, code="REFUND_ACTION_UNSUPPORTED")
     if len(clean_reason) < 3:
         raise AppException(message="A clear refund reason is required.", status_code=400, code="REFUND_REASON_REQUIRED")
 
@@ -2348,7 +2358,7 @@ async def initiate_super_admin_refund(
         actor_user_id=admin_user_id,
         actor_role="super_admin",
         actor_email=admin_email,
-        after_state={"amount_paise": req_amount, "status": refund_row.status, "razorpay_refund_id": rzp_refund_id},
+        after_state={"amount_paise": req_amount, "status": refund_row.status, "razorpay_refund_id": refund_row.razorpay_refund_id},
         gateway_mode=payment.gateway_mode,
     )
     await session.commit()

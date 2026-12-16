@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any, Dict, Optional
 import uuid
@@ -76,7 +76,7 @@ def evaluate_effective_subscription_status(
 ) -> str:
     """Compute effective lifecycle status considering trial expiry, period end, and grace period."""
     if sub is None:
-        return BillingSubscriptionStatus.FREE.value if False else "NONE"
+        return "NONE"
     now = now or datetime.now(timezone.utc)
     st = sub.status
 
@@ -94,7 +94,7 @@ def evaluate_effective_subscription_status(
                 return BillingSubscriptionStatus.CANCELLED.value
             if grace_end and grace_end > now:
                 return BillingSubscriptionStatus.GRACE_PERIOD.value
-            if grace_days > 0 and grace_end is None:
+            if grace_days > 0 and grace_end is None and period_end + timedelta(days=grace_days) > now:
                 return BillingSubscriptionStatus.GRACE_PERIOD.value
             return BillingSubscriptionStatus.EXPIRED.value
         return st
@@ -209,6 +209,9 @@ async def sync_company_entitlements(
         .where(BillingSubscription.company_id == company_id)
         .order_by(BillingSubscription.updated_at.desc())
     )
+    if not gateway_mode:
+        from app.services.billing_service import _active_mode
+        gateway_mode = _active_mode()
     if gateway_mode:
         sub_stmt = sub_stmt.where(BillingSubscription.gateway_mode == gateway_mode)
     sub = (await session.execute(sub_stmt)).scalars().first()
@@ -218,20 +221,20 @@ async def sync_company_entitlements(
     if sub is not None:
         plan = await session.get(BillingPlan, sub.plan_id)
 
-    read_only = effective_status in _TERMINAL_OR_BLOCKED_STATUSES
+    read_only = effective_status not in _ACTIVE_ENTITLED_STATUSES
     if sub is None:
         plan_code = "none"
         max_employees = 0 if not policy.free_plan_enabled else 10
-        modules = dict(DEFAULT_TRIAL_ENTITLEMENTS) if policy.free_plan_enabled else {k: False for k in DEFAULT_TRIAL_ENTITLEMENTS if isinstance(v := DEFAULT_TRIAL_ENTITLEMENTS[k], bool)}
+        modules = {"core_hr": bool(policy.free_plan_enabled), "billing": True, "data_export": True}
         effective_until = None
         read_only = not policy.free_plan_enabled
         max_jobs = None
         max_ai = None
         max_storage = None
     else:
-        plan_ent = dict(plan.entitlements_json or DEFAULT_TRIAL_ENTITLEMENTS) if plan else dict(DEFAULT_TRIAL_ENTITLEMENTS)
+        plan_ent = dict(plan.entitlements_json or {}) if plan else {}
         plan_code = plan.code if plan else "starter_hr"
-        max_employees = int(sub.seat_limit or (plan.included_employees if plan else 50))
+        max_employees = int(sub.seat_limit or 0)
         modules = {k: bool(v) for k, v in plan_ent.items() if isinstance(v, bool)}
         if read_only:
             modules = {k: False for k in modules}
@@ -309,21 +312,8 @@ async def assert_can_add_employees(
     if not settings.BILLING_ENABLED or not settings.BILLING_ENFORCE_ENTITLEMENTS:
         return
 
-    # Only enforce on organizations that have an explicit billing subscription or entitlement record
-    # (preserves backward compatibility for bare legacy/test fixture companies without billing records).
-    sub = (
-        await session.execute(
-            select(BillingSubscription).where(BillingSubscription.company_id == company_id)
-        )
-    ).scalars().first()
-    ent = (
-        await session.execute(
-            select(BillingEntitlement).where(BillingEntitlement.company_id == company_id)
-        )
-    ).scalar_one_or_none()
-    if sub is None and ent is None:
-        return
-
+    from app.models.company import Company
+    await session.execute(select(Company.id).where(Company.id == company_id).with_for_update())
     ent = await sync_company_entitlements(session, company_id)
     if ent.read_only_mode:
         raise AppException(
@@ -333,7 +323,7 @@ async def assert_can_add_employees(
         )
 
     usage = await sync_company_usage(session, company_id)
-    if ent.max_employees > 0 and (usage.active_employees_count + additional_count) > ent.max_employees:
+    if (usage.active_employees_count + additional_count) > ent.max_employees:
         raise AppException(
             message=(
                 f"Employee seat limit reached ({usage.active_employees_count}/{ent.max_employees}). "
@@ -351,19 +341,6 @@ async def assert_feature_enabled(
 ) -> None:
     """Enforce module entitlement and usage caps on backend endpoints."""
     if not settings.BILLING_ENABLED or not settings.BILLING_ENFORCE_ENTITLEMENTS:
-        return
-
-    sub = (
-        await session.execute(
-            select(BillingSubscription).where(BillingSubscription.company_id == company_id)
-        )
-    ).scalars().first()
-    ent = (
-        await session.execute(
-            select(BillingEntitlement).where(BillingEntitlement.company_id == company_id)
-        )
-    ).scalar_one_or_none()
-    if sub is None and ent is None:
         return
 
     ent = await sync_company_entitlements(session, company_id)
