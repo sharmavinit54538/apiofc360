@@ -43,7 +43,6 @@ from app.models.billing import (
     RefundStatus,
 )
 from app.models.company import Company
-from app.models.payment import PaymentStatus, PaymentTransaction
 from app.models.subscription import Subscription
 from app.models.subscription_plan import SubscriptionPlan
 from app.services.billing_notification_service import send_billing_email
@@ -323,7 +322,7 @@ async def ensure_billing_plans_synced(session: AsyncSession) -> List[BillingPlan
                     base_amount_paise=base_paise,
                     per_employee_amount_paise=per_emp_paise,
                     yearly_discount_percent=y_disc,
-                    tax_rate_percent=Decimal(str(row.tax_rate_percent or Decimal("18.00"))),
+                    tax_rate_percent=Decimal(str(row.tax_rate_percent if row.tax_rate_percent is not None else Decimal("18.00"))),
                     is_active=True,
                 )
             )
@@ -390,6 +389,8 @@ async def resolve_plan_price(
             BillingPlanPrice.plan_id == plan.id,
             BillingPlanPrice.billing_cycle == cycle,
             BillingPlanPrice.is_active.is_(True),
+            BillingPlanPrice.effective_from <= func.now(),
+            or_(BillingPlanPrice.effective_to.is_(None), BillingPlanPrice.effective_to > func.now()),
             BillingPlanPrice.gateway_mode.in_([mode, "all"]),
         )
         .order_by(BillingPlanPrice.gateway_mode.desc(), BillingPlanPrice.effective_from.desc())
@@ -405,13 +406,18 @@ async def resolve_plan_price(
 
 
 def serialize_billing_plan(plan: BillingPlan) -> Dict[str, Any]:
-    prices_by_cycle = {p.billing_cycle: p for p in (plan.prices or []) if p.is_active}
+    now = datetime.now(timezone.utc)
+    prices_by_cycle = {
+        p.billing_cycle: p for p in sorted(plan.prices or [], key=lambda p: (p.gateway_mode != "all", p.effective_from))
+        if p.is_active and p.gateway_mode in {_active_mode(), "all"}
+        and p.effective_from <= now and (not p.effective_to or p.effective_to > now)
+    }
     monthly = prices_by_cycle.get("monthly")
     yearly = prices_by_cycle.get("yearly") or monthly
     base_m = Decimal(monthly.base_amount_paise if monthly else 0) / Decimal("100")
     per_emp = Decimal(monthly.per_employee_amount_paise if monthly else 0) / Decimal("100")
     y_disc = Decimal(str(yearly.yearly_discount_percent if yearly else 0))
-    y_gross = base_m * Decimal("12")
+    y_gross = Decimal(yearly.base_amount_paise if yearly else 0) * 12 / 100
     y_net = (y_gross * (Decimal("100") - y_disc) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     tax_rate = Decimal(str((monthly or yearly).tax_rate_percent if (monthly or yearly) else Decimal("18.00")))
 
@@ -426,6 +432,7 @@ def serialize_billing_plan(plan: BillingPlan) -> Dict[str, Any]:
         "base_monthly_price": float(base_m),
         "monthly_price": float(base_m),
         "yearly_price": float(y_net),
+        "pricing_versions": {cycle: str(price.id) for cycle, price in prices_by_cycle.items()},
         "base_monthly_paise": int(monthly.base_amount_paise if monthly else 0),
         "per_employee_monthly_paise": int(monthly.per_employee_amount_paise if monthly else 0),
         "per_employee_monthly_price": float(per_emp),
@@ -623,9 +630,12 @@ async def calculate_authoritative_quote(
             ).scalar_one_or_none()
             if active_sub and active_sub.current_period_start and active_sub.current_period_end and active_sub.unit_amount_paise > 0:
                 now = datetime.now(timezone.utc)
-                total_secs = max(1.0, (active_sub.current_period_end - active_sub.current_period_start).total_seconds())
-                rem_secs = max(0.0, (active_sub.current_period_end - now).total_seconds())
-                proration_credit = _round_paise(Decimal(active_sub.unit_amount_paise) * Decimal(str(rem_secs)) / Decimal(str(total_secs)))
+                tick = timedelta(microseconds=1)
+                duration = max(1, (active_sub.current_period_end - active_sub.current_period_start) // tick)
+                remaining = min(duration, max(0, (active_sub.current_period_end - now) // tick))
+                basis = int((active_sub.metadata_json or {}).get("taxable_paise", 0))
+                if active_sub.plan_id != plan.id or active_sub.seat_limit != resolved_emp or active_sub.billing_cycle != cycle:
+                    proration_credit = _round_paise(Decimal(basis) * remaining / duration)
 
     total_discount = min(base_paise, annual_disc + coupon_disc + proration_credit)
     taxable_paise = max(0, base_paise - total_discount)
@@ -634,7 +644,7 @@ async def calculate_authoritative_quote(
     supplier = await get_supplier_snapshot(session)
     gst = calculate_gst_breakdown(
         taxable_paise=taxable_paise,
-        tax_rate_percent=Decimal(str(price.tax_rate_percent or Decimal("18.00"))),
+        tax_rate_percent=Decimal(str(price.tax_rate_percent if price.tax_rate_percent is not None else Decimal("18.00"))),
         supplier_state_code=supplier.get("state_code"),
         customer_state_code=customer.state_code,
         place_of_supply_state_code=customer.place_of_supply_state_code or customer.state_code,
@@ -686,6 +696,7 @@ def serialize_quote(q: AuthoritativeQuote) -> Dict[str, Any]:
     return {
         "plan_id": q.plan.legacy_plan_id,
         "plan_uuid": str(q.plan.id),
+        "pricing_version": str(q.price.id),
         "plan_code": q.plan.code,
         "plan_name": q.plan.name,
         "billing_cycle": q.billing_cycle,
@@ -745,7 +756,7 @@ async def create_checkout_order(
         raise AppException(message="Billing is currently disabled.", status_code=503, code="BILLING_DISABLED")
 
     mode = _active_mode()
-    company = (await session.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
+    company = (await session.execute(select(Company).where(Company.id == company_id).with_for_update())).scalar_one_or_none()
     if company is None:
         raise AppException(message="Organization not found.", status_code=404, code="COMPANY_NOT_FOUND")
 
@@ -767,7 +778,9 @@ async def create_checkout_order(
             code="PRICE_CHANGED",
         )
 
-    raw_idem = (idempotency_key or checkout_reference or "").strip()[:120]
+    raw_idem = (idempotency_key or checkout_reference or "").strip()
+    if len(raw_idem) > 120:
+        raise AppException(message="Invalid idempotency key.", status_code=400, code="INVALID_KEY")
     if raw_idem:
         existing_session = (
             await session.execute(
@@ -787,14 +800,14 @@ async def create_checkout_order(
                 raise AppException(message="This checkout session has expired or was cancelled. Start a new checkout.", status_code=409, code="CHECKOUT_SESSION_EXPIRED")
             now = datetime.now(timezone.utc)
             if existing_session.expires_at <= now:
-                existing_session.status = CheckoutSessionStatus.EXPIRED.value
-                await session.commit()
                 raise AppException(message="Checkout session expired. Please initiate a new checkout.", status_code=409, code="CHECKOUT_SESSION_EXPIRED")
             if (
                 existing_session.plan_id != quote.plan.id
                 or existing_session.billing_cycle != quote.billing_cycle
                 or existing_session.employee_count != quote.employee_count
                 or existing_session.total_amount_paise != quote.total_amount_paise
+                or existing_session.coupon_id != (quote.coupon.id if quote.coupon else None)
+                or existing_session.plan_price_id != quote.price.id
                 or existing_session.gateway_mode != mode
             ):
                 raise AppException(message="Idempotency key already used for a different checkout configuration.", status_code=409, code="IDEMPOTENCY_KEY_CONFLICT")
@@ -804,10 +817,29 @@ async def create_checkout_order(
             payment_row = (
                 await session.execute(select(BillingPayment).where(BillingPayment.checkout_session_id == existing_session.id))
             ).scalar_one_or_none()
+            if payment_row and payment_row.status == "AUTHORIZED":
+                raise AppException(message="Payment awaiting confirmation.", status_code=409, code="CHECKOUT_PENDING")
             if order_row and payment_row:
                 return _serialize_checkout_order_response(existing_session, order_row, payment_row, quote.plan, company)
 
     policy = await get_platform_policy(session)
+    unresolved = await find_pending_checkout(session, company_id, mode)
+    if unresolved:
+        raise AppException(message="Check the pending payment before starting a new checkout.", status_code=409, code="CHECKOUT_PENDING")
+    current = await session.scalar(select(BillingSubscription).where(
+        BillingSubscription.company_id == company_id, BillingSubscription.gateway_mode == mode,
+        BillingSubscription.status == "ACTIVE"))
+    if current and current.current_period_end and current.current_period_end > datetime.now(timezone.utc):
+        if current.razorpay_subscription_id:
+            raise AppException(message="Manage the existing mandate first.", status_code=409, code="ACTIVE_MANDATE")
+        if (current.plan_id == quote.plan.id and current.billing_cycle == quote.billing_cycle
+                and current.seat_limit == quote.employee_count and not current.pending_plan_id
+                and (current.metadata_json or {}).get("pricing_version", str(quote.price.id)) == str(quote.price.id)
+                and current.current_period_end > datetime.now(timezone.utc) + timedelta(days=7)):
+            raise AppException(message="Already subscribed. Manual renewal opens seven days before expiry.", status_code=409, code="ALREADY_SUBSCRIBED")
+    usage = await sync_company_usage(session, company_id)
+    if usage.active_employees_count > quote.employee_count:
+        raise AppException(message="Seats below active employee count.", status_code=409, code="SEAT_COUNT_BELOW_USAGE")
     ttl_mins = int(policy.checkout_session_ttl_minutes or settings.BILLING_CHECKOUT_SESSION_TTL_MINUTES)
     now = datetime.now(timezone.utc)
     session_uuid = uuid.uuid4()
@@ -836,20 +868,6 @@ async def create_checkout_order(
         "employee_count": str(quote.employee_count),
         "checkout_reference": chk_ref,
     }
-    rzp_order = await razorpay_service.create_order_async(
-        amount_paise=quote.total_amount_paise,
-        currency=quote.currency,
-        receipt=receipt,
-        notes=notes,
-    )
-    rzp_order_id = str(rzp_order.get("id") or "").strip()
-    if (
-        not rzp_order_id.startswith("order_")
-        or rzp_order.get("amount") != quote.total_amount_paise
-        or str(rzp_order.get("currency") or "").upper() != quote.currency
-    ):
-        raise AppException(message="Payment gateway returned an invalid order.", status_code=502, code="RAZORPAY_INVALID_RESPONSE")
-
     chk_session = BillingCheckoutSession(
         id=session_uuid,
         company_id=company_id,
@@ -875,69 +893,11 @@ async def create_checkout_order(
         total_amount_paise=quote.total_amount_paise,
         pricing_snapshot_json=pricing_snap,
         tax_snapshot_json=tax_snap,
-        status=CheckoutSessionStatus.ORDER_CREATED.value,
-        razorpay_order_id=rzp_order_id,
+        status=CheckoutSessionStatus.OPEN.value,
         expires_at=now + timedelta(minutes=ttl_mins),
     )
     session.add(chk_session)
     await session.flush()
-
-    order_row = BillingOrder(
-        company_id=company_id,
-        checkout_session_id=chk_session.id,
-        gateway_mode=mode,
-        razorpay_order_id=rzp_order_id,
-        receipt=receipt,
-        amount_paise=quote.total_amount_paise,
-        amount_paid_paise=0,
-        amount_due_paise=quote.total_amount_paise,
-        currency=quote.currency,
-        status="created",
-        pricing_snapshot_json=pricing_snap,
-        provider_payload_json=rzp_order,
-    )
-    session.add(order_row)
-    await session.flush()
-
-    # Mirror into legacy payment_transactions for backward compatibility
-    legacy_txn = PaymentTransaction(
-        id=uuid.uuid4(),
-        company_id=company_id,
-        user_id=user_id,
-        plan_id=quote.plan.legacy_plan_id,
-        plan_code=quote.plan.code,
-        plan_name=quote.plan.name,
-        checkout_reference=chk_ref,
-        receipt=receipt,
-        employee_count=quote.employee_count,
-        billing_cycle=quote.billing_cycle,
-        razorpay_order_id=rzp_order_id,
-        base_amount=(Decimal(quote.base_amount_paise) / Decimal("100")).quantize(Decimal("0.01")),
-        discount_amount=(Decimal(quote.total_discount_paise) / Decimal("100")).quantize(Decimal("0.01")),
-        tax_amount=(Decimal(quote.tax_amount_paise) / Decimal("100")).quantize(Decimal("0.01")),
-        total_amount=(Decimal(quote.total_amount_paise) / Decimal("100")).quantize(Decimal("0.01")),
-        amount=float((Decimal(quote.total_amount_paise) / Decimal("100")).quantize(Decimal("0.01"))),
-        amount_paise=quote.total_amount_paise,
-        currency=quote.currency,
-        status=PaymentStatus.CREATED.value,
-        gateway_mode=mode,
-        payment_metadata={"checkout_session_id": str(chk_session.id), "pricing": pricing_snap, "tax": tax_snap},
-    )
-    session.add(legacy_txn)
-    await session.flush()
-
-    payment_row = BillingPayment(
-        company_id=company_id,
-        order_id=order_row.id,
-        checkout_session_id=chk_session.id,
-        legacy_transaction_id=legacy_txn.id,
-        gateway_mode=mode,
-        razorpay_order_id=rzp_order_id,
-        status=BillingPaymentStatus.CREATED.value,
-        amount_paise=quote.total_amount_paise,
-        currency=quote.currency,
-    )
-    session.add(payment_row)
 
     if quote.coupon is not None:
         session.add(
@@ -950,6 +910,82 @@ async def create_checkout_order(
             )
         )
 
+    # Commit the unique intent before the only gateway POST. A crash leaves a recoverable receipt.
+    await session.commit()
+    rzp_order = await razorpay_service.create_order_async(
+        amount_paise=chk_session.total_amount_paise, currency=chk_session.currency, receipt=receipt, notes=notes)
+    return await attach_order(session, session_uuid, rzp_order, user_id, actor_role, actor_email)
+
+
+async def find_pending_checkout(session, company_id, mode):
+    return await session.scalar(select(BillingCheckoutSession).where(
+        BillingCheckoutSession.company_id == company_id,
+        BillingCheckoutSession.gateway_mode == mode,
+        BillingCheckoutSession.checkout_mode == "order",
+        BillingCheckoutSession.status.in_(["OPEN", "ORDER_CREATED", "PENDING_VERIFICATION"]),
+    ).order_by(BillingCheckoutSession.created_at.desc()).limit(1))
+
+
+async def recover_open_order(session, chk):
+    receipt = f"rcpt_{chk.id.hex[:16]}"
+    async with razorpay_service._build_async_client() as client:
+        _, order = await razorpay_service._reconcile_order_by_receipt_async(
+            client, receipt=receipt, amount_paise=chk.total_amount_paise, currency=chk.currency)
+    if order:
+        await attach_order(session, chk.id, order, chk.user_id, "recovery", None)
+        return True
+    return False
+
+
+async def attach_order(session, session_uuid, rzp_order, user_id, actor_role, actor_email):
+    chk_session = await session.get(BillingCheckoutSession, session_uuid, with_for_update=True, populate_existing=True)
+    company_id, mode = chk_session.company_id, chk_session.gateway_mode
+    company = await session.get(Company, company_id)
+    plan = await session.get(BillingPlan, chk_session.plan_id)
+    receipt = f"rcpt_{session_uuid.hex[:16]}"
+    rzp_order_id = str(rzp_order.get("id") or "").strip()
+    if (not rzp_order_id.startswith("order_") or mode != _active_mode()
+            or rzp_order.get("receipt") != receipt
+            or rzp_order.get("amount") != chk_session.total_amount_paise
+            or str(rzp_order.get("currency") or "").upper() != chk_session.currency):
+        raise AppException(message="Payment gateway returned an invalid order.", status_code=502, code="RAZORPAY_INVALID_RESPONSE")
+    if chk_session.razorpay_order_id:
+        if chk_session.razorpay_order_id != rzp_order_id or chk_session.status != "ORDER_CREATED":
+            raise AppException(message="Order needs review.", status_code=409, code="CHECKOUT_CONFLICT")
+        order_row = await session.scalar(select(BillingOrder).where(BillingOrder.checkout_session_id == session_uuid))
+        payment_row = await session.scalar(select(BillingPayment).where(BillingPayment.checkout_session_id == session_uuid))
+        return _serialize_checkout_order_response(chk_session, order_row, payment_row, plan, company)
+    chk_session.status = "ORDER_CREATED"
+    chk_session.razorpay_order_id = rzp_order_id
+    order_row = BillingOrder(
+        company_id=company_id,
+        checkout_session_id=chk_session.id,
+        gateway_mode=mode,
+        razorpay_order_id=rzp_order_id,
+        receipt=receipt,
+        amount_paise=chk_session.total_amount_paise,
+        amount_paid_paise=0,
+        amount_due_paise=chk_session.total_amount_paise,
+        currency=chk_session.currency,
+        status="created",
+        pricing_snapshot_json=chk_session.pricing_snapshot_json,
+        provider_payload_json=rzp_order,
+    )
+    session.add(order_row)
+    await session.flush()
+
+    payment_row = BillingPayment(
+        company_id=company_id,
+        order_id=order_row.id,
+        checkout_session_id=chk_session.id,
+        gateway_mode=mode,
+        razorpay_order_id=rzp_order_id,
+        status=BillingPaymentStatus.CREATED.value,
+        amount_paise=chk_session.total_amount_paise,
+        currency=chk_session.currency,
+    )
+    session.add(payment_row)
+
     await record_billing_audit(
         session,
         company_id=company_id,
@@ -959,11 +995,11 @@ async def create_checkout_order(
         actor_user_id=user_id,
         actor_role=actor_role,
         actor_email=actor_email,
-        after_state={"razorpay_order_id": rzp_order_id, "amount_paise": quote.total_amount_paise, "plan_code": quote.plan.code},
+        after_state={"razorpay_order_id": rzp_order_id, "amount_paise": chk_session.total_amount_paise, "plan_code": plan.code},
         gateway_mode=mode,
     )
     await session.commit()
-    return _serialize_checkout_order_response(chk_session, order_row, payment_row, quote.plan, company)
+    return _serialize_checkout_order_response(chk_session, order_row, payment_row, plan, company)
 
 
 def _serialize_checkout_order_response(
@@ -1050,6 +1086,7 @@ async def activate_subscription_after_capture(
         sub is not None
         and sub.status == BillingSubscriptionStatus.ACTIVE.value
         and sub.plan_id == plan.id
+        and sub.billing_cycle == cycle and sub.seat_limit == seat_limit
         and sub.current_period_end
         and sub.current_period_end > now
     ):
@@ -1134,6 +1171,8 @@ async def activate_subscription_after_capture(
             force=True,
         )
 
+    sub.metadata_json = {**(sub.metadata_json or {}), "pricing_version": (pricing_snapshot or {}).get("pricing_version"),
+                         "taxable_paise": (pricing_snapshot or {}).get("taxable_amount_paise", 0)}
     payment.subscription_id = sub.id
 
     # Replace active subscription items snapshot
@@ -1141,7 +1180,8 @@ async def activate_subscription_after_capture(
         await session.execute(select(BillingSubscriptionItem).where(BillingSubscriptionItem.subscription_id == sub.id))
     ).scalars().all()
     for it in existing_items:
-        await session.delete(it)
+        if it.effective_to is None or it.effective_to > period_start:
+            it.effective_to = max(it.effective_from, period_start)
     session.add(
         BillingSubscriptionItem(
             subscription_id=sub.id,
@@ -1266,6 +1306,13 @@ async def finalize_captured_payment(
     event_time: Any = None,
 ) -> Tuple[bool, BillingPayment, Optional[BillingSubscription], Optional[BillingInvoice]]:
     """Idempotently credit a captured Razorpay payment and activate entitlements."""
+    payment = await session.get(BillingPayment, payment.id, with_for_update=True, populate_existing=True)
+    pid = str(provider_payment.get("id") or "")
+    issue = _validate_provider_payment_for_ledger(payment, provider_payment, pid)
+    if (issue or not pid.startswith("pay_") or payment.gateway_mode != _active_mode()
+            or (payment.razorpay_payment_id and payment.razorpay_payment_id != pid and payment.status != "FAILED")
+            or (payment.razorpay_subscription_id and provider_payment.get("subscription_id") != payment.razorpay_subscription_id)):
+        raise AppException(message=issue or "Payment identity mismatch.", status_code=409, code="PAYMENT_VERIFICATION_MISMATCH")
     if payment.status in {
         BillingPaymentStatus.CAPTURED.value,
         BillingPaymentStatus.PARTIALLY_REFUNDED.value,
@@ -1305,6 +1352,12 @@ async def finalize_captured_payment(
             .execution_options(bypass_tenant=True, populate_existing=True)
         )
     ).scalar_one_or_none() if payment.order_id else None
+
+    if not chk_session or chk_session.company_id != payment.company_id or chk_session.gateway_mode != payment.gateway_mode or (
+        chk_session.total_amount_paise != payment.amount_paise or chk_session.currency != payment.currency
+        or chk_session.razorpay_order_id != (None if payment.razorpay_subscription_id else payment.razorpay_order_id)
+    ):
+        raise AppException(message="Checkout evidence missing or inconsistent.", status_code=409, code="CHECKOUT_MISMATCH")
 
     rzp_payment_id = str(provider_payment.get("id") or "")
     payment.razorpay_payment_id = rzp_payment_id
@@ -1360,14 +1413,6 @@ async def finalize_captured_payment(
                 redemption.status = "redeemed"
                 redemption.payment_id = payment.id
                 redemption.redeemed_at = datetime.now(timezone.utc)
-    else:
-        sub_existing = await session.get(BillingSubscription, payment.subscription_id) if payment.subscription_id else None
-        plan = await session.get(BillingPlan, sub_existing.plan_id) if sub_existing else await resolve_billing_plan(session, plan_code="starter_hr")
-        cycle = sub_existing.billing_cycle if sub_existing else "monthly"
-        seat_limit = sub_existing.seat_limit if sub_existing else (plan.included_employees if plan else 50)
-        pricing_snap = {"plan_name": plan.name, "billing_cycle": cycle, "employee_count": seat_limit}
-        tax_snap = {}
-
     assert plan is not None
     sub, invoice = await activate_subscription_after_capture(
         session,
@@ -1383,28 +1428,6 @@ async def finalize_captured_payment(
         razorpay_subscription_id=payment.razorpay_subscription_id,
         event_time=event_time,
     )
-
-    # Mirror capture onto legacy PaymentTransaction if linked
-    if payment.legacy_transaction_id:
-        legacy_txn = await session.get(PaymentTransaction, payment.legacy_transaction_id)
-        if legacy_txn is not None:
-            legacy_txn.razorpay_payment_id = rzp_payment_id
-            legacy_txn.razorpay_signature = razorpay_signature or legacy_txn.razorpay_signature
-            legacy_txn.status = PaymentStatus.CAPTURED.value
-            legacy_txn.payment_method = payment.method
-            legacy_txn.failure_reason = None
-            meta = dict(legacy_txn.payment_metadata or {})
-            meta["capture"] = {
-                "validated": True,
-                "payment_id": rzp_payment_id,
-                "source": source,
-                "amount_paise": payment.amount_paise,
-                "currency": payment.currency,
-                "occurred_at": provider_timestamp(event_time),
-                "subscription_id": str(sub.id),
-                "next_billing_date": sub.next_billing_at.strftime("%Y-%m-%d") if sub.next_billing_at else None,
-            }
-            legacy_txn.payment_metadata = meta
 
     await record_billing_audit(
         session,
@@ -1487,7 +1510,7 @@ async def verify_checkout_payment(
     ).scalar_one_or_none()
     if payment is None:
         raise AppException(message="Payment order not found.", status_code=404, code="PAYMENT_NOT_FOUND")
-    if payment.company_id != company_id:
+    if payment.company_id != company_id or payment.gateway_mode != _active_mode():
         raise AppException(message="This order does not belong to your organization.", status_code=403, code="CROSS_TENANT_ACCESS_DENIED")
 
     if not razorpay_service.verify_payment_signature(
@@ -1510,7 +1533,7 @@ async def verify_checkout_payment(
         await session.commit()
         raise AppException(message="Payment verification failed: Invalid signature.", status_code=400, code="INVALID_PAYMENT_SIGNATURE")
 
-    if payment.razorpay_payment_id and payment.razorpay_payment_id != razorpay_payment_id:
+    if payment.status != "FAILED" and payment.razorpay_payment_id and payment.razorpay_payment_id != razorpay_payment_id:
         raise AppException(message="Order is already associated with another payment ID.", status_code=409, code="PAYMENT_ORDER_CONFLICT")
 
     # Replay / idempotent duplicate verification check
@@ -1568,7 +1591,7 @@ async def verify_checkout_payment(
             payment.status = BillingPaymentStatus.AUTHORIZED.value
             payment.razorpay_payment_id = razorpay_payment_id
             payment.authorized_at = datetime.now(timezone.utc)
-        elif rzp_status == "failed":
+        elif rzp_status == "failed" and not is_hard_mismatch:
             payment.status = BillingPaymentStatus.FAILED.value
             payment.razorpay_payment_id = razorpay_payment_id
         payment.failure_reason = problem
@@ -1914,6 +1937,8 @@ async def verify_recurring_subscription_payment(
     rzp_sub = await razorpay_service.fetch_subscription_async(razorpay_subscription_id)
     rzp_pay = await razorpay_service.fetch_payment_async(razorpay_payment_id)
 
+    if chk.gateway_mode != _active_mode() or rzp_sub.get("id") != razorpay_subscription_id or rzp_pay.get("id") != razorpay_payment_id or rzp_pay.get("subscription_id") != razorpay_subscription_id:
+        raise AppException(message="Mandate identity mismatch.", status_code=409, code="SUBSCRIPTION_MISMATCH")
     if rzp_pay.get("status") != "captured" or rzp_pay.get("captured") is not True:
         return {"status": "PENDING", "razorpay_subscription_id": razorpay_subscription_id, "subscription_status": rzp_sub.get("status")}
 
@@ -1923,6 +1948,8 @@ async def verify_recurring_subscription_payment(
     existing_payment = (
         await session.execute(select(BillingPayment).where(BillingPayment.razorpay_payment_id == razorpay_payment_id))
     ).scalar_one_or_none()
+    if existing_payment and (existing_payment.company_id != company_id or existing_payment.checkout_session_id != chk.id):
+        raise AppException(message="Payment already linked.", status_code=409, code="DUPLICATE_PAYMENT_ID")
     if existing_payment is None:
         existing_payment = BillingPayment(
             company_id=company_id,
@@ -2207,6 +2234,19 @@ async def initiate_super_admin_refund(
     ).scalar_one_or_none()
     if payment is None:
         raise AppException(message="Payment not found.", status_code=404, code="PAYMENT_NOT_FOUND")
+    if payment.gateway_mode != _active_mode():
+        raise AppException(message="Refund mode mismatch.", status_code=409, code="GATEWAY_MODE_MISMATCH")
+    idem = (idempotency_key or "").strip() or _request_digest({
+        "payment": payment.id, "amount": amount_paise, "reason": clean_reason, "action": entitlement_action})
+    if len(idem) > 120:
+        raise AppException(message="Invalid refund key.", status_code=400, code="INVALID_KEY")
+    existing = await session.scalar(select(BillingRefund).where(BillingRefund.idempotency_key == idem))
+    if existing:
+        if (existing.payment_id != payment.id or (amount_paise is not None and existing.amount_paise != amount_paise)
+                or existing.reason != clean_reason or existing.apply_entitlement_action != entitlement_action
+                or existing.speed != speed):
+            raise AppException(message="Refund key conflict.", status_code=409, code="IDEMPOTENCY_KEY_CONFLICT")
+        return existing
     if payment.status not in {BillingPaymentStatus.CAPTURED.value, BillingPaymentStatus.PARTIALLY_REFUNDED.value}:
         raise AppException(message=f"Payment in status '{payment.status}' cannot be refunded.", status_code=409, code="PAYMENT_NOT_REFUNDABLE")
     if not payment.razorpay_payment_id:
@@ -2220,15 +2260,6 @@ async def initiate_super_admin_refund(
             status_code=409,
             code="REFUND_EXCEEDS_BALANCE",
         )
-
-    idem = (idempotency_key or "").strip()[:120] or f"rfnd_{payment.id.hex}_{req_amount}_{int(payment.refunded_paise or 0)}"
-    existing_refund = (
-        await session.execute(select(BillingRefund).where(BillingRefund.idempotency_key == idem))
-    ).scalar_one_or_none()
-    if existing_refund is not None:
-        if existing_refund.payment_id != payment.id or existing_refund.amount_paise != req_amount:
-            raise AppException(message="Idempotency key conflicts with an existing refund.", status_code=409, code="IDEMPOTENCY_KEY_CONFLICT")
-        return existing_refund
 
     # Also guard pending refunds in flight so total pending + processed <= amount_paise
     pending_sum = (
@@ -2247,15 +2278,6 @@ async def initiate_super_admin_refund(
     ).scalar_one_or_none()
 
     receipt = razorpay_service.sanitize_receipt(f"rf_{uuid.uuid4().hex[:16]}")
-    rzp_refund = await razorpay_service.refund_payment_async(
-        payment.razorpay_payment_id,
-        amount_paise=req_amount,
-        speed=speed,
-        receipt=receipt,
-        notes={"payment_id": str(payment.id), "reason": clean_reason[:120], "idempotency_key": idem[:120]},
-    )
-    rzp_refund_id = str(rzp_refund.get("id") or "")
-    rzp_status = str(rzp_refund.get("status") or "pending").lower()
     now = datetime.now(timezone.utc)
 
     refund_row = BillingRefund(
@@ -2263,24 +2285,45 @@ async def initiate_super_admin_refund(
         payment_id=payment.id,
         invoice_id=invoice.id if invoice else None,
         gateway_mode=payment.gateway_mode,
-        razorpay_refund_id=rzp_refund_id or None,
+        razorpay_refund_id=None,
         idempotency_key=idem,
         amount_paise=req_amount,
         currency=payment.currency,
         speed=speed,
         reason=clean_reason,
-        status=RefundStatus.PROCESSED.value if rzp_status == "processed" else RefundStatus.PENDING.value,
+        status=RefundStatus.PENDING.value,
         requested_by=admin_user_id,
         approved_by=admin_user_id,
         approved_at=now,
-        processed_at=now if rzp_status == "processed" else None,
+        processed_at=None,
         apply_entitlement_action=entitlement_action,
-        provider_payload_json=rzp_refund,
+        provider_payload_json={"receipt": receipt},
     )
     session.add(refund_row)
     await session.flush()
 
-    if rzp_status == "processed":
+    await record_billing_audit(session, company_id=payment.company_id, action="REFUND_REQUESTED",
+        resource_type="billing_refund", resource_id=str(refund_row.id), actor_user_id=admin_user_id,
+        after_state={"payment_id": str(payment.id), "amount_paise": req_amount})
+    await session.commit()
+    rzp_refund = await razorpay_service.refund_payment_async(
+        payment.razorpay_payment_id, amount_paise=req_amount, speed=speed, receipt=receipt,
+        notes={"payment_id": str(payment.id), "idempotency_key": idem})
+    payment = await session.get(BillingPayment, payment_id, with_for_update=True, populate_existing=True)
+    await session.refresh(refund_row, with_for_update=True)
+    if refund_row.status == "PROCESSED":
+        return refund_row
+    if (not str(rzp_refund.get("id") or "").startswith("rfnd_")
+            or rzp_refund.get("payment_id") != payment.razorpay_payment_id
+            or rzp_refund.get("amount") != req_amount or rzp_refund.get("currency") != payment.currency):
+        raise AppException(message="Refund requires reconciliation.", status_code=409, code="REFUND_MISMATCH")
+    refund_row.razorpay_refund_id = rzp_refund["id"]
+    rzp_status = rzp_refund.get("status")
+    if rzp_status == "failed":
+        refund_row.status = "FAILED"
+    elif rzp_status == "processed":
+        refund_row.status = "PROCESSED"
+        refund_row.processed_at = datetime.now(timezone.utc)
         await apply_processed_refund_effects(session, payment=payment, refund=refund_row, invoice=invoice, admin_user_id=admin_user_id)
     else:
         await send_billing_email(
@@ -2321,6 +2364,7 @@ async def apply_processed_refund_effects(
     admin_user_id: Optional[uuid.UUID] = None,
 ) -> None:
     """Apply confirmed provider refund to payment balance, invoice, credit note, and entitlements."""
+    await session.flush()
     processed_total = (
         await session.execute(
             select(func.coalesce(func.sum(BillingRefund.amount_paise), 0)).where(
@@ -2329,7 +2373,9 @@ async def apply_processed_refund_effects(
             )
         )
     ).scalar() or 0
-    payment.refunded_paise = min(int(payment.amount_paise), int(processed_total))
+    if processed_total > payment.amount_paise:
+        raise AppException(message="Refund totals exceed capture.", status_code=409, code="REFUND_MISMATCH")
+    payment.refunded_paise = int(processed_total)
     payment.status = (
         BillingPaymentStatus.REFUNDED.value
         if payment.refunded_paise >= payment.amount_paise

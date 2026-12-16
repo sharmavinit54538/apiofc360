@@ -694,7 +694,7 @@ class RazorpayService:
         last_exc: Optional[BaseException] = None
 
         async with self._build_async_client() as client:
-            for attempt in range(2):
+            for attempt in range(1):
                 logger.info(
                     "Initiating Razorpay order creation (attempt=%d, receipt=%s, amount_paise=%d, currency=%s)",
                     attempt + 1,
@@ -1293,6 +1293,7 @@ class RazorpayService:
                 f"/payments/{payment_id}/refund",
                 operation="refund",
                 json_body=refund_data,
+                headers={'X-Refund-Idempotency': clean_receipt} if clean_receipt else None,
                 receipt=clean_receipt,
             )
         except AppException as exc:

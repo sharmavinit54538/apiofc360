@@ -110,7 +110,7 @@ async def ingest_razorpay_webhook(
         raise AppException(message="Invalid webhook JSON payload.", status_code=400, code="INVALID_WEBHOOK_JSON") from exc
 
     payload_hash = hashlib.sha256(body_bytes).hexdigest()
-    event_id = (event_id_header or "").strip()[:128] or None
+    event_id = (event_id_header or "").strip()[:128] or payload_hash
     event_type = str(payload.get("event") or "").strip()[:80]
     if not event_type:
         raise AppException(message="Webhook payload missing 'event' field.", status_code=400, code="MISSING_WEBHOOK_EVENT")
@@ -153,7 +153,7 @@ async def ingest_razorpay_webhook(
         if p:
             company_id = p.company_id
             mode = p.gateway_mode
-    if company_id is None and rzp_sub_id:
+    if rzp_sub_id:
         s = (await session.execute(select(BillingSubscription).where(BillingSubscription.razorpay_subscription_id == rzp_sub_id))).scalars().first()
         if s:
             company_id = s.company_id
@@ -164,6 +164,8 @@ async def ingest_razorpay_webhook(
                 company_id = cs.company_id
                 mode = cs.gateway_mode
 
+    if mode != _active_mode():
+        raise AppException(message="Gateway mode mismatch.", status_code=409, code="GATEWAY_MODE_MISMATCH")
     safe_headers = {
         k.lower(): v
         for k, v in (headers_subset or {}).items()
@@ -237,6 +239,8 @@ async def process_webhook_event(session: AsyncSession, event_id_uuid: uuid.UUID)
     logs = list(event.processing_log_json or [])
 
     try:
+        if event.gateway_mode != _active_mode():
+            raise ValueError("Gateway mode mismatch")
         await _dispatch_verified_event(session, event)
         event.status = WebhookEventStatus.PROCESSED.value
         event.processed_at = datetime.now(timezone.utc)
@@ -258,7 +262,10 @@ async def process_webhook_event(session: AsyncSession, event_id_uuid: uuid.UUID)
             )
         ).scalar_one()
         now = datetime.now(timezone.utc)
-        err_msg = f"{type(exc).__name__}: {str(exc)[:400]}"
+        if event.status in {"PROCESSED", "DEAD_LETTER", "IGNORED"}:
+            return event
+        event.attempt_count += 1
+        err_msg = type(exc).__name__
         event.last_error = err_msg
         if event.attempt_count >= event.max_attempts:
             event.status = WebhookEventStatus.DEAD_LETTER.value
@@ -286,7 +293,7 @@ async def _find_payment_for_event(session: AsyncSession, event: BillingWebhookEv
     return (
         await session.execute(
             select(BillingPayment)
-            .where(or_(*clauses))
+            .where(BillingPayment.gateway_mode == event.gateway_mode, or_(*clauses))
             .with_for_update()
             .execution_options(populate_existing=True)
         )
@@ -334,8 +341,14 @@ async def _dispatch_verified_event(session: AsyncSession, event: BillingWebhookE
             if event.razorpay_subscription_id:
                 payment = await _ensure_recurring_payment_from_webhook(session, event, pay_entity)
             if payment is None:
-                return
+                raise ValueError("Unmatched capture")
         event.company_id = payment.company_id
+        if not pay_entity and event.razorpay_order_id:
+            candidates = [p for p in await razorpay_service.fetch_order_payments_async(event.razorpay_order_id)
+                          if p.get("status") == "captured"]
+            if len(candidates) != 1:
+                raise ValueError("Missing unique capture")
+            pay_entity = candidates[0]
         rzp_pid = str(pay_entity.get("id") or "")
         problem = _validate_provider_payment_for_ledger(payment, pay_entity, rzp_pid)
         if problem:
@@ -397,6 +410,9 @@ async def _dispatch_verified_event(session: AsyncSession, event: BillingWebhookE
         event.company_id = payment.company_id
         if not rzp_refund_id or isinstance(amount_paise, bool) or not isinstance(amount_paise, int) or amount_paise <= 0:
             raise ValueError("Invalid refund webhook entity.")
+        if (payment.status not in {"CAPTURED", "PARTIALLY_REFUNDED", "REFUNDED"}
+                or payment.razorpay_payment_id != rzp_pay_id or ref_entity.get("currency") != payment.currency):
+            raise ValueError("Refund awaiting matching capture")
         if amount_paise > payment.amount_paise:
             raise ValueError("Webhook refund amount exceeds captured payment amount.")
 
@@ -414,6 +430,16 @@ async def _dispatch_verified_event(session: AsyncSession, event: BillingWebhookE
             if event_type == "refund.processed" and ref_entity.get("status") == "processed"
             else (RefundStatus.FAILED.value if event_type == "refund.failed" else RefundStatus.PENDING.value)
         )
+        if refund_row is None and ref_entity.get("receipt"):
+            refund_row = await session.scalar(select(BillingRefund).where(
+                BillingRefund.payment_id == payment.id, BillingRefund.razorpay_refund_id.is_(None),
+                BillingRefund.provider_payload_json["receipt"].as_string() == ref_entity["receipt"]).with_for_update())
+        if refund_row:
+            if refund_row.payment_id != payment.id or refund_row.amount_paise != amount_paise:
+                raise ValueError("Refund mismatch")
+            refund_row.razorpay_refund_id = rzp_refund_id
+            if refund_row.status == "PROCESSED" or (refund_row.status == "FAILED" and target_status == "PENDING"):
+                return
         if refund_row is None:
             refund_row = BillingRefund(
                 company_id=payment.company_id,
@@ -482,7 +508,12 @@ async def _dispatch_verified_event(session: AsyncSession, event: BillingWebhookE
             "subscription.completed": BillingSubscriptionStatus.EXPIRED.value,
         }
         new_status = status_map.get(event_type)
-        if new_status:
+        if new_status and sub.status not in {"EXPIRED", "CANCELLED"}:
+            remote = await razorpay_service.fetch_subscription_async(rzp_sub_id)
+            if remote.get("status") != sub_entity.get("status") or remote.get("id") != rzp_sub_id:
+                return
+            if new_status == "ACTIVE" and not sub.current_period_end:
+                return
             await _transition_subscription(
                 session,
                 sub,
@@ -557,13 +588,15 @@ async def _ensure_recurring_payment_from_webhook(
     company_id: Optional[uuid.UUID] = subscription.company_id if subscription else None
     chk_id: Optional[uuid.UUID] = None
     mode = subscription.gateway_mode if subscription else event.gateway_mode
-    if company_id is None and rzp_sub_id:
+    if rzp_sub_id:
         chk = (
             await session.execute(
                 select(BillingCheckoutSession).where(BillingCheckoutSession.razorpay_subscription_id == rzp_sub_id)
             )
         ).scalar_one_or_none()
         if chk:
+            if company_id and company_id != chk.company_id:
+                raise ValueError("Mandate tenant mismatch")
             company_id = chk.company_id
             chk_id = chk.id
             mode = chk.gateway_mode
@@ -578,7 +611,9 @@ async def _ensure_recurring_payment_from_webhook(
         if existing is not None:
             return existing
 
-    amt = int(pay_entity.get("amount") or (subscription.unit_amount_paise if subscription else 0))
+    if not chk_id or pay_entity.get("subscription_id") != rzp_sub_id:
+        raise ValueError("Missing mandate evidence")
+    amt = chk.total_amount_paise
     if amt <= 0:
         return None
     payment = BillingPayment(
@@ -591,7 +626,7 @@ async def _ensure_recurring_payment_from_webhook(
         razorpay_subscription_id=rzp_sub_id,
         status=BillingPaymentStatus.CREATED.value,
         amount_paise=amt,
-        currency=str(pay_entity.get("currency") or "INR").upper(),
+        currency=chk.currency,
         provider_payload_json=pay_entity,
     )
     session.add(payment)

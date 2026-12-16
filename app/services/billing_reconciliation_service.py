@@ -153,6 +153,7 @@ async def run_payment_reconciliation(
                 local_pay = (
                     await session.execute(
                         select(BillingPayment).where(
+                            BillingPayment.gateway_mode == mode,
                             (BillingPayment.razorpay_payment_id == rp_id)
                             | (BillingPayment.razorpay_order_id == rp_order_id if rp_order_id else False)
                         )
@@ -415,8 +416,8 @@ async def retry_due_webhook_events(session: AsyncSession) -> int:
         await session.execute(
             select(BillingWebhookEvent.id)
             .where(
-                BillingWebhookEvent.status == WebhookEventStatus.RETRY_SCHEDULED.value,
-                BillingWebhookEvent.next_retry_at <= now,
+                (BillingWebhookEvent.status == "RECEIVED") |
+                ((BillingWebhookEvent.status == "RETRY_SCHEDULED") & (BillingWebhookEvent.next_retry_at <= now)),
             )
             .limit(50)
         )

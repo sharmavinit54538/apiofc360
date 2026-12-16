@@ -50,6 +50,8 @@ from app.services.billing_service import (
     cancel_subscription,
     change_subscription_plan,
     create_checkout_order,
+    find_pending_checkout,
+    recover_open_order,
     create_recurring_subscription,
     ensure_billing_plans_synced,
     get_or_create_billing_customer,
@@ -94,17 +96,7 @@ BILLING_VIEW_ROLES = frozenset(
         "tax_auditor",
     }
 )
-BILLING_MANAGE_ROLES = frozenset(
-    {
-        "super_admin",
-        "org_owner",
-        "hr_admin",
-        "executive",
-        "finance_admin",
-        "finance_controller",
-        "cfo",
-    }
-)
+BILLING_MANAGE_ROLES = frozenset({"org_owner"})
 
 
 def _extract_permissions(claims: Dict[str, Any]) -> set[str]:
@@ -128,7 +120,7 @@ def require_billing_viewer(claims: Dict[str, Any]) -> None:
 
 
 def require_billing_manager(claims: Dict[str, Any]) -> None:
-    """Enforce mutating billing access for HR Admin, Executive, Organization Owner, Finance, and Super Admin."""
+    """Only owners or explicitly delegated billing managers may mutate tenant billing."""
     role = str(claims.get("role") or "").strip().lower()
     perms = _extract_permissions(claims)
     if role in BILLING_MANAGE_ROLES or "billing:manage" in perms:
@@ -435,6 +427,21 @@ async def create_billing_checkout_order(
     )
 
 
+@router.get("/checkout/pending", response_model=APIResponse[Dict[str, Any]])
+async def pending_checkout(
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+):
+    require_billing_manager(claims)
+    chk = await find_pending_checkout(session, _resolve_company_id(claims), _active_mode())
+    return APIResponse(success=True, message="Checkout lookup complete.", data={
+        "checkout": None if not chk else {
+            "session_id": str(chk.id), "status": chk.status, "pricing": chk.pricing_snapshot_json,
+            "checkout_reference": chk.checkout_reference, "expires_at": chk.expires_at.isoformat(),
+        }
+    })
+
+
 @router.get("/checkout/{session_id}/status", response_model=APIResponse[Dict[str, Any]])
 async def get_checkout_session_status(
     session_id: uuid.UUID,
@@ -450,6 +457,7 @@ async def get_checkout_session_status(
         await session.execute(
             select(BillingCheckoutSession).where(
                 BillingCheckoutSession.id == session_id,
+                BillingCheckoutSession.gateway_mode == _active_mode(),
                 BillingCheckoutSession.company_id == company_id,
             )
         )
@@ -460,6 +468,11 @@ async def get_checkout_session_status(
             status_code=status.HTTP_404_NOT_FOUND,
             code="CHECKOUT_SESSION_NOT_FOUND",
         )
+
+    if sync:
+        require_billing_manager(claims)
+        if chk.status == "OPEN":
+            await recover_open_order(session, chk)
 
     payment = (
         await session.execute(
@@ -473,28 +486,27 @@ async def get_checkout_session_status(
     if (
         sync
         and payment is not None
-        and payment.status in {BillingPaymentStatus.CREATED.value, BillingPaymentStatus.AUTHORIZED.value}
+        and payment.status in {"CREATED", "AUTHORIZED", "FAILED"}
         and chk.razorpay_order_id
     ):
-        try:
-            order_payments = await razorpay_service.fetch_order_payments_async(chk.razorpay_order_id)
-            captured = next(
-                (p for p in order_payments if p.get("status") == "captured" and p.get("captured") is True),
-                None,
-            )
+        from app.services.billing_service import finalize_captured_payment
+        payment = await session.get(BillingPayment, payment.id, with_for_update=True, populate_existing=True)
+        order_payments = await razorpay_service.fetch_order_payments_async(chk.razorpay_order_id)
+        if payment.status in {"CREATED", "AUTHORIZED", "FAILED"}:
+            captured = [p for p in order_payments if p.get("status") == "captured" and p.get("captured") is True]
+            if len(captured) > 1:
+                raise AppException(message="Multiple captures require review.", status_code=409, code="AMBIGUOUS_CAPTURE")
             if captured:
-                from app.services.billing_service import finalize_captured_payment
-
-                _, payment, _, _ = await finalize_captured_payment(
-                    session,
-                    payment=payment,
-                    provider_payment=captured,
-                    source="checkout_status_recovery",
-                    actor_user_id=_resolve_user_id(claims),
-                )
-                await session.commit()
-        except Exception as exc:
-            logger.warning("Checkout recovery sync failed for session=%s: %s", session_id, type(exc).__name__)
+                await finalize_captured_payment(session, payment=payment, provider_payment=captured[0],
+                    source="checkout_status_recovery", actor_user_id=_resolve_user_id(claims))
+            elif any(p.get("status") == "authorized" for p in order_payments):
+                payment.status = "AUTHORIZED"
+            elif order_payments and all(p.get("status") == "failed" for p in order_payments):
+                payment.status = "FAILED"
+                chk.status = "FAILED"
+            elif not order_payments and payment.status == "CREATED" and chk.expires_at <= datetime.now(timezone.utc):
+                chk.status = "EXPIRED"
+            await session.commit()
 
     sub = None
     inv = None
@@ -510,6 +522,7 @@ async def get_checkout_session_status(
         message="Checkout session status retrieved.",
         data={
             "session_id": str(chk.id),
+            "pricing": chk.pricing_snapshot_json,
             "status": chk.status,
             "checkout_mode": chk.checkout_mode,
             "gateway_mode": chk.gateway_mode,
@@ -633,13 +646,13 @@ async def get_billing_payment_detail(
         BillingPayment.razorpay_order_id == clean,
     ]
     try:
-        predicates.append(BillingPayment.id == uuid.UUID(clean))
+        predicates.extend([BillingPayment.id == uuid.UUID(clean), BillingPayment.legacy_transaction_id == uuid.UUID(clean)])
     except ValueError:
         pass
 
     pay = (
         await session.execute(
-            select(BillingPayment).where(BillingPayment.company_id == company_id, or_(*predicates))
+            select(BillingPayment).where(BillingPayment.company_id == company_id, BillingPayment.gateway_mode == _active_mode(), or_(*predicates))
         )
     ).scalar_one_or_none()
     if pay is None:
@@ -774,6 +787,9 @@ async def get_organization_subscription(
             "plan_code": plan.code if plan else ent_snap["plan_code"],
             "plan_name": plan.name if plan else "OFC360",
             "seat_limit": sub.seat_limit,
+            "employee_limit": sub.seat_limit,
+            "total_seats": sub.seat_limit,
+            "pricing_version": (sub.metadata_json or {}).get("pricing_version"),
             "included_employees": sub.included_employees,
             "extra_employees": sub.extra_employees,
             "currency": sub.currency,
@@ -848,6 +864,9 @@ async def activate_trial(
             "status": sub.status,
             "trial_ends_at": sub.trial_ends_at.isoformat() if sub.trial_ends_at else None,
             "seat_limit": sub.seat_limit,
+            "employee_limit": sub.seat_limit,
+            "total_seats": sub.seat_limit,
+            "pricing_version": (sub.metadata_json or {}).get("pricing_version"),
         },
     )
 
@@ -1060,7 +1079,7 @@ async def _load_company_invoice(
         pass
     inv = (
         await session.execute(
-            select(BillingInvoice).where(BillingInvoice.company_id == company_id, or_(*predicates))
+            select(BillingInvoice).where(BillingInvoice.company_id == company_id, BillingInvoice.gateway_mode == _active_mode(), or_(*predicates))
         )
     ).scalar_one_or_none()
     if inv is None:

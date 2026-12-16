@@ -131,8 +131,9 @@ async def get_super_admin_billing_overview(
         s for s in subs if s.status in {BillingSubscriptionStatus.PAST_DUE.value, BillingSubscriptionStatus.GRACE_PERIOD.value, BillingSubscriptionStatus.HALTED.value}
     ]
 
-    mrr_paise = sum(int(s.mrr_paise or 0) for s in active_subs)
-    arr_paise = sum(int(s.arr_paise or 0) for s in active_subs)
+    recurring = [s for s in active_subs if s.billing_mode == "razorpay_recurring" and s.razorpay_subscription_id]
+    mrr_paise = sum(int(s.mrr_paise or 0) for s in recurring)
+    arr_paise = sum(int(s.arr_paise or 0) for s in recurring)
     paid_orgs = len({s.company_id for s in active_subs})
 
     # Payment aggregates with optional date range
@@ -140,13 +141,13 @@ async def get_super_admin_billing_overview(
     inv_filters = [BillingInvoice.gateway_mode == active_mode, BillingInvoice.status.in_(["paid", "partially_refunded", "refunded"])]
     ref_filters = [BillingRefund.gateway_mode == active_mode, BillingRefund.status == RefundStatus.PROCESSED.value]
     if start_dt:
-        pay_filters.append(BillingPayment.created_at >= start_dt)
+        pay_filters.append(func.coalesce(BillingPayment.captured_at, BillingPayment.created_at) >= start_dt)
         inv_filters.append(BillingInvoice.issued_at >= start_dt)
-        ref_filters.append(BillingRefund.created_at >= start_dt)
+        ref_filters.append(func.coalesce(BillingRefund.processed_at, BillingRefund.created_at) >= start_dt)
     if end_dt:
-        pay_filters.append(BillingPayment.created_at <= end_dt)
+        pay_filters.append(func.coalesce(BillingPayment.captured_at, BillingPayment.created_at) <= end_dt)
         inv_filters.append(BillingInvoice.issued_at <= end_dt)
-        ref_filters.append(BillingRefund.created_at <= end_dt)
+        ref_filters.append(func.coalesce(BillingRefund.processed_at, BillingRefund.created_at) <= end_dt)
 
     payments = (await session.execute(select(BillingPayment).where(*pay_filters))).scalars().all()
     captured_statuses = {
@@ -161,7 +162,7 @@ async def get_super_admin_billing_overview(
     gross_captured_paise = sum(int(p.amount_paise or 0) for p in captured_payments)
     refunds = (await session.execute(select(BillingRefund).where(*ref_filters))).scalars().all()
     refunded_paise = sum(int(r.amount_paise or 0) for r in refunds)
-    net_collected_paise = max(0, gross_captured_paise - refunded_paise)
+    net_collected_paise = gross_captured_paise - refunded_paise
 
     invs = (await session.execute(select(BillingInvoice).where(*inv_filters))).scalars().all()
     tax_collected_paise = sum(int(i.tax_paise or 0) for i in invs)
@@ -477,6 +478,9 @@ async def trigger_super_admin_refund(
 ) -> APIResponse[Dict[str, Any]]:
     """Initiate a verified full or partial refund through Razorpay with idempotency."""
     tenant_id_ctx.set(None)
+    grants = claims.get("permissions")
+    if not isinstance(grants, list) or "billing:refund" not in grants:
+        raise AppException(message="Explicit refund permission required.", status_code=403, code="REFUND_FORBIDDEN")
     refund_row = await initiate_super_admin_refund(
         session,
         payment_id=payload.payment_id,

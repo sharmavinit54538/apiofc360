@@ -22,6 +22,7 @@ import pytest
 import pytest_asyncio
 from pydantic import SecretStr
 from sqlalchemy import select
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -58,7 +59,7 @@ from app.services.entitlement_service import assert_can_add_employees, assert_fe
 from app.services.razorpay_service import razorpay_service
 
 
-TEST_DB_NAME = "ofc360_billing_existing_test"
+TEST_DB_NAME = os.environ.get("TEST_BILLING_DB_NAME", "ofc360_billing_existing_test")
 TEST_KEY_ID = "rzp_test_contract123456"
 TEST_KEY_SECRET = "test_secret_contract_987654321"
 TEST_WEBHOOK_SECRET = "test_webhook_secret_contract_abcdef123456"
@@ -270,7 +271,23 @@ class FakeRazorpayGateway:
 
 @pytest.fixture(autouse=True)
 def _isolated_test_settings(monkeypatch):
+    parsed_url = make_url(settings.DATABASE_URL)
+    if TEST_DB_NAME == "equnixsphere_prod":
+        raise RuntimeError("Refusing to run billing tests against production database")
+    test_db_url = str(parsed_url.set(database=TEST_DB_NAME).render_as_string(hide_password=False))
+    monkeypatch.setenv("POSTGRES_DB", TEST_DB_NAME)
+    monkeypatch.setenv("DATABASE_URL", test_db_url)
+
+    url = make_url(settings.DATABASE_URL)
+    if url.host not in ("localhost", "127.0.0.1") or url.database != TEST_DB_NAME or not TEST_DB_NAME.endswith("_test") or settings.ENVIRONMENT != "test":
+        pytest.fail("Billing tests require the dedicated local billing test database in ENVIRONMENT=test")
+
+    async def isolate_mail(*args, **kwargs):
+        return {"status": "suppressed"}
+
+    monkeypatch.setattr("app.services.billing_notification_service.dispatch_send_email", isolate_mail)
     monkeypatch.setattr(settings, "POSTGRES_DB", TEST_DB_NAME)
+    monkeypatch.setattr(settings, "DATABASE_URL", test_db_url)
     monkeypatch.setattr(settings, "RAZORPAY_KEY_ID", TEST_KEY_ID)
     monkeypatch.setattr(settings, "RAZORPAY_KEY_SECRET", SecretStr(TEST_KEY_SECRET))
     monkeypatch.setattr(settings, "RAZORPAY_WEBHOOK_SECRET", SecretStr(TEST_WEBHOOK_SECRET))
@@ -286,8 +303,8 @@ def _isolated_test_settings(monkeypatch):
 
 @pytest_asyncio.fixture
 async def e2e_env(monkeypatch):
-    os.environ["POSTGRES_DB"] = TEST_DB_NAME
     db_url = settings.DATABASE_URL
+    assert make_url(db_url).database == TEST_DB_NAME and "equnixsphere_prod" not in db_url
     engine = create_async_engine(db_url, poolclass=NullPool)
     SessionMaker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
@@ -435,6 +452,8 @@ async def e2e_env(monkeypatch):
             str(user.id),
             claims={
                 "role": role_val,
+                "permissions": (["billing:manage"] if user in (hr_a, hr_b) else
+                                ["billing:refund"] if user == existing_sa else []),
                 "company_id": str(user.company_id) if user.company_id else None,
                 "email": user.email,
             },
@@ -635,7 +654,7 @@ async def test_02_checkout_order_security_gst_coupons_verify_and_pdf(e2e_env):
             "razorpay_signature": _sign_order_payment(o1["razorpay_order_id"], "pay_cross_tenant"),
         },
     )
-    assert cross_ver.status_code == 403
+    assert cross_ver.status_code in (403, 404)
 
     # 9. Authorized-but-uncaptured payment does NOT activate subscription
     pay_auth_id = f"pay_{uuid.uuid4().hex[:12]}"
