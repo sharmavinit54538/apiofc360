@@ -669,17 +669,6 @@ async def test_testimonials_filter_consent_approval_limit_and_no_emails(api_env)
         # Should NEVER appear:
         s.add_all([
             Feedback(
-                name="Unapproved Consented",
-                email="hidden1@example.com",
-                company="HiddenCo",
-                rating=5,
-                message="Approved is still false so must stay hidden.",
-                publish_consent=True,
-                source="website",
-                status="new",
-                created_at=now,
-            ),
-            Feedback(
                 name="Rejected Consented",
                 email="hidden2@example.com",
                 company="HiddenCo",
@@ -701,8 +690,19 @@ async def test_testimonials_filter_consent_approval_limit_and_no_emails(api_env)
                 status="approved",
                 created_at=now,
             ),
+            Feedback(
+                name="New No Consent",
+                email="hidden4@example.com",
+                company="HiddenCo",
+                rating=4,
+                message="New and publish_consent is false so stay hidden.",
+                publish_consent=False,
+                source="website",
+                status="new",
+                created_at=now,
+            ),
         ])
-        # Add 15 approved + consented rows to verify newest 12 limit
+        # Add 15 consented rows (mix of new and approved) to verify auto-publish + newest 12 limit
         for i in range(15):
             s.add(
                 Feedback(
@@ -713,7 +713,7 @@ async def test_testimonials_filter_consent_approval_limit_and_no_emails(api_env)
                     message=f"Awesome platform review number {i:02d}!",
                     publish_consent=True,
                     source="website",
-                    status="approved",
+                    status="new" if i >= 12 else "approved",
                     created_at=now - timedelta(minutes=20 - i),
                 )
             )
@@ -824,6 +824,10 @@ async def test_super_admin_feedback_list_approve_reject_404_and_leads(api_env, m
     assert over_limit.status_code == 422
     assert over_limit.json()["code"] == "VALIDATION_ERROR"
 
+    # Before moderation, consented f1 & f2 are visible publicly while private f3 stays hidden
+    pre_mod_resp = await client.get("/api/public/testimonials")
+    assert {it["id"] for it in pre_mod_resp.json()["items"]} == {f1_id, f2_id}
+
     # Approve f1
     approve_resp = await client.patch(
         f"/api/v1/super-admin/feedback/{f1_id}",
@@ -872,6 +876,33 @@ async def test_super_admin_feedback_list_approve_reject_404_and_leads(api_env, m
         headers=sa_headers,
     )
     assert [it["id"] for it in rejected_list.json()["items"]] == [f2_id]
+
+    # Seed one more unreviewed row and verify both ?status=new and ?status=pending return it
+    f4_id = (
+        await client.post(
+            "/api/public/feedback",
+            json=_valid_feedback(name="Dev Four", email="dev@four.example.com", publish_consent=True),
+            headers={"X-Forwarded-For": "198.51.100.4"},
+        )
+    ).json()["id"]
+    for alias in ("new", "pending", "PENDING"):
+        alias_list = await client.get(
+            f"/api/v1/super-admin/feedback?status={alias}",
+            headers=sa_headers,
+        )
+        assert alias_list.status_code == 200
+        assert [it["id"] for it in alias_list.json()["items"]] == [f4_id]
+
+    # Newly consented unreviewed f4 also appears publicly alongside approved f1
+    after_f4_resp = await client.get("/api/public/testimonials")
+    assert {it["id"] for it in after_f4_resp.json()["items"]} == {f1_id, f4_id}
+
+    invalid_filter = await client.get(
+        "/api/v1/super-admin/feedback?status=invalid_state",
+        headers=sa_headers,
+    )
+    assert invalid_filter.status_code == 422
+    assert invalid_filter.json()["code"] == "VALIDATION_ERROR"
 
     # Invalid PATCH status -> 422
     bad_patch = await client.patch(

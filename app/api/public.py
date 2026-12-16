@@ -162,18 +162,18 @@ async def submit_public_feedback(
     "/testimonials",
     status_code=status.HTTP_200_OK,
     response_model=PublicTestimonialsResponse,
-    summary="List newest approved public testimonials",
+    summary="List newest public testimonials with publish consent",
 )
 async def list_public_testimonials(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> PublicTestimonialsResponse:
-    """Return newest 12 approved testimonials with explicit publish consent (never exposing email)."""
+    """Return newest 12 non-rejected feedback entries with explicit publish consent (never exposing email)."""
     tenant_id_ctx.set(None)
     stmt = (
         select(Feedback)
         .where(
-            Feedback.status == "approved",
             Feedback.publish_consent.is_(True),
+            Feedback.status.in_(("new", "approved")),
         )
         .order_by(Feedback.created_at.desc(), Feedback.id.desc())
         .limit(12)

@@ -2780,11 +2780,13 @@ async def list_super_admin_feedback(
     tenant_id_ctx.set(None)
     filters = []
     if isinstance(status_filter, str):
-        cleaned_status = status_filter.strip()
+        cleaned_status = status_filter.strip().lower()
+        if cleaned_status == "pending":
+            cleaned_status = "new"
         if cleaned_status:
             if cleaned_status not in {"new", "approved", "rejected"}:
                 raise AppException(
-                    message="status must be one of: new, approved, rejected.",
+                    message="status must be one of: new, pending, approved, rejected.",
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                     code="VALIDATION_ERROR",
                     field="status",
