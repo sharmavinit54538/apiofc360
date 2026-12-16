@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import time
+import uuid
 from typing import Optional
 
 from fastapi import Request, HTTPException, status
@@ -66,27 +67,28 @@ local remaining = math.min(remaining_minute, remaining_hour)
 return {1, 0, remaining, remaining}
 """
 
-# Lua script for sliding window rate limiting
+# Lua script for sliding window rate limiting (millisecond timestamps & window)
 # Returns: [allowed (0/1), retry_after_seconds, remaining]
 SLIDING_WINDOW_SCRIPT = """
 local key = KEYS[1]
 local limit = tonumber(ARGV[1])
-local window = tonumber(ARGV[2])
-local now = tonumber(ARGV[3])
+local window_ms = tonumber(ARGV[2])
+local now_ms = tonumber(ARGV[3])
 local ttl = tonumber(ARGV[4])
+local member = ARGV[5]
 
-local cutoff = now - window
+local cutoff = now_ms - window_ms
+redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
 local timestamps = redis.call('ZRANGEBYSCORE', key, cutoff, '+inf')
 local count = #timestamps
 
 if count >= limit then
     local oldest = tonumber(timestamps[1])
-    local retry_after = math.ceil(window - (now - oldest))
+    local retry_after = math.ceil((window_ms - (now_ms - oldest)) / 1000)
     return {0, math.max(1, retry_after), 0}
 end
 
-redis.call('ZADD', key, now, now .. '-' .. math.random(1000000))
-redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+redis.call('ZADD', key, now_ms, member)
 redis.call('EXPIRE', key, ttl)
 
 local remaining = limit - count - 1
@@ -215,15 +217,36 @@ class RateLimiter:
         await self._load_scripts()
 
         try:
-            result = await self._execute_with_timeout(
-                r._redis.evalsha(
-                    self._rate_limit_sha,
-                    2, minute_key, hour_key,
-                    self.rate_per_minute, self.rate_per_hour, 120, 7200
-                ),
-                fail_open=not settings.is_production,
-                default_allowed=True
-            )
+            if not self._rate_limit_sha:
+                raise RuntimeError("Rate limit Lua script unavailable")
+            try:
+                result = await self._execute_with_timeout(
+                    r._redis.evalsha(
+                        self._rate_limit_sha,
+                        2, minute_key, hour_key,
+                        self.rate_per_minute, self.rate_per_hour, 120, 7200
+                    ),
+                    fail_open=not settings.is_production,
+                    default_allowed=True
+                )
+            except Exception as eval_exc:
+                if "NOSCRIPT" in str(eval_exc):
+                    self._rate_limit_sha = None
+                    self._sliding_window_sha = None
+                    await self._load_scripts()
+                    if not self._rate_limit_sha:
+                        raise
+                    result = await self._execute_with_timeout(
+                        r._redis.evalsha(
+                            self._rate_limit_sha,
+                            2, minute_key, hour_key,
+                            self.rate_per_minute, self.rate_per_hour, 120, 7200
+                        ),
+                        fail_open=not settings.is_production,
+                        default_allowed=True
+                    )
+                else:
+                    raise
             
             if result is True:  # fail_open returned True
                 return True, 0, self.rate_per_minute
@@ -274,16 +297,41 @@ class RateLimiter:
 
         await self._load_scripts()
 
+        now_ms = int(now * 1000)
+        window_ms = int(window_seconds * 1000)
+        member_id = f"{now_ms}-{uuid.uuid4().hex}"
+
         try:
-            result = await self._execute_with_timeout(
-                r._redis.evalsha(
-                    self._sliding_window_sha,
-                    1, rate_key,
-                    limit, window_seconds, int(now * 1000), ttl  # use ms precision
-                ),
-                fail_open=fail_open,
-                default_allowed=True
-            )
+            if not self._sliding_window_sha:
+                raise RuntimeError("Sliding window Lua script unavailable")
+            try:
+                result = await self._execute_with_timeout(
+                    r._redis.evalsha(
+                        self._sliding_window_sha,
+                        1, rate_key,
+                        limit, window_ms, now_ms, ttl, member_id
+                    ),
+                    fail_open=fail_open,
+                    default_allowed=True
+                )
+            except Exception as eval_exc:
+                if "NOSCRIPT" in str(eval_exc):
+                    self._rate_limit_sha = None
+                    self._sliding_window_sha = None
+                    await self._load_scripts()
+                    if not self._sliding_window_sha:
+                        raise
+                    result = await self._execute_with_timeout(
+                        r._redis.evalsha(
+                            self._sliding_window_sha,
+                            1, rate_key,
+                            limit, window_ms, now_ms, ttl, member_id
+                        ),
+                        fail_open=fail_open,
+                        default_allowed=True
+                    )
+                else:
+                    raise
             
             if result is True:  # fail_open returned True
                 return True, 0, limit
@@ -359,6 +407,40 @@ async def check_onboarding_rate_limit(request: Request) -> None:
             detail=f"Too many requests. Please try again in {retry_after} seconds.",
             retry_after=retry_after,
         )
+
+
+async def _check_public_post_rate_limit(request: Request, scope: str) -> None:
+    """Enforce 5 requests per 10 minutes per client IP per public endpoint."""
+    from app.core.exceptions import AppException
+    from app.core.proxy import client_ip as resolve_client_ip
+
+    resolved_ip = resolve_client_ip(request)
+    allowed, retry_after, _ = await rate_limiter.check_custom_rate_limit(
+        request,
+        scope=scope,
+        limit=5,
+        window_seconds=600,
+        fail_open=False,
+        client_key_override=f"ip:{resolved_ip}",
+    )
+    if not allowed:
+        logger.warning("Public rate limit exceeded | scope=%s | retry_after=%ds", scope, retry_after)
+        raise AppException(
+            message=f"Rate limit exceeded. Please try again in {retry_after} seconds.",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            code="RATE_LIMIT_EXCEEDED",
+            retry_after=retry_after,
+        )
+
+
+async def check_public_contact_rate_limit(request: Request) -> None:
+    """Rate limit POST /api/public/contact to 5 per 10 minutes per IP."""
+    await _check_public_post_rate_limit(request, "public_contact")
+
+
+async def check_public_feedback_rate_limit(request: Request) -> None:
+    """Rate limit POST /api/public/feedback to 5 per 10 minutes per IP."""
+    await _check_public_post_rate_limit(request, "public_feedback")
 
 
 async def rate_limit_check(
@@ -493,6 +575,7 @@ class RateLimitMiddleware:
                         content=json.dumps({
                             "success": False,
                             "message": f"Rate limit exceeded. Please try again in {retry_after} seconds.",
+                            "code": "RATE_LIMIT_EXCEEDED",
                             "data": None,
                             "errors": [{"field": None, "message": f"Rate limit exceeded. Please try again in {retry_after} seconds."}],
                         }),
@@ -516,6 +599,7 @@ class RateLimitMiddleware:
                 content=json.dumps({
                     "success": False,
                     "message": f"Rate limit exceeded. Please try again in {retry_after} seconds.",
+                    "code": "RATE_LIMIT_EXCEEDED",
                     "data": None,
                     "errors": [{"field": None, "message": f"Rate limit exceeded. Please try again in {retry_after} seconds."}],
                 }),

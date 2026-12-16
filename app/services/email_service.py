@@ -208,6 +208,8 @@ async def send_email(
     subject: str,
     html_content: str,
     attachments: list[tuple[str, bytes, str]] | None = None,
+    *,
+    suppress_dev_body_log: bool = False,
 ) -> bool:
     """Send an HTML email (with plain-text fallback) over real SMTP.
 
@@ -283,7 +285,7 @@ async def send_email(
             to_email, subject, last_exc,
         )
         # Private interview links grant access to the candidate session.
-        if "/ai-interview/" in html_content:
+        if suppress_dev_body_log or "/ai-interview/" in html_content:
             return False
         # Print plain-text version to console for easy dev debugging
         print(

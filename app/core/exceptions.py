@@ -299,13 +299,17 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
     # ── Extract user identity from claims or Authorization header ───────────
     user_id, role = _extract_user_and_role(request)
 
-    # ── Capture request body for logging (best-effort) ──────────────────────
-    body_preview: str = "<unreadable>"
-    try:
-        raw_body = await request.body()
-        body_preview = raw_body.decode("utf-8", errors="replace")[:500]
-    except Exception:
-        pass
+    # ── Capture request body for logging (redacted on public PII-bearing endpoints) ─
+    path_str = request.url.path or ""
+    redact_body_log = path_str.startswith("/api/public/")
+    body_preview: str = "<redacted>"
+    if not redact_body_log:
+        body_preview = "<unreadable>"
+        try:
+            raw_body = await request.body()
+            body_preview = raw_body.decode("utf-8", errors="replace")[:500]
+        except Exception:
+            pass
 
     # ── Build human-readable error list ─────────────────────────────────────
     _FRIENDLY: dict[str, str] = {
@@ -386,13 +390,15 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
         role,
         len(errors),
         body_preview,
-        str(errors),
+        str([e.get("field") for e in errors]) if redact_body_log else str(errors),
     )
 
     req_id = _resolve_request_id(request)
     response_body = {
         "success": False,
         "message": top_message,
+        "code": "VALIDATION_ERROR",
+        "error": {"code": "VALIDATION_ERROR", "message": top_message},
         "field": first.get("field"),
         "data": None,
         "errors": errors,
@@ -433,15 +439,21 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
     else:
         logger.warning(log_msg)
 
-    err_payload = error_response_content(message=message, code=code, request_id=req_id)
+    effective_code = code or {
+        status.HTTP_400_BAD_REQUEST: "BAD_REQUEST",
+        status.HTTP_401_UNAUTHORIZED: "UNAUTHORIZED",
+        status.HTTP_403_FORBIDDEN: "FORBIDDEN",
+        status.HTTP_404_NOT_FOUND: "NOT_FOUND",
+        status.HTTP_409_CONFLICT: "CONFLICT",
+        status.HTTP_422_UNPROCESSABLE_ENTITY: "VALIDATION_ERROR",
+        status.HTTP_429_TOO_MANY_REQUESTS: "RATE_LIMIT_EXCEEDED",
+    }.get(status_code, f"HTTP_{status_code}")
+
+    err_payload = error_response_content(message=message, code=effective_code, request_id=req_id)
     if detail_dict:
         for k, v in detail_dict.items():
             if k not in ("message", "code"):
                 err_payload[k] = v
-    if code:
-        err_payload["error"] = {"code": code, "message": message}
-    elif "error" not in err_payload or err_payload["error"] is None:
-        err_payload["error"] = {"code": f"HTTP_{status_code}", "message": message}
 
     # Backwards compatibility: FastAPI/Starlette's default HTTPException body is
     # ``{"detail": ...}`` and existing clients read that key directly.  Keep it
@@ -451,6 +463,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
 
     response = JSONResponse(
         status_code=status_code,
+        headers=getattr(exc, "headers", None) or None,
         content=jsonable_encoder(err_payload),
     )
     return add_cors_headers(request, response)

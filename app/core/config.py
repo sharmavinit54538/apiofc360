@@ -188,6 +188,10 @@ class Settings(BaseSettings):
     SMTP_FROM_NAME: str = "HRMS Portal"
     SMTP_USE_TLS: bool = True   # STARTTLS on port 587
     SMTP_USE_SSL: bool = False  # SSL on port 465
+    CONTACT_NOTIFY_EMAIL: str = Field(
+        default="",
+        description="Optional email address(es) notified in the background when a public contact inquiry is submitted.",
+    )
     COMPANY_LOGO_URL: str = "/static/logo.png"
 
     # Employee module settings
@@ -683,10 +687,10 @@ class Settings(BaseSettings):
             return val
         return value
 
-    @field_validator("RAZORPAY_KEY_ID", "RAZORPAY_CURRENCY", "RAZORPAY_API_BASE_URL", mode="before")
+    @field_validator("RAZORPAY_KEY_ID", "RAZORPAY_CURRENCY", "RAZORPAY_API_BASE_URL", "CONTACT_NOTIFY_EMAIL", mode="before")
     @classmethod
     def sanitize_razorpay_strings(cls, value: Any) -> str:
-        """Strip whitespace and accidental surrounding quotes from Razorpay string settings."""
+        """Strip whitespace and accidental surrounding quotes from string settings."""
         if isinstance(value, str):
             return value.strip().strip('"').strip("'")
         return value

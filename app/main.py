@@ -40,6 +40,7 @@ from app.api.v2.scim_api import router as scim_v2_router
 
 # Legacy public/unprefixed routers (keep separate for backward compatibility)
 from app.api.careers import router as careers_router
+from app.api.public import router as public_engagement_router
 from app.api.generate_api import router as generate_router
 from app.api.v1.intelligence import router as intelligence_router
 from app.api.settings import router as settings_api_router
@@ -766,6 +767,7 @@ def create_app() -> FastAPI:
 
     # ── Public / unprefixed routers ────────────────────────────────────────────
     app.include_router(careers_router, prefix="/api")
+    app.include_router(public_engagement_router, prefix="/api")
     app.include_router(intelligence_router, prefix="/api")
     app.include_router(settings_api_router)
     app.include_router(billing_router)

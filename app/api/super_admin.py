@@ -6,26 +6,39 @@ import logging
 import uuid
 import time
 from datetime import datetime, timezone, timedelta
-from typing import Any, Optional, Dict, List
+from typing import Annotated, Any, Optional, Dict, List
 
-from fastapi import APIRouter, Depends, Query, HTTPException, status, Body
+from fastapi import APIRouter, Depends, Query, HTTPException, Request, status, Body
+from pydantic import BeforeValidator, Field
 from sqlalchemy import func, or_, select, update, delete, text, cast, String
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import settings
+from app.core.exceptions import AppException, NotFoundException
+from app.core.proxy import client_ip as resolve_client_ip
 from app.core.rbac import require_super_admin
 from app.core.redis_client import redis_client
 from app.core.security import hash_password_async
+from app.db.base import tenant_id_ctx
 from app.db.database import get_db_session
 from app.models.company import Company
 from app.models.employee import Employee
+from app.models.public_engagement import ContactLead, Feedback
 from app.models.user import OFFICIAL_SUPER_ADMIN_EMAIL, User, UserRole
 from app.models.audit_log import AuditLog, create_audit_entry
 from app.models.refresh_token import RefreshToken
 from app.models.subscription import Subscription
 from app.models.billing import BillingPayment, BillingRefund, BillingSubscription, BillingInvoice
+from app.schemas.public_engagement import (
+    AdminFeedbackItem,
+    AdminFeedbackListResponse,
+    AdminFeedbackModerationResponse,
+    AdminLeadItem,
+    AdminLeadListResponse,
+    FeedbackModerationRequest,
+)
 from app.services.billing_service import _active_mode
 from app.services.payment_evidence import collections_summary
 
@@ -2545,8 +2558,27 @@ async def delete_super_admin_announcement(ann_id: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 _COUPONS_STORE: list[dict[str, Any]] = []
-_LEADS_STORE: list[dict[str, Any]] = []
 _SUPPORT_STORE: list[dict[str, Any]] = []
+
+
+def _to_utc_iso(dt: datetime | None) -> str:
+    """Format a datetime as a UTC ISO-8601 string."""
+    if dt is None:
+        return datetime.now(timezone.utc).isoformat()
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _empty_str_to_default(default: int):
+    """Treat empty query param strings (e.g. ?page=&limit=) as the default integer."""
+    def _coerce(value: Any) -> Any:
+        if value is None:
+            return default
+        if isinstance(value, str) and not value.strip():
+            return default
+        return value
+    return _coerce
 
 
 @router.get("/coupons")
@@ -2666,24 +2698,192 @@ async def delete_super_admin_coupon(coupon_id: str, db: AsyncSession = Depends(g
     return {"success": True, "message": f"Coupon {coupon.code} removed."}
 
 
-@router.get("/leads")
-async def list_super_admin_leads() -> dict[str, Any]:
-    """List inbound platform leads."""
-    return {"leads": _LEADS_STORE}
+@router.get("/leads", response_model=AdminLeadListResponse)
+async def list_super_admin_leads(
+    db: AsyncSession = Depends(get_db_session),
+) -> AdminLeadListResponse:
+    """List inbound platform contact leads newest first from PostgreSQL."""
+    tenant_id_ctx.set(None)
+    leads = (
+        await db.execute(
+            select(ContactLead).order_by(ContactLead.created_at.desc(), ContactLead.id.desc())
+        )
+    ).scalars().all()
+    return AdminLeadListResponse(
+        leads=[
+            AdminLeadItem(
+                id=str(lead.id),
+                company_name=lead.company,
+                contact_email=lead.email,
+                name=lead.name,
+                team_size=lead.team_size,
+                message=lead.message,
+                status=lead.status,
+                created_at=_to_utc_iso(lead.created_at),
+            )
+            for lead in leads
+        ]
+    )
 
 
 @router.post("/leads")
-async def create_super_admin_lead(payload: dict = Body(...)) -> dict[str, Any]:
-    """Create a platform lead record."""
-    new_lead = {
-        "id": f"lead_{uuid.uuid4().hex[:8]}",
-        "company_name": payload.get("company_name", ""),
-        "contact_email": payload.get("contact_email", ""),
-        "status": payload.get("status", "new"),
-        "created_at": datetime.now(timezone.utc).isoformat(),
+async def create_super_admin_lead(
+    payload: dict = Body(...),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Create a persistent platform lead record."""
+    tenant_id_ctx.set(None)
+    company = str(payload.get("company_name") or payload.get("company") or "").strip() or None
+    email = str(payload.get("contact_email") or payload.get("email") or "").strip().lower()
+    name = str(payload.get("name") or company or "Platform Lead").strip()[:100]
+    team_size = str(payload.get("team_size") or "").strip()[:50] or None
+    message = str(payload.get("message") or "Created via Super Admin control center.").strip()[:2000]
+    lead_status = str(payload.get("status") or "new").strip()[:32] or "new"
+
+    if not email:
+        raise AppException(message="contact_email is required.", status_code=422, code="VALIDATION_ERROR", field="contact_email")
+
+    lead = ContactLead(
+        name=name,
+        email=email,
+        company=company,
+        team_size=team_size,
+        message=message,
+        status=lead_status,
+    )
+    db.add(lead)
+    await db.commit()
+    await db.refresh(lead)
+    return {
+        "success": True,
+        "lead": AdminLeadItem(
+            id=str(lead.id),
+            company_name=lead.company,
+            contact_email=lead.email,
+            name=lead.name,
+            team_size=lead.team_size,
+            message=lead.message,
+            status=lead.status,
+            created_at=_to_utc_iso(lead.created_at),
+        ).model_dump(),
     }
-    _LEADS_STORE.insert(0, new_lead)
-    return {"success": True, "lead": new_lead}
+
+
+@router.get("/feedback", response_model=AdminFeedbackListResponse)
+async def list_super_admin_feedback(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    page: Annotated[int, BeforeValidator(_empty_str_to_default(1)), Field(ge=1)] = Query(1, ge=1),
+    limit: Annotated[int, BeforeValidator(_empty_str_to_default(50)), Field(ge=1, le=200)] = Query(50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db_session),
+) -> AdminFeedbackListResponse:
+    """List customer feedback submissions with optional status filter and pagination."""
+    tenant_id_ctx.set(None)
+    filters = []
+    if isinstance(status_filter, str):
+        cleaned_status = status_filter.strip()
+        if cleaned_status:
+            if cleaned_status not in {"new", "approved", "rejected"}:
+                raise AppException(
+                    message="status must be one of: new, approved, rejected.",
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    code="VALIDATION_ERROR",
+                    field="status",
+                )
+            filters.append(Feedback.status == cleaned_status)
+
+    total = (
+        await db.execute(select(func.count(Feedback.id)).where(*filters))
+    ).scalar() or 0
+    rows = (
+        await db.execute(
+            select(Feedback)
+            .where(*filters)
+            .order_by(Feedback.created_at.desc(), Feedback.id.desc())
+            .offset((page - 1) * limit)
+            .limit(limit)
+        )
+    ).scalars().all()
+
+    return AdminFeedbackListResponse(
+        items=[
+            AdminFeedbackItem(
+                id=str(row.id),
+                name=row.name,
+                email=row.email,
+                company=row.company,
+                rating=row.rating,
+                message=row.message,
+                publish_consent=bool(row.publish_consent),
+                status=row.status,
+                created_at=_to_utc_iso(row.created_at),
+            )
+            for row in rows
+        ],
+        total=int(total),
+        page=page,
+        limit=limit,
+    )
+
+
+@router.patch("/feedback/{feedback_id}", response_model=AdminFeedbackModerationResponse)
+async def update_super_admin_feedback_status(
+    feedback_id: str,
+    payload: FeedbackModerationRequest,
+    request: Request,
+    claims: dict = Depends(require_super_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> AdminFeedbackModerationResponse:
+    """Approve or reject a customer feedback submission and write an audit log entry."""
+    tenant_id_ctx.set(None)
+    try:
+        target_uuid = uuid.UUID(feedback_id)
+    except ValueError as exc:
+        raise NotFoundException("Feedback not found.", code="NOT_FOUND") from exc
+
+    item = await db.get(Feedback, target_uuid)
+    if item is None:
+        raise NotFoundException("Feedback not found.", code="NOT_FOUND")
+
+    reviewer_uuid: uuid.UUID | None = None
+    if claims.get("sub"):
+        try:
+            reviewer_uuid = uuid.UUID(str(claims["sub"]))
+        except ValueError:
+            reviewer_uuid = None
+
+    previous_status = item.status
+    item.status = payload.status
+    item.reviewed_at = datetime.now(timezone.utc)
+    item.reviewed_by = reviewer_uuid
+
+    audit = create_audit_entry(
+        action=f"SUPER_ADMIN_FEEDBACK_{payload.status.upper()}",
+        company_id=None,
+        user_id=reviewer_uuid,
+        email=(claims.get("email") or OFFICIAL_SUPER_ADMIN_EMAIL),
+        ip_address=resolve_client_ip(request),
+        user_agent=(request.headers.get("user-agent") or "Super Admin Control Center")[:255],
+        entity_type="Feedback",
+        entity_id=str(item.id),
+        details=f"Feedback {item.id} status updated from '{previous_status}' to '{payload.status}'.",
+    )
+    db.add(audit)
+    await db.commit()
+    await db.refresh(item)
+
+    return AdminFeedbackModerationResponse(
+        id=str(item.id),
+        name=item.name,
+        email=item.email,
+        company=item.company,
+        rating=item.rating,
+        message=item.message,
+        publish_consent=bool(item.publish_consent),
+        status=item.status,
+        created_at=_to_utc_iso(item.created_at),
+        reviewed_at=_to_utc_iso(item.reviewed_at) if item.reviewed_at else None,
+        reviewed_by=str(item.reviewed_by) if item.reviewed_by else None,
+    )
 
 
 @router.get("/support")

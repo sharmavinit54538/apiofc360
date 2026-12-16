@@ -901,3 +901,7 @@ __all__ += [
     "RefundStatus",
     "WebhookEventStatus",
 ]
+
+from app.models.public_engagement import ContactLead, Feedback
+
+__all__ += ["Feedback", "ContactLead"]

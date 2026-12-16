@@ -32,7 +32,13 @@ except ImportError:
     pass
 
 
-async def dispatch_send_email(to_email: str, subject: str, html_body: str) -> dict:
+async def dispatch_send_email(
+    to_email: str,
+    subject: str,
+    html_body: str,
+    *,
+    suppress_dev_body_log: bool = False,
+) -> dict:
     """Dispatch email — Celery when enabled or in-process async fallback."""
     from app.core.config import settings
     if settings.USE_CELERY:
@@ -46,5 +52,10 @@ async def dispatch_send_email(to_email: str, subject: str, html_body: str) -> di
                 raise RuntimeError(f"Failed to enqueue email task: {exc}") from exc
             logger.warning("Celery email dispatch failed in dev, sending directly: %s", exc)
     from app.services.email_service import send_email
-    await send_email(to_email=to_email, subject=subject, html_content=html_body)
+    await send_email(
+        to_email=to_email,
+        subject=subject,
+        html_content=html_body,
+        suppress_dev_body_log=suppress_dev_body_log,
+    )
     return {"status": "sent"}
