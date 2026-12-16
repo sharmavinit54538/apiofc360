@@ -1336,3 +1336,77 @@ async def test_10_indian_onboarding_country_self_heal_and_strict_hr_admin_only_p
         json={"plan_code": "starter_hr", "billing_cycle": "monthly", "employee_count": 50},
     )
     assert intl_res.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_11_stale_open_session_cleanup_and_cancel_unpaid_checkout(e2e_env):
+    """Expired OPEN sessions clear cleanly during recovery sync and unpaid ORDER_CREATED sessions can be cancelled."""
+    client: httpx.AsyncClient = e2e_env["client"]
+    SessionMaker = e2e_env["SessionMaker"]
+    co_a = e2e_env["co_a"]
+    hdr_a = _auth(e2e_env["tokens"]["hr_a"])
+
+    # 1. Seed a stale expired OPEN session (no Razorpay order) matching the stuck pending scenario
+    from app.models.billing import BillingCheckoutSession, CheckoutSessionStatus
+    stale_id = uuid.uuid4()
+    async with SessionMaker() as s:
+        plan = (await s.execute(select(BillingPlan).where(BillingPlan.code == "starter_hr"))).scalar_one()
+        s.add(
+            BillingCheckoutSession(
+                id=stale_id,
+                company_id=co_a,
+                plan_id=plan.id,
+                gateway_mode="test",
+                checkout_mode="order",
+                checkout_reference=f"chk_stale_{stale_id.hex[:8]}",
+                billing_cycle="monthly",
+                employee_count=50,
+                currency="INR",
+                base_amount_paise=249900,
+                taxable_amount_paise=249900,
+                tax_amount_paise=44982,
+                total_amount_paise=294882,
+                pricing_snapshot_json={"plan_name": "Starter HR", "employee_count": 50, "plan_code": "starter_hr", "billing_cycle": "monthly", "total_amount_paise": 294882},
+                status=CheckoutSessionStatus.OPEN.value,
+                expires_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+            )
+        )
+        await s.commit()
+
+    pend_res = await client.get("/api/v1/billing/checkout/pending", headers=hdr_a)
+    assert pend_res.status_code == 200
+    assert pend_res.json()["data"]["checkout"]["session_id"] == str(stale_id)
+
+    sync_res = await client.get(f"/api/v1/billing/checkout/{stale_id}/status?sync=true", headers=hdr_a)
+    assert sync_res.status_code == 200
+    assert sync_res.json()["data"]["status"] == "EXPIRED"
+
+    # Now pending lookup is clean and new checkout succeeds
+    pend_after = await client.get("/api/v1/billing/checkout/pending", headers=hdr_a)
+    assert pend_after.json()["data"]["checkout"] is None
+
+    ord_res = await client.post(
+        "/api/v1/billing/checkout/order",
+        headers=hdr_a,
+        json={"plan_code": "starter_hr", "billing_cycle": "monthly", "employee_count": 50},
+    )
+    assert ord_res.status_code == 200
+    sess_id = ord_res.json()["data"]["session_id"]
+
+    # Unauthorized roles cannot cancel pending checkout
+    for denied in ("mgr_a", "emp_a", "it_a", "exec_a"):
+        assert (
+            await client.post(f"/api/v1/billing/checkout/{sess_id}/cancel", headers=_auth(e2e_env["tokens"][denied]))
+        ).status_code == 403
+
+    # HR Admin can discard unpaid ORDER_CREATED checkout and immediately place a different order
+    cancel_res = await client.post(f"/api/v1/billing/checkout/{sess_id}/cancel", headers=hdr_a)
+    assert cancel_res.status_code == 200
+    assert cancel_res.json()["data"]["status"] == "CANCELLED"
+
+    ord2 = await client.post(
+        "/api/v1/billing/checkout/order",
+        headers=hdr_a,
+        json={"plan_code": "business_hr", "billing_cycle": "monthly", "employee_count": 50},
+    )
+    assert ord2.status_code == 200

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any, Dict, List, Optional
 import uuid
@@ -49,6 +49,7 @@ from app.schemas.billing_schemas import (
 )
 from app.services.billing_service import (
     calculate_authoritative_quote,
+    cancel_pending_checkout,
     cancel_subscription,
     change_subscription_plan,
     create_checkout_order,
@@ -499,8 +500,18 @@ async def get_checkout_session_status(
 
     if sync:
         require_billing_manager(claims)
-        if chk.status == "OPEN":
-            await recover_open_order(session, chk)
+        if chk.status == CheckoutSessionStatus.OPEN.value:
+            recovered = await recover_open_order(session, chk)
+            if not recovered:
+                now = datetime.now(timezone.utc)
+                if chk.expires_at <= now:
+                    chk.status = CheckoutSessionStatus.EXPIRED.value
+                    chk.failure_reason = chk.failure_reason or "Checkout session expired before gateway order creation."
+                    await session.commit()
+                elif chk.created_at and (now - chk.created_at) >= timedelta(seconds=15):
+                    chk.status = CheckoutSessionStatus.FAILED.value
+                    chk.failure_reason = chk.failure_reason or "Previous checkout did not complete at Razorpay. Please try again."
+                    await session.commit()
 
     payment = (
         await session.execute(
@@ -544,6 +555,7 @@ async def get_checkout_session_status(
                 chk.status = "FAILED"
             elif not order_payments and payment.status == "CREATED" and chk.expires_at <= datetime.now(timezone.utc):
                 chk.status = "EXPIRED"
+                payment.status = BillingPaymentStatus.FAILED.value
             await session.commit()
 
     sub = None
@@ -579,6 +591,34 @@ async def get_checkout_session_status(
             "invoice_id": str(inv.id) if inv else None,
             "invoice_number": inv.invoice_number if inv else None,
         },
+    )
+
+
+@router.post("/checkout/{session_id}/cancel", response_model=APIResponse[Dict[str, Any]])
+async def cancel_billing_checkout_session(
+    session_id: uuid.UUID,
+    request: Request,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    """Cancel an unpaid pending checkout session after confirming no payment was captured/authorized."""
+    require_billing_manager(claims)
+    company_id = _resolve_company_id(claims)
+    ip_address, user_agent = _request_ip_ua(request)
+    chk = await cancel_pending_checkout(
+        session,
+        company_id=company_id,
+        session_id=session_id,
+        actor_user_id=_resolve_user_id(claims),
+        actor_role=_normalized_billing_role(claims),
+        actor_email=str(claims.get("email") or ""),
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Unpaid checkout session cancelled.",
+        data={"session_id": str(chk.id), "status": chk.status},
     )
 
 
@@ -676,11 +716,16 @@ async def list_billing_payments(
 @router.get("/payments/{payment_id}", response_model=APIResponse[Dict[str, Any]])
 async def get_billing_payment_detail(
     payment_id: str,
+    request: Request,
+    sync: bool = Query(default=False, description="When true, sync unconfirmed payment with Razorpay."),
     claims: Dict[str, Any] = Depends(get_current_user_claims),
     session: AsyncSession = Depends(get_db_session),
 ) -> APIResponse[Dict[str, Any]]:
     """Retrieve single payment detail with attempts and refunds for the authenticated organization."""
-    require_billing_viewer(claims)
+    if sync:
+        require_billing_manager(claims)
+    else:
+        require_billing_viewer(claims)
     company_id = _resolve_company_id(claims)
 
     clean = payment_id.strip()
@@ -689,7 +734,12 @@ async def get_billing_payment_detail(
         BillingPayment.razorpay_order_id == clean,
     ]
     try:
-        predicates.extend([BillingPayment.id == uuid.UUID(clean), BillingPayment.legacy_transaction_id == uuid.UUID(clean)])
+        parsed_uuid = uuid.UUID(clean)
+        predicates.extend([
+            BillingPayment.id == parsed_uuid,
+            BillingPayment.legacy_transaction_id == parsed_uuid,
+            BillingPayment.checkout_session_id == parsed_uuid,
+        ])
     except ValueError:
         pass
 
@@ -700,6 +750,32 @@ async def get_billing_payment_detail(
     ).scalar_one_or_none()
     if pay is None:
         raise AppException(message="Payment not found.", status_code=status.HTTP_404_NOT_FOUND, code="PAYMENT_NOT_FOUND")
+
+    if sync and pay.status in {"CREATED", "AUTHORIZED", "FAILED"} and pay.razorpay_order_id:
+        from app.services.billing_service import finalize_captured_payment
+        pay = await session.get(BillingPayment, pay.id, with_for_update=True, populate_existing=True)
+        order_payments = await razorpay_service.fetch_order_payments_async(pay.razorpay_order_id)
+        captured = [p for p in order_payments if p.get("status") == "captured" and p.get("captured") is True]
+        if len(captured) > 1:
+            raise AppException(message="Multiple captures require review.", status_code=409, code="AMBIGUOUS_CAPTURE")
+        if captured:
+            ip_address, user_agent = _request_ip_ua(request)
+            await finalize_captured_payment(
+                session,
+                payment=pay,
+                provider_payment=captured[0],
+                source="payment_detail_sync",
+                actor_user_id=_resolve_user_id(claims),
+                actor_role=_normalized_billing_role(claims),
+                actor_email=str(claims.get("email") or ""),
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+        elif any(p.get("status") == "authorized" for p in order_payments):
+            pay.status = "AUTHORIZED"
+        elif order_payments and all(p.get("status") == "failed" for p in order_payments):
+            pay.status = "FAILED"
+        await session.commit()
 
     inv = (
         await session.execute(select(BillingInvoice).where(BillingInvoice.payment_id == pay.id))

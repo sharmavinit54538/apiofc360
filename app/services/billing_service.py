@@ -932,8 +932,19 @@ async def create_checkout_order(
 
     # Commit the unique intent before the only gateway POST. A crash leaves a recoverable receipt.
     await session.commit()
-    rzp_order = await razorpay_service.create_order_async(
-        amount_paise=chk_session.total_amount_paise, currency=chk_session.currency, receipt=receipt, notes=notes)
+    try:
+        rzp_order = await razorpay_service.create_order_async(
+            amount_paise=chk_session.total_amount_paise, currency=chk_session.currency, receipt=receipt, notes=notes)
+    except AppException as exc:
+        # Cleanly close the session on deterministic pre-order / auth / validation rejections so the
+        # organization is not blocked behind an unrecoverable OPEN session for 30 minutes.
+        if exc.status_code != status.HTTP_504_GATEWAY_TIMEOUT:
+            locked = await session.get(BillingCheckoutSession, session_uuid, with_for_update=True, populate_existing=True)
+            if locked and locked.status == CheckoutSessionStatus.OPEN.value and not locked.razorpay_order_id:
+                locked.status = CheckoutSessionStatus.FAILED.value
+                locked.failure_reason = exc.message
+                await session.commit()
+        raise
     return await attach_order(
         session,
         session_uuid,
@@ -953,6 +964,96 @@ async def find_pending_checkout(session, company_id, mode):
         BillingCheckoutSession.checkout_mode == "order",
         BillingCheckoutSession.status.in_(["OPEN", "ORDER_CREATED", "PENDING_VERIFICATION"]),
     ).order_by(BillingCheckoutSession.created_at.desc()).limit(1))
+
+
+async def cancel_pending_checkout(
+    session: AsyncSession,
+    *,
+    company_id: uuid.UUID,
+    session_id: uuid.UUID,
+    actor_user_id: Optional[uuid.UUID] = None,
+    actor_role: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> BillingCheckoutSession:
+    """Safely cancel an unpaid OPEN or ORDER_CREATED checkout session after checking Razorpay."""
+    chk = (
+        await session.execute(
+            select(BillingCheckoutSession)
+            .where(
+                BillingCheckoutSession.id == session_id,
+                BillingCheckoutSession.company_id == company_id,
+                BillingCheckoutSession.gateway_mode == _active_mode(),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if chk is None:
+        raise AppException(message="Checkout session not found.", status_code=status.HTTP_404_NOT_FOUND, code="CHECKOUT_SESSION_NOT_FOUND")
+    if chk.status == CheckoutSessionStatus.COMPLETED.value:
+        raise AppException(message="Completed checkout cannot be cancelled.", status_code=status.HTTP_409_CONFLICT, code="ORDER_ALREADY_PAID")
+    if chk.status in {CheckoutSessionStatus.CANCELLED.value, CheckoutSessionStatus.EXPIRED.value, CheckoutSessionStatus.FAILED.value}:
+        return chk
+
+    if chk.status == CheckoutSessionStatus.OPEN.value and not chk.razorpay_order_id:
+        recovered = await recover_open_order(session, chk)
+        if recovered:
+            await session.refresh(chk)
+
+    payment = (
+        await session.execute(
+            select(BillingPayment)
+            .where(BillingPayment.checkout_session_id == chk.id, BillingPayment.company_id == company_id)
+            .order_by(BillingPayment.created_at.desc())
+            .with_for_update()
+        )
+    ).scalars().first()
+
+    if payment and payment.status in {
+        BillingPaymentStatus.CAPTURED.value,
+        BillingPaymentStatus.PARTIALLY_REFUNDED.value,
+        BillingPaymentStatus.REFUNDED.value,
+        BillingPaymentStatus.AUTHORIZED.value,
+    }:
+        raise AppException(
+            message="Payment is already authorized or captured; cannot cancel this checkout.",
+            status_code=status.HTTP_409_CONFLICT,
+            code="CHECKOUT_PAYMENT_IN_FLIGHT",
+        )
+
+    if chk.razorpay_order_id:
+        order_payments = await razorpay_service.fetch_order_payments_async(chk.razorpay_order_id)
+        if any(p.get("status") in {"captured", "authorized"} for p in order_payments):
+            raise AppException(
+                message="Gateway shows an authorized or captured payment for this order. Refresh status instead of cancelling.",
+                status_code=status.HTTP_409_CONFLICT,
+                code="CHECKOUT_PAYMENT_IN_FLIGHT",
+            )
+
+    chk.status = CheckoutSessionStatus.CANCELLED.value
+    chk.failure_reason = "Discarded by HR Admin before payment."
+    if payment and payment.status == BillingPaymentStatus.CREATED.value:
+        payment.status = BillingPaymentStatus.FAILED.value
+        payment.failure_reason = chk.failure_reason
+
+    await record_billing_audit(
+        session,
+        company_id=company_id,
+        action="CHECKOUT_CANCELLED",
+        resource_type="billing_checkout_session",
+        resource_id=str(chk.id),
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        actor_email=actor_email,
+        after_state={"razorpay_order_id": chk.razorpay_order_id, "status": chk.status},
+        gateway_mode=chk.gateway_mode,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+    await session.commit()
+    return chk
 
 
 async def recover_open_order(session, chk):
