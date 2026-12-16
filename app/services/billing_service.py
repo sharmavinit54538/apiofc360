@@ -976,6 +976,7 @@ def _serialize_checkout_order_response(
     snap = chk_session.pricing_snapshot_json or {}
     return {
         "session_id": str(chk_session.id),
+        "checkout_session_id": str(chk_session.id),
         "payment_id": str(payment_row.id),
         "order_id": order_row.razorpay_order_id,
         "razorpay_order_id": order_row.razorpay_order_id,
@@ -985,6 +986,10 @@ def _serialize_checkout_order_response(
         "checkout_mode": chk_session.checkout_mode,
         "amount": chk_session.total_amount_paise,
         "amount_paise": chk_session.total_amount_paise,
+        "final_amount": snap.get("total_amount", chk_session.total_amount_paise / 100),
+        "subtotal": snap.get("taxable_amount", chk_session.taxable_amount_paise / 100),
+        "tax_amount": snap.get("tax_amount", chk_session.tax_amount_paise / 100),
+        "discount_amount": snap.get("discount_amount", chk_session.discount_amount_paise / 100),
         "currency": chk_session.currency,
         "plan_id": plan.legacy_plan_id,
         "plan_code": plan.code,
@@ -993,7 +998,8 @@ def _serialize_checkout_order_response(
         "employee_count": chk_session.employee_count,
         "receipt": order_row.receipt,
         "checkout_reference": chk_session.checkout_reference,
-        "status": chk_session.status,
+        "status": "CREATED" if order_row.status == "created" else order_row.status.upper(),
+        "session_status": chk_session.status,
         "expires_at": chk_session.expires_at.isoformat() if chk_session.expires_at else None,
         "pricing": snap,
         "prefill": {
@@ -1639,7 +1645,13 @@ def _build_verify_response(
     message: str,
     reason: Optional[str] = None,
 ) -> Dict[str, Any]:
+    verified = payment.status in {
+        BillingPaymentStatus.CAPTURED.value,
+        BillingPaymentStatus.PARTIALLY_REFUNDED.value,
+        BillingPaymentStatus.REFUNDED.value,
+    }
     return {
+        "verified": verified,
         "payment_id": str(payment.id),
         "transaction_id": str(payment.id),
         "order_id": payment.razorpay_order_id,
@@ -1647,12 +1659,17 @@ def _build_verify_response(
         "razorpay_payment_id": payment.razorpay_payment_id,
         "razorpay_subscription_id": payment.razorpay_subscription_id,
         "status": payment.status,
+        "payment_status": payment.status,
         "amount_paise": payment.amount_paise,
+        "verified_amount": round(payment.amount_paise / 100, 2) if verified else None,
         "currency": payment.currency,
         "reason": reason,
         "subscription_id": str(sub.id) if sub else None,
         "subscription_status": sub.status if sub else None,
+        "plan_name": sub.plan.name if sub and getattr(sub, "plan", None) else None,
+        "employee_count": sub.seat_limit if sub else None,
         "next_billing_date": sub.next_billing_at.isoformat() if sub and sub.next_billing_at else None,
+        "paid_at": payment.captured_at.isoformat() if payment.captured_at else None,
         "invoice_id": str(inv.id) if inv else None,
         "invoice_number": inv.invoice_number if inv else None,
         "message": message,

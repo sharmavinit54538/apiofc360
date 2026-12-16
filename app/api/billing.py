@@ -83,10 +83,27 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/billing", tags=["Billing & Subscriptions"])
 
 BILLING_VIEW_ROLES = frozenset(
-    {"super_admin", "org_owner", "finance_admin", "finance_controller", "cfo", "tax_auditor"}
+    {
+        "super_admin",
+        "org_owner",
+        "hr_admin",
+        "executive",
+        "finance_admin",
+        "finance_controller",
+        "cfo",
+        "tax_auditor",
+    }
 )
 BILLING_MANAGE_ROLES = frozenset(
-    {"super_admin", "org_owner", "finance_admin", "finance_controller", "cfo"}
+    {
+        "super_admin",
+        "org_owner",
+        "hr_admin",
+        "executive",
+        "finance_admin",
+        "finance_controller",
+        "cfo",
+    }
 )
 
 
@@ -104,20 +121,20 @@ def require_billing_viewer(claims: Dict[str, Any]) -> None:
     if role in BILLING_VIEW_ROLES or "billing:view" in perms or "billing:manage" in perms:
         return
     raise AppException(
-        message="Access denied. Organization Owner or Finance billing permission required.",
+        message="Access denied. Organization Billing view permission required (Employee and IT Admin roles restricted).",
         status_code=status.HTTP_403_FORBIDDEN,
         code="BILLING_VIEW_FORBIDDEN",
     )
 
 
 def require_billing_manager(claims: Dict[str, Any]) -> None:
-    """Enforce mutating billing access strictly for Organization Owner, Finance Managers, and Super Admin."""
+    """Enforce mutating billing access for HR Admin, Executive, Organization Owner, Finance, and Super Admin."""
     role = str(claims.get("role") or "").strip().lower()
     perms = _extract_permissions(claims)
     if role in BILLING_MANAGE_ROLES or "billing:manage" in perms:
         return
     raise AppException(
-        message="Access denied. Only Organization Owner or authorized Finance roles can manage billing or purchases.",
+        message="Access denied. Employee, IT Admin, and unauthorized roles cannot purchase plans or manage billing.",
         status_code=status.HTTP_403_FORBIDDEN,
         code="BILLING_MANAGE_FORBIDDEN",
     )
