@@ -2772,8 +2772,8 @@ async def create_super_admin_lead(
 @router.get("/feedback", response_model=AdminFeedbackListResponse)
 async def list_super_admin_feedback(
     status_filter: Optional[str] = Query(default=None, alias="status"),
-    page: Annotated[int, BeforeValidator(_empty_str_to_default(1)), Field(ge=1)] = Query(1, ge=1),
-    limit: Annotated[int, BeforeValidator(_empty_str_to_default(50)), Field(ge=1, le=200)] = Query(50, ge=1, le=200),
+    page: Annotated[int, BeforeValidator(_empty_str_to_default(1)), Query(ge=1)] = 1,
+    limit: Annotated[int, BeforeValidator(_empty_str_to_default(50)), Query(ge=1, le=200)] = 50,
     db: AsyncSession = Depends(get_db_session),
 ) -> AdminFeedbackListResponse:
     """List customer feedback submissions with optional status filter and pagination."""

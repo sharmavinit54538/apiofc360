@@ -79,11 +79,11 @@ local member = ARGV[5]
 
 local cutoff = now_ms - window_ms
 redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
-local timestamps = redis.call('ZRANGEBYSCORE', key, cutoff, '+inf')
-local count = #timestamps
+local timestamps = redis.call('ZRANGEBYSCORE', key, cutoff, '+inf', 'WITHSCORES')
+local count = math.floor(#timestamps / 2)
 
 if count >= limit then
-    local oldest = tonumber(timestamps[1])
+    local oldest = tonumber(timestamps[2])
     local retry_after = math.ceil((window_ms - (now_ms - oldest)) / 1000)
     return {0, math.max(1, retry_after), 0}
 end
