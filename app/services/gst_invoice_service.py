@@ -32,6 +32,7 @@ from app.models.billing import (
 from app.models.company import Company
 
 _GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
+_INDIAN_COUNTRY_ALIASES = frozenset({"IN", "IND", "INDIA", "INDI", "BHARAT"})
 
 INDIAN_STATE_CODES: Dict[str, str] = {
     "01": "Jammu and Kashmir",
@@ -84,13 +85,40 @@ def normalize_gstin(gstin: Optional[str]) -> Optional[str]:
     return clean
 
 
+_INDIAN_STATE_NAME_TO_CODE: Dict[str, str] = {
+    **{v.upper(): k for k, v in INDIAN_STATE_CODES.items()},
+    "NEW DELHI": "07",
+    "ORISSA": "21",
+    "PONDICHERRY": "34",
+    "ANDAMAN & NICOBAR": "35",
+    "ANDAMAN AND NICOBAR": "35",
+    "DADRA & NAGAR HAVELI": "26",
+    "DADRA AND NAGAR HAVELI": "26",
+    "DAMAN & DIU": "26",
+    "JAMMU & KASHMIR": "01",
+    "NCT OF DELHI": "07",
+}
+
+
+def normalize_country_code(raw: Optional[str]) -> str:
+    """Normalize country values ('India', 'IND', 'INDI', etc.) to ISO alpha-2 ('IN' for India)."""
+    clean = re.sub(r"[^A-Za-z]", "", (raw or "")).upper()
+    if not clean or clean in _INDIAN_COUNTRY_ALIASES:
+        return "IN"
+    return clean[:4]
+
+
 def derive_state_code(state_code: Optional[str], gstin: Optional[str]) -> Optional[str]:
     if gstin and len(gstin) >= 2 and gstin[:2].isdigit():
         return gstin[:2]
     if state_code:
-        clean = state_code.strip().zfill(2)
+        raw = state_code.strip()
+        clean = raw.zfill(2)
         if clean in INDIAN_STATE_CODES:
             return clean
+        by_name = _INDIAN_STATE_NAME_TO_CODE.get(raw.upper())
+        if by_name:
+            return by_name
     return None
 
 
@@ -127,7 +155,7 @@ def calculate_gst_breakdown(
     gst_enabled: bool = True,
 ) -> GSTBreakdown:
     """Compute exact Indian GST (CGST+SGST vs IGST vs exempt/zero-rated) using Decimal math."""
-    country = (customer_country or "IN").strip().upper()
+    country = normalize_country_code(customer_country)
     sup_code = derive_state_code(supplier_state_code, None)
     pos_code = derive_state_code(place_of_supply_state_code or customer_state_code, None)
 

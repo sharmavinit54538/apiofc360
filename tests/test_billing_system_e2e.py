@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
+from app.core.rate_limiter import rate_limiter
 from app.core.security import create_access_token
 from app.db.base import tenant_id_ctx
 from app.db.database import get_db_session
@@ -297,7 +298,9 @@ def _isolated_test_settings(monkeypatch):
     monkeypatch.setattr(settings, "BILLING_ENFORCE_ENTITLEMENTS", True)
     monkeypatch.setattr(settings, "BILLING_SUPPLIER_STATE_CODE", "29")
     monkeypatch.setattr(settings, "BILLING_SUPPLIER_LEGAL_NAME", "EquinoxSphere Technologies Pvt. Ltd.")
+    rate_limiter.reset()
     yield
+    rate_limiter.reset()
     tenant_id_ctx.set(None)
 
 
@@ -1225,3 +1228,111 @@ async def test_09_hr_admin_refund_requests_cancel_resume_and_audit_logs(e2e_env)
             assert log.actor_role == "hr_admin"
             assert log.company_id == co_a
             assert log.created_at is not None
+
+
+@pytest.mark.asyncio
+async def test_10_indian_onboarding_country_self_heal_and_strict_hr_admin_only_payment(e2e_env):
+    """Verify onboarding country='India' (and previously truncated 'INDI') quotes/orders succeed for hr-admin only."""
+    client: httpx.AsyncClient = e2e_env["client"]
+    SessionMaker = e2e_env["SessionMaker"]
+    users = e2e_env["users"]
+    co_a = e2e_env["co_a"]
+    co_b = e2e_env["co_b"]
+
+    # Simulate Indian onboarding storing 'India' + full state name + legacy corrupted 'INDI' row
+    from app.models.billing import BillingCustomer
+    async with SessionMaker() as s:
+        comp_a = await s.get(Company, co_a)
+        comp_a.company_profile = {"legal_name": comp_a.name, "state": "Karnataka", "country": "India"}
+        cust_a = (
+            await s.execute(
+                select(BillingCustomer).where(
+                    BillingCustomer.company_id == co_a,
+                    BillingCustomer.gateway_mode == "test",
+                )
+            )
+        ).scalar_one_or_none()
+        if cust_a is None:
+            cust_a = BillingCustomer(
+                company_id=co_a,
+                gateway_mode="test",
+                legal_name=comp_a.name,
+                country="INDI",
+                state="Karnataka",
+            )
+            s.add(cust_a)
+        else:
+            cust_a.country = "INDI"
+            cust_a.state_code = None
+            cust_a.place_of_supply_state_code = None
+        await s.commit()
+
+    # Real HR Admin JWT succeeds on company_profile={'country':'India','state':'Karnataka'} and auto-repairs 'INDI' -> 'IN'
+    hdr_a = _auth(e2e_env["tokens"]["hr_a"])
+    quote_res = await client.post(
+        "/api/v1/billing/checkout/quote",
+        headers=hdr_a,
+        json={"plan_code": "business_hr", "billing_cycle": "monthly", "employee_count": 50},
+    )
+    assert quote_res.status_code == 200
+    assert quote_res.json()["data"]["tax_treatment"] == "intra_state_cgst_sgst"
+
+    order_res = await client.post(
+        "/api/v1/billing/checkout/order",
+        headers=hdr_a,
+        json={"plan_code": "business_hr", "billing_cycle": "monthly", "employee_count": 50},
+    )
+    assert order_res.status_code == 200
+
+    # Direct RBAC helper check: hyphenated 'hr-admin' allowed; all other/non-HR roles strictly 403
+    from app.api.billing import require_billing_manager
+    from app.core.exceptions import AppException as _AppExc
+    require_billing_manager({"role": "hr-admin"})
+    for non_hr in ("it-admin", "it_admin", "employee", "manager", "executive", "org_owner", "finance_admin", "recruiter", "super_admin"):
+        with pytest.raises(_AppExc) as exc_role:
+            require_billing_manager({"role": non_hr, "permissions": ["billing:manage"]})
+        assert exc_role.value.status_code == 403
+
+    # Confirm BillingCustomer.country was auto-repaired from 'INDI' to 'IN'
+    async with SessionMaker() as s:
+        repaired = (
+            await s.execute(
+                select(BillingCustomer).where(BillingCustomer.company_id == co_a, BillingCustomer.gateway_mode == "test")
+            )
+        ).scalar_one()
+        assert repaired.country == "IN"
+        assert repaired.state_code == "29"
+
+    # Non-HR org roles (employee, manager, executive, it_admin) cannot call payment endpoints even with extra claims
+    for uid_key in ("it_a", "emp_a", "mgr_a", "exec_a"):
+        role_val = users[uid_key].role.value if hasattr(users[uid_key].role, "value") else str(users[uid_key].role)
+        denied_tok = create_access_token(
+            str(users[uid_key].id),
+            claims={"role": role_val, "permissions": ["billing:manage"], "company_id": str(co_a), "email": users[uid_key].email},
+        )
+        assert (
+            await client.post(
+                "/api/v1/billing/checkout/quote",
+                headers=_auth(denied_tok),
+                json={"plan_code": "business_hr", "billing_cycle": "monthly", "employee_count": 50},
+            )
+        ).status_code == 403
+        assert (
+            await client.post(
+                "/api/v1/billing/checkout/order",
+                headers=_auth(denied_tok),
+                json={"plan_code": "business_hr", "billing_cycle": "monthly", "employee_count": 50},
+            )
+        ).status_code == 403
+
+    # Real foreign non-exempt company ('US') still triggers international tax review
+    async with SessionMaker() as s:
+        comp_b = await s.get(Company, co_b)
+        comp_b.company_profile = {"legal_name": comp_b.name, "country": "US"}
+        await s.commit()
+    intl_res = await client.post(
+        "/api/v1/billing/checkout/quote",
+        headers=_auth(e2e_env["tokens"]["hr_b"]),
+        json={"plan_code": "starter_hr", "billing_cycle": "monthly", "employee_count": 50},
+    )
+    assert intl_res.status_code == 409

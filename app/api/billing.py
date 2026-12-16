@@ -79,6 +79,7 @@ from app.services.gst_invoice_service import (
     derive_state_code,
     format_inr,
     generate_invoice_pdf_bytes,
+    normalize_country_code,
     normalize_gstin,
 )
 from app.services.razorpay_service import razorpay_service
@@ -94,15 +95,10 @@ BILLING_VIEW_ROLES = frozenset(
     {
         "super_admin",
         "hr_admin",
-        "org_owner",
         "executive",
-        "finance_admin",
-        "finance_controller",
-        "cfo",
-        "tax_auditor",
     }
 )
-BILLING_MANAGE_ROLES = frozenset({"hr_admin", "org_owner", "finance_admin"})
+BILLING_MANAGE_ROLES = frozenset({"hr_admin"})
 
 
 def _extract_permissions(claims: Dict[str, Any]) -> set[str]:
@@ -145,19 +141,12 @@ def require_billing_viewer(claims: Dict[str, Any]) -> None:
 
 
 def require_billing_manager(claims: Dict[str, Any]) -> None:
-    """Grant full organization billing management to HR Admin without requiring ORG_OWNER or extra claims."""
+    """Grant organization payment & billing management strictly to HR Admin only."""
     role = _normalized_billing_role(claims)
-    if role in RESTRICTED_BILLING_ROLES:
-        raise AppException(
-            message="Access denied. Manager, Employee, and IT Admin roles cannot purchase plans or manage billing.",
-            status_code=status.HTTP_403_FORBIDDEN,
-            code="BILLING_MANAGE_FORBIDDEN",
-        )
-    perms = _extract_permissions(claims)
-    if role in BILLING_MANAGE_ROLES or "billing:manage" in perms:
+    if role == "hr_admin":
         return
     raise AppException(
-        message="Access denied. HR Admin authorization is required to manage organization billing.",
+        message="Access denied. Only HR Admin can initiate payments or manage billing.",
         status_code=status.HTTP_403_FORBIDDEN,
         code="BILLING_MANAGE_FORBIDDEN",
     )
@@ -1295,8 +1284,11 @@ async def update_billing_profile(
             code="TAX_EXEMPT_FORBIDDEN",
         )
 
-    if "country" in updates and (updates["country"] or "").upper() != cust.country:
-        raise AppException(message="Billing country change requires review.", status_code=403, code="TAX_REVIEW_REQUIRED")
+    if "country" in updates:
+        normalized_new_country = normalize_country_code(updates["country"])
+        if normalized_new_country != normalize_country_code(cust.country):
+            raise AppException(message="Billing country change requires review.", status_code=403, code="TAX_REVIEW_REQUIRED")
+        updates["country"] = normalized_new_country
     if "gstin" in updates:
         try:
             updates["gstin"] = normalize_gstin(updates["gstin"])

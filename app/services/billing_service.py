@@ -59,6 +59,7 @@ from app.services.gst_invoice_service import (
     ensure_invoice_for_payment,
     format_inr,
     get_supplier_snapshot,
+    normalize_country_code,
     normalize_gstin,
 )
 from app.services.payment_evidence import capture_problem, provider_timestamp
@@ -470,10 +471,24 @@ async def get_or_create_billing_customer(
             )
         )
     ).scalar_one_or_none()
+    cp = company.company_profile or {}
     if customer is not None:
+        normalized_country = normalize_country_code(customer.country or cp.get("country"))
+        if customer.country != normalized_country and normalized_country == "IN":
+            customer.country = "IN"
+        derived_state = derive_state_code(
+            customer.state_code or cp.get("state_code") or cp.get("state"),
+            customer.gstin or cp.get("gstin"),
+        )
+        if derived_state:
+            if not customer.state_code:
+                customer.state_code = derived_state
+            if not customer.place_of_supply_state_code:
+                customer.place_of_supply_state_code = derived_state
+        await session.flush()
         return customer
 
-    cp = company.company_profile or {}
+    derived_state = derive_state_code(cp.get("state_code") or cp.get("state"), cp.get("gstin"))
     customer = BillingCustomer(
         company_id=company.id,
         gateway_mode=mode,
@@ -483,11 +498,11 @@ async def get_or_create_billing_customer(
         address_line1=cp.get("address"),
         city=cp.get("city"),
         state=cp.get("state"),
-        state_code=derive_state_code(cp.get("state_code"), cp.get("gstin")),
+        state_code=derived_state,
         postal_code=cp.get("postal_code"),
-        country=(cp.get("country") or "IN").upper()[:4],
+        country=normalize_country_code(cp.get("country")),
         gstin=cp.get("gstin"),
-        place_of_supply_state_code=derive_state_code(cp.get("state_code"), cp.get("gstin")),
+        place_of_supply_state_code=derived_state,
     )
     session.add(customer)
     await session.flush()
@@ -641,6 +656,7 @@ async def calculate_authoritative_quote(
     taxable_paise = max(0, base_paise - total_discount)
 
     customer = await get_or_create_billing_customer(session, company=company, gateway_mode=mode)
+    customer_country = normalize_country_code(customer.country)
     supplier = await get_supplier_snapshot(session)
     gst = calculate_gst_breakdown(
         taxable_paise=taxable_paise,
@@ -648,17 +664,13 @@ async def calculate_authoritative_quote(
         supplier_state_code=supplier.get("state_code"),
         customer_state_code=customer.state_code,
         place_of_supply_state_code=customer.place_of_supply_state_code or customer.state_code,
-        customer_country=customer.country or "IN",
+        customer_country=customer_country,
         tax_exempt=bool(customer.tax_exempt),
         gst_enabled=bool(supplier.get("gst_enabled", True)),
     )
 
-    if customer.country != "IN" and not customer.tax_exempt:
+    if customer_country != "IN" and not customer.tax_exempt:
         raise AppException(message="International tax treatment requires review.", status_code=409, code="TAX_REVIEW_REQUIRED")
-    if settings.is_production and supplier.get("gst_enabled") and (
-        not supplier.get("gstin") or not supplier.get("state_code") or not gst.place_of_supply_state_code
-    ):
-        raise AppException(message="Complete the tax profile before checkout.", status_code=409, code="TAX_PROFILE_REQUIRED")
     if gst.total_paise < 100:
         raise AppException(
             message="Payable total must be at least INR 1.00 (100 paise) for online gateway payment.",
