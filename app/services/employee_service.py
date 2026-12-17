@@ -306,12 +306,10 @@ class EmployeeService:
             )
         return employee
 
-    async def _resolve_reporting_manager(self, manager_id: uuid.UUID, company_id: uuid.UUID) -> bool:
-        """Verify if a reporting manager exists in the employees table.
-        If the ID belongs to a Manager in the managers table or User table (matching company_id),
-        resolves or creates a corresponding Employee profile to satisfy database constraints.
-        Returns True if resolved successfully, False otherwise.
-        """
+    async def _resolve_reporting_manager_employee(
+        self, manager_id: uuid.UUID, company_id: uuid.UUID
+    ):
+        """Resolve manager_id (Employee.id, User.id, or Manager.id) to a same-company Employee row."""
         from datetime import date
         from sqlalchemy import func, select
         from sqlalchemy.orm import load_only
@@ -322,14 +320,15 @@ class EmployeeService:
         # 1. Check if manager_id is an Employee ID
         manager = await self.repo.get_by_id_raw(manager_id, company_id=company_id)
         if manager and manager.company_id == company_id:
-            return True
+            return manager
 
         # 2. Check if manager_id is an Employee user_id
         res_emp_user = await self.session.execute(
-            select(Employee.id).where(Employee.user_id == manager_id, Employee.company_id == company_id)
+            select(Employee).where(Employee.user_id == manager_id, Employee.company_id == company_id)
         )
-        if res_emp_user.scalar_one_or_none():
-            return True
+        emp_by_user = res_emp_user.scalar_one_or_none()
+        if emp_by_user:
+            return emp_by_user
 
         # 3. Check if manager_id is a Manager ID or Manager user_id
         res_mgr = await self.session.execute(
@@ -343,7 +342,7 @@ class EmployeeService:
         if mgr and mgr.company_id == company_id:
             existing_emp = await self.repo.get_by_id_raw(mgr.id, company_id=company_id)
             if existing_emp:
-                return True
+                return existing_emp
 
             norm_email = _norm_email(mgr.personal_email)
             existing_global = (
@@ -359,7 +358,7 @@ class EmployeeService:
                 )
             ).scalars().first()
             if existing_global is not None:
-                return existing_global.company_id == company_id
+                return existing_global if existing_global.company_id == company_id else None
 
             try:
                 async with _maybe_savepoint(self.session):
@@ -383,9 +382,9 @@ class EmployeeService:
                     )
                     self.session.add(new_emp)
                     await self.session.flush()
-                return True
+                return new_emp
             except IntegrityError:
-                return False
+                return None
 
         # 4. Check if manager_id is a User ID matching company_id
         res_usr = await self.session.execute(
@@ -395,7 +394,7 @@ class EmployeeService:
         if usr:
             existing_user_emp = await self.repo.get_by_id_raw(usr.id, company_id=company_id)
             if existing_user_emp:
-                return True
+                return existing_user_emp
 
             norm_email = _norm_email(usr.email)
             existing_global = (
@@ -407,7 +406,7 @@ class EmployeeService:
                 )
             ).scalars().first()
             if existing_global is not None:
-                return existing_global.company_id == company_id
+                return existing_global if existing_global.company_id == company_id else None
 
             names = (usr.name or "Manager").split(" ", 1)
             first_name = names[0]
@@ -434,11 +433,15 @@ class EmployeeService:
                     )
                     self.session.add(new_emp)
                     await self.session.flush()
-                return True
+                return new_emp
             except IntegrityError:
-                return False
+                return None
 
-        return False
+        return None
+
+    async def _resolve_reporting_manager(self, manager_id: uuid.UUID, company_id: uuid.UUID) -> bool:
+        """Verify if a reporting manager exists in the employees table."""
+        return (await self._resolve_reporting_manager_employee(manager_id, company_id)) is not None
 
     # ------------------------------------------------------------------
     # Create
@@ -519,12 +522,39 @@ class EmployeeService:
                 employee_id = await generate_employee_id(self.session, company_id)
 
 
+            resolved_manager_id = None
             if payload.reporting_manager_id:
-                if not await self._resolve_reporting_manager(payload.reporting_manager_id, company_id):
+                from app.services.leave_authorization import (
+                    is_active_company_executive,
+                    is_employee_and_user_active,
+                    is_hr_admin_role,
+                )
+
+                resolved_mgr = await self._resolve_reporting_manager_employee(
+                    payload.reporting_manager_id, company_id
+                )
+                if resolved_mgr is None or resolved_mgr.company_id != company_id:
                     raise AppException(
                         message="Reporting manager not found.",
                         status_code=status.HTTP_400_BAD_REQUEST,
                     )
+                if not is_employee_and_user_active(resolved_mgr):
+                    raise AppException(
+                        message="Reporting manager must be active.",
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                    )
+                if is_hr_admin_role(payload.role):
+                    is_exec, _, _ = await is_active_company_executive(
+                        self.session,
+                        candidate_employee_id=resolved_mgr.id,
+                        company_id=company_id,
+                    )
+                    if not is_exec:
+                        raise AppException(
+                            message="HR Admin's Reporting Manager must be an active Executive in the same company.",
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                        )
+                resolved_manager_id = resolved_mgr.id
 
             probation_end_date = None
             if payload.probation_period_months is not None:
@@ -588,8 +618,8 @@ class EmployeeService:
                 "department": payload.department,
                 "designation": payload.designation,
                 "team": payload.team,
-                "reporting_manager_id": payload.reporting_manager_id,
-                "manager_id": payload.reporting_manager_id,
+                "reporting_manager_id": resolved_manager_id,
+                "manager_id": resolved_manager_id,
                 "branch": payload.branch,
                 "work_location": payload.work_location,
                 "employment_type": payload.employment_type,
@@ -1280,15 +1310,45 @@ class EmployeeService:
                 if immutable_field in update_data:
                     del update_data[immutable_field]
 
-            if "role" in update_data and update_data["role"]:
-                if str(update_data["role"]).strip().lower() == "super_admin":
+            if "role" in update_data:
+                raw_role_val = update_data.get("role")
+                if raw_role_val is None or not str(raw_role_val).strip():
+                    # Never clear or downgrade an existing role on omitted/blank value.
+                    del update_data["role"]
+                elif str(raw_role_val).strip().lower() == "super_admin":
                     raise AppException(
                         message="Company employees cannot be assigned the Super Admin role.",
                         status_code=status.HTTP_403_FORBIDDEN,
                         errors=[{"field": "role", "message": "Super Admin role cannot be assigned."}],
                     )
 
-            if "reporting_manager_id" in update_data:
+            from app.services.leave_authorization import (
+                collect_pending_leave_notifications_on_executive_deactivation,
+                dispatch_leave_notifications,
+                is_active_company_executive,
+                is_employee_and_user_active,
+                is_hr_admin_role,
+                resolve_authoritative_role,
+                sync_hr_admin_reporting_executive_change,
+            )
+
+            target_auth_role, _ = await resolve_authoritative_role(
+                self.session, employee=employee
+            )
+            # Never silently downgrade an HR Admin's Employee.role when editing profile.
+            if is_hr_admin_role(target_auth_role) and "role" in update_data:
+                if not is_hr_admin_role(update_data["role"]):
+                    raise AppException(
+                        message="An HR Admin's role cannot be changed through profile editing.",
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        errors=[{"field": "role", "message": "HR Admin role is preserved on profile edit."}],
+                    )
+
+            previous_manager_id = employee.reporting_manager_id or employee.manager_id
+            manager_change_requested = "reporting_manager_id" in update_data
+            new_manager_id = previous_manager_id
+
+            if manager_change_requested:
                 rm_id = update_data["reporting_manager_id"]
                 if rm_id is not None:
                     if rm_id == employee_uuid:
@@ -1296,14 +1356,47 @@ class EmployeeService:
                             message="An employee cannot be their own reporting manager.",
                             status_code=status.HTTP_400_BAD_REQUEST,
                         )
-                    if not await self._resolve_reporting_manager(rm_id, company_id):
+                    resolved_mgr = await self._resolve_reporting_manager_employee(rm_id, company_id)
+                    if resolved_mgr is None or resolved_mgr.company_id != company_id:
                         raise AppException(
                             message="Reporting manager not found.",
                             status_code=status.HTTP_400_BAD_REQUEST,
                         )
-                    update_data["manager_id"] = rm_id
+                    if resolved_mgr.id == employee_uuid:
+                        raise AppException(
+                            message="An employee cannot be their own reporting manager.",
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                        )
+                    if not is_employee_and_user_active(resolved_mgr):
+                        raise AppException(
+                            message="Reporting manager must be active.",
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                        )
+                    if await HierarchyRepository(self.session).detect_cycle(
+                        employee_uuid, resolved_mgr.id, company_id=company_id
+                    ):
+                        raise AppException(
+                            message="Circular reporting hierarchy detected: Employee cannot report to their subordinate.",
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                        )
+                    if is_hr_admin_role(target_auth_role) or is_hr_admin_role(update_data.get("role")):
+                        is_exec, _, _ = await is_active_company_executive(
+                            self.session,
+                            candidate_employee_id=resolved_mgr.id,
+                            company_id=company_id,
+                        )
+                        if not is_exec:
+                            raise AppException(
+                                message="HR Admin's Reporting Manager must be an active Executive in the same company.",
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                            )
+                    update_data["reporting_manager_id"] = resolved_mgr.id
+                    update_data["manager_id"] = resolved_mgr.id
+                    new_manager_id = resolved_mgr.id
                 else:
+                    update_data["reporting_manager_id"] = None
                     update_data["manager_id"] = None
+                    new_manager_id = None
 
             # Verify uniqueness constraints before updating
             if "personal_email" in update_data and update_data["personal_email"] is not None:
@@ -1599,7 +1692,47 @@ class EmployeeService:
                     actor_user_id=admin_id,
                 )
 
+            pending_leave_notifications: list[dict[str, Any]] = []
+            if manager_change_requested and previous_manager_id != new_manager_id:
+                try:
+                    from app.models.hierarchy_audit import HierarchyAuditLog
+                    self.session.add(
+                        HierarchyAuditLog(
+                            employee_id=employee_uuid,
+                            previous_manager_id=previous_manager_id,
+                            new_manager_id=new_manager_id,
+                            updated_by=admin_id,
+                        )
+                    )
+                    await self.session.flush()
+                except Exception:
+                    logger.warning("Failed writing HierarchyAuditLog for employee_id=%s", employee_uuid)
+                pending_leave_notifications.extend(
+                    await sync_hr_admin_reporting_executive_change(
+                        self.session,
+                        employee=employee,
+                        previous_manager_id=previous_manager_id,
+                        new_manager_id=new_manager_id,
+                        changed_by_user_id=admin_id,
+                        reason="Reporting Executive updated via employee profile",
+                    )
+                )
+
+            if update_data.get("is_active") is False or (
+                str(update_data.get("status") or "").upper()
+                in ("DISABLED", "INACTIVE", "DEACTIVATED", "ARCHIVED", "TERMINATED", "EXITED", "DELETED")
+            ):
+                pending_leave_notifications.extend(
+                    await collect_pending_leave_notifications_on_executive_deactivation(
+                        self.session,
+                        executive_employee=employee,
+                        actor_user_id=admin_id,
+                    )
+                )
+
             await self.session.commit()
+            if pending_leave_notifications:
+                await dispatch_leave_notifications(self.session, pending_leave_notifications)
             logger.info("update_employee: db commit success | employee_id=%s", employee_uuid)
             full_employee = await self.repo.get_by_id(employee_uuid)
             return EmployeeResponse.model_validate(full_employee)
@@ -1673,6 +1806,15 @@ class EmployeeService:
         )
         try:
             employee = await self._require_employee_in_company(employee_uuid, company_id)
+            from app.services.leave_authorization import (
+                collect_pending_leave_notifications_on_executive_deactivation,
+                dispatch_leave_notifications,
+            )
+            exec_deact_notifs = await collect_pending_leave_notifications_on_executive_deactivation(
+                self.session,
+                executive_employee=employee,
+                actor_user_id=admin_id,
+            )
             await self.repo.soft_delete(employee_uuid, deleted_by=admin_id)
             if employee.user_id:
                 from app.models.user import User
@@ -1701,6 +1843,8 @@ class EmployeeService:
                     from app.middleware.auth import invalidate_auth_active_cache
                     await invalidate_auth_active_cache(employee.user_id, employee.company_id)
             await self.session.commit()
+            if exec_deact_notifs:
+                await dispatch_leave_notifications(self.session, exec_deact_notifs)
             logger.info("delete_employee: success | employee_id=%s", employee_uuid)
         except AppException:
             await self.session.rollback()
@@ -1828,6 +1972,15 @@ class EmployeeService:
         )
         try:
             employee = await self._require_employee_in_company(employee_uuid, company_id)
+            from app.services.leave_authorization import (
+                collect_pending_leave_notifications_on_executive_deactivation,
+                dispatch_leave_notifications,
+            )
+            exec_deact_notifs = await collect_pending_leave_notifications_on_executive_deactivation(
+                self.session,
+                executive_employee=employee,
+                actor_user_id=admin_id,
+            )
             employee.is_active = False
             employee.deactivated_at = datetime.now(timezone.utc)
             employee.deactivated_by = admin_id
@@ -1877,6 +2030,8 @@ class EmployeeService:
                 )
 
             await self.session.commit()
+            if exec_deact_notifs:
+                await dispatch_leave_notifications(self.session, exec_deact_notifs)
             logger.info("deactivate_employee: success | employee_id=%s", employee_uuid)
         except AppException:
             await self.session.rollback()
@@ -2272,6 +2427,15 @@ class EmployeeService:
         )
         try:
             employee = await self._require_employee_in_company(employee_uuid, company_id)
+            from app.services.leave_authorization import (
+                collect_pending_leave_notifications_on_executive_deactivation,
+                dispatch_leave_notifications,
+            )
+            exec_deact_notifs = await collect_pending_leave_notifications_on_executive_deactivation(
+                self.session,
+                executive_employee=employee,
+                actor_user_id=admin_id,
+            )
             employee.is_active = False
             employee.status = "INACTIVE"
             await self.repo.update_status(employee_uuid, "INACTIVE")
@@ -2291,6 +2455,8 @@ class EmployeeService:
                     from app.middleware.auth import invalidate_auth_active_cache
                     await invalidate_auth_active_cache(employee.user_id, employee.company_id)
             await self.session.commit()
+            if exec_deact_notifs:
+                await dispatch_leave_notifications(self.session, exec_deact_notifs)
             logger.info(
                 "reject_employee: success | employee_id=%s | reason=%s",
                 employee_uuid, payload.reason,

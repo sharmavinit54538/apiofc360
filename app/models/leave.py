@@ -44,6 +44,8 @@ class LeaveRequest(Base):
             "leave_type",
             postgresql_where=text("status = 'PENDING'"),
         ),
+        Index("ix_leave_requests_assigned_approver_status", "assigned_approver_id", "status"),
+        Index("ix_leave_requests_applicant_role_status", "applicant_role", "status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -70,6 +72,12 @@ class LeaveRequest(Base):
     policy_trace_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     approval_source: Mapped[str | None] = mapped_column(String(30), nullable=True)
 
+    # Hierarchical approval routing metadata (nullable for historical backward compatibility)
+    applicant_role: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    assigned_approver_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="SET NULL"), nullable=True
+    )
+
     # Duration and half-day support
     duration_type: Mapped[str] = mapped_column(String(20), nullable=False, default="FULL_DAY", server_default=text("'FULL_DAY'"))  # FULL_DAY, HALF_DAY, FIRST_HALF, SECOND_HALF
     half_day_dates: Mapped[list[date] | None] = mapped_column(JSON, nullable=True)
@@ -78,7 +86,8 @@ class LeaveRequest(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
     # Relationships
-    employee: Mapped[Employee] = relationship("Employee", lazy="select")
+    employee: Mapped[Employee] = relationship("Employee", foreign_keys=[employee_id], lazy="select")
+    assigned_approver: Mapped[Employee | None] = relationship("Employee", foreign_keys=[assigned_approver_id], lazy="select")
     approved_by: Mapped[User | None] = relationship("User", foreign_keys=[approved_by_id], lazy="select")
     reviewed_by: Mapped[User | None] = relationship("User", foreign_keys=[reviewed_by_id], lazy="select")
     attachments: Mapped[list[LeaveAttachment]] = relationship("LeaveAttachment", back_populates="leave_request", cascade="all, delete-orphan", lazy="select")
@@ -99,6 +108,66 @@ class LeaveRequest(Base):
         if self.employee:
             return getattr(self.employee, "employee_id", None)
         return None
+
+    @property
+    def employee_designation(self) -> str | None:
+        """Resolve designation of the applicant employee."""
+        if self.employee:
+            return getattr(self.employee, "designation", None)
+        return None
+
+    @property
+    def profile_photo_url(self) -> str | None:
+        """Resolve safe non-biometric profile photo URL for the applicant."""
+        if not self.employee:
+            return None
+        url = getattr(self.employee, "profile_photo_url", None)
+        if isinstance(url, str) and (
+            url.startswith(("biometric/", "face_attendance/")) or "/biometric/" in url
+        ):
+            return None
+        return url
+
+    @property
+    def assigned_executive_id(self) -> uuid.UUID | None:
+        """Alias exposing assigned_approver_id for HR Admin leave workflows."""
+        return self.assigned_approver_id
+
+    @property
+    def assigned_executive_name(self) -> str | None:
+        """Resolve assigned executive full name when eagerly loaded."""
+        approver = self.__dict__.get("assigned_approver")
+        if approver is None and self.__dict__.get("employee") is not None:
+            emp_dict = self.employee.__dict__
+            approver = emp_dict.get("reporting_manager") or emp_dict.get("manager")
+        if approver is not None:
+            first = getattr(approver, "first_name", "") or ""
+            last = getattr(approver, "last_name", "") or ""
+            full = f"{first} {last}".strip()
+            return full or None
+        return None
+
+    @property
+    def assigned_executive_designation(self) -> str | None:
+        """Resolve assigned executive designation when eagerly loaded."""
+        approver = self.__dict__.get("assigned_approver")
+        if approver is None and self.__dict__.get("employee") is not None:
+            emp_dict = self.employee.__dict__
+            approver = emp_dict.get("reporting_manager") or emp_dict.get("manager")
+        return getattr(approver, "designation", None) if approver is not None else None
+
+    @property
+    def assigned_executive_department(self) -> str | None:
+        """Resolve assigned executive department when eagerly loaded."""
+        approver = self.__dict__.get("assigned_approver")
+        if approver is None and self.__dict__.get("employee") is not None:
+            emp_dict = self.employee.__dict__
+            approver = emp_dict.get("reporting_manager") or emp_dict.get("manager")
+        return getattr(approver, "department", None) if approver is not None else None
+
+    @property
+    def submitted_at(self) -> datetime | None:
+        return self.created_at
 
     @property
     def department(self) -> str | None:
@@ -158,6 +227,34 @@ class LeaveReviewEvent(Base):
     leave_request_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("leave_requests.id"), nullable=False)
     actor_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
     outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    applicant_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="SET NULL"), nullable=True)
+    applicant_role: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    assigned_executive_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="SET NULL"), nullable=True)
+    reviewer_role: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    previous_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    new_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class LeaveApproverReassignment(Base):
+    """Audit trail capturing Reporting Executive reassignments on pending HR Admin leaves."""
+
+    __tablename__ = "leave_approver_reassignments"
+    __table_args__ = (
+        Index("ix_leave_approver_reassignments_leave", "leave_request_id", "created_at"),
+        Index("ix_leave_approver_reassignments_company", "company_id", "created_at"),
+        Index("ix_leave_approver_reassignments_applicant", "applicant_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False)
+    leave_request_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("leave_requests.id", ondelete="CASCADE"), nullable=False)
+    applicant_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="CASCADE"), nullable=False)
+    applicant_role: Mapped[str] = mapped_column(String(50), nullable=False)
+    previous_executive_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="SET NULL"), nullable=True)
+    new_executive_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="SET NULL"), nullable=True)
+    changed_by_user_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 

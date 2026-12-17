@@ -144,7 +144,7 @@ class WhatsAppBotService:
             await self._set_conversation(user.id, "LEAVE", "TYPE", {})
             return {"text": "Which leave type? Reply Sick Leave, Casual Leave, Vacation Leave, or Bereavement Leave."}
         if upper.startswith("LEAVE APPLY "):
-            return await self._leave_apply_direct(employee, text[12:].strip())
+            return await self._leave_apply_direct(employee, text[12:].strip(), role=self._role(user))
         if upper in {"CHECKIN", "CHECKOUT", "ATTENDANCE CHECKIN", "ATTENDANCE CHECKOUT"}:
             operation = "CHECK_OUT" if "CHECKOUT" in upper else "CHECK_IN"
             await self._set_conversation(user.id, "ATTENDANCE", "LOCATION", {"operation": operation})
@@ -183,7 +183,9 @@ class WhatsAppBotService:
                 await self._set_conversation(user.id, "LEAVE", "REASON", data)
                 return {"text": "Enter a short reason (at least 5 characters)."}
             if conversation.step == "REASON":
-                result = await self._apply_leave(employee, data["leave_type"], data["start_date"], data["end_date"], text.strip())
+                result = await self._apply_leave(
+                    employee, data["leave_type"], data["start_date"], data["end_date"], text.strip(), role=self._role(user)
+                )
                 await self._clear_conversation(user.id)
                 return {"text": result}
 
@@ -240,21 +242,30 @@ class WhatsAppBotService:
             return "Leave balances:\n" + "\n".join(f"{b.leave_type}: {b.remaining_days:g} days" for b in computed)
         return "Leave balances:\n" + "\n".join(f"{b.leave_type}: {float(b.remaining_days):g} days" for b in balances)
 
-    async def _apply_leave(self, employee: Employee, leave_type: str, start: str, end: str, reason: str) -> str:
+    async def _apply_leave(
+        self, employee: Employee, leave_type: str, start: str, end: str, reason: str, *, role: str = "employee"
+    ) -> str:
         from app.schemas.leave import LeaveRequestCreate
-        request = await LeaveService(self.session).apply_leave(employee.id, LeaveRequestCreate(
-            leave_type=leave_type, start_date=date.fromisoformat(start), end_date=date.fromisoformat(end), reason=reason,
-        ))
+        request = await LeaveService(self.session).apply_leave(
+            employee.id,
+            LeaveRequestCreate(
+                leave_type=leave_type,
+                start_date=date.fromisoformat(start),
+                end_date=date.fromisoformat(end),
+                reason=reason,
+            ),
+            role=role,
+        )
         return f"Leave request {request.id} submitted. Status: {request.status}."
 
-    async def _leave_apply_direct(self, employee: Employee, value: str) -> dict[str, Any]:
+    async def _leave_apply_direct(self, employee: Employee, value: str, *, role: str = "employee") -> dict[str, Any]:
         parts = [part.strip() for part in value.split("|")]
         if len(parts) == 4:
-            return {"text": await self._apply_leave(employee, *parts)}
+            return {"text": await self._apply_leave(employee, *parts, role=role)}
         match = re.match(r"^(\S+)\s+(\d{4}-\d{2}-\d{2})\s+(\d{4}-\d{2}-\d{2})\s+(.+)$", value)
         if not match:
             return {"text": "Use LEAVE APPLY, or LEAVE APPLY type | YYYY-MM-DD | YYYY-MM-DD | reason."}
-        return {"text": await self._apply_leave(employee, *match.groups())}
+        return {"text": await self._apply_leave(employee, *match.groups(), role=role)}
 
     async def _regularise(self, employee: Employee, text: str) -> str:
         from app.schemas.core_modules.attendance import AttendanceRegularizationCreateRequest
@@ -289,18 +300,20 @@ class WhatsAppBotService:
         return "Announcements via WhatsApp are disabled. Please check announcements in the OFC360 web portal."
 
     async def _approvals(self, user: User, employee: Employee) -> str:
-        role = self._role(user)
-        if role not in {"manager", "admin", "hr_admin", "super_admin"}:
-            return "Manager approval commands are not enabled for your role."
-        stmt = select(LeaveRequest).join(Employee, Employee.id == LeaveRequest.employee_id).where(
-            Employee.company_id == employee.company_id, LeaveRequest.status == "PENDING",
+        from app.services.leave_authorization import normalize_leave_role
+        role = normalize_leave_role(self._role(user))
+        if role not in {"manager", "hr_admin", "executive"}:
+            return "Leave approval commands are not enabled for your role."
+        rows = await LeaveService(self.session).get_pending_leaves(
+            company_id=employee.company_id,
+            caller_user_id=user.id,
+            caller_role=role,
+            limit=10,
+            offset=0,
         )
-        if role == "manager":
-            stmt = stmt.where(or_(Employee.manager_id == employee.id, Employee.reporting_manager_id == employee.id))
-        rows = (await self.session.execute(stmt.order_by(LeaveRequest.created_at).limit(10))).scalars().all()
         if not rows:
             return "No pending leave approvals."
-        return "Pending approvals:\n" + "\n".join(f"{r.id} | {r.leave_type} | {r.start_date} to {r.end_date}" for r in rows) + "\nReply APPROVE <id> or REJECT <id> reason."
+        return "Pending approvals:\n" + "\n".join(f"{r.id} | {r.employee_name} | {r.leave_type} | {r.start_date} to {r.end_date}" for r in rows) + "\nReply APPROVE <id> or REJECT <id> reason."
 
     async def _review_leave(self, user: User, employee: Employee, text: str) -> str:
         parts = text.split(maxsplit=2)

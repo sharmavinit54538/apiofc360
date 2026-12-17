@@ -392,7 +392,21 @@ class HierarchyService:
         except Exception:
             logger.warning("Failed writing general AuditLog for manager assignment | employee=%s", employee_id)
 
+        from app.services.leave_authorization import (
+            dispatch_leave_notifications,
+            sync_hr_admin_reporting_executive_change,
+        )
+        pending_leave_notifs = await sync_hr_admin_reporting_executive_change(
+            self.session,
+            employee=employee,
+            previous_manager_id=previous_manager_id,
+            new_manager_id=manager_id,
+            changed_by_user_id=updated_by,
+            reason="Reporting Executive updated via organization hierarchy",
+        )
         await self.session.commit()
+        if pending_leave_notifs:
+            await dispatch_leave_notifications(self.session, pending_leave_notifs)
         return employee
 
     async def change_manager(
@@ -463,7 +477,21 @@ class HierarchyService:
         except Exception:
             logger.warning("Failed writing general AuditLog for manager removal | employee=%s", employee_id)
 
+        from app.services.leave_authorization import (
+            dispatch_leave_notifications,
+            sync_hr_admin_reporting_executive_change,
+        )
+        pending_leave_notifs = await sync_hr_admin_reporting_executive_change(
+            self.session,
+            employee=employee,
+            previous_manager_id=previous_manager_id,
+            new_manager_id=None,
+            changed_by_user_id=updated_by,
+            reason="Reporting Executive removed via organization hierarchy",
+        )
         await self.session.commit()
+        if pending_leave_notifs:
+            await dispatch_leave_notifications(self.session, pending_leave_notifs)
         return employee
 
     async def get_reporting_chain(
@@ -533,6 +561,23 @@ class HierarchyService:
             raise BadRequestException(
                 "Circular hierarchy detected: Employee cannot report to their subordinate."
             )
+
+        from app.services.leave_authorization import (
+            is_active_company_executive,
+            is_hr_admin_role,
+            resolve_authoritative_role,
+        )
+        emp_role, _ = await resolve_authoritative_role(self.session, employee=employee)
+        if is_hr_admin_role(emp_role):
+            is_exec, _, _ = await is_active_company_executive(
+                self.session,
+                candidate_employee_id=manager.id,
+                company_id=employee.company_id,
+            )
+            if not is_exec:
+                raise BadRequestException(
+                    "HR Admin's Reporting Manager must be an active Executive in the same company."
+                )
 
     async def calculate_depth(self, company_id: uuid.UUID) -> int:
         """Calculate the max levels in the hierarchy tree."""

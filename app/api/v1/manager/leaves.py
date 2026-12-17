@@ -97,6 +97,7 @@ async def get_manager_team_requests(
     items, total = await service.get_all_leave_requests(
         company_id=company_id,
         manager_employee_id=manager_employee_id,
+        exclude_hr_admin=True,
         status=status_filter,
         department=department,
         employee_id=employee_id,
@@ -140,6 +141,7 @@ async def get_manager_team_calendar(
     items, _ = await service.get_all_leave_requests(
         company_id=company_id,
         manager_employee_id=manager_employee_id,
+        exclude_hr_admin=True,
         department=department,
         employee_id=employee_id,
         from_date=from_date,
@@ -181,6 +183,7 @@ async def get_manager_team_history(
     items, total = await service.get_all_leave_requests(
         company_id=company_id,
         manager_employee_id=manager_employee_id,
+        exclude_hr_admin=True,
         status=status_filter,
         department=department,
         employee_id=employee_id,
@@ -292,6 +295,7 @@ async def export_manager_team_leaves(
     items, _ = await service.get_all_leave_requests(
         company_id=company_id,
         manager_employee_id=manager_employee_id,
+        exclude_hr_admin=True,
         status=status_filter,
         department=department,
         employee_id=employee_id,

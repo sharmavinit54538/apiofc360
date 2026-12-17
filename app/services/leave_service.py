@@ -30,10 +30,26 @@ from app.models.onboarding import LeavePolicy
 from app.models.shift import Shift
 from app.repositories.leave_repository import LeaveRepository
 from app.schemas.leave import (
+    ExecutiveLeaveApprovalSummary,
+    LeaveApproverContextResponse,
     LeaveBalanceDetailResponse,
     LeaveBalanceResponse,
     LeaveEmployeeItem,
     LeaveRequestCreate,
+    LeaveRequestDetailResponse,
+    ReportingExecutiveInfo,
+)
+from app.services.leave_authorization import (
+    MISSING_REPORTING_EXECUTIVE_MESSAGE,
+    authorize_leave_review,
+    authorize_leave_view,
+    employee_display_name,
+    format_leave_days,
+    is_employee_and_user_active,
+    normalize_leave_role,
+    resolve_assigned_executive_for_hr_admin,
+    resolve_authoritative_role,
+    safe_profile_photo_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -789,7 +805,20 @@ class LeaveService:
         idempotency_key: str | None = None,
     ) -> LeaveRequest:
         """Apply for leave with server-side day calculation, backdating check, and pending reservation."""
-        if role.lower() not in ("employee", "manager", "hr_admin"):
+        # Get employee for company context (populate_existing avoids sparse auth identity-map objects)
+        applicant = await self.repo.get_employee_for_schedule(employee_id)
+        if not applicant or applicant.is_deleted:
+            raise NotFoundException(message="Employee profile not found.")
+
+        company_id = applicant.company_id
+        if not company_id:
+            raise BadRequestException(message="Employee not associated with a company.")
+
+        # Resolve the applicant's actual authenticated role from DB (never trust stale/spoofed role alone)
+        applicant_role, _ = await resolve_authoritative_role(
+            self.session, employee=applicant, fallback_role=role
+        )
+        if applicant_role not in ("employee", "manager", "hr_admin"):
             raise AppException(message="Access denied.", status_code=403)
 
         # Normalize leave type
@@ -799,15 +828,6 @@ class LeaveService:
 
         if data.start_date > data.end_date:
             raise BadRequestException(message="Start date must be before or equal to End date.")
-
-        # Get employee for company context (populate_existing avoids sparse auth identity-map objects)
-        applicant = await self.repo.get_employee_for_schedule(employee_id)
-        if not applicant or applicant.is_deleted:
-            raise NotFoundException(message="Employee profile not found.")
-
-        company_id = applicant.company_id
-        if not company_id:
-            raise BadRequestException(message="Employee not associated with a company.")
 
         # Compute total days server-side using policy-driven calculation
         duration_type = getattr(data, "duration_type", "FULL_DAY")
@@ -851,7 +871,7 @@ class LeaveService:
             payload_hash = None
 
         # Backdating rules
-        if role.lower() != "hr_admin":
+        if applicant_role != "hr_admin":
             today = date.today()
             allowed_past_date = today - timedelta(days=LEAVE_BACKDATE_DAYS)
             if data.start_date < allowed_past_date:
@@ -860,7 +880,7 @@ class LeaveService:
                 )
 
         # Payroll cut-off applies to new leave applications - check ALL affected periods
-        await self.validate_payroll_periods_not_locked(company_id, data.start_date, data.end_date, role)
+        await self.validate_payroll_periods_not_locked(company_id, data.start_date, data.end_date, applicant_role)
 
         from app.services.payroll.legacy_balance_guard import assert_leave_unowned
         await assert_leave_unowned(self.session, company_id, employee_id)
@@ -879,6 +899,19 @@ class LeaveService:
                 if existing.idempotency_hash != payload_hash:
                     raise ConflictException(message="Idempotency key was used with a different payload.", code="IDEMPOTENCY_KEY_CONFLICT")
                 return existing
+
+        # HR Admin leaves must route exclusively to an active same-company Reporting Executive.
+        assigned_exec = None
+        assigned_exec_user = None
+        if applicant_role == "hr_admin":
+            assigned_exec, assigned_exec_user = await resolve_assigned_executive_for_hr_admin(
+                self.session, applicant
+            )
+            if assigned_exec is None:
+                raise BadRequestException(
+                    message=MISSING_REPORTING_EXECUTIVE_MESSAGE,
+                    code="REPORTING_EXECUTIVE_REQUIRED",
+                )
 
         # Check for active or pending overlapping leaves
         has_overlap = await self.repo.check_leave_overlap(
@@ -919,6 +952,8 @@ class LeaveService:
             status="PENDING",
             duration_type=duration_type,
             half_day_dates=half_day_dates,
+            applicant_role=applicant_role,
+            assigned_approver_id=assigned_exec.id if assigned_exec is not None else None,
         )
 
         # Flush while the employee and policy locks are held. The exclusion
@@ -934,7 +969,7 @@ class LeaveService:
 
         await self.session.commit()
 
-        # Notify approving manager (atomic DB insert in savepoint + post-commit SSE broadcast)
+        # Notify approving Executive (HR Admin) or Manager/HR (all other roles).
         emp = await self.repo.get_employee_for_schedule(employee_id)
         created_notifications = []
         if emp and emp.company_id:
@@ -942,43 +977,73 @@ class LeaveService:
             from app.models.user import User
 
             try:
-                manager_user_id = None
-                mgr_id = emp.reporting_manager_id or emp.manager_id
-                if mgr_id:
-                    mgr = await self.repo.get_employee_for_schedule(mgr_id)
-                    if mgr and mgr.user_id:
-                        manager_user_id = mgr.user_id
+                days_str = format_leave_days(calculated_days)
+                applicant_name = employee_display_name(emp, fallback="Employee")
 
-                recipient_ids = [manager_user_id] if manager_user_id else []
-                if not recipient_ids:
-                    admin_res = await self.session.execute(
-                        select(User.id).where(
-                            User.company_id == emp.company_id,
-                            User.role.in_(["hr_admin", "manager"]),
-                        ).limit(5)
+                if applicant_role == "hr_admin":
+                    exec_uid = (
+                        assigned_exec_user.id
+                        if assigned_exec_user is not None
+                        else (assigned_exec.user_id if assigned_exec is not None else None)
                     )
-                    recipient_ids = list(admin_res.scalars().all())
+                    if exec_uid:
+                        created_notifications = await notification_service.notify(
+                            self.session,
+                            company_id=emp.company_id,
+                            recipient_ids=[exec_uid],
+                            type="leave.requested",
+                            category="leave",
+                            module="leave",
+                            title=f"New Leave Request: {applicant_name}",
+                            body=f"New leave request from {applicant_name} for {days_str} day(s).",
+                            link=f"/dashboard/executive/leave-approvals?requestId={new_leave.id}",
+                            priority="normal",
+                            entity={"type": "leave_request", "id": str(new_leave.id)},
+                            actor_id=emp.user_id,
+                            dedupe_key=f"leave:{new_leave.id}:exec:{exec_uid}:requested",
+                            broadcast=False,
+                        )
+                        await self.session.commit()
+                        if created_notifications:
+                            notification_service.broadcast_notifications(created_notifications)
+                else:
+                    manager_user_id = None
+                    mgr_id = emp.reporting_manager_id or emp.manager_id
+                    if mgr_id:
+                        mgr = await self.repo.get_employee_for_schedule(mgr_id)
+                        if mgr and mgr.user_id:
+                            manager_user_id = mgr.user_id
 
-                if recipient_ids:
-                    created_notifications = await notification_service.notify(
-                        self.session,
-                        company_id=emp.company_id,
-                        recipient_ids=recipient_ids,
-                        type="leave.requested",
-                        category="leave",
-                        module="leave",
-                        title=f"Leave Request: {emp.first_name} {emp.last_name}",
-                        body=f"{emp.first_name} {emp.last_name} requested {calculated_days} day(s) of {data.leave_type}.",
-                        link="/dashboard/leaves",
-                        priority="normal",
-                        entity={"type": "leave_request", "id": str(new_leave.id)},
-                        actor_id=emp.user_id,
-                        dedupe_key=f"leave:{new_leave.id}:requested",
-                        broadcast=False,
-                    )
-                    await self.session.commit()
-                    if created_notifications:
-                        notification_service.broadcast_notifications(created_notifications)
+                    recipient_ids = [manager_user_id] if manager_user_id else []
+                    if not recipient_ids:
+                        admin_res = await self.session.execute(
+                            select(User.id).where(
+                                User.company_id == emp.company_id,
+                                User.role.in_(["hr_admin", "manager"]),
+                            ).limit(5)
+                        )
+                        recipient_ids = list(admin_res.scalars().all())
+
+                    if recipient_ids:
+                        created_notifications = await notification_service.notify(
+                            self.session,
+                            company_id=emp.company_id,
+                            recipient_ids=recipient_ids,
+                            type="leave.requested",
+                            category="leave",
+                            module="leave",
+                            title=f"Leave Request: {emp.first_name} {emp.last_name}",
+                            body=f"{emp.first_name} {emp.last_name} requested {calculated_days} day(s) of {data.leave_type}.",
+                            link=f"/dashboard/leaves?requestId={new_leave.id}",
+                            priority="normal",
+                            entity={"type": "leave_request", "id": str(new_leave.id)},
+                            actor_id=emp.user_id,
+                            dedupe_key=f"leave:{new_leave.id}:requested",
+                            broadcast=False,
+                        )
+                        await self.session.commit()
+                        if created_notifications:
+                            notification_service.broadcast_notifications(created_notifications)
             except Exception as notif_err:
                 logger.warning("Failed to dispatch leave requested notification: %s", notif_err, exc_info=True)
                 try:
@@ -1059,6 +1124,62 @@ class LeaveService:
     async def count_employee_leaves(self, employee_id: uuid.UUID) -> int:
         return await self.repo.count_leaves_for_employee(employee_id)
 
+    async def _resolve_pending_scope(
+        self,
+        caller_user_id: uuid.UUID | None,
+        caller_role: str,
+        company_id: uuid.UUID,
+    ) -> dict[str, Any] | None:
+        """Resolve DB-authoritative pending queue filter for hr_admin, manager, or executive."""
+        norm_role = normalize_leave_role(caller_role)
+        if caller_user_id is not None:
+            auth_role, auth_user = await resolve_authoritative_role(
+                self.session, user_id=caller_user_id, fallback_role=caller_role
+            )
+            if auth_user is not None and (
+                bool(auth_user.is_deleted)
+                or not bool(auth_user.is_active)
+                or (auth_user.company_id is not None and auth_user.company_id != company_id)
+            ):
+                return None
+            if auth_role:
+                norm_role = auth_role
+
+        if norm_role == "executive":
+            if not caller_user_id:
+                return None
+            exec_emp = await self.repo.get_employee_by_user_id(caller_user_id)
+            if not exec_emp or exec_emp.company_id != company_id or not is_employee_and_user_active(exec_emp):
+                return None
+            return {
+                "manager_employee_id": None,
+                "executive_employee_id": exec_emp.id,
+                "exclude_hr_admin": False,
+            }
+
+        if norm_role == "manager":
+            mgr_emp_id = (
+                await self.repo.get_employee_id_by_user_id(caller_user_id)
+                if caller_user_id
+                else None
+            )
+            if not mgr_emp_id:
+                return None
+            return {
+                "manager_employee_id": mgr_emp_id,
+                "executive_employee_id": None,
+                "exclude_hr_admin": True,
+            }
+
+        if norm_role == "hr_admin":
+            return {
+                "manager_employee_id": None,
+                "executive_employee_id": None,
+                "exclude_hr_admin": True,
+            }
+
+        return None
+
     async def get_pending_leaves(
         self,
         company_id: uuid.UUID,
@@ -1067,14 +1188,17 @@ class LeaveService:
         limit: int = 100,
         offset: int = 0,
     ) -> list[LeaveRequest]:
-        """Fetch pending leaves. Managers only see their direct reports; HR Admin sees entire company."""
-        manager_employee_id = None
-        if caller_role.lower() == "manager" and caller_user_id:
-            mgr_emp_id = await self.repo.get_employee_id_by_user_id(caller_user_id)
-            manager_employee_id = mgr_emp_id if mgr_emp_id else uuid.uuid4()
-
+        """Fetch pending leaves strictly scoped by role and reporting hierarchy."""
+        scope = await self._resolve_pending_scope(caller_user_id, caller_role, company_id)
+        if scope is None:
+            return []
         return await self.repo.get_pending_leaves(
-            company_id, manager_employee_id=manager_employee_id, limit=limit, offset=offset
+            company_id,
+            manager_employee_id=scope["manager_employee_id"],
+            executive_employee_id=scope["executive_employee_id"],
+            exclude_hr_admin=scope["exclude_hr_admin"],
+            limit=limit,
+            offset=offset,
         )
 
     async def get_pending_leaves_page(
@@ -1085,14 +1209,17 @@ class LeaveService:
         limit: int = 100,
         offset: int = 0,
     ) -> tuple[list[Any], int]:
-        """Fetch pending leaves and total count in minimal queries."""
-        manager_employee_id = None
-        if caller_role.lower() == "manager" and caller_user_id:
-            mgr_emp_id = await self.repo.get_employee_id_by_user_id(caller_user_id)
-            manager_employee_id = mgr_emp_id if mgr_emp_id else uuid.uuid4()
-
+        """Fetch pending leaves and total count strictly scoped by role and hierarchy."""
+        scope = await self._resolve_pending_scope(caller_user_id, caller_role, company_id)
+        if scope is None:
+            return [], 0
         return await self.repo.get_pending_leave_dtos_with_count(
-            company_id, manager_employee_id=manager_employee_id, limit=limit, offset=offset
+            company_id,
+            manager_employee_id=scope["manager_employee_id"],
+            executive_employee_id=scope["executive_employee_id"],
+            exclude_hr_admin=scope["exclude_hr_admin"],
+            limit=limit,
+            offset=offset,
         )
 
     async def count_pending_leaves(
@@ -1101,12 +1228,159 @@ class LeaveService:
         caller_user_id: uuid.UUID | None = None,
         caller_role: str = "hr_admin",
     ) -> int:
-        manager_employee_id = None
-        if caller_role.lower() == "manager" and caller_user_id:
-            mgr_emp_id = await self.repo.get_employee_id_by_user_id(caller_user_id)
-            manager_employee_id = mgr_emp_id if mgr_emp_id else uuid.uuid4()
+        scope = await self._resolve_pending_scope(caller_user_id, caller_role, company_id)
+        if scope is None:
+            return 0
+        return await self.repo.count_pending_leaves(
+            company_id,
+            manager_employee_id=scope["manager_employee_id"],
+            executive_employee_id=scope["executive_employee_id"],
+            exclude_hr_admin=scope["exclude_hr_admin"],
+        )
 
-        return await self.repo.count_pending_leaves(company_id, manager_employee_id=manager_employee_id)
+    async def get_approver_context(
+        self,
+        employee_id: uuid.UUID,
+        *,
+        fallback_role: str | None = None,
+    ) -> LeaveApproverContextResponse:
+        """Resolve the applicant's approval routing status for /dashboard/leaves."""
+        emp = await self.repo.get_employee_for_schedule(employee_id)
+        if not emp or emp.is_deleted:
+            raise NotFoundException(message="Employee profile not found.")
+        applicant_role, _ = await resolve_authoritative_role(
+            self.session, employee=emp, fallback_role=fallback_role
+        )
+        if applicant_role == "hr_admin":
+            exec_emp, _ = await resolve_assigned_executive_for_hr_admin(self.session, emp)
+            if exec_emp is None:
+                return LeaveApproverContextResponse(
+                    applicant_role="hr_admin",
+                    requires_reporting_executive=True,
+                    can_apply_leave=False,
+                    blocking_reason=MISSING_REPORTING_EXECUTIVE_MESSAGE,
+                    reporting_executive=None,
+                )
+            return LeaveApproverContextResponse(
+                applicant_role="hr_admin",
+                requires_reporting_executive=True,
+                can_apply_leave=True,
+                blocking_reason=None,
+                reporting_executive=ReportingExecutiveInfo(
+                    id=exec_emp.id,
+                    employee_code=exec_emp.employee_id,
+                    full_name=employee_display_name(exec_emp, fallback="Executive"),
+                    designation=exec_emp.designation,
+                    department=exec_emp.department,
+                    profile_photo_url=safe_profile_photo_url(exec_emp.profile_photo_url),
+                    company_email=exec_emp.company_email,
+                    is_active=True,
+                ),
+            )
+        # Non-HR roles preserve existing behavior
+        mgr_info = None
+        mgr_id = emp.reporting_manager_id or emp.manager_id
+        if mgr_id:
+            mgr_emp = await self.repo.get_employee_by_id(mgr_id)
+            if mgr_emp and mgr_emp.company_id == emp.company_id:
+                mgr_info = ReportingExecutiveInfo(
+                    id=mgr_emp.id,
+                    employee_code=mgr_emp.employee_id,
+                    full_name=employee_display_name(mgr_emp, fallback="Manager"),
+                    designation=mgr_emp.designation,
+                    department=mgr_emp.department,
+                    profile_photo_url=safe_profile_photo_url(mgr_emp.profile_photo_url),
+                    company_email=None,
+                    is_active=is_employee_and_user_active(mgr_emp),
+                )
+        return LeaveApproverContextResponse(
+            applicant_role=applicant_role or "employee",
+            requires_reporting_executive=False,
+            can_apply_leave=True,
+            blocking_reason=None,
+            reporting_executive=mgr_info,
+        )
+
+    async def get_leave_detail(
+        self,
+        leave_id: uuid.UUID,
+        *,
+        viewer_user_id: uuid.UUID,
+        viewer_role: str | None,
+        viewer_company_id: uuid.UUID,
+    ) -> LeaveRequestDetailResponse:
+        """Fetch a single leave request with timeline and attachments under centralized authorization."""
+        leave = await self.repo.get_leave_by_id(leave_id)
+        if not leave:
+            raise NotFoundException(message="Leave request not found.")
+        await authorize_leave_view(
+            self.session,
+            leave=leave,
+            viewer_user_id=viewer_user_id,
+            viewer_role=viewer_role,
+            viewer_company_id=viewer_company_id,
+        )
+        timeline = await self.repo.get_leave_timeline_events(leave, viewer_company_id)
+        return self.repo.serialize_leave_detail(leave, timeline=timeline, include_attachments=True)
+
+    async def get_executive_leave_approvals_summary(
+        self,
+        *,
+        company_id: uuid.UUID,
+        executive_user_id: uuid.UUID,
+    ) -> ExecutiveLeaveApprovalSummary:
+        """Return real KPI counts for an authenticated Executive's HR Admin leave approval queue."""
+        exec_emp = await self.repo.get_employee_by_user_id(executive_user_id)
+        if not exec_emp or exec_emp.company_id != company_id or not is_employee_and_user_active(exec_emp):
+            return ExecutiveLeaveApprovalSummary()
+        return await self.repo.get_executive_leave_approval_summary(
+            company_id=company_id,
+            executive_employee_id=exec_emp.id,
+            executive_user_id=executive_user_id,
+        )
+
+    async def get_executive_leave_approvals_page(
+        self,
+        *,
+        company_id: uuid.UUID,
+        executive_user_id: uuid.UUID,
+        tab: str = "pending",
+        search: str | None = None,
+        leave_type: str | None = None,
+        department: str | None = None,
+        from_date: date | None = None,
+        to_date: date | None = None,
+        page: int = 1,
+        limit: int = 20,
+    ) -> tuple[list[LeaveRequestDetailResponse], int]:
+        """Return paginated Executive Leave Approvals strictly scoped to assigned HR Admins."""
+        exec_emp = await self.repo.get_employee_by_user_id(executive_user_id)
+        if not exec_emp or exec_emp.company_id != company_id or not is_employee_and_user_active(exec_emp):
+            return [], 0
+        tab_norm = (tab or "pending").strip().lower()
+        status_map = {
+            "pending": "PENDING",
+            "approved": "APPROVED",
+            "rejected": "REJECTED",
+            "history": "HISTORY",
+            "all": "ALL",
+        }
+        status_filter = status_map.get(tab_norm, "PENDING")
+        items, total = await self.get_all_leave_requests(
+            company_id=company_id,
+            executive_employee_id=exec_emp.id,
+            executive_user_id=executive_user_id,
+            status=status_filter,
+            department=department,
+            leave_type=leave_type,
+            search=search,
+            from_date=from_date,
+            to_date=to_date,
+            page=page,
+            limit=limit,
+        )
+        dtos = [self.repo.serialize_leave_detail(item, include_attachments=True) for item in items]
+        return dtos, total
 
     async def review_leave(
         self,
@@ -1117,49 +1391,21 @@ class LeaveService:
         reviewer_company_id: uuid.UUID,
         rejection_reason: str | None = None,
     ) -> LeaveRequest:
-        """Review leave with FOR UPDATE locking, tenant check, self-review guard, and manager hierarchy check."""
-        if reviewer_role.lower() not in ("hr_admin", "manager"):
-            raise AppException(message="Access denied.", status_code=403)
-
+        """Review leave with FOR UPDATE locking and centralized leave approval authorization."""
         leave = await self.repo.get_leave_by_id(leave_id, for_update=True)
         if not leave:
             raise NotFoundException(message="Leave request not found.")
 
-        # Tenant isolation (IDOR Prevention)
+        auth = await authorize_leave_review(
+            self.session,
+            leave=leave,
+            reviewer_user_id=reviewer_user_id,
+            reviewer_role=reviewer_role,
+            reviewer_company_id=reviewer_company_id,
+        )
         emp = leave.employee
-        if not emp or emp.company_id != reviewer_company_id:
-            raise NotFoundException(message="Leave request not found.")
-
-        # Self-approval guard
-        if emp.user_id == reviewer_user_id:
-            raise AppException(
-                message="You cannot approve or reject your own leave request.",
-                status_code=403,
-            )
-
-        # Manager scope & permission enforcement: must be permitted to approve leave and only for direct reports
-        if reviewer_role.lower() == "manager":
-            from app.models.manager import Manager
-            mgr_profile = (
-                await self.session.execute(
-                    select(Manager).where(
-                        Manager.user_id == reviewer_user_id,
-                        Manager.company_id == reviewer_company_id,
-                        Manager.is_deleted.is_(False),
-                    )
-                )
-            ).scalars().first()
-            if mgr_profile is not None and not mgr_profile.can_approve_leave:
-                raise AppException(
-                    message="You do not have permission to approve or reject leave requests.",
-                    status_code=403,
-                )
-            mgr_emp_id = await self.repo.get_employee_id_by_user_id(reviewer_user_id)
-            if not mgr_emp_id or (emp.reporting_manager_id != mgr_emp_id and emp.manager_id != mgr_emp_id):
-                raise AppException(
-                    message="You can only review leave requests for your direct reports.",
-                    status_code=403,
-                )
+        eff_reviewer_role = auth.reviewer_role
+        previous_status = leave.status
 
         if leave.status != "PENDING":
             same_reviewer = leave.reviewed_by_id == reviewer_user_id or (
@@ -1175,15 +1421,21 @@ class LeaveService:
                 code="INVALID_LEAVE_TRANSITION" if leave.status != status else "LEAVE_ALREADY_REVIEWED",
             )
 
+        # Backfill routing metadata on legacy rows reviewed under the new workflow
+        if not leave.applicant_role:
+            leave.applicant_role = auth.applicant_role
+        if auth.applicant_role == "hr_admin" and auth.assigned_executive_id is not None:
+            leave.assigned_approver_id = auth.assigned_executive_id
+
         # Check all affected payroll periods for retroactive approval
         await self.validate_payroll_periods_not_locked(
-            reviewer_company_id, leave.start_date, leave.end_date, reviewer_role
+            reviewer_company_id, leave.start_date, leave.end_date, eff_reviewer_role
         )
         
         period = await assert_attendance_period_editable(
             self.session, reviewer_company_id, leave.start_date,
             action="review leave for a closed payroll period",
-            allow_retroactive=True, actor_role=reviewer_role,
+            allow_retroactive=True, actor_role=eff_reviewer_role,
         )
         retroactive = attendance_period_block_reason(period) is not None
 
@@ -1312,6 +1564,12 @@ class LeaveService:
                     actor_id=reviewer_user_id,
                     outcome=status,
                     reason=leave.rejection_reason,
+                    applicant_id=leave.employee_id,
+                    applicant_role=auth.applicant_role,
+                    assigned_executive_id=auth.assigned_executive_id,
+                    reviewer_role=auth.reviewer_role,
+                    previous_status=previous_status,
+                    new_status=status,
                 )
                 .on_conflict_do_nothing(constraint="uq_leave_review_event_outcome")
                 .returning(LeaveReviewEvent.id)
@@ -1342,6 +1600,12 @@ class LeaveService:
                     actor_id=reviewer_user_id,
                     outcome=status,
                     reason=leave.rejection_reason,
+                    applicant_id=leave.employee_id,
+                    applicant_role=auth.applicant_role,
+                    assigned_executive_id=auth.assigned_executive_id,
+                    reviewer_role=auth.reviewer_role,
+                    previous_status=previous_status,
+                    new_status=status,
                 )
             )
 
@@ -1357,11 +1621,18 @@ class LeaveService:
 
             is_approved = status == "APPROVED"
             title = f"Leave Request {'Approved' if is_approved else 'Rejected'}: {leave.leave_type}"
-            body = (
-                f"Your {leave.leave_type} leave request for {leave.total_days} day(s) has been approved."
-                if is_approved
-                else f"Your {leave.leave_type} leave request was rejected: {leave.rejection_reason or 'No reason provided'}."
-            )
+            if auth.applicant_role == "hr_admin":
+                body = (
+                    f"Your leave request has been approved by {auth.reviewer_name}."
+                    if is_approved
+                    else f"Your leave request has been rejected by {auth.reviewer_name}. Reason: {leave.rejection_reason or 'No reason provided'}."
+                )
+            else:
+                body = (
+                    f"Your {leave.leave_type} leave request for {leave.total_days} day(s) has been approved."
+                    if is_approved
+                    else f"Your {leave.leave_type} leave request was rejected: {leave.rejection_reason or 'No reason provided'}."
+                )
             dedupe_action = "approved" if is_approved else "rejected"
             try:
                 async with self.session.begin_nested():
@@ -1374,7 +1645,7 @@ class LeaveService:
                         module="leave",
                         title=title,
                         body=body,
-                        link="/dashboard/leaves",
+                        link=f"/dashboard/leaves?requestId={leave.id}",
                         priority="high" if is_approved else "normal",
                         entity={"type": "leave_request", "id": str(leave.id)},
                         actor_id=reviewer_user_id,
@@ -1554,9 +1825,12 @@ class LeaveService:
             action="modify or cancel leave",
         )
 
-        # Ownership / Role check: only owner or HR Admin can cancel
+        # Ownership / Role check: only owner or HR Admin can cancel (HR Admin leaves: owner only)
         is_owner = emp.user_id == caller_user_id
-        is_admin = caller_role.lower() == "hr_admin"
+        is_admin = normalize_leave_role(caller_role) == "hr_admin"
+        applicant_role_resolved, _ = await resolve_authoritative_role(self.session, employee=emp)
+        if (leave.applicant_role == "hr_admin" or applicant_role_resolved == "hr_admin") and not is_owner:
+            raise AppException(message="Only the requesting HR Admin can cancel their own leave request.", status_code=403)
         if not (is_owner or is_admin):
             raise AppException(message="You can only cancel your own leave requests.", status_code=403)
 
@@ -1710,23 +1984,31 @@ class LeaveService:
         self,
         company_id: uuid.UUID,
         manager_employee_id: uuid.UUID | None = None,
+        executive_employee_id: uuid.UUID | None = None,
+        executive_user_id: uuid.UUID | None = None,
+        exclude_hr_admin: bool = False,
         status: str | None = None,
         department: str | None = None,
         employee_id: uuid.UUID | None = None,
+        leave_type: str | None = None,
         search: str | None = None,
         from_date: date | None = None,
         to_date: date | None = None,
         page: int = 1,
         limit: int = 20,
     ) -> tuple[list[LeaveRequest], int]:
-        """Get all leave requests for a company with filters (HR Admin view)."""
+        """Get leave requests scoped to caller role with filters."""
         offset = (page - 1) * limit
         items = await self.repo.get_all_leave_requests(
             company_id=company_id,
             manager_employee_id=manager_employee_id,
+            executive_employee_id=executive_employee_id,
+            executive_user_id=executive_user_id,
+            exclude_hr_admin=exclude_hr_admin,
             status=status,
             department=department,
             employee_id=employee_id,
+            leave_type=leave_type,
             search=search,
             from_date=from_date,
             to_date=to_date,
@@ -1736,9 +2018,13 @@ class LeaveService:
         total = await self.repo.count_all_leave_requests(
             company_id=company_id,
             manager_employee_id=manager_employee_id,
+            executive_employee_id=executive_employee_id,
+            executive_user_id=executive_user_id,
+            exclude_hr_admin=exclude_hr_admin,
             status=status,
             department=department,
             employee_id=employee_id,
+            leave_type=leave_type,
             search=search,
             from_date=from_date,
             to_date=to_date,

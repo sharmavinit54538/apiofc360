@@ -4,7 +4,7 @@ import uuid
 from datetime import date
 from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, Depends, Header, Query, status
+from fastapi import APIRouter, Depends, Header, Query, Response, status
 
 from app.core.exceptions import AppException, NotFoundException
 from app.db.database import get_db_session
@@ -13,12 +13,19 @@ from app.repositories.leave_repository import LeaveRepository
 from app.schemas.auth import APIResponse
 from app.schemas.leave import (
     LeaveApprovalRequest,
+    LeaveApproverContextResponse,
     LeaveBalanceDetailResponse,
     LeaveBalanceResponse,
     LeaveEmployeeItem,
     LeaveRequestCreate,
     LeaveRequestDetailResponse,
     LeaveRequestResponse,
+)
+from app.services.leave_authorization import (
+    is_hr_admin_role,
+    normalize_leave_role,
+    resolve_assigned_executive_for_hr_admin,
+    resolve_authoritative_role,
 )
 from app.services.leave_service import LeaveService, LEAVE_BACKDATE_DAYS
 
@@ -126,7 +133,29 @@ async def apply_leave(
     return APIResponse[LeaveRequestDetailResponse](
         success=True,
         message="Leave applied successfully.",
-        data=LeaveRequestDetailResponse.model_validate(leave),
+        data=service.repo.serialize_leave_detail(leave, include_attachments=True),
+    )
+
+
+@router.get(
+    "/approver-context",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[LeaveApproverContextResponse],
+    summary="Get current employee's leave approver context",
+)
+async def get_approver_context(
+    claims: dict = Depends(get_current_user_claims),
+    db: Any = Depends(get_db_session),
+) -> APIResponse[LeaveApproverContextResponse]:
+    employee_id = await _get_current_employee_id(claims, db)
+    service = LeaveService(db)
+    ctx = await service.get_approver_context(
+        employee_id, fallback_role=claims.get("role")
+    )
+    return APIResponse[LeaveApproverContextResponse](
+        success=True,
+        message="Approver context retrieved.",
+        data=ctx,
     )
 
 
@@ -166,9 +195,9 @@ async def get_pending(
     claims: dict = Depends(get_current_user_claims),
     db: Any = Depends(get_db_session),
 ) -> APIResponse[list[LeaveRequestDetailResponse]]:
-    role = claims.get("role", "").lower()
-    if role not in ("hr_admin", "manager"):
-        raise AppException(message="Access denied. Managers or Admins only.", status_code=status.HTTP_403_FORBIDDEN)
+    role = normalize_leave_role(claims.get("role"))
+    if role not in ("hr_admin", "manager", "executive"):
+        raise AppException(message="Access denied. Authorized reviewers only.", status_code=status.HTTP_403_FORBIDDEN)
 
     company_id = _resolve_company_id(claims)
     caller_user_id = uuid.UUID(str(claims["sub"]))
@@ -198,7 +227,7 @@ async def get_company_employees(
     claims: dict = Depends(get_current_user_claims),
     db: Any = Depends(get_db_session),
 ) -> APIResponse[list[LeaveEmployeeItem]]:
-    role = claims.get("role", "").lower()
+    role = normalize_leave_role(claims.get("role"))
     if role != "hr_admin":
         raise AppException(message="Access denied. HR Admins only.", status_code=status.HTTP_403_FORBIDDEN)
 
@@ -223,9 +252,9 @@ async def get_employee_balances(
     claims: dict = Depends(get_current_user_claims),
     db: Any = Depends(get_db_session),
 ) -> APIResponse[list[LeaveBalanceResponse]]:
-    role = claims.get("role", "").lower()
-    if role not in ("hr_admin", "manager"):
-        raise AppException(message="Access denied. Admin or Manager only.", status_code=status.HTTP_403_FORBIDDEN)
+    role = normalize_leave_role(claims.get("role"))
+    if role not in ("hr_admin", "manager", "executive"):
+        raise AppException(message="Access denied. Admin, Manager, or assigned Executive only.", status_code=status.HTTP_403_FORBIDDEN)
 
     company_id = _resolve_company_id(claims)
     service = LeaveService(db)
@@ -241,6 +270,12 @@ async def get_employee_balances(
             and target_emp.manager_id != manager_id
         ):
             raise AppException(message="You can only view direct reports' balances.", status_code=403)
+    elif role == "executive":
+        target_role, _ = await resolve_authoritative_role(db, employee=target_emp)
+        exec_id = await service.repo.get_employee_id_by_user_id(uuid.UUID(str(claims["sub"])))
+        assigned_exec, _ = await resolve_assigned_executive_for_hr_admin(db, target_emp)
+        if not is_hr_admin_role(target_role) or not exec_id or not assigned_exec or assigned_exec.id != exec_id:
+            raise AppException(message="You can only view balances for your directly assigned HR Admins.", status_code=403)
 
     balances = await service.get_leave_balances(employee_id)
     return APIResponse[list[LeaveBalanceResponse]](
@@ -269,22 +304,39 @@ async def get_all_requests(
     claims: dict = Depends(get_current_user_claims),
     db: Any = Depends(get_db_session),
 ) -> APIResponse[list[LeaveRequestDetailResponse]]:
-    role = claims.get("role", "").lower()
-    if role not in ("hr_admin", "manager"):
-        raise AppException(message="Access denied. HR Admin or Manager only.", status_code=status.HTTP_403_FORBIDDEN)
+    role = normalize_leave_role(claims.get("role"))
+    if role not in ("hr_admin", "manager", "executive"):
+        raise AppException(message="Access denied. Authorized reviewers only.", status_code=status.HTTP_403_FORBIDDEN)
 
     company_id = _resolve_company_id(claims)
     caller_user_id = uuid.UUID(str(claims["sub"]))
 
     service = LeaveService(db)
     manager_employee_id = None
+    executive_employee_id = None
+    executive_user_id = None
+    exclude_hr_admin = False
     if role == "manager":
         manager_employee_id = await service.repo.get_employee_id_by_user_id(caller_user_id)
         if not manager_employee_id:
             raise AppException(message="Manager profile not found.", status_code=status.HTTP_404_NOT_FOUND)
+        exclude_hr_admin = True
+    elif role == "executive":
+        executive_employee_id = await service.repo.get_employee_id_by_user_id(caller_user_id)
+        if not executive_employee_id:
+            return APIResponse[list[LeaveRequestDetailResponse]](
+                success=True,
+                message="Leave requests retrieved.",
+                data=[],
+                meta={"total": 0, "page": page, "limit": limit},
+            )
+        executive_user_id = caller_user_id
     items, total = await service.get_all_leave_requests(
         company_id=company_id,
         manager_employee_id=manager_employee_id,
+        executive_employee_id=executive_employee_id,
+        executive_user_id=executive_user_id,
+        exclude_hr_admin=exclude_hr_admin,
         status=status_filter,
         department=department,
         employee_id=employee_id,
@@ -298,8 +350,67 @@ async def get_all_requests(
     return APIResponse[list[LeaveRequestDetailResponse]](
         success=True,
         message="Leave requests retrieved.",
-        data=[LeaveRequestDetailResponse.model_validate(l) for l in items],
+        data=[service.repo.serialize_leave_detail(l, include_attachments=True) for l in items],
         meta={"total": total, "page": page, "limit": limit},
+    )
+
+
+@router.get(
+    "/{leave_id}/attachments/{attachment_id}/download",
+    status_code=status.HTTP_200_OK,
+    summary="Download an authorized leave supporting attachment",
+)
+async def download_leave_attachment(
+    leave_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+    claims: dict = Depends(get_current_user_claims),
+    db: Any = Depends(get_db_session),
+) -> Response:
+    from app.services.leave_attachment_service import LeaveAttachmentService
+
+    employee_id = await _get_current_employee_id(claims, db)
+    role = normalize_leave_role(claims.get("role"))
+    att_svc = LeaveAttachmentService(db)
+    attachment = await att_svc.get_attachment(attachment_id, employee_id, role)
+    if attachment.leave_request_id != leave_id:
+        raise NotFoundException(message="Attachment not found.")
+    content, filename, mime_type = await att_svc.download_attachment(attachment_id, employee_id, role)
+    return Response(
+        content=content,
+        media_type=mime_type or "application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@router.get(
+    "/{leave_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[LeaveRequestDetailResponse],
+    summary="Get a single leave request with timeline and attachments",
+)
+async def get_leave_detail(
+    leave_id: uuid.UUID,
+    claims: dict = Depends(get_current_user_claims),
+    db: Any = Depends(get_db_session),
+) -> APIResponse[LeaveRequestDetailResponse]:
+    company_id = _resolve_company_id(claims)
+    user_id = uuid.UUID(str(claims["sub"]))
+    role = normalize_leave_role(claims.get("role"))
+    service = LeaveService(db)
+    detail = await service.get_leave_detail(
+        leave_id,
+        viewer_user_id=user_id,
+        viewer_role=role,
+        viewer_company_id=company_id,
+    )
+    return APIResponse[LeaveRequestDetailResponse](
+        success=True,
+        message="Leave request details retrieved.",
+        data=detail,
     )
 
 
@@ -315,9 +426,9 @@ async def review_leave(
     claims: dict = Depends(get_current_user_claims),
     db: Any = Depends(get_db_session),
 ) -> APIResponse[LeaveRequestDetailResponse]:
-    role = claims.get("role", "").lower()
-    if role not in ("hr_admin", "manager"):
-        raise AppException(message="Access denied. Managers or Admins only.", status_code=status.HTTP_403_FORBIDDEN)
+    role = normalize_leave_role(claims.get("role"))
+    if role not in ("hr_admin", "manager", "executive"):
+        raise AppException(message="Access denied. Authorized reviewers only.", status_code=status.HTTP_403_FORBIDDEN)
 
     company_id = _resolve_company_id(claims)
     user_id = uuid.UUID(str(claims["sub"]))
@@ -334,7 +445,7 @@ async def review_leave(
     return APIResponse[LeaveRequestDetailResponse](
         success=True,
         message=f"Leave request successfully {review.status.lower()}.",
-        data=LeaveRequestDetailResponse.model_validate(leave),
+        data=service.repo.serialize_leave_detail(leave, include_attachments=True),
     )
 
 

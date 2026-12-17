@@ -143,18 +143,13 @@ async def mobile_approval_cards(claims: Claims, db: Session) -> dict[str, Any]:
         "context_id": str(step.instance.context_id), "status": step.status,
     } for step in steps)
 
-    employee = (await db.execute(select(Employee).where(Employee.user_id == _uid(claims)))).scalar_one_or_none()
-    leave_stmt = select(LeaveRequest).join(Employee, Employee.id == LeaveRequest.employee_id).where(
-        Employee.company_id == _company(claims), LeaveRequest.status == "PENDING",
+    leaves = await LeaveService(db).get_pending_leaves(
+        company_id=_company(claims),
+        caller_user_id=_uid(claims),
+        caller_role=_role(claims),
+        limit=100,
+        offset=0,
     )
-    if _role(claims) == "manager":
-        if employee is None:
-            leave_stmt = leave_stmt.where(False)
-        else:
-            leave_stmt = leave_stmt.where(or_(Employee.manager_id == employee.id, Employee.reporting_manager_id == employee.id))
-    elif _role(claims) not in {"admin", "hr_admin", "super_admin"}:
-        leave_stmt = leave_stmt.where(False)
-    leaves = (await db.execute(leave_stmt.order_by(LeaveRequest.created_at))).scalars().all()
     cards.extend({
         "type": "LEAVE", "id": str(leave.id), "title": f"{leave.leave_type} approval",
         "context_id": str(leave.id), "start_date": leave.start_date.isoformat(),

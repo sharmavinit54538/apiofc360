@@ -19,6 +19,7 @@ from app.models.payroll import PayCycle
 from app.models.recruitment import Job, Application
 from app.models.exit import EmployeeExit as ExitRequest
 from app.schemas.auth import APIResponse
+from app.schemas.leave import LeaveApprovalRequest
 
 router = APIRouter(prefix="/executive", tags=["Executive Dashboard"])
 
@@ -301,5 +302,151 @@ async def get_executive_dashboard(
         success=True,
         message=f"{role.upper()} dashboard retrieved successfully.",
         data=dashboard_data,
+        errors=None,
+    )
+
+
+def _require_tenant_executive(claims: dict) -> tuple[uuid.UUID, uuid.UUID, str]:
+    """Strictly require an active tenant Executive identity (no HR Admin / Super Admin / Manager)."""
+    from app.core.rbac import reject_super_admin_operational_access
+    from app.services.leave_authorization import normalize_leave_role
+
+    role = reject_super_admin_operational_access(claims)
+    norm = normalize_leave_role(role)
+    if norm != "executive":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied. Executive role required.",
+        )
+    company_id = uuid.UUID(str(claims["company_id"]))
+    user_id = uuid.UUID(str(claims["sub"]))
+    return company_id, user_id, norm
+
+
+@router.get(
+    "/leave-approvals/summary",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[dict],
+    summary="Get KPI summary for Executive Leave Approvals dashboard",
+)
+async def get_executive_leave_approvals_summary(
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> APIResponse[dict]:
+    from app.services.leave_service import LeaveService
+
+    company_id, user_id, _ = _require_tenant_executive(claims)
+    summary = await LeaveService(db).get_executive_leave_approvals_summary(
+        company_id=company_id,
+        executive_user_id=user_id,
+    )
+    return APIResponse[dict](
+        success=True,
+        message="Executive leave approval summary retrieved.",
+        data=summary.model_dump(),
+        errors=None,
+    )
+
+
+@router.get(
+    "/leave-approvals",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[list[dict]],
+    summary="List HR Admin leave requests assigned to the authenticated Executive",
+)
+async def list_executive_leave_approvals(
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    tab: str = Query("pending", pattern="^(pending|approved|rejected|history|all)$"),
+    search: str | None = Query(None, description="Search by employee name, code, department, or leave type"),
+    leave_type: str | None = Query(None),
+    department: str | None = Query(None),
+    from_date: date | None = Query(None),
+    to_date: date | None = Query(None),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+) -> APIResponse[list[dict]]:
+    from app.services.leave_service import LeaveService
+
+    company_id, user_id, _ = _require_tenant_executive(claims)
+    items, total = await LeaveService(db).get_executive_leave_approvals_page(
+        company_id=company_id,
+        executive_user_id=user_id,
+        tab=tab,
+        search=search,
+        leave_type=leave_type,
+        department=department,
+        from_date=from_date,
+        to_date=to_date,
+        page=page,
+        limit=limit,
+    )
+    pages = (total + limit - 1) // limit if limit > 0 else 1
+    return APIResponse[list[dict]](
+        success=True,
+        message="Executive leave requests retrieved.",
+        data=[item.model_dump(mode="json") for item in items],
+        meta={"total": total, "page": page, "limit": limit, "pages": max(1, pages)},
+        errors=None,
+    )
+
+
+@router.get(
+    "/leave-approvals/{leave_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[dict],
+    summary="Get full HR Admin leave request details for the assigned Executive",
+)
+async def get_executive_leave_approval_detail(
+    leave_id: uuid.UUID,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> APIResponse[dict]:
+    from app.services.leave_service import LeaveService
+
+    company_id, user_id, role = _require_tenant_executive(claims)
+    detail = await LeaveService(db).get_leave_detail(
+        leave_id,
+        viewer_user_id=user_id,
+        viewer_role=role,
+        viewer_company_id=company_id,
+    )
+    return APIResponse[dict](
+        success=True,
+        message="Leave request details retrieved.",
+        data=detail.model_dump(mode="json"),
+        errors=None,
+    )
+
+
+@router.post(
+    "/leave-approvals/{leave_id}/review",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[dict],
+    summary="Approve or reject an assigned HR Admin leave request (Executive only)",
+)
+async def review_executive_leave_approval(
+    leave_id: uuid.UUID,
+    review: "LeaveApprovalRequest",
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> APIResponse[dict]:
+    from app.services.leave_service import LeaveService
+
+    company_id, user_id, role = _require_tenant_executive(claims)
+    service = LeaveService(db)
+    leave = await service.review_leave(
+        leave_id=leave_id,
+        status=review.status,
+        reviewer_user_id=user_id,
+        reviewer_role=role,
+        reviewer_company_id=company_id,
+        rejection_reason=review.rejection_reason,
+    )
+    detail = service.repo.serialize_leave_detail(leave, include_attachments=True)
+    return APIResponse[dict](
+        success=True,
+        message=f"Leave request successfully {review.status.lower()}.",
+        data=detail.model_dump(mode="json"),
         errors=None,
     )

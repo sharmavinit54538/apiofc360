@@ -60,12 +60,81 @@ class LeaveRequestResponse(LeaveRequestBase):
     half_day_dates: Optional[list[date]] = None
 
 
-class LeaveRequestDetailResponse(LeaveRequestResponse):
-    """Enhanced leave request response with reviewer details."""
+class LeaveAttachmentSummary(BaseModel):
+    """Authorized supporting document metadata attached to a leave request."""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    original_filename: str
+    mime_type: str
+    file_size: int
+    description: Optional[str] = None
+    is_medical: bool = False
+    created_at: Optional[datetime] = None
+    download_url: Optional[str] = None
+
+
+class LeaveTimelineEvent(BaseModel):
+    """Chronological lifecycle event for leave requests and reassignments."""
+    event_type: str
+    title: str
+    actor_name: Optional[str] = None
+    actor_role: Optional[str] = None
+    previous_status: Optional[str] = None
+    new_status: Optional[str] = None
+    reason: Optional[str] = None
+    previous_executive_name: Optional[str] = None
+    new_executive_name: Optional[str] = None
+    timestamp: Optional[datetime] = None
+
+
+class ReportingExecutiveInfo(BaseModel):
+    """Safe display fields for an active Reporting Executive."""
+    id: uuid.UUID
     employee_code: Optional[str] = None
+    full_name: str
+    designation: Optional[str] = None
+    department: Optional[str] = None
+    profile_photo_url: Optional[str] = None
+    company_email: Optional[str] = None
+    is_active: bool = True
+
+
+class LeaveApproverContextResponse(BaseModel):
+    """Current applicant's approval-routing context returned to /dashboard/leaves."""
+    applicant_role: str
+    requires_reporting_executive: bool
+    can_apply_leave: bool
+    blocking_reason: Optional[str] = None
+    reporting_executive: Optional[ReportingExecutiveInfo] = None
+
+
+class ExecutiveLeaveApprovalSummary(BaseModel):
+    """Real backend KPI counts for the Executive Leave Approvals dashboard."""
+    pending_approvals: int = 0
+    approved_this_month: int = 0
+    rejected_this_month: int = 0
+    total_requests: int = 0
+
+
+class LeaveRequestDetailResponse(LeaveRequestResponse):
+    """Enhanced leave request response with reviewer, routing, and timeline details."""
+    employee_code: Optional[str] = None
+    employee_designation: Optional[str] = None
+    profile_photo_url: Optional[str] = None
+    applicant_role: Optional[str] = None
+    assigned_approver_id: Optional[uuid.UUID] = None
+    assigned_executive_id: Optional[uuid.UUID] = None
+    assigned_executive_name: Optional[str] = None
+    assigned_executive_designation: Optional[str] = None
+    assigned_executive_department: Optional[str] = None
     reviewed_by_id: Optional[uuid.UUID] = None
     reviewed_by_name: Optional[str] = None
+    reviewed_by_role: Optional[str] = None
     reviewed_at: Optional[datetime] = None
+    submitted_at: Optional[datetime] = None
+    attachments: list[LeaveAttachmentSummary] = Field(default_factory=list)
+    timeline: list[LeaveTimelineEvent] = Field(default_factory=list)
 
 
 class LeaveBalanceResponse(BaseModel):

@@ -420,7 +420,13 @@ from app.models.core_modules import (
 )
 
 # Leave module models
-from app.models.leave import LeaveRequest, CompOffLedger, LeaveBalanceTransaction, LeaveReviewEvent
+from app.models.leave import (
+    LeaveApproverReassignment,
+    LeaveRequest,
+    CompOffLedger,
+    LeaveBalanceTransaction,
+    LeaveReviewEvent,
+)
 
 # Travel module models
 from app.models.travel import TravelRequest

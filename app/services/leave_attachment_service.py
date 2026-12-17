@@ -16,8 +16,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.exceptions import BadRequestException, NotFoundException
-from app.models.leave import LeaveAttachment
+from app.core.exceptions import BadRequestException, ForbiddenException, NotFoundException
+from app.models.employee import Employee
+from app.models.leave import LeaveAttachment, LeaveRequest
+from app.services.leave_authorization import authorize_leave_review, authorize_leave_view
 
 logger = logging.getLogger(__name__)
 
@@ -51,24 +53,26 @@ class LeaveAttachmentService:
         # Validate file
         await self._validate_file(file)
 
-        # Check leave request exists and user has access
-        from app.models.leave import LeaveRequest
-        from app.models.employee import Employee
-
         leave = await self.session.get(LeaveRequest, leave_request_id)
         if not leave:
             raise NotFoundException(message="Leave request not found.")
+        await self.session.refresh(leave, attribute_names=["employee"])
 
-        # Check tenant isolation
         uploader = await self.session.get(Employee, uploader_id)
-        if not uploader or uploader.company_id != leave.employee.company_id:
+        if not uploader or not uploader.company_id or uploader.company_id != leave.employee.company_id:
             raise NotFoundException(message="Leave request not found.")
 
-        # Check authorization: only leave owner, manager, or HR can upload
         is_owner = leave.employee_id == uploader_id
-        is_manager = uploader_role in ("manager", "hr_admin")
-        if not (is_owner or is_manager):
-            raise BadRequestException(message="You can only upload attachments to your own leave requests.")
+        if not is_owner:
+            if not uploader.user_id:
+                raise BadRequestException(message="You can only upload attachments to your own leave requests.")
+            await authorize_leave_review(
+                self.session,
+                leave=leave,
+                reviewer_user_id=uploader.user_id,
+                reviewer_role=uploader_role,
+                reviewer_company_id=uploader.company_id,
+            )
 
         # Read file content
         content = await file.read()
@@ -161,32 +165,38 @@ class LeaveAttachmentService:
         requester_id: uuid.UUID,
         requester_role: str,
     ) -> LeaveAttachment:
-        """Get attachment with authorization check."""
+        """Get attachment with centralized leave authorization check."""
         attachment = await self.session.get(LeaveAttachment, attachment_id)
         if not attachment:
             raise NotFoundException(message="Attachment not found.")
 
-        # Check authorization
         leave = await self.session.get(LeaveRequest, attachment.leave_request_id)
         if not leave:
             raise NotFoundException(message="Leave request not found.")
+        await self.session.refresh(leave, attribute_names=["employee"])
 
-        # Check tenant isolation
-        from app.models.employee import Employee
         requester = await self.session.get(Employee, requester_id)
-        if not requester or requester.company_id != leave.employee.company_id:
+        if not requester or not requester.company_id or requester.company_id != leave.employee.company_id:
             raise NotFoundException(message="Attachment not found.")
 
-        # Check access rights
         is_owner = leave.employee_id == requester_id
-        is_manager = requester_role in ("manager", "hr_admin")
         is_uploader = attachment.uploaded_by_id == requester_id
+        if is_owner or is_uploader:
+            return attachment
 
-        # Medical attachments: only owner, uploader, and HR can view
-        if attachment.is_medical and not (is_owner or is_uploader or requester_role == "hr_admin"):
+        if not requester.user_id:
             raise NotFoundException(message="Attachment not found.")
 
-        if not (is_owner or is_manager or is_uploader):
+        eff_role, _ = await authorize_leave_view(
+            self.session,
+            leave=leave,
+            viewer_user_id=requester.user_id,
+            viewer_role=requester_role,
+            viewer_company_id=requester.company_id,
+        )
+
+        # Medical attachments: owner, uploader, HR Admin (non-HR leaves), or assigned Executive (HR Admin leaves)
+        if attachment.is_medical and eff_role not in ("hr_admin", "executive"):
             raise NotFoundException(message="Attachment not found.")
 
         return attachment
@@ -248,22 +258,26 @@ class LeaveAttachmentService:
         requester_id: uuid.UUID,
         requester_role: str,
     ) -> list[LeaveAttachment]:
-        """List attachments for a leave request."""
+        """List attachments for a leave request under centralized authorization."""
         leave = await self.session.get(LeaveRequest, leave_request_id)
         if not leave:
             raise NotFoundException(message="Leave request not found.")
+        await self.session.refresh(leave, attribute_names=["employee"])
 
-        # Check tenant isolation
-        from app.models.employee import Employee
         requester = await self.session.get(Employee, requester_id)
-        if not requester or requester.company_id != leave.employee.company_id:
+        if not requester or not requester.company_id or requester.company_id != leave.employee.company_id:
             raise NotFoundException(message="Leave request not found.")
 
-        # Check authorization
-        is_owner = leave.employee_id == requester_id
-        is_manager = requester_role in ("manager", "hr_admin")
-        if not (is_owner or is_manager):
-            raise BadRequestException(message="You can only view attachments for your own leave requests.")
+        if leave.employee_id != requester_id:
+            if not requester.user_id:
+                raise NotFoundException(message="Leave request not found.")
+            await authorize_leave_view(
+                self.session,
+                leave=leave,
+                viewer_user_id=requester.user_id,
+                viewer_role=requester_role,
+                viewer_company_id=requester.company_id,
+            )
 
         stmt = select(LeaveAttachment).where(LeaveAttachment.leave_request_id == leave_request_id)
         result = await self.session.execute(stmt)

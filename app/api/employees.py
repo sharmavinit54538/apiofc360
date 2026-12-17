@@ -248,6 +248,44 @@ async def list_employees(
 
 # Static routes MUST come before /{id} to avoid UUID parsing conflicts
 @router.get(
+    "/executives",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[list[dict]],
+    summary="List active company Executives for Reporting Manager dropdown",
+)
+async def list_company_executives(
+    claims: Annotated[dict, Depends(require_tenant_hr_admin)],
+    service: Annotated[EmployeeService, Depends(get_employee_service)],
+    search: str | None = Query(None, description="Search by name, employee code, designation, or department"),
+    exclude_employee_id: uuid.UUID | None = Query(None, description="Exclude employee UUID (prevents self-reporting)"),
+    limit: int = Query(50, ge=1, le=100),
+) -> APIResponse[list[dict]]:
+    """Return strictly active Executives belonging to the caller's company."""
+    from app.services.leave_authorization import list_active_company_executives
+
+    company_id = _get_company_id(claims)
+    executives = await list_active_company_executives(
+        service.session,
+        company_id=company_id,
+        search=search,
+        limit=limit,
+        exclude_employee_id=exclude_employee_id,
+    )
+    return APIResponse[list[dict]](
+        success=True,
+        message="Active company executives retrieved successfully.",
+        data=[
+            {
+                **item,
+                "id": str(item["id"]),
+            }
+            for item in executives
+        ],
+        errors=None,
+    )
+
+
+@router.get(
     "/hierarchy",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[list[HierarchyTreeResponse]],
