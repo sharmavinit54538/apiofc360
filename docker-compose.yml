@@ -121,7 +121,7 @@ services:
     container_name: ofc360_celery_worker
     restart: always
     init: true
-    command: celery -A app.workers.celery_app worker -Q default,resume_parsing,notifications,billing --concurrency=1 --max-tasks-per-child=50 --loglevel=info
+    command: celery -A app.workers.celery_app worker -Q default,payroll,resume_parsing,notifications,billing --concurrency=1 --max-tasks-per-child=50 --loglevel=info
     environment:
       - INTERVIEW_MEDIA_DIR=/var/lib/ofc360/interview-media
       - RUN_MIGRATIONS=false

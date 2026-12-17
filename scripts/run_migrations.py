@@ -25,7 +25,7 @@ async def run_migrations_with_lock() -> int:
         # Pre-flight check: ensure no multiple heads / branch divergence
         print("[Entrypoint] Pre-flight: checking for multiple Alembic heads...")
         heads_check = subprocess.run(
-            ["alembic", "heads", "--resolve-dependencies"],
+            [sys.executable, "-m", "alembic", "heads", "--resolve-dependencies"],
             capture_output=True,
             text=True,
         )
@@ -74,7 +74,7 @@ async def run_migrations_with_lock() -> int:
                         return 1
 
         print("[Entrypoint] Database revision verified – running alembic upgrade head...")
-        result = subprocess.run(["alembic", "upgrade", "head"])
+        result = subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"])
         if result.returncode != 0:
             print(f"[Entrypoint] ERROR: alembic upgrade failed with exit code {result.returncode}")
             return result.returncode
