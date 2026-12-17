@@ -58,7 +58,7 @@ class EmployeeResponse(BaseModel):
     department: str
     designation: str
     team: str | None
-    reporting_manager_id: uuid.UUID | None
+    reporting_manager_id: uuid.UUID | None = None
     branch: str | None
     work_location: str | None
     employment_type: str
@@ -91,7 +91,6 @@ class EmployeeResponse(BaseModel):
     created_by: uuid.UUID | None = None
     created_at: datetime
     updated_at: datetime
-    reporting_manager_id: uuid.UUID | None = None
     reporting_manager_name: str | None = None
     activation_token: str | None = None
     activation_url: str | None = None

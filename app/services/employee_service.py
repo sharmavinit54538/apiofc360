@@ -1345,6 +1345,16 @@ class EmployeeService:
                     )
 
             previous_manager_id = employee.reporting_manager_id or employee.manager_id
+            old_is_active = employee.is_active
+            old_status = (employee.status or "").strip().upper()
+            old_emp_status = (employee.employment_status or "").strip().upper()
+            _inactive_statuses = ("DISABLED", "INACTIVE", "DEACTIVATED", "ARCHIVED", "TERMINATED", "EXITED", "DELETED")
+            _inactive_emp_statuses = ("EXITED", "TERMINATED")
+            was_inactive_lifecycle = (
+                old_is_active is False
+                or old_status in _inactive_statuses
+                or old_emp_status in _inactive_emp_statuses
+            )
             manager_change_requested = "reporting_manager_id" in update_data
             new_manager_id = previous_manager_id
 
@@ -1549,19 +1559,24 @@ class EmployeeService:
             if update_data:
                 await self.repo.update_employee(employee_uuid, **update_data)
 
+            new_is_active = update_data.get("is_active", old_is_active)
+            new_status = str(update_data.get("status") if "status" in update_data else old_status or "").strip().upper()
+            new_emp_status = str(
+                update_data.get("employment_status") if "employment_status" in update_data else old_emp_status or ""
+            ).strip().upper()
+            is_now_inactive = (
+                new_is_active is False
+                or new_status in _inactive_statuses
+                or new_emp_status in _inactive_emp_statuses
+            )
+            transitioned_to_inactive = (not was_inactive_lifecycle) and is_now_inactive
+
             # Synchronize User active state if employee active status or lifecycle changed
             if employee.user_id:
                 from sqlalchemy import update as sa_update
                 from app.models.user import User
-                new_is_active = update_data.get("is_active", employee.is_active)
-                new_status = (update_data.get("status") or employee.status or "").upper()
-                new_emp_status = (update_data.get("employment_status") or employee.employment_status or "").upper()
 
-                if (
-                    new_is_active is False
-                    or new_status in ("DISABLED", "INACTIVE", "DEACTIVATED", "ARCHIVED", "TERMINATED", "EXITED", "DELETED")
-                    or new_emp_status in ("EXITED", "TERMINATED")
-                ):
+                if is_now_inactive:
                     await self.session.execute(
                         sa_update(User).where(User.id == employee.user_id).values(
                             is_active=False,
@@ -1678,17 +1693,24 @@ class EmployeeService:
                 )
 
             target_company_id = company_id or employee.company_id
-            if target_company_id is not None:
+            # Only clean up future rosters on an actual transition to deactivated, terminated, or exited.
+            if target_company_id is not None and transitioned_to_inactive:
                 from app.attendance.services.roster_integration_hooks import cleanup_employee_future_rosters
                 from app.attendance.utils.timezone import company_today, get_company_tz
 
+                if new_emp_status in _inactive_emp_statuses:
+                    cleanup_reason = f"Employee {new_emp_status.lower()}"
+                elif new_status in ("TERMINATED", "EXITED"):
+                    cleanup_reason = f"Employee {new_status.lower()}"
+                else:
+                    cleanup_reason = "Employee deactivated"
                 emp_today = company_today(await get_company_tz(self.session, str(target_company_id)))
                 await cleanup_employee_future_rosters(
                     self.session,
                     company_id=target_company_id,
                     employee_id=employee_uuid,
                     cutoff_date=emp_today,
-                    reason="Employee deactivated",
+                    reason=cleanup_reason,
                     actor_user_id=admin_id,
                 )
 
@@ -1718,10 +1740,7 @@ class EmployeeService:
                     )
                 )
 
-            if update_data.get("is_active") is False or (
-                str(update_data.get("status") or "").upper()
-                in ("DISABLED", "INACTIVE", "DEACTIVATED", "ARCHIVED", "TERMINATED", "EXITED", "DELETED")
-            ):
+            if transitioned_to_inactive:
                 pending_leave_notifications.extend(
                     await collect_pending_leave_notifications_on_executive_deactivation(
                         self.session,
