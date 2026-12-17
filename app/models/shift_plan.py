@@ -83,8 +83,16 @@ class ShiftPlan(Base):
     plan_type: Mapped[str] = mapped_column(String(30), nullable=False)  # WEEKLY, MONTHLY, ROTATION, HOLIDAY
     period_start: Mapped[date] = mapped_column(Date, nullable=False)
     period_end: Mapped[date] = mapped_column(Date, nullable=False)
-    status: Mapped[ShiftPlanStatus] = mapped_column(SQLEnum(ShiftPlanStatus), nullable=False, default=ShiftPlanStatus.DRAFT)
-    source: Mapped[ShiftPlanSource] = mapped_column(SQLEnum(ShiftPlanSource), nullable=False, default=ShiftPlanSource.MANUAL)
+    status: Mapped[ShiftPlanStatus] = mapped_column(
+        SQLEnum(ShiftPlanStatus, name="shift_plan_status", create_type=False),
+        nullable=False,
+        default=ShiftPlanStatus.DRAFT,
+    )
+    source: Mapped[ShiftPlanSource] = mapped_column(
+        SQLEnum(ShiftPlanSource, name="shift_plan_source", create_type=False),
+        nullable=False,
+        default=ShiftPlanSource.MANUAL,
+    )
     created_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     submitted_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -148,7 +156,10 @@ class ShiftPlanEntry(Base):
     employee_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="CASCADE"), nullable=False)
     shift_date: Mapped[date] = mapped_column(Date, nullable=False)
     split_index: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default=text("1"))
-    shift_type: Mapped[ShiftType] = mapped_column(SQLEnum(ShiftType), nullable=False)
+    shift_type: Mapped[ShiftType] = mapped_column(
+        SQLEnum(ShiftType, name="shift_type", native_enum=False, length=30, create_constraint=False),
+        nullable=False,
+    )
     shift_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("shifts.id", ondelete="SET NULL"), nullable=True)
     shift_version_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("shift_versions.id", ondelete="SET NULL"), nullable=True)
     shift_code: Mapped[str | None] = mapped_column(String(20), nullable=True)
@@ -163,7 +174,11 @@ class ShiftPlanEntry(Base):
     work_location: Mapped[str | None] = mapped_column(String(150), nullable=True)
     effective_start_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     effective_end_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    approval_status: Mapped[EntryApprovalStatus] = mapped_column(SQLEnum(EntryApprovalStatus), nullable=False, default=EntryApprovalStatus.PENDING)
+    approval_status: Mapped[EntryApprovalStatus] = mapped_column(
+        SQLEnum(EntryApprovalStatus, name="entry_approval_status", create_type=False),
+        nullable=False,
+        default=EntryApprovalStatus.PENDING,
+    )
     is_published_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     is_override: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     override_reason: Mapped[str | None] = mapped_column(Text, nullable=True)

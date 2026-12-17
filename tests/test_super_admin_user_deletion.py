@@ -392,7 +392,14 @@ async def test_legacy_orphaned_deleted_profiles_and_deleted_status_are_excluded(
 
 
 @pytest.mark.asyncio
-async def test_delete_unlinked_employee_and_manager_soft_delete_matching_user(db_session: AsyncSession):
+async def test_delete_unlinked_employee_and_manager_soft_delete_matching_user(db_session: AsyncSession, monkeypatch):
+    import app.services.leave_authorization as leave_auth
+
+    async def _no_pending_notifs(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(leave_auth, "collect_pending_leave_notifications_on_executive_deactivation", _no_pending_notifs)
+
     company = await _seed_company(db_session, name="Unlinked Sync Org")
     admin = await _seed_user(db_session, company_id=company.id, role=UserRole.HR_ADMIN, name="Org HR Admin")
 
@@ -409,16 +416,16 @@ async def test_delete_unlinked_employee_and_manager_soft_delete_matching_user(db
 
     emp_service = EmployeeService(
         session=db_session,
-        repo=EmployeeRepository(db_session),
-        auth_repo=AuthRepository(db_session),
+        employee_repository=EmployeeRepository(db_session),
+        auth_repository=AuthRepository(db_session),
         email_service=None,
     )
     await emp_service.delete_employee(admin.id, company.id, unlinked_emp.id)
 
     mgr_service = ManagerService(
         session=db_session,
-        repo=ManagerRepository(db_session),
-        auth_repo=AuthRepository(db_session),
+        manager_repository=ManagerRepository(db_session),
+        auth_repository=AuthRepository(db_session),
         email_service=None,
     )
     await mgr_service.delete_manager(admin.id, unlinked_mgr.id)

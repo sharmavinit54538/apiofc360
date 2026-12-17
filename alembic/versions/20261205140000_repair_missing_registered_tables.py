@@ -86,6 +86,11 @@ _POST_20261205140000_TABLES = {
     "billing_reconciliation_runs",
     "billing_audit_logs",
     "billing_notification_logs",
+    # Created by 20261216120000.
+    "feedback",
+    "contact_leads",
+    # Created by 20261217120000.
+    "leave_approver_reassignments",
 }
 
 

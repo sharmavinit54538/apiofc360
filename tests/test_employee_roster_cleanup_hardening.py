@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from dotenv import dotenv_values
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.engine import make_url
 
 # Select isolated test DB BEFORE importing app.db.database
@@ -44,7 +44,14 @@ from app.models.roster_domain import (  # noqa: E402
     ShiftSwapRequest,
 )
 from app.models.shift import EmployeeShiftAssignment, Shift, ShiftChangeRequest  # noqa: E402
-from app.models.shift_plan import ShiftPlan, ShiftPlanEntry, ShiftPlanSource, ShiftPlanStatus, ShiftType  # noqa: E402
+from app.models.shift_plan import (  # noqa: E402
+    EntryApprovalStatus,
+    ShiftPlan,
+    ShiftPlanEntry,
+    ShiftPlanSource,
+    ShiftPlanStatus,
+    ShiftType,
+)
 from app.models.user import User  # noqa: E402
 from app.schemas.employee.profile import EmployeeResponse  # noqa: E402
 from app.utils.jwt import create_access_token  # noqa: E402
@@ -172,63 +179,46 @@ async def _seed_employee_with_future_rosters() -> dict:
         db.add_all([shift_day, shift_eve])
         await db.flush()
 
-        plan_id = uuid.uuid4()
-        await db.execute(
-            text(
-                """
-                INSERT INTO shift_plans (
-                    id, company_id, department, department_id, plan_type,
-                    period_start, period_end, status, source, current_revision,
-                    version, allow_split_shifts
-                ) VALUES (
-                    :id, :company_id, :department, :department_id, 'WEEKLY',
-                    :period_start, :period_end,
-                    CAST('PUBLISHED' AS shift_plan_status),
-                    CAST('MANUAL' AS shift_plan_source),
-                    1, 1, false
-                )
-                """
-            ),
-            {
-                "id": plan_id,
-                "company_id": cid,
-                "department": dept_a.department_name,
-                "department_id": dept_a.id,
-                "period_start": today,
-                "period_end": today + timedelta(days=30),
-            },
+        plan = ShiftPlan(
+            id=uuid.uuid4(),
+            company_id=cid,
+            department=dept_a.department_name,
+            department_id=dept_a.id,
+            plan_type="WEEKLY",
+            period_start=today,
+            period_end=today + timedelta(days=30),
+            status=ShiftPlanStatus.PUBLISHED,
+            source=ShiftPlanSource.MANUAL,
         )
+        db.add(plan)
+        await db.flush()
 
-        hr_entry_id = uuid.uuid4()
-        peer_entry_id = uuid.uuid4()
-        for entry_id, emp_id, shift_type, shift_id in (
-            (hr_entry_id, hr_emp.id, "DAY", shift_day.id),
-            (peer_entry_id, peer.id, "EVENING", shift_eve.id),
-        ):
-            await db.execute(
-                text(
-                    """
-                    INSERT INTO shift_plan_entries (
-                        id, plan_id, company_id, employee_id, shift_date,
-                        split_index, shift_type, shift_id, is_published_active,
-                        is_weekly_off, is_override, approval_status
-                    ) VALUES (
-                        :id, :plan_id, :company_id, :employee_id, :shift_date,
-                        1, :shift_type, :shift_id, true,
-                        false, false, CAST('APPROVED' AS entry_approval_status)
-                    )
-                    """
-                ),
-                {
-                    "id": entry_id,
-                    "plan_id": plan_id,
-                    "company_id": cid,
-                    "employee_id": emp_id,
-                    "shift_date": future_d1,
-                    "shift_type": shift_type,
-                    "shift_id": shift_id,
-                },
-            )
+        hr_entry = ShiftPlanEntry(
+            id=uuid.uuid4(),
+            plan_id=plan.id,
+            company_id=cid,
+            employee_id=hr_emp.id,
+            shift_date=future_d1,
+            shift_type=ShiftType.DAY,
+            shift_id=shift_day.id,
+            approval_status=EntryApprovalStatus.APPROVED,
+            is_published_active=True,
+        )
+        peer_entry = ShiftPlanEntry(
+            id=uuid.uuid4(),
+            plan_id=plan.id,
+            company_id=cid,
+            employee_id=peer.id,
+            shift_date=future_d1,
+            shift_type=ShiftType.EVENING,
+            shift_id=shift_eve.id,
+            approval_status=EntryApprovalStatus.APPROVED,
+            is_published_active=True,
+        )
+        db.add_all([hr_entry, peer_entry])
+        await db.flush()
+        hr_entry_id = hr_entry.id
+        peer_entry_id = peer_entry.id
 
         open_assign = EmployeeShiftAssignment(
             id=uuid.uuid4(),
@@ -474,3 +464,100 @@ async def test_termination_and_deactivation_trigger_cleanup_while_preserving_att
             # Attendance history is NEVER deleted or altered
             att = await db.get(Attendance, fx["hist_att_id"])
             assert att is not None and att.status == "Present", f"{label} attendance history altered"
+
+
+@pytest.mark.asyncio
+async def test_shift_plan_orm_full_lifecycle_without_sql_casts():
+    """Verify real SQLAlchemy ORM inserts, queries, and updates across ALL ShiftPlan ENUM values
+    (creation, approval, publishing, assignment, rotation, cancellation, locking, archiving).
+    """
+    fx = await _seed_employee_with_future_rosters()
+    today = date.today()
+    d_new = today + timedelta(days=20)
+
+    async with AsyncSessionLocal() as db:
+        ai_plan = ShiftPlan(
+            id=uuid.uuid4(),
+            company_id=fx["company_id"],
+            department="Human Resources",
+            plan_type="WEEKLY",
+            period_start=d_new,
+            period_end=d_new + timedelta(days=6),
+            status=ShiftPlanStatus.DRAFT,
+            source=ShiftPlanSource.AI,
+        )
+        db.add(ai_plan)
+        await db.flush()
+
+        entry = ShiftPlanEntry(
+            id=uuid.uuid4(),
+            plan_id=ai_plan.id,
+            company_id=fx["company_id"],
+            employee_id=fx["hr_emp"],
+            shift_date=d_new,
+            shift_type=ShiftType.MORNING,
+            approval_status=EntryApprovalStatus.PENDING,
+            is_published_active=False,
+        )
+        db.add(entry)
+        await db.commit()
+        ai_plan_id = ai_plan.id
+        entry_id = entry.id
+
+    for next_status in (
+        ShiftPlanStatus.SUBMITTED,
+        ShiftPlanStatus.APPROVED,
+        ShiftPlanStatus.PUBLISHED,
+        ShiftPlanStatus.REVISED,
+        ShiftPlanStatus.LOCKED,
+        ShiftPlanStatus.ARCHIVED,
+    ):
+        async with AsyncSessionLocal() as db:
+            p = await db.get(ShiftPlan, ai_plan_id)
+            assert p is not None
+            p.status = next_status
+            if next_status == ShiftPlanStatus.PUBLISHED:
+                e = await db.get(ShiftPlanEntry, entry_id)
+                assert e is not None
+                e.approval_status = EntryApprovalStatus.APPROVED
+                e.shift_type = ShiftType.LEAVE
+                e.is_published_active = True
+            elif next_status == ShiftPlanStatus.ARCHIVED:
+                e = await db.get(ShiftPlanEntry, entry_id)
+                assert e is not None
+                e.approval_status = EntryApprovalStatus.REJECTED
+                e.is_published_active = False
+                e.cancelled_at = datetime.now(timezone.utc)
+            await db.commit()
+
+        async with AsyncSessionLocal() as db:
+            p_check = (
+                await db.execute(
+                    select(ShiftPlan).where(
+                        ShiftPlan.id == ai_plan_id,
+                        ShiftPlan.status == next_status,
+                        ShiftPlan.source == ShiftPlanSource.AI,
+                    )
+                )
+            ).scalar_one()
+            assert p_check.status == next_status
+            assert p_check.source == ShiftPlanSource.AI
+
+    async with AsyncSessionLocal() as db:
+        e_final = (
+            await db.execute(
+                select(ShiftPlanEntry).where(
+                    ShiftPlanEntry.id == entry_id,
+                    ShiftPlanEntry.shift_type == ShiftType.LEAVE,
+                    ShiftPlanEntry.approval_status == EntryApprovalStatus.REJECTED,
+                )
+            )
+        ).scalar_one()
+        assert e_final.shift_type == ShiftType.LEAVE
+        assert e_final.approval_status == EntryApprovalStatus.REJECTED
+        assert e_final.cancelled_at is not None
+
+        assert await db.get(EmployeeShiftAssignment, fx["open_assign_id"]) is not None
+        assert await db.get(ShiftRotationAssignment, fx["rotation_id"]) is not None
+        hist_att = await db.get(Attendance, fx["hist_att_id"])
+        assert hist_att is not None and hist_att.status == "Present"
