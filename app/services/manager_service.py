@@ -634,9 +634,18 @@ class ManagerService:
             manager = await self.repo.get_by_id_raw(manager_uuid)
             if not manager or manager.is_deleted:
                 raise AppException(message="Manager not found.", status_code=status.HTTP_404_NOT_FOUND)
+            orig_emails = list(
+                {
+                    e.strip().lower()
+                    for e in (manager.personal_email, manager.company_email)
+                    if isinstance(e, str) and e.strip()
+                }
+            )
+            linked_user_id = manager.user_id
+            manager_company_id = manager.company_id
             manager.is_active = False
             await self.repo.soft_delete(manager_uuid, deleted_by=admin_id)
-            from sqlalchemy import update as sa_update
+            from sqlalchemy import func, select, update as sa_update
             from app.models.employee import Employee
             await self.session.execute(
                 sa_update(Employee).where(
@@ -647,20 +656,49 @@ class ManagerService:
                     deleted_at=datetime.now(timezone.utc),
                 )
             )
-            if manager.user_id:
-                from app.models.user import User
-                await self.session.execute(
-                    sa_update(User).where(User.id == manager.user_id).values(
-                        is_active=False,
-                        is_deleted=True,
+            if linked_user_id or (manager_company_id and orig_emails):
+                from app.models.user import OFFICIAL_SUPER_ADMIN_EMAIL, User, UserRole
+                import uuid as py_uuid
+
+                user = None
+                if linked_user_id:
+                    user_res = await self.session.execute(
+                        select(User).where(User.id == linked_user_id)
                     )
-                )
-                await self.auth_repo.revoke_all_user_refresh_tokens(manager.user_id)
-                await redis_client.revoke_user_tokens(manager.user_id)
-                # Invalidate auth active cache
-                if manager.company_id:
-                    from app.middleware.auth import invalidate_auth_active_cache
-                    await invalidate_auth_active_cache(manager.user_id, manager.company_id)
+                    user = user_res.scalar_one_or_none()
+                elif manager_company_id and orig_emails:
+                    user_res = await self.session.execute(
+                        select(User).where(
+                            User.company_id == manager_company_id,
+                            func.lower(User.email).in_(orig_emails),
+                            (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                        )
+                    )
+                    user = user_res.scalars().first()
+
+                target_user_id = linked_user_id
+                if user:
+                    role_val = user.role.value if hasattr(user.role, "value") else str(user.role).lower()
+                    email_val = (user.email or "").strip().lower()
+                    if role_val != UserRole.SUPER_ADMIN.value and email_val != OFFICIAL_SUPER_ADMIN_EMAIL:
+                        if user.email and not user.email.startswith("del_"):
+                            user.email = f"del_{py_uuid.uuid4().hex[:8]}_{user.email}"[:255]
+                        user.phone = py_uuid.uuid4().hex[:10]
+                        user.is_active = False
+                        user.is_deleted = True
+                        user.account_status = "DEACTIVATED"
+                        user.token_version = (user.token_version or 0) + 1
+                        target_user_id = user.id
+                    else:
+                        target_user_id = None
+
+                if target_user_id:
+                    await self.auth_repo.revoke_all_user_refresh_tokens(target_user_id)
+                    await redis_client.revoke_user_tokens(target_user_id)
+                    # Invalidate auth active cache
+                    if manager_company_id:
+                        from app.middleware.auth import invalidate_auth_active_cache
+                        await invalidate_auth_active_cache(target_user_id, manager_company_id)
             await self.session.commit()
             logger.info("delete_manager: success | manager_id=%s", manager_uuid)
         except AppException:

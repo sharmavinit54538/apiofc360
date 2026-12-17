@@ -509,8 +509,8 @@ async def authorize_leave_review(
 
         assigned_exec, assigned_exec_user = await resolve_assigned_executive_for_hr_admin(session, emp)
 
-        # For already-reviewed requests (idempotent replay), allow the original reviewing Executive
-        # if they are still authorized or the current assigned Executive.
+        # For already-reviewed requests (idempotent replay), allow ONLY the original reviewing Executive.
+        # A newly reassigned Executive must not gain review authority over historical decisions.
         if leave.status != "PENDING":
             was_original_reviewer = (
                 leave.reviewed_by_id == reviewer_user_id
@@ -519,8 +519,7 @@ async def authorize_leave_review(
                     and leave.assigned_approver_id == reviewer_emp.id
                 )
             )
-            is_current_assigned = assigned_exec is not None and assigned_exec.id == reviewer_emp.id
-            if not (was_original_reviewer or is_current_assigned):
+            if not was_original_reviewer:
                 raise ForbiddenException(
                     "You are not authorized to review this HR Admin leave request."
                 )

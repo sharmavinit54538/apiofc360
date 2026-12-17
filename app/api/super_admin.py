@@ -10,7 +10,7 @@ from typing import Annotated, Any, Optional, Dict, List
 
 from fastapi import APIRouter, Depends, Query, HTTPException, Request, status, Body
 from pydantic import BeforeValidator, Field
-from sqlalchemy import func, or_, select, update, delete, text, cast, String
+from sqlalchemy import and_, exists, func, or_, select, update, delete, text, cast, String
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
@@ -25,8 +25,11 @@ from app.db.base import tenant_id_ctx
 from app.db.database import get_db_session
 from app.models.company import Company
 from app.models.employee import Employee
+from app.models.manager import Manager
 from app.models.public_engagement import ContactLead, Feedback
-from app.models.user import OFFICIAL_SUPER_ADMIN_EMAIL, User, UserRole
+from app.models.user import OFFICIAL_SUPER_ADMIN_EMAIL, User, UserAccountStatus, UserRole
+from app.repositories.employee_repository import EmployeeRepository
+from app.repositories.manager_repository import ManagerRepository
 from app.models.audit_log import AuditLog, create_audit_entry
 from app.models.refresh_token import RefreshToken
 from app.models.subscription import Subscription
@@ -236,6 +239,71 @@ def active_employee_filter():
     ]
 
 
+def _non_deleted_user_filter():
+    """Return canonical SQLAlchemy filter conditions excluding deleted platform users.
+
+    Excludes:
+    - Soft-deleted users (User.is_deleted is True)
+    - Users with account_status == 'DELETED'
+    - Non-super-admin users whose only linked Employee or Manager profile(s) are soft-deleted
+      (prevents legacy orphaned deletions from appearing in user lists and KPI counts)
+    """
+    has_deleted_employee = exists(
+        select(1).where(
+            Employee.user_id == User.id,
+            Employee.is_deleted.is_(True),
+        )
+    )
+    has_live_employee = exists(
+        select(1).where(
+            Employee.user_id == User.id,
+            (Employee.is_deleted.is_(False) | Employee.is_deleted.is_(None)),
+        )
+    )
+    has_deleted_manager = exists(
+        select(1).where(
+            Manager.user_id == User.id,
+            Manager.is_deleted.is_(True),
+        )
+    )
+    has_live_manager = exists(
+        select(1).where(
+            Manager.user_id == User.id,
+            (Manager.is_deleted.is_(False) | Manager.is_deleted.is_(None)),
+        )
+    )
+    is_super_admin_role = cast(User.role, String).in_(["super_admin", "SUPER_ADMIN"])
+
+    return [
+        (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+        func.upper(func.coalesce(User.account_status, "")) != "DELETED",
+        or_(
+            is_super_admin_role,
+            ~and_(has_deleted_employee, ~has_live_employee),
+        ),
+        or_(
+            is_super_admin_role,
+            ~and_(has_deleted_manager, ~has_live_manager, ~has_live_employee),
+        ),
+    ]
+
+
+async def _is_user_effectively_deleted(db: AsyncSession, user: User) -> bool:
+    """Check whether a User row is deleted directly or orphaned behind deleted profiles."""
+    if bool(getattr(user, "is_deleted", False)):
+        return True
+    if str(getattr(user, "account_status", "") or "").upper() == "DELETED":
+        return True
+    if _is_platform_owner(user):
+        return False
+    live_id = (
+        await db.execute(
+            select(User.id).where(User.id == user.id, *_non_deleted_user_filter())
+        )
+    ).scalar_one_or_none()
+    return live_id is None
+
+
 # ─── 1. Dashboard & Statistics ───────────────────────────────────────
 
 @router.get("/statistics")
@@ -257,11 +325,11 @@ async def get_super_admin_statistics(db: AsyncSession = Depends(get_db_session))
             )
         ).scalar() or 0
 
+        non_deleted_users = _non_deleted_user_filter()
+
         total_users = (
             await db.execute(
-                select(func.count(User.id)).where(
-                    (User.is_deleted.is_(False) | User.is_deleted.is_(None))
-                )
+                select(func.count(User.id)).where(*non_deleted_users)
             )
         ).scalar() or 0
 
@@ -269,7 +337,7 @@ async def get_super_admin_statistics(db: AsyncSession = Depends(get_db_session))
             await db.execute(
                 select(func.count(User.id)).where(
                     cast(User.role, String).in_(["hr_admin", "admin", "hr_manager", "company_admin", "ADMIN"]),
-                    (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                    *non_deleted_users,
                 )
             )
         ).scalar() or 0
@@ -278,7 +346,7 @@ async def get_super_admin_statistics(db: AsyncSession = Depends(get_db_session))
             await db.execute(
                 select(func.count(User.id)).where(
                     cast(User.role, String).in_(["employee", "EMPLOYEE", "intern"]),
-                    (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                    *non_deleted_users,
                 )
             )
         ).scalar() or 0
@@ -287,7 +355,7 @@ async def get_super_admin_statistics(db: AsyncSession = Depends(get_db_session))
             await db.execute(
                 select(func.count(User.id)).where(
                     cast(User.role, String).in_(["manager", "MANAGER"]),
-                    (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                    *non_deleted_users,
                 )
             )
         ).scalar() or 0
@@ -296,7 +364,7 @@ async def get_super_admin_statistics(db: AsyncSession = Depends(get_db_session))
             await db.execute(
                 select(func.count(User.id)).where(
                     cast(User.role, String).in_(["ceo", "cto", "cfo", "coo", "cmo", "clo", "ciso", "cio", "CEO", "CTO", "CFO", "COO", "CMO", "CLO", "CISO", "CIO", "executive"]),
-                    (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                    *non_deleted_users,
                 )
             )
         ).scalar() or 0
@@ -305,7 +373,7 @@ async def get_super_admin_statistics(db: AsyncSession = Depends(get_db_session))
             await db.execute(
                 select(func.count(User.id)).where(
                     cast(User.role, String).in_(["it_admin", "ciso", "cio", "cto", "CTO", "CIO", "CISO"]),
-                    (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                    *non_deleted_users,
                 )
             )
         ).scalar() or 0
@@ -314,7 +382,7 @@ async def get_super_admin_statistics(db: AsyncSession = Depends(get_db_session))
             await db.execute(
                 select(func.count(User.id)).where(
                     cast(User.role, String).in_(["super_admin", "SUPER_ADMIN"]),
-                    (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                    *non_deleted_users,
                 )
             )
         ).scalar() or 0
@@ -323,7 +391,7 @@ async def get_super_admin_statistics(db: AsyncSession = Depends(get_db_session))
             await db.execute(
                 select(func.count(User.id)).where(
                     User.is_active == True,
-                    (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                    *non_deleted_users,
                 )
             )
         ).scalar() or 0
@@ -367,12 +435,25 @@ async def get_super_admin_statistics(db: AsyncSession = Depends(get_db_session))
             # Login and token creation (including refresh rotation) are recorded
             # activity, not estimates from account-enabled flags.
             from sqlalchemy import union
+            non_deleted_ids = select(User.id).where(*non_deleted_users)
             activity = union(
-                select(User.id.label("user_id")).where(User.last_login_at >= since, User.last_login_at <= now),
-                select(RefreshToken.user_id.label("user_id")).where(RefreshToken.created_at >= since, RefreshToken.created_at <= now),
+                select(User.id.label("user_id")).where(
+                    User.last_login_at >= since,
+                    User.last_login_at <= now,
+                    *non_deleted_users,
+                ),
+                select(RefreshToken.user_id.label("user_id")).where(
+                    RefreshToken.created_at >= since,
+                    RefreshToken.created_at <= now,
+                    RefreshToken.user_id.in_(non_deleted_ids),
+                ),
                 select(AuditLog.user_id.label("user_id")).where(
-                    AuditLog.user_id.is_not(None), AuditLog.created_at >= since, AuditLog.created_at <= now,
-                    ~AuditLog.action.ilike("%fail%"), ~AuditLog.action.ilike("%denied%"),
+                    AuditLog.user_id.is_not(None),
+                    AuditLog.user_id.in_(non_deleted_ids),
+                    AuditLog.created_at >= since,
+                    AuditLog.created_at <= now,
+                    ~AuditLog.action.ilike("%fail%"),
+                    ~AuditLog.action.ilike("%denied%"),
                     ~AuditLog.action.ilike("%blocked%"),
                 ),
             ).subquery()
@@ -488,7 +569,7 @@ async def get_super_admin_organizations(
             hr_matching_comp_ids_query = select(User.company_id).where(
                 User.company_id.is_not(None),
                 User.role == UserRole.HR_ADMIN,
-                (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                *_non_deleted_user_filter(),
                 or_(
                     func.lower(User.name).ilike(term),
                     func.lower(User.email).ilike(term),
@@ -537,7 +618,7 @@ async def get_super_admin_organizations(
                 .where(
                     User.company_id.in_(company_ids),
                     User.role == UserRole.HR_ADMIN,
-                    (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                    *_non_deleted_user_filter(),
                 )
                 .order_by(User.created_at.asc())
             )
@@ -551,7 +632,7 @@ async def get_super_admin_organizations(
                 select(User.company_id, func.count(User.id))
                 .where(
                     User.company_id.in_(company_ids),
-                    (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                    *_non_deleted_user_filter(),
                 )
                 .group_by(User.company_id)
             )
@@ -726,7 +807,12 @@ async def create_super_admin_organization(
         hr_admin_user: Optional[User] = None
         if hr_admin_email:
             existing_user = (
-                await db.execute(select(User).where(User.email == hr_admin_email))
+                await db.execute(
+                    select(User).where(
+                        User.email == hr_admin_email,
+                        *_non_deleted_user_filter(),
+                    )
+                )
             ).scalars().first()
 
             if existing_user:
@@ -841,7 +927,7 @@ async def get_super_admin_organization_detail(
     users_res = await db.execute(
         select(User).where(
             User.company_id == company.id,
-            (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+            *_non_deleted_user_filter(),
         ).order_by(User.created_at.asc())
     )
     users = users_res.scalars().all()
@@ -988,7 +1074,7 @@ async def update_super_admin_organization(
                 select(User).where(
                     User.company_id == company.id,
                     User.role == UserRole.HR_ADMIN,
-                    (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                    *_non_deleted_user_filter(),
                 )
             )
         ).scalars().first()
@@ -1010,7 +1096,12 @@ async def update_super_admin_organization(
         elif hr_admin_email:
             # Check if user already exists
             existing_user = (
-                await db.execute(select(User).where(User.email == hr_admin_email))
+                await db.execute(
+                    select(User).where(
+                        User.email == hr_admin_email,
+                        *_non_deleted_user_filter(),
+                    )
+                )
             ).scalars().first()
             if existing_user:
                 _reject_platform_owner_mutation(existing_user)
@@ -1080,7 +1171,12 @@ async def delete_super_admin_organization(
     flag_modified(company, "company_profile")
 
     await db.execute(
-        update(User).where(User.company_id == company.id).values(is_active=False)
+        update(User)
+        .where(
+            User.company_id == company.id,
+            *_non_deleted_user_filter(),
+        )
+        .values(is_active=False)
     )
 
     sub = (
@@ -1312,7 +1408,7 @@ async def super_admin_org_access_reactivate(
         )
     )
     
-    # Reactivate only users NOT individually deactivated
+    # Reactivate only non-deleted users NOT individually deactivated
     await db.execute(
         update(User)
         .where(
@@ -1320,6 +1416,7 @@ async def super_admin_org_access_reactivate(
                 User.company_id == company.id,
                 User.is_active == False,
                 ~User.id.in_(individually_deactivated_subq),
+                *_non_deleted_user_filter(),
             )
         )
         .values(is_active=True, updated_at=datetime.now(timezone.utc))
@@ -1356,7 +1453,7 @@ async def get_super_admin_users(
     """Get platform users across all organizations with role, status, and company details."""
     try:
         stmt = select(User).options(selectinload(User.company)).where(
-            (User.is_deleted.is_(False) | User.is_deleted.is_(None))
+            *_non_deleted_user_filter()
         )
 
         if isinstance(role, str) and role.strip() and role.strip().upper() != "ALL":
@@ -1438,7 +1535,7 @@ async def get_super_admin_user_detail(
         raise HTTPException(status_code=404, detail="Invalid user ID.")
 
     user = await db.get(User, u_uuid)
-    if not user or user.is_deleted:
+    if not user or await _is_user_effectively_deleted(db, user):
         raise HTTPException(status_code=404, detail="User not found.")
 
     return {
@@ -1484,7 +1581,14 @@ async def create_super_admin_user(
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail="Invalid company assignment.") from exc
 
-    existing = (await db.execute(select(User).where(User.email == email))).scalars().first()
+    existing = (
+        await db.execute(
+            select(User).where(
+                User.email == email,
+                *_non_deleted_user_filter(),
+            )
+        )
+    ).scalars().first()
     if existing:
         raise HTTPException(status_code=400, detail=f"User with email '{email}' already exists.")
 
@@ -1549,7 +1653,7 @@ async def update_super_admin_user(
         raise HTTPException(status_code=404, detail="Invalid user ID.")
 
     user = await db.get(User, u_uuid)
-    if not user or user.is_deleted:
+    if not user or await _is_user_effectively_deleted(db, user):
         raise HTTPException(status_code=404, detail="User not found.")
     _reject_platform_owner_mutation(user)
 
@@ -1593,31 +1697,116 @@ async def delete_super_admin_user(
     user_id: str,
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    """Soft-delete user in PostgreSQL."""
+    """Soft-delete user, linked employee/manager profiles, and revoke active sessions."""
     try:
         u_uuid = uuid.UUID(user_id)
     except Exception:
         raise HTTPException(status_code=404, detail="Invalid user ID.")
 
     user = await db.get(User, u_uuid)
-    if not user:
+    if not user or bool(getattr(user, "is_deleted", False)):
         raise HTTPException(status_code=404, detail="User not found.")
     _reject_platform_owner_mutation(user)
 
+    original_email = (user.email or "").strip()
+    original_email_lower = original_email.lower()
+    original_name = user.name
+    original_company_id = user.company_id
+    now = datetime.now(timezone.utc)
+
+    # Soft-delete linked Employee profile(s) (by user_id or same-company email)
+    emp_match = Employee.user_id == user.id
+    if original_company_id is not None and original_email_lower:
+        emp_match = or_(
+            emp_match,
+            and_(
+                Employee.company_id == original_company_id,
+                or_(
+                    func.lower(Employee.personal_email) == original_email_lower,
+                    func.lower(Employee.company_email) == original_email_lower,
+                ),
+            ),
+        )
+    linked_employees = (
+        await db.execute(
+            select(Employee).where(
+                emp_match,
+                (Employee.is_deleted.is_(False) | Employee.is_deleted.is_(None)),
+            )
+        )
+    ).scalars().all()
+    emp_repo = EmployeeRepository(db)
+    for emp in linked_employees:
+        await emp_repo.soft_delete(emp.id, company_id=emp.company_id)
+
+    # Soft-delete linked Manager profile(s) (by user_id or same-company email)
+    mgr_match = Manager.user_id == user.id
+    if original_company_id is not None and original_email_lower:
+        mgr_match = or_(
+            mgr_match,
+            and_(
+                Manager.company_id == original_company_id,
+                or_(
+                    func.lower(Manager.personal_email) == original_email_lower,
+                    func.lower(Manager.company_email) == original_email_lower,
+                ),
+            ),
+        )
+    linked_managers = (
+        await db.execute(
+            select(Manager).where(
+                mgr_match,
+                (Manager.is_deleted.is_(False) | Manager.is_deleted.is_(None)),
+            )
+        )
+    ).scalars().all()
+    mgr_repo = ManagerRepository(db)
+    for mgr in linked_managers:
+        await mgr_repo.soft_delete(mgr.id, company_id=mgr.company_id)
+        await db.execute(
+            update(Manager)
+            .where(Manager.id == mgr.id)
+            .values(status="DELETED", updated_at=now)
+        )
+
+    # Release unique email/phone identifiers so the account can be re-created later
+    if original_email and not original_email.startswith("del_"):
+        user.email = f"del_{uuid.uuid4().hex[:8]}_{original_email}"[:255]
+    user.phone = uuid.uuid4().hex[:10]
     user.is_deleted = True
     user.is_active = False
-    user.updated_at = datetime.now(timezone.utc)
+    user.account_status = UserAccountStatus.DEACTIVATED.value
+    user.token_version = (user.token_version or 0) + 1
+    user.updated_at = now
+
+    await db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user.id, RefreshToken.revoked == False)  # noqa: E712
+        .values(revoked=True, revoked_at=now)
+    )
     await db.commit()
+
+    # Best-effort external token/cache revocation after DB commit
+    try:
+        await redis_client.revoke_user_tokens(user.id)
+    except Exception as exc:
+        logger.warning("Failed to revoke Redis tokens for deleted user %s: %s", user_id, exc)
+    if original_company_id:
+        try:
+            from app.middleware.auth import invalidate_auth_active_cache
+            await invalidate_auth_active_cache(user.id, original_company_id)
+        except Exception as exc:
+            logger.warning("Failed to invalidate auth cache for deleted user %s: %s", user_id, exc)
 
     await record_super_admin_audit(
         db,
         action="SUPER_ADMIN_DELETE_USER",
-        details=f"Soft-deleted user '{user.email}' ({user_id}).",
-        company_id=user.company_id,
+        details=f"Soft-deleted user '{original_email}' ({user_id}).",
+        company_id=original_company_id,
         user_id=user.id,
     )
 
-    return {"success": True, "message": f"User '{user.name}' has been deleted."}
+    return {"success": True, "message": f"User '{original_name}' has been deleted."}
 
 
 @router.post("/users/{user_id}/activate")
@@ -1632,7 +1821,7 @@ async def activate_super_admin_user(
         raise HTTPException(status_code=404, detail="Invalid user ID.")
 
     user = await db.get(User, u_uuid)
-    if not user:
+    if not user or await _is_user_effectively_deleted(db, user):
         raise HTTPException(status_code=404, detail="User not found.")
     _reject_platform_owner_mutation(user)
 
@@ -1662,7 +1851,7 @@ async def deactivate_super_admin_user(
         raise HTTPException(status_code=404, detail="Invalid user ID.")
 
     user = await db.get(User, u_uuid)
-    if not user:
+    if not user or await _is_user_effectively_deleted(db, user):
         raise HTTPException(status_code=404, detail="User not found.")
     _reject_platform_owner_mutation(user)
 
@@ -1692,7 +1881,7 @@ async def toggle_super_admin_user_status(
         raise HTTPException(status_code=404, detail="Invalid user ID.")
 
     user = await db.get(User, u_uuid)
-    if not user:
+    if not user or await _is_user_effectively_deleted(db, user):
         raise HTTPException(status_code=404, detail="User not found.")
     _reject_platform_owner_mutation(user)
 
@@ -1723,7 +1912,7 @@ async def reset_super_admin_user_password(
         raise HTTPException(status_code=404, detail="Invalid user ID.")
 
     user = await db.get(User, u_uuid)
-    if not user:
+    if not user or await _is_user_effectively_deleted(db, user):
         raise HTTPException(status_code=404, detail="User not found.")
     _reject_platform_owner_mutation(user)
     raise HTTPException(

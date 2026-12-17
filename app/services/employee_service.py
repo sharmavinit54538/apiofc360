@@ -1834,33 +1834,59 @@ class EmployeeService:
                 executive_employee=employee,
                 actor_user_id=admin_id,
             )
+            orig_emails = list(
+                {
+                    e.strip().lower()
+                    for e in (employee.personal_email, employee.company_email)
+                    if isinstance(e, str) and e.strip()
+                }
+            )
+            linked_user_id = employee.user_id
             await self.repo.soft_delete(employee_uuid, deleted_by=admin_id)
-            if employee.user_id:
-                from app.models.user import User
-                from sqlalchemy import select
+            if linked_user_id or orig_emails:
+                from app.models.user import OFFICIAL_SUPER_ADMIN_EMAIL, User, UserRole
+                from sqlalchemy import func, select
                 import uuid as py_uuid
 
-                user_res = await self.session.execute(
-                    select(User).where(User.id == employee.user_id)
-                )
-                user = user_res.scalar_one_or_none()
-                if user:
-                    new_user_email = f"del_{py_uuid.uuid4().hex[:8]}_{user.email}"
-                    if len(new_user_email) > 255:
-                        new_user_email = new_user_email[:255]
-                    new_user_phone = py_uuid.uuid4().hex[:10]
-                    user.is_active = False
-                    user.account_status = "DEACTIVATED"
-                    user.is_deleted = True
-                    user.email = new_user_email
-                    user.phone = new_user_phone
+                user = None
+                if linked_user_id:
+                    user_res = await self.session.execute(
+                        select(User).where(User.id == linked_user_id)
+                    )
+                    user = user_res.scalar_one_or_none()
+                elif orig_emails:
+                    user_res = await self.session.execute(
+                        select(User).where(
+                            User.company_id == company_id,
+                            func.lower(User.email).in_(orig_emails),
+                            (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                        )
+                    )
+                    user = user_res.scalars().first()
 
-                await self.auth_repo.revoke_all_user_refresh_tokens(employee.user_id)
-                await redis_client.revoke_user_tokens(employee.user_id)
-                # Invalidate auth active cache
-                if employee.company_id:
-                    from app.middleware.auth import invalidate_auth_active_cache
-                    await invalidate_auth_active_cache(employee.user_id, employee.company_id)
+                target_user_id = linked_user_id
+                if user:
+                    role_val = user.role.value if hasattr(user.role, "value") else str(user.role).lower()
+                    email_val = (user.email or "").strip().lower()
+                    if role_val != UserRole.SUPER_ADMIN.value and email_val != OFFICIAL_SUPER_ADMIN_EMAIL:
+                        if user.email and not user.email.startswith("del_"):
+                            user.email = f"del_{py_uuid.uuid4().hex[:8]}_{user.email}"[:255]
+                        user.phone = py_uuid.uuid4().hex[:10]
+                        user.is_active = False
+                        user.account_status = "DEACTIVATED"
+                        user.is_deleted = True
+                        user.token_version = (user.token_version or 0) + 1
+                        target_user_id = user.id
+                    else:
+                        target_user_id = None
+
+                if target_user_id:
+                    await self.auth_repo.revoke_all_user_refresh_tokens(target_user_id)
+                    await redis_client.revoke_user_tokens(target_user_id)
+                    # Invalidate auth active cache
+                    if employee.company_id:
+                        from app.middleware.auth import invalidate_auth_active_cache
+                        await invalidate_auth_active_cache(target_user_id, employee.company_id)
             await self.session.commit()
             if exec_deact_notifs:
                 await dispatch_leave_notifications(self.session, exec_deact_notifs)
