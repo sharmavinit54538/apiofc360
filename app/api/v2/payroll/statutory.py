@@ -279,17 +279,26 @@ async def generate_statutory_report(
 
 
 # 5. GET /api/v2/payroll/statutory/summary
-@router.get("/statutory/summary", summary="Get statutory liability summary for a period")
+@router.get("/statutory/summary", summary="Get statutory liability summary for a period (or active period if omitted)")
 async def get_statutory_summary(
-    periodId: uuid.UUID = Query(..., description="Payroll period UUID"),
-    component: Optional[str] = Query(None, description="PF, ESI, PT, TDS or ALL"),
+    periodId: Optional[str] = Query(None, description="Optional payroll period UUID; resolves active/latest period if omitted"),
+    component: Optional[str] = Query(None, description="PF, ESI, PT, TDS, LWF or ALL"),
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
     c_uuid = _require_tenant_id(claims)
+    parsed_period_id: Optional[uuid.UUID] = None
+    if periodId is not None and str(periodId).strip():
+        try:
+            parsed_period_id = uuid.UUID(str(periodId).strip())
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"code": "INVALID_PERIOD_UUID", "field": "periodId", "message": "periodId must be a valid UUID."},
+            ) from exc
     summary = await StatutoryService.get_summary(
-        session=db, period_id=periodId, component=component, company_id=c_uuid
+        session=db, period_id=parsed_period_id, component=component, company_id=c_uuid
     )
     return _ok(summary, "Statutory summary retrieved successfully")
 
@@ -862,6 +871,7 @@ async def download_statutory_report_v2(
 
 
 @router.get("/statutory/returns/pt", summary="Generate state/municipality PT return (draft export only)")
+@router.get("/statutory/pt-statement", include_in_schema=False)
 async def export_pt_state_return(
     period_id: uuid.UUID = Query(...),
     state: Optional[str] = Query(None),
@@ -901,6 +911,7 @@ async def export_lwf_state_return(
 
 
 @router.get("/statutory/returns/tds-quarterly", summary="Generate FY-aware Form 24Q (<=FY25-26) or Form 138 (>=FY26-27)")
+@router.get("/statutory/form-24q", include_in_schema=False)
 async def export_tds_quarterly_return(
     period_id: uuid.UUID = Query(...),
     quarter: Optional[int] = Query(None),

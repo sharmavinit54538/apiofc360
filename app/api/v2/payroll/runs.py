@@ -245,6 +245,20 @@ async def create_run_v2(
     return resp
 
 
+@router.get("/runs/current", summary="Resolve current active payroll run safely (returns null if none)")
+async def get_current_run_v2(
+    periodId: Optional[uuid.UUID] = Query(None),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_READ)
+    c_uuid = _optional_claims_company(claims)
+    run = await PayrollRunService.get_current_run(db, company_id=c_uuid, period_id=periodId)
+    if run is None:
+        return _ok(None, "No active payroll run found.")
+    return _ok(_run_dict(run), "Current payroll run retrieved successfully")
+
+
 @router.get("/runs/{runId}", summary="Get payroll run details")
 async def get_run_v2(
     runId: uuid.UUID,
@@ -286,6 +300,29 @@ async def cancel_run_v2(
         reason=payload.reason if payload else None,
     )
     return _ok(_run_dict(run), "Payroll run cancelled successfully")
+
+
+class PayrollRunReverseRequest(BaseModel):
+    reason: str = Field(..., min_length=5, max_length=500)
+
+
+@router.post("/runs/{runId}/reverse", summary="Controlled reversal of a finalized/locked payroll run before payment")
+async def reverse_run_v2(
+    runId: uuid.UUID,
+    payload: PayrollRunReverseRequest,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_FINALIZE, PAYROLL_APPROVE)
+    run = await PayrollRunService.reverse_run(
+        db,
+        run_id=runId,
+        reason=payload.reason,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+        company_id=_optional_claims_company(claims),
+    )
+    return _ok(_run_dict(run), "Payroll run reversed with audit and accounting entries")
 
 
 # 1c. GET /api/v2/payroll/runs/{runId}/status - Live payroll run status

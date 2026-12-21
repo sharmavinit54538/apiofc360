@@ -107,6 +107,13 @@ class StatutoryComplianceConfig(Base):
 
     # Governance & Compliance
     payroll_maker_checker_enforced: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    cash_payment_warning_threshold_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1000000, server_default=text("1000000"))
+    rounding_policy: Mapped[str] = mapped_column(String(30), nullable=False, default="HALF_UP", server_default=text("'HALF_UP'"))
+    hourly_salary_basis: Mapped[str] = mapped_column(String(40), nullable=False, default="MONTHLY_DIV_240", server_default=text("'MONTHLY_DIV_240'"))
+    allow_reopen_finalized_payroll: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    payment_approval_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    overtime_weekend_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    overtime_holiday_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
 
     # CA Validation flags (set true when formula/rate needs CA/payroll expert validation)
     needs_ca_validation_pf_rates: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
@@ -193,6 +200,7 @@ class SalaryStructure(Base):
     special_allowance_monthly: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=0)
     other_allowances: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # {"Meal Allowance": 1500}
     annual_bonus: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=0)
+    ctc_calculation_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="LEGACY_GROSS_EQUIVALENT", server_default=text("'LEGACY_GROSS_EQUIVALENT'"))
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="INR", server_default=text("'INR'"))
     fx_rate_to_inr: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False, default=Decimal("1"), server_default=text("1"))
 
@@ -613,6 +621,8 @@ class PayrollAuditLog(Base):
     old_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
     new_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
     reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    request_correlation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    result: Mapped[str | None] = mapped_column(String(32), nullable=True)
     extra_data: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 

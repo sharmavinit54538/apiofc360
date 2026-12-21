@@ -294,6 +294,14 @@ class Compensation(Base):
     special_allowance_monthly_paise: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default=text("0")
     )
+    ctc_calculation_mode: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="LEGACY_GROSS_EQUIVALENT", server_default=text("'LEGACY_GROSS_EQUIVALENT'")
+    )
+    annual_gross_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    employer_cost_annual_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    employer_pf_monthly_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    employer_esi_monthly_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    employer_gratuity_monthly_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="INR", server_default=text("'INR'"))
     fx_rate_to_inr: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False, default=Decimal("1"), server_default=text("1"))
 
@@ -399,6 +407,16 @@ class VariableInput(Base):
         Index("ix_variable_inputs_type", "type"),
         # Matches the deployed P-12 index used by run calculation and approval.
         Index("ix_variable_inputs_company_period_status", "company_id", "period_id", "status"),
+        Index(
+            "uq_variable_input_company_source",
+            "company_id",
+            "period_id",
+            "employee_id",
+            "type",
+            "source_reference",
+            unique=True,
+            postgresql_where=text("source_reference IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -439,6 +457,13 @@ class VariableInput(Base):
 
     is_locked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     source: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    source_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    pay_component_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("pay_components.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    effective_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 
     approved_by: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
@@ -508,10 +533,10 @@ class PaymentBatch(Base):
     batch_number: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     operation_key: Mapped[str] = mapped_column(String(100), nullable=False, default="INITIAL", server_default=text("'INITIAL'"))
     request_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    source_account_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    source_account_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     payment_mode: Mapped[str] = mapped_column(
         String(30), nullable=False, default="NEFT", server_default=text("'NEFT'")
-    )  # NEFT | RTGS | IMPS | UPI
+    )  # NEFT | RTGS | IMPS | CHEQUE | CASH (UPI disabled)
     currency: Mapped[str] = mapped_column(
         String(3), nullable=False, default="INR", server_default=text("'INR'")
     )
@@ -665,6 +690,9 @@ class PaymentBatchItem(Base):
     transaction_ref: Mapped[str | None] = mapped_column(String(100), nullable=True)
     payment_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
     utr_number: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    cheque_number: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    cheque_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    cash_voucher_number: Mapped[str | None] = mapped_column(String(80), nullable=True)
     payment_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reconciliation_status: Mapped[str] = mapped_column(
@@ -1414,3 +1442,196 @@ class PayoutWebhookEvent(Base):
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="PROCESSED", server_default=text("'PROCESSED'"))
     processing_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class CompensationReconciliationProposal(Base):
+    """Explicit approval-gated workflow to reconcile legacy Gross vs CTC-inclusive packages."""
+
+    __tablename__ = "compensation_reconciliation_proposals"
+    __table_args__ = (
+        Index("ix_comp_recon_company_status", "company_id", "status"),
+        Index("ix_comp_recon_employee", "employee_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False
+    )
+    employee_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="CASCADE"), nullable=False
+    )
+    compensation_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("compensations.id", ondelete="SET NULL"), nullable=True
+    )
+
+    current_stored_ctc_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    current_monthly_gross_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    current_employer_cost_annual_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    projected_total_cost_annual_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    proposed_ctc_annual_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    proposed_monthly_gross_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    proposed_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="CTC_INCLUSIVE")
+    strategy: Mapped[str] = mapped_column(String(40), nullable=False)  # RECLASSIFY_CTC_TO_TOTAL_COST | REBALANCE_GROSS_TO_FIT_CTC
+    effective_date: Mapped[date] = mapped_column(Date, nullable=False, default=date.today)
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="PENDING", server_default=text("'PENDING'"))
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+
+    created_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rejected_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rejection_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    applied_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    applied_compensation_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class PayrollChequePayment(Base):
+    """Cheque salary disbursement record with maker-checker approval and bank-scoped cheque uniqueness."""
+
+    __tablename__ = "payroll_cheque_payments"
+    __table_args__ = (
+        CheckConstraint("amount_paise > 0", name="ck_cheque_amount_positive"),
+        Index(
+            "uq_cheque_bank_number_active",
+            "company_id",
+            "company_bank_account_id",
+            "cheque_number",
+            unique=True,
+            postgresql_where=text("status NOT IN ('CANCELLED')"),
+        ),
+        Index(
+            "uq_cheque_idempotency",
+            "company_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+        Index("ix_cheque_company_run", "company_id", "payroll_run_id"),
+        Index("ix_cheque_company_emp", "company_id", "employee_id"),
+        Index("ix_cheque_company_status", "company_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False
+    )
+    employee_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="CASCADE"), nullable=False
+    )
+    payroll_run_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payroll_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    payslip_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payslips.id", ondelete="SET NULL"), nullable=True
+    )
+    batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payment_batches.id", ondelete="SET NULL"), nullable=True
+    )
+    batch_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payment_batch_items.id", ondelete="SET NULL"), nullable=True
+    )
+    company_bank_account_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("company_bank_accounts.id", ondelete="RESTRICT"), nullable=False
+    )
+
+    amount_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cheque_number: Mapped[str] = mapped_column(String(60), nullable=False)
+    cheque_date: Mapped[date] = mapped_column(Date, nullable=False)
+    issue_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    clearance_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    payment_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    bounce_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    remarks: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="DRAFT", server_default=text("'DRAFT'")
+    )  # DRAFT | PENDING_APPROVAL | APPROVED | ISSUED | CLEARED | BOUNCED | CANCELLED
+    idempotency_key: Mapped[str | None] = mapped_column(String(150), nullable=True)
+
+    created_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    issued_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    issued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cleared_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    cleared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    bounced_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    bounced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class PayrollCashPayment(Base):
+    """Cash voucher salary disbursement with acknowledgment, receipt attachment & configurable compliance warnings."""
+
+    __tablename__ = "payroll_cash_payments"
+    __table_args__ = (
+        CheckConstraint("amount_paise > 0", name="ck_cash_amount_positive"),
+        UniqueConstraint("company_id", "cash_voucher_number", name="uq_cash_company_voucher"),
+        Index(
+            "uq_cash_idempotency",
+            "company_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+        Index("ix_cash_company_run", "company_id", "payroll_run_id"),
+        Index("ix_cash_company_emp", "company_id", "employee_id"),
+        Index("ix_cash_company_status", "company_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False
+    )
+    employee_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("employees.id", ondelete="CASCADE"), nullable=False
+    )
+    payroll_run_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payroll_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    payslip_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payslips.id", ondelete="SET NULL"), nullable=True
+    )
+    batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payment_batches.id", ondelete="SET NULL"), nullable=True
+    )
+    batch_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("payment_batch_items.id", ondelete="SET NULL"), nullable=True
+    )
+
+    amount_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cash_voucher_number: Mapped[str] = mapped_column(String(80), nullable=False)
+    payment_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    paid_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    received_by: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    receipt_attachment: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    employee_acknowledgment: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    acknowledged_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reconciled_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    compliance_warnings: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    remarks: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="DRAFT", server_default=text("'DRAFT'")
+    )  # DRAFT | PENDING_APPROVAL | APPROVED | PAID | ACKNOWLEDGED | RECONCILED | CANCELLED
+    idempotency_key: Mapped[str | None] = mapped_column(String(150), nullable=True)
+
+    created_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())

@@ -174,6 +174,23 @@ class VariableInputService:
         if int(payload.amount_paise or 0) <= 0:
             raise HTTPException(status_code=422, detail="Variable input amount_paise must be positive.")
 
+        src_ref = getattr(payload, "source_reference", None)
+        if src_ref:
+            dup_ref = (
+                await session.execute(
+                    select(VariableInput.id).where(
+                        VariableInput.company_id == target_company_id,
+                        VariableInput.source_reference == src_ref.strip(),
+                        VariableInput.status != "CANCELLED",
+                    ).limit(1)
+                )
+            ).scalar_one_or_none()
+            if dup_ref is not None:
+                raise HTTPException(status_code=409, detail=f"Duplicate source_reference '{src_ref}' already exists.")
+
+        comp_id_raw = getattr(payload, "pay_component_id", None)
+        comp_uuid = uuid.UUID(str(comp_id_raw)) if comp_id_raw else None
+
         var_input = VariableInput(
             id=uuid.uuid4(),
             employee_id=emp_id,
@@ -184,6 +201,9 @@ class VariableInputService:
             units=payload.units,
             rate_per_unit_paise=payload.rate_per_unit_paise,
             description=payload.description,
+            source_reference=src_ref.strip() if src_ref else None,
+            pay_component_id=comp_uuid,
+            effective_date=getattr(payload, "effective_date", None),
             status="PENDING",
         )
         session.add(var_input)
@@ -313,6 +333,88 @@ class VariableInputService:
         await session.commit()
         await session.refresh(item)
         return item
+
+    @classmethod
+    async def update_input(
+        cls,
+        session: AsyncSession,
+        input_id: uuid.UUID,
+        company_id: uuid.UUID,
+        payload: dict[str, Any],
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+    ) -> VariableInput:
+        item = await cls.get_input(session, input_id, company_id)
+        if getattr(item, "is_locked", False):
+            raise HTTPException(status_code=409, detail="Locked variable inputs cannot be updated.")
+        if str(item.status or "").upper() == "CANCELLED":
+            raise HTTPException(status_code=409, detail="Cancelled variable inputs cannot be updated.")
+        await cls._assert_period_editable(session, item.period_id, company_id)
+
+        old_status = str(item.status or "").upper()
+        if "amount_paise" in payload and payload["amount_paise"] is not None:
+            if int(payload["amount_paise"]) <= 0:
+                raise HTTPException(status_code=422, detail="Variable input amount_paise must be positive.")
+            item.amount_paise = int(payload["amount_paise"])
+        if "type" in payload and payload["type"] is not None:
+            item.type = str(payload["type"]).lower().strip()
+        if "description" in payload and payload["description"] is not None:
+            item.description = str(payload["description"]).strip()
+        if "units" in payload:
+            item.units = payload["units"]
+        if "rate_per_unit_paise" in payload:
+            item.rate_per_unit_paise = payload["rate_per_unit_paise"]
+        if "effective_date" in payload:
+            item.effective_date = payload["effective_date"]
+        if old_status in ("APPROVED", "REJECTED"):
+            item.status = "PENDING"
+            item.approved_by = None
+            item.approved_at = None
+
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="VariableInput",
+            entity_id=item.id,
+            action="UPDATE",
+            company_id=item.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=old_status,
+            after_status=item.status,
+            reason="Updated variable input",
+        )
+        await session.commit()
+        await session.refresh(item)
+        return item
+
+    @classmethod
+    async def delete_input(
+        cls,
+        session: AsyncSession,
+        input_id: uuid.UUID,
+        company_id: uuid.UUID,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+    ) -> dict[str, str]:
+        item = await cls.get_input(session, input_id, company_id)
+        if getattr(item, "is_locked", False):
+            raise HTTPException(status_code=409, detail="Locked variable inputs cannot be deleted.")
+        await cls._assert_period_editable(session, item.period_id, company_id)
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="VariableInput",
+            entity_id=item.id,
+            action="DELETE",
+            company_id=item.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=item.status,
+            after_status="DELETED",
+            reason="Deleted eligible variable input",
+        )
+        await session.delete(item)
+        await session.commit()
+        return {"id": str(input_id), "status": "DELETED"}
 
     @classmethod
     async def preview_bulk_inputs(

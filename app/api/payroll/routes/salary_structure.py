@@ -64,6 +64,24 @@ async def _owned_employee(db: DB, employee_id: uuid.UUID, company_id: uuid.UUID)
         raise HTTPException(status_code=404, detail="Employee not found.")
 
 
+@router.get("/employees/{employee_id}/salary-structure/history", response_model=APIResponse[list[dict]], summary="Get salary structure version history for employee")
+async def get_employee_salary_structure_history(
+    employee_id: uuid.UUID,
+    claims: Claims,
+    db: DB,
+) -> APIResponse[list[dict]]:
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    company_id = _require_tenant_id(claims)
+    await _owned_employee(db, employee_id, company_id)
+    stmt = (
+        select(SalaryStructure)
+        .where(SalaryStructure.employee_id == employee_id, SalaryStructure.company_id == company_id)
+        .order_by(SalaryStructure.effective_from.desc(), SalaryStructure.created_at.desc())
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+    return success_response([_salary_dict(s) for s in rows], "Salary structure version history retrieved.")
+
+
 @router.get("/employees/{employee_id}/salary-structure", response_model=APIResponse[dict], summary="Get employee salary structure")
 async def get_employee_salary_structure(
     employee_id: uuid.UUID,
@@ -75,6 +93,13 @@ async def get_employee_salary_structure(
     await _owned_employee(db, employee_id, company_id)
     service = SalaryService(db)
     data = await service.get_by_employee(employee_id)
+    from app.services.payroll.compensation_service import CompensationService
+    try:
+        comp = await CompensationService.get_employee_compensation(db, employee_id=employee_id, company_id=company_id)
+        breakdown = await CompensationService.build_compensation_breakdown(db, comp=comp, company_id=company_id)
+        data = {**data, "ctc_breakdown": breakdown}
+    except HTTPException:
+        pass
     return success_response(data, "Salary structure retrieved.")
 
 

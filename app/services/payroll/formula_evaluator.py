@@ -98,6 +98,26 @@ class SafeFormulaEvaluator:
         return _eval_node(tree)
 
     @classmethod
+    def extract_variables(cls, expression: str) -> set[str]:
+        """Extract all lowercase variable identifiers referenced in a formula AST."""
+        if not expression or not expression.strip():
+            return set()
+        try:
+            tree = ast.parse(expression.strip(), mode="eval")
+        except SyntaxError as exc:
+            raise ValueError(f"Invalid formula syntax: {exc}") from exc
+        refs: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                ident = node.id.lower()
+                if ident not in ALLOWED_FUNCTIONS:
+                    refs.add(ident)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                if node.func.id.lower() not in ALLOWED_FUNCTIONS:
+                    raise ValueError(f"Disallowed function call: '{node.func.id}'")
+        return refs
+
+    @classmethod
     def evaluate_paise(cls, expression: str, context: Mapping[str, Any]) -> int:
         return round_paise(cls.evaluate_decimal(expression, context))
 

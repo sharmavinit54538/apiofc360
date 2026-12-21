@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import uuid
 from datetime import date
 from decimal import Decimal
 from typing import Any, Optional
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
@@ -91,6 +93,39 @@ def _comp_detail(c) -> dict[str, Any]:
     }
 
 
+# GET /api/v2/payroll/compensations/export (registered BEFORE /compensations/{employeeId})
+@router.get("/compensations/export", summary="Export active employee compensations as CSV")
+async def export_compensations_csv(
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    res = await CompensationService.list_compensations(session=db, company_id=c_uuid, page=1, limit=5000)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "employee_id", "ctc_calculation_mode", "annual_ctc_paise", "annual_gross_paise",
+        "monthly_gross_paise", "basic_monthly_paise", "hra_monthly_paise",
+        "special_allowance_monthly_paise", "employer_cost_annual_paise",
+        "discrepancy_detected", "effective_date", "status",
+    ])
+    for c in res["items"]:
+        bd = await CompensationService.build_compensation_breakdown(db, comp=c, company_id=c_uuid)
+        writer.writerow([
+            bd["employee_id"], bd["ctc_calculation_mode"], bd["annual_ctc_paise"],
+            bd["annual_gross_paise"], bd["monthly_gross_paise"], bd["basic_monthly_paise"],
+            bd["hra_monthly_paise"], bd["special_allowance_monthly_paise"],
+            bd["employer_cost_annual_paise"], bd["discrepancy_detected"],
+            bd["effective_date"], bd["status"],
+        ])
+    return Response(
+        content=buf.getvalue().encode("utf-8-sig"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="compensations_export.csv"'},
+    )
+
+
 # GET /api/v2/payroll/compensations/{employeeId}
 @router.get("/compensations/{employeeId}", summary="Get active compensation for an employee")
 async def get_employee_compensation(
@@ -99,8 +134,23 @@ async def get_employee_compensation(
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
-    comp = await CompensationService.get_employee_compensation(db, employee_id=employeeId, company_id=_require_tenant_id(claims))
-    return _ok(_comp_detail(comp), "Employee compensation retrieved successfully")
+    c_uuid = _require_tenant_id(claims)
+    comp = await CompensationService.get_employee_compensation(db, employee_id=employeeId, company_id=c_uuid)
+    breakdown = await CompensationService.build_compensation_breakdown(db, comp=comp, company_id=c_uuid)
+    return _ok(breakdown, "Employee compensation retrieved successfully")
+
+
+@router.get("/compensations/{employeeId}/history", summary="Get compensation history for an employee")
+async def get_employee_compensation_history(
+    employeeId: uuid.UUID,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    history = await CompensationService.get_compensation_history(db, employee_id=employeeId, company_id=c_uuid)
+    items = [await CompensationService.build_compensation_breakdown(db, comp=c, company_id=c_uuid) for c in history]
+    return _ok({"items": items, "total": len(items)}, "Compensation history retrieved successfully")
 
 
 class AssignCompensationRequest(BaseModel):
@@ -112,6 +162,7 @@ class AssignCompensationRequest(BaseModel):
     remarks: Optional[str] = None
     currency: Optional[str] = None
     fx_rate_to_inr: Optional[Decimal] = None
+    ctc_calculation_mode: Optional[str] = Field(default=None, description="LEGACY_GROSS_EQUIVALENT or CTC_INCLUSIVE")
 
 
 # PUT /api/v2/payroll/compensations/{employeeId}
@@ -123,10 +174,11 @@ async def update_employee_compensation(
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
     comp = await CompensationService.assign_or_update_compensation(
         session=db,
         employee_id=employeeId,
-        company_id=_require_tenant_id(claims),
+        company_id=c_uuid,
         ctc_annual_paise=payload.ctc_annual_paise,
         basic_monthly_paise=payload.basic_monthly_paise,
         hra_monthly_paise=payload.hra_monthly_paise,
@@ -135,8 +187,124 @@ async def update_employee_compensation(
         remarks=payload.remarks,
         currency=payload.currency,
         fx_rate_to_inr=payload.fx_rate_to_inr,
+        ctc_calculation_mode=payload.ctc_calculation_mode,
     )
-    return _ok(_comp_detail(comp), "Employee compensation updated successfully")
+    breakdown = await CompensationService.build_compensation_breakdown(db, comp=comp, company_id=c_uuid)
+    return _ok(breakdown, "Employee compensation updated successfully")
+
+
+class CtcReconciliationProposalCreateRequest(BaseModel):
+    employee_id: uuid.UUID
+    strategy: str = Field(..., description="RECLASSIFY_CTC_TO_TOTAL_COST | REBALANCE_GROSS_TO_FIT_CTC")
+    reason: str = Field(..., min_length=3, max_length=500)
+    effective_date: Optional[date] = None
+
+
+def _proposal_dict(p) -> dict[str, Any]:
+    return {
+        "id": str(p.id),
+        "company_id": str(p.company_id),
+        "employee_id": str(p.employee_id),
+        "compensation_id": str(p.compensation_id) if p.compensation_id else None,
+        "current_stored_ctc_paise": int(p.current_stored_ctc_paise),
+        "current_monthly_gross_paise": int(p.current_monthly_gross_paise),
+        "current_employer_cost_annual_paise": int(p.current_employer_cost_annual_paise),
+        "projected_total_cost_annual_paise": int(p.projected_total_cost_annual_paise),
+        "proposed_ctc_annual_paise": int(p.proposed_ctc_annual_paise),
+        "proposed_monthly_gross_paise": int(p.proposed_monthly_gross_paise),
+        "proposed_mode": p.proposed_mode,
+        "strategy": p.strategy,
+        "effective_date": str(p.effective_date),
+        "status": p.status,
+        "reason": p.reason,
+        "applied_compensation_id": str(p.applied_compensation_id) if p.applied_compensation_id else None,
+        "created_at": p.created_at.isoformat() if p.created_at else None,
+    }
+
+
+@router.get("/compensation/reconciliation/preview", summary="Preview legacy CTC vs employer cost discrepancies")
+async def preview_ctc_reconciliation(
+    employeeId: Optional[uuid.UUID] = Query(None),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    res = await CompensationService.preview_ctc_reconciliation(
+        db, company_id=c_uuid, employee_id=employeeId
+    )
+    return _ok(res, "CTC reconciliation preview generated successfully")
+
+
+@router.get("/compensation/reconciliation/proposals", summary="List CTC reconciliation proposals")
+async def list_ctc_reconciliation_proposals(
+    status: Optional[str] = Query(None),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE, PAYROLL_APPROVE)
+    c_uuid = _require_tenant_id(claims)
+    items = await CompensationService.list_reconciliation_proposals(db, company_id=c_uuid, status_filter=status)
+    return _ok([_proposal_dict(p) for p in items], "CTC reconciliation proposals retrieved successfully")
+
+
+@router.post("/compensation/reconciliation/proposals", status_code=status.HTTP_201_CREATED, summary="Create an approval-gated CTC reconciliation proposal")
+async def create_ctc_reconciliation_proposal(
+    payload: CtcReconciliationProposalCreateRequest,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    prop = await CompensationService.create_reconciliation_proposal(
+        db,
+        company_id=c_uuid,
+        employee_id=payload.employee_id,
+        strategy=payload.strategy,
+        reason=payload.reason,
+        effective_date=payload.effective_date,
+        actor_id=_uid(claims),
+        actor_role=_role(claims),
+    )
+    return _ok(_proposal_dict(prop), "CTC reconciliation proposal created successfully")
+
+
+@router.post("/compensation/reconciliation/proposals/{proposalId}/approve", summary="Approve and apply CTC reconciliation proposal (maker-checker)")
+async def approve_ctc_reconciliation_proposal(
+    proposalId: uuid.UUID,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_APPROVE)
+    c_uuid = _require_tenant_id(claims)
+    prop = await CompensationService.approve_reconciliation_proposal(
+        db,
+        proposal_id=proposalId,
+        company_id=c_uuid,
+        actor_id=_uid(claims),
+        actor_role=_role(claims),
+    )
+    return _ok(_proposal_dict(prop), "CTC reconciliation proposal approved and applied successfully")
+
+
+@router.post("/compensation/reconciliation/proposals/{proposalId}/reject", summary="Reject CTC reconciliation proposal")
+async def reject_ctc_reconciliation_proposal(
+    proposalId: uuid.UUID,
+    payload: CompensationRevisionRejectRequest,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_APPROVE)
+    c_uuid = _require_tenant_id(claims)
+    prop = await CompensationService.reject_reconciliation_proposal(
+        db,
+        proposal_id=proposalId,
+        company_id=c_uuid,
+        reason=payload.reason,
+        actor_id=_uid(claims),
+        actor_role=_role(claims),
+    )
+    return _ok(_proposal_dict(prop), "CTC reconciliation proposal rejected successfully")
 
 
 # POST /api/v2/payroll/compensation/bulk-import/preview

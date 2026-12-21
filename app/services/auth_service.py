@@ -670,9 +670,9 @@ class AuthService:
         await redis_client.clear_failed_logins(payload.identifier, ip_address or "")
         await self.auth_repository.reset_failed_logins_db(user.id)
 
-        # Check email verification status
+        # Check initial email verification status (never re-prompt already verified active users)
         account_status_val = str(getattr(user, "account_status", "") or "").upper()
-        if not user.is_verified or account_status_val == "PENDING_EMAIL_VERIFICATION":
+        if not bool(getattr(user, "is_verified", False)):
             # Instead of blocking with 403, generate and send OTP for login verification
             logger.info("Login requires email verification | user_id=%s | email_domain=%s", user.id, user.email.split("@")[-1])
 

@@ -18,11 +18,18 @@ from sqlalchemy.orm import load_only
 
 from app.core.redis_client import redis_client
 from app.models.employee import Employee
-from app.models.payroll import PayrollAuditLog, PayrollRun, Payslip
-from app.models.payroll_models import ArrearLedger, Compensation, CompensationRevision, PayrollPeriod
+from app.models.payroll import PayrollAuditLog, PayrollRun, Payslip, SalaryStructure, StatutoryComplianceConfig
+from app.models.payroll_models import (
+    ArrearLedger,
+    Compensation,
+    CompensationReconciliationProposal,
+    CompensationRevision,
+    PayrollPeriod,
+)
 from app.services.payroll.arrear_service import ArrearService
 from app.services.payroll.audit_service import PayrollAuditService
 from app.services.payroll.money import as_decimal, round_paise
+from app.services.payroll.statutory_service import StatutoryService
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +192,263 @@ class CompensationService:
         )
         return list((await session.execute(stmt)).scalars().all())
 
+    @staticmethod
+    def _estimate_employer_costs_monthly(
+        *,
+        basic_monthly_paise: int,
+        monthly_gross_paise: int,
+        config: Optional[StatutoryComplianceConfig],
+        include_gratuity: bool = False,
+        is_pf_eligible: bool = True,
+    ) -> dict[str, int]:
+        pf_enabled = True if config is None else bool(getattr(config, "pf_enabled", True))
+        esi_enabled = True if config is None else bool(getattr(config, "esi_enabled", True))
+        pf_ceiling_paise = int(
+            as_decimal(getattr(config, "pf_wage_ceiling", Decimal("15000.00")) if config else Decimal("15000.00")) * 100
+        )
+        pf_on_full = bool(getattr(config, "pf_on_full_basic", False)) if config else False
+        esi_ceiling_paise = int(
+            as_decimal(getattr(config, "esi_wage_ceiling", Decimal("21000.00")) if config else Decimal("21000.00")) * 100
+        )
+        emp_pf_rate = as_decimal(getattr(config, "employee_pf_rate", Decimal("0.12")) if config else Decimal("0.12"))
+        empr_pf_rate = as_decimal(getattr(config, "employer_pf_rate", Decimal("0.12")) if config else Decimal("0.12"))
+        eps_rate = as_decimal(getattr(config, "employer_eps_rate", Decimal("0.0833")) if config else Decimal("0.0833"))
+        edli_rate = as_decimal(getattr(config, "employer_edli_rate", Decimal("0.005")) if config else Decimal("0.005"))
+        admin_rate = as_decimal(getattr(config, "pf_admin_rate", Decimal("0.005")) if config else Decimal("0.005"))
+        emp_esi_rate = as_decimal(getattr(config, "employee_esi_rate", Decimal("0.0075")) if config else Decimal("0.0075"))
+        empr_esi_rate = as_decimal(getattr(config, "employer_esi_rate", Decimal("0.0325")) if config else Decimal("0.0325"))
+
+        pf_wage = basic_monthly_paise if pf_on_full else min(basic_monthly_paise, pf_ceiling_paise)
+        if pf_enabled and is_pf_eligible and basic_monthly_paise > 0:
+            employee_pf = round_paise(Decimal(pf_wage) * emp_pf_rate)
+            employer_pf_total_statutory = round_paise(Decimal(pf_wage) * empr_pf_rate)
+            employer_eps = min(employer_pf_total_statutory, round_paise(Decimal(min(basic_monthly_paise, pf_ceiling_paise)) * eps_rate))
+            employer_epf = employer_pf_total_statutory - employer_eps
+            employer_edli = round_paise(Decimal(min(basic_monthly_paise, pf_ceiling_paise)) * edli_rate)
+            pf_admin = round_paise(Decimal(pf_wage) * admin_rate)
+        else:
+            employee_pf = employer_eps = employer_epf = employer_edli = pf_admin = 0
+
+        if esi_enabled and 0 < monthly_gross_paise <= esi_ceiling_paise:
+            employee_esi = round_paise(Decimal(monthly_gross_paise) * emp_esi_rate)
+            employer_esi = round_paise(Decimal(monthly_gross_paise) * empr_esi_rate)
+        else:
+            employee_esi = employer_esi = 0
+
+        employer_gratuity = round_paise(Decimal(basic_monthly_paise) * Decimal("0.0481")) if include_gratuity else 0
+        employer_pf_line = employer_epf + employer_eps + employer_edli + pf_admin
+        employer_statutory_monthly = employer_pf_line + employer_esi + employer_gratuity
+        return {
+            "employee_pf_paise": employee_pf,
+            "employee_esi_paise": employee_esi,
+            "employer_epf_paise": employer_epf,
+            "employer_eps_paise": employer_eps,
+            "employer_edli_paise": employer_edli,
+            "pf_admin_paise": pf_admin,
+            "employer_pf_total_paise": employer_pf_line,
+            "employer_esi_paise": employer_esi,
+            "employer_gratuity_paise": employer_gratuity,
+            "employer_statutory_monthly_paise": employer_statutory_monthly,
+        }
+
+    @classmethod
+    def solve_ctc_inclusive_split(
+        cls,
+        *,
+        ctc_annual_paise: int,
+        config: Optional[StatutoryComplianceConfig] = None,
+        is_pf_eligible: bool = True,
+    ) -> dict[str, int]:
+        """Solve monthly Basic/HRA/Special so Annual Gross + Annual Employer Statutory Cost <= Annual CTC."""
+        target_monthly_ctc = ctc_annual_paise // 12
+        gross = target_monthly_ctc
+        costs: dict[str, int] = {}
+        for _ in range(8):
+            basic = gross // 2
+            hra = basic * 40 // 100
+            special = max(0, gross - (basic + hra))
+            costs = cls._estimate_employer_costs_monthly(
+                basic_monthly_paise=basic,
+                monthly_gross_paise=gross,
+                config=config,
+                include_gratuity=False,
+                is_pf_eligible=is_pf_eligible,
+            )
+            new_gross = max(0, target_monthly_ctc - costs["employer_statutory_monthly_paise"])
+            if new_gross == gross:
+                break
+            gross = new_gross
+
+        basic = gross // 2
+        hra = basic * 40 // 100
+        special = max(0, gross - (basic + hra))
+        costs = cls._estimate_employer_costs_monthly(
+            basic_monthly_paise=basic,
+            monthly_gross_paise=gross,
+            config=config,
+            include_gratuity=False,
+            is_pf_eligible=is_pf_eligible,
+        )
+        return {
+            "ctc_annual_paise": ctc_annual_paise,
+            "annual_gross_paise": gross * 12,
+            "monthly_gross_paise": gross,
+            "basic_monthly_paise": basic,
+            "hra_monthly_paise": hra,
+            "special_allowance_monthly_paise": special,
+            **costs,
+        }
+
+    @classmethod
+    async def build_compensation_breakdown(
+        cls,
+        session: AsyncSession,
+        *,
+        comp: Compensation,
+        company_id: uuid.UUID,
+        sal: Optional[SalaryStructure] = None,
+    ) -> dict[str, Any]:
+        cfg = (
+            await session.execute(
+                select(StatutoryComplianceConfig).where(
+                    StatutoryComplianceConfig.company_id == company_id,
+                    StatutoryComplianceConfig.is_active == True,  # noqa: E712
+                )
+            )
+        ).scalars().first()
+        emp = (
+            await session.execute(select(Employee).where(Employee.id == comp.employee_id))
+        ).scalar_one_or_none()
+        if sal is None:
+            sal = (
+                await session.execute(
+                    select(SalaryStructure)
+                    .where(
+                        SalaryStructure.employee_id == comp.employee_id,
+                        SalaryStructure.company_id == company_id,
+                        SalaryStructure.is_active == True,  # noqa: E712
+                    )
+                    .order_by(desc(SalaryStructure.effective_from))
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+        conveyance_monthly = round_paise(as_decimal(sal.conveyance_monthly) * 100) if sal and sal.conveyance_monthly else 0
+        other_earnings_monthly = conveyance_monthly
+        if sal and isinstance(sal.other_allowances, dict):
+            for _k, val in sal.other_allowances.items():
+                if isinstance(val, dict):
+                    val = val.get("monthly", val.get("amount", 0))
+                other_earnings_monthly += round_paise(as_decimal(val) * 100)
+
+        basic_monthly = int(comp.basic_monthly_paise or 0)
+        hra_monthly = int(comp.hra_monthly_paise or 0)
+        special_monthly = int(comp.special_allowance_monthly_paise or 0)
+        monthly_gross = basic_monthly + hra_monthly + special_monthly + other_earnings_monthly
+        annual_gross = int(getattr(comp, "annual_gross_paise", None) or (monthly_gross * 12))
+
+        costs = cls._estimate_employer_costs_monthly(
+            basic_monthly_paise=basic_monthly,
+            monthly_gross_paise=monthly_gross,
+            config=cfg,
+            include_gratuity=False,
+            is_pf_eligible=bool(getattr(emp, "is_pf_eligible", True)) if emp else True,
+        )
+        # Approximate monthly PT using state rule if available
+        pt_monthly = 20000 if monthly_gross > 2000000 else (15000 if monthly_gross > 1500000 else 0)
+        employee_deductions_monthly = costs["employee_pf_paise"] + costs["employee_esi_paise"] + pt_monthly
+        estimated_net_monthly = max(0, monthly_gross - employee_deductions_monthly)
+
+        empr_pf_monthly = int(
+            getattr(comp, "employer_pf_monthly_paise", None)
+            if getattr(comp, "employer_pf_monthly_paise", None) is not None
+            else costs["employer_pf_total_paise"]
+        )
+        empr_esi_monthly = int(
+            getattr(comp, "employer_esi_monthly_paise", None)
+            if getattr(comp, "employer_esi_monthly_paise", None) is not None
+            else costs["employer_esi_paise"]
+        )
+        empr_grat_monthly = int(
+            getattr(comp, "employer_gratuity_monthly_paise", None)
+            if getattr(comp, "employer_gratuity_monthly_paise", None) is not None
+            else costs["employer_gratuity_paise"]
+        )
+        empr_cost_monthly = empr_pf_monthly + empr_esi_monthly + empr_grat_monthly
+        total_empr_cost_monthly = monthly_gross + empr_cost_monthly
+        total_empr_cost_annual = int(
+            getattr(comp, "employer_cost_annual_paise", None) or (total_empr_cost_monthly * 12)
+        )
+        stored_ctc_annual = int(comp.ctc_annual_paise or 0)
+        mode = str(getattr(comp, "ctc_calculation_mode", None) or "LEGACY_GROSS_EQUIVALENT")
+        discrepancy_paise = total_empr_cost_annual - stored_ctc_annual
+        # Flag if stored CTC matches gross rather than total employer cost when employer cost > 0
+        discrepancy_detected = bool(
+            empr_cost_monthly > 0 and abs(discrepancy_paise) > 1200 and abs(annual_gross - stored_ctc_annual) <= 1200
+        )
+
+        currency = getattr(comp, "currency", "INR") or "INR"
+        fx_rate = Decimal(str(getattr(comp, "fx_rate_to_inr", Decimal("1")) or Decimal("1")))
+        from app.services.payroll.global_payroll import convert_minor_units
+
+        return {
+            "id": str(comp.id),
+            "employee_id": str(comp.employee_id),
+            "company_id": str(comp.company_id) if comp.company_id else None,
+            "salary_structure_id": str(sal.id) if sal else None,
+            "effective_date": str(comp.effective_date),
+            "effective_to": str(comp.effective_to) if getattr(comp, "effective_to", None) else None,
+            "version_number": int(getattr(comp, "version_number", 1) or 1),
+            "status": comp.status,
+            "remarks": comp.remarks,
+            "currency": currency,
+            "fx_rate_to_inr": str(fx_rate),
+            "ctc_calculation_mode": mode,
+            "annual_ctc_paise": stored_ctc_annual,
+            "ctc_annual_paise": stored_ctc_annual,
+            "ctc_annual_inr": float(Decimal(stored_ctc_annual) / 100 * fx_rate),
+            "ctc_annual_inr_paise": convert_minor_units(stored_ctc_annual, fx_rate),
+            "annual_gross_paise": annual_gross,
+            "monthly_gross_paise": monthly_gross,
+            "basic_monthly_paise": basic_monthly,
+            "hra_monthly_paise": hra_monthly,
+            "special_allowance_monthly_paise": special_monthly,
+            "other_earnings_monthly_paise": other_earnings_monthly,
+            "conveyance_monthly_paise": conveyance_monthly,
+            "ctc_annual_major": stored_ctc_annual / 100.0,
+            "basic_monthly_major": basic_monthly / 100.0,
+            "hra_monthly_major": hra_monthly / 100.0,
+            "special_allowance_monthly_major": special_monthly / 100.0,
+            "employee_deductions": {
+                "employee_pf_monthly_paise": costs["employee_pf_paise"],
+                "employee_esi_monthly_paise": costs["employee_esi_paise"],
+                "professional_tax_monthly_paise": pt_monthly,
+                "total_monthly_paise": employee_deductions_monthly,
+            },
+            "employer_contributions": {
+                "employer_epf_monthly_paise": costs["employer_epf_paise"],
+                "employer_eps_monthly_paise": costs["employer_eps_paise"],
+                "employer_edli_monthly_paise": costs["employer_edli_paise"],
+                "pf_admin_charges_monthly_paise": costs["pf_admin_paise"],
+                "employer_pf_total_monthly_paise": empr_pf_monthly,
+                "employer_esi_monthly_paise": empr_esi_monthly,
+                "employer_gratuity_monthly_paise": empr_grat_monthly,
+                "total_employer_statutory_monthly_paise": empr_cost_monthly,
+                "total_employer_statutory_annual_paise": empr_cost_monthly * 12,
+            },
+            "employer_cost_monthly_paise": total_empr_cost_monthly,
+            "employer_cost_annual_paise": total_empr_cost_annual,
+            "estimated_net_pay_monthly_paise": estimated_net_monthly,
+            "discrepancy_detected": discrepancy_detected,
+            "discrepancy_annual_paise": discrepancy_paise,
+            "discrepancy_explanation": (
+                f"Stored CTC ({stored_ctc_annual / 100:,.2f}) represents Gross Salary; adding employer statutory cost ({(empr_cost_monthly * 12) / 100:,.2f}/yr) results in {total_empr_cost_annual / 100:,.2f}/yr total company cost."
+                if discrepancy_detected
+                else None
+            ),
+            "created_at": comp.created_at.isoformat() if comp.created_at else None,
+        }
+
     @classmethod
     async def assign_or_update_compensation(
         cls,
@@ -199,9 +463,18 @@ class CompensationService:
         remarks: Optional[str] = None,
         currency: Optional[str] = None,
         fx_rate_to_inr: Optional[Decimal | str | float] = None,
+        ctc_calculation_mode: Optional[str] = None,
     ) -> Compensation:
         from app.services.payroll.global_payroll import normalize_currency, positive_fx_rate
         emp = await cls._require_employee(session, employee_id, company_id)
+        cfg = (
+            await session.execute(
+                select(StatutoryComplianceConfig).where(
+                    StatutoryComplianceConfig.company_id == company_id,
+                    StatutoryComplianceConfig.is_active == True,  # noqa: E712
+                )
+            )
+        ).scalars().first()
         versions = list(
             (
                 await session.execute(
@@ -233,12 +506,34 @@ class CompensationService:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if isinstance(ctc_annual_paise, bool) or not isinstance(ctc_annual_paise, int) or ctc_annual_paise < 0:
             raise HTTPException(status_code=422, detail="Annual CTC must be a non-negative integer number of paise.")
+        mode = str(ctc_calculation_mode or "LEGACY_GROSS_EQUIVALENT").strip().upper()
+        if mode not in {"LEGACY_GROSS_EQUIVALENT", "CTC_INCLUSIVE"}:
+            raise HTTPException(status_code=422, detail="ctc_calculation_mode must be LEGACY_GROSS_EQUIVALENT or CTC_INCLUSIVE.")
+
         monthly_ctc = ctc_annual_paise // 12
-        basic = basic_monthly_paise if basic_monthly_paise is not None else monthly_ctc // 2
-        hra = hra_monthly_paise if hra_monthly_paise is not None else basic * 40 // 100
-        special = special_allowance_monthly_paise if special_allowance_monthly_paise is not None else max(0, monthly_ctc - (basic + hra))
-        if min(basic, hra, special) < 0 or basic + hra + special > monthly_ctc:
-            raise HTTPException(status_code=422, detail="Compensation components exceed the monthly CTC allocation.")
+        if mode == "CTC_INCLUSIVE" and basic_monthly_paise is None and hra_monthly_paise is None and special_allowance_monthly_paise is None:
+            solved = cls.solve_ctc_inclusive_split(
+                ctc_annual_paise=ctc_annual_paise,
+                config=cfg,
+                is_pf_eligible=bool(getattr(emp, "is_pf_eligible", True)),
+            )
+            basic = solved["basic_monthly_paise"]
+            hra = solved["hra_monthly_paise"]
+            special = solved["special_allowance_monthly_paise"]
+            costs = solved
+        else:
+            basic = basic_monthly_paise if basic_monthly_paise is not None else monthly_ctc // 2
+            hra = hra_monthly_paise if hra_monthly_paise is not None else basic * 40 // 100
+            special = special_allowance_monthly_paise if special_allowance_monthly_paise is not None else max(0, monthly_ctc - (basic + hra))
+            if min(basic, hra, special) < 0 or basic + hra + special > monthly_ctc:
+                raise HTTPException(status_code=422, detail="Compensation components exceed the monthly CTC allocation.")
+            costs = cls._estimate_employer_costs_monthly(
+                basic_monthly_paise=basic,
+                monthly_gross_paise=basic + hra + special,
+                config=cfg,
+                include_gratuity=False,
+                is_pf_eligible=bool(getattr(emp, "is_pf_eligible", True)),
+            )
         eff_date = effective_date or date.today()
         today = date.today()
 
@@ -261,6 +556,8 @@ class CompensationService:
         if later_versions and target_status == "ACTIVE" and later_versions[0].effective_date <= today:
             target_status = "SUPERSEDED"
 
+        monthly_gross = basic + hra + special
+        empr_cost_annual = (monthly_gross + costs["employer_statutory_monthly_paise"]) * 12
         new_comp = Compensation(
             id=uuid.uuid4(),
             employee_id=employee_id,
@@ -269,6 +566,12 @@ class CompensationService:
             basic_monthly_paise=basic,
             hra_monthly_paise=hra,
             special_allowance_monthly_paise=special,
+            ctc_calculation_mode=mode,
+            annual_gross_paise=monthly_gross * 12,
+            employer_cost_annual_paise=empr_cost_annual,
+            employer_pf_monthly_paise=costs["employer_pf_total_paise"],
+            employer_esi_monthly_paise=costs["employer_esi_paise"],
+            employer_gratuity_monthly_paise=costs["employer_gratuity_paise"],
             currency=target_currency,
             fx_rate_to_inr=target_fx,
             effective_date=eff_date,
@@ -762,3 +1065,250 @@ class CompensationService:
             "message": f"Successfully applied compensation for {applied_count} employees.",
             "applied_count": applied_count,
         }
+
+    @classmethod
+    async def preview_ctc_reconciliation(
+        cls,
+        session: AsyncSession,
+        *,
+        company_id: uuid.UUID,
+        employee_id: Optional[uuid.UUID] = None,
+    ) -> dict[str, Any]:
+        stmt = select(Compensation).where(
+            Compensation.company_id == company_id,
+            Compensation.status == "ACTIVE",
+        )
+        if employee_id is not None:
+            await cls._require_employee(session, employee_id, company_id)
+            stmt = stmt.where(Compensation.employee_id == employee_id)
+        comps = (await session.execute(stmt)).scalars().all()
+        items: list[dict[str, Any]] = []
+        for comp in comps:
+            bd = await cls.build_compensation_breakdown(session, comp=comp, company_id=company_id)
+            if bd["discrepancy_detected"] or employee_id is not None:
+                items.append(bd)
+        return {
+            "total_evaluated": len(comps),
+            "discrepancies_found": sum(1 for i in items if i["discrepancy_detected"]),
+            "items": items,
+        }
+
+    @classmethod
+    async def create_reconciliation_proposal(
+        cls,
+        session: AsyncSession,
+        *,
+        company_id: uuid.UUID,
+        employee_id: uuid.UUID,
+        strategy: str,
+        reason: str,
+        effective_date: Optional[date] = None,
+        actor_id: Optional[uuid.UUID] = None,
+        actor_role: Optional[str] = None,
+    ) -> CompensationReconciliationProposal:
+        strategy_clean = str(strategy).strip().upper()
+        if strategy_clean not in {"RECLASSIFY_CTC_TO_TOTAL_COST", "REBALANCE_GROSS_TO_FIT_CTC"}:
+            raise HTTPException(
+                status_code=422,
+                detail="strategy must be RECLASSIFY_CTC_TO_TOTAL_COST or REBALANCE_GROSS_TO_FIT_CTC.",
+            )
+        comp = await cls.get_employee_compensation(session, employee_id=employee_id, company_id=company_id)
+        bd = await cls.build_compensation_breakdown(session, comp=comp, company_id=company_id)
+        cfg = (
+            await session.execute(
+                select(StatutoryComplianceConfig).where(
+                    StatutoryComplianceConfig.company_id == company_id,
+                    StatutoryComplianceConfig.is_active == True,  # noqa: E712
+                )
+            )
+        ).scalars().first()
+
+        if strategy_clean == "RECLASSIFY_CTC_TO_TOTAL_COST":
+            proposed_ctc_annual = bd["employer_cost_annual_paise"]
+            proposed_monthly_gross = bd["monthly_gross_paise"]
+        else:
+            solved = cls.solve_ctc_inclusive_split(
+                ctc_annual_paise=int(comp.ctc_annual_paise),
+                config=cfg,
+            )
+            proposed_ctc_annual = int(comp.ctc_annual_paise)
+            proposed_monthly_gross = solved["monthly_gross_paise"]
+
+        proposal = CompensationReconciliationProposal(
+            id=uuid.uuid4(),
+            company_id=company_id,
+            employee_id=employee_id,
+            compensation_id=comp.id,
+            current_stored_ctc_paise=int(comp.ctc_annual_paise),
+            current_monthly_gross_paise=bd["monthly_gross_paise"],
+            current_employer_cost_annual_paise=bd["employer_contributions"]["total_employer_statutory_annual_paise"],
+            projected_total_cost_annual_paise=bd["employer_cost_annual_paise"],
+            proposed_ctc_annual_paise=proposed_ctc_annual,
+            proposed_monthly_gross_paise=proposed_monthly_gross,
+            proposed_mode="CTC_INCLUSIVE",
+            strategy=strategy_clean,
+            effective_date=effective_date or date.today(),
+            status="PENDING",
+            reason=reason.strip(),
+            created_by=actor_id,
+        )
+        session.add(proposal)
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="CompensationReconciliationProposal",
+            entity_id=proposal.id,
+            action="CREATE",
+            company_id=company_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            after_status="PENDING",
+            reason=reason,
+            extra_data={"employee_id": str(employee_id), "strategy": strategy_clean},
+        )
+        await session.commit()
+        await session.refresh(proposal)
+        return proposal
+
+    @classmethod
+    async def list_reconciliation_proposals(
+        cls, session: AsyncSession, *, company_id: uuid.UUID, status_filter: Optional[str] = None
+    ) -> list[CompensationReconciliationProposal]:
+        stmt = select(CompensationReconciliationProposal).where(
+            CompensationReconciliationProposal.company_id == company_id
+        )
+        if status_filter:
+            stmt = stmt.where(CompensationReconciliationProposal.status == status_filter.upper())
+        stmt = stmt.order_by(desc(CompensationReconciliationProposal.created_at))
+        return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    async def approve_reconciliation_proposal(
+        cls,
+        session: AsyncSession,
+        *,
+        proposal_id: uuid.UUID,
+        company_id: uuid.UUID,
+        actor_id: Optional[uuid.UUID],
+        actor_role: Optional[str] = None,
+    ) -> CompensationReconciliationProposal:
+        from app.api.payroll.permissions import enforce_maker_checker
+        proposal = (
+            await session.execute(
+                select(CompensationReconciliationProposal).where(
+                    CompensationReconciliationProposal.id == proposal_id,
+                    CompensationReconciliationProposal.company_id == company_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not proposal:
+            raise HTTPException(status_code=404, detail="Reconciliation proposal not found.")
+        if proposal.status != "PENDING":
+            raise HTTPException(status_code=409, detail=f"Proposal in '{proposal.status}' state cannot be approved.")
+
+        maker_ids = [proposal.created_by] if proposal.created_by else []
+        await enforce_maker_checker(
+            session,
+            entity_type="CompensationReconciliationProposal",
+            entity_id=proposal.id,
+            company_id=company_id,
+            maker_ids=maker_ids,
+            approver_id=actor_id,
+            actor_role=actor_role,
+            action="APPROVE",
+            before_status="PENDING",
+            reason=proposal.reason,
+        )
+
+        # Create a new effective-dated version instead of rewriting history
+        curr_comp = await cls.get_employee_compensation(session, employee_id=proposal.employee_id, company_id=company_id)
+        if proposal.strategy == "RECLASSIFY_CTC_TO_TOTAL_COST":
+            new_comp = await cls.assign_or_update_compensation(
+                session=session,
+                employee_id=proposal.employee_id,
+                company_id=company_id,
+                ctc_annual_paise=proposal.proposed_ctc_annual_paise,
+                basic_monthly_paise=int(curr_comp.basic_monthly_paise),
+                hra_monthly_paise=int(curr_comp.hra_monthly_paise),
+                special_allowance_monthly_paise=int(curr_comp.special_allowance_monthly_paise),
+                effective_date=proposal.effective_date if proposal.effective_date > curr_comp.effective_date else date.today(),
+                remarks=f"CTC reconciliation ({proposal.strategy}): {proposal.reason}",
+                ctc_calculation_mode="CTC_INCLUSIVE",
+            )
+        else:
+            new_comp = await cls.assign_or_update_compensation(
+                session=session,
+                employee_id=proposal.employee_id,
+                company_id=company_id,
+                ctc_annual_paise=proposal.proposed_ctc_annual_paise,
+                effective_date=proposal.effective_date if proposal.effective_date > curr_comp.effective_date else date.today(),
+                remarks=f"CTC reconciliation ({proposal.strategy}): {proposal.reason}",
+                ctc_calculation_mode="CTC_INCLUSIVE",
+            )
+
+        now = datetime.now(timezone.utc)
+        proposal.status = "APPLIED"
+        proposal.approved_by = actor_id
+        proposal.approved_at = now
+        proposal.applied_by = actor_id
+        proposal.applied_at = now
+        proposal.applied_compensation_id = new_comp.id
+
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="CompensationReconciliationProposal",
+            entity_id=proposal.id,
+            action="APPROVE_AND_APPLY",
+            company_id=company_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            before_status="PENDING",
+            after_status="APPLIED",
+            reason=proposal.reason,
+            extra_data={"new_compensation_id": str(new_comp.id)},
+        )
+        await session.commit()
+        await session.refresh(proposal)
+        return proposal
+
+    @classmethod
+    async def reject_reconciliation_proposal(
+        cls,
+        session: AsyncSession,
+        *,
+        proposal_id: uuid.UUID,
+        company_id: uuid.UUID,
+        reason: str,
+        actor_id: Optional[uuid.UUID] = None,
+        actor_role: Optional[str] = None,
+    ) -> CompensationReconciliationProposal:
+        proposal = (
+            await session.execute(
+                select(CompensationReconciliationProposal).where(
+                    CompensationReconciliationProposal.id == proposal_id,
+                    CompensationReconciliationProposal.company_id == company_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not proposal:
+            raise HTTPException(status_code=404, detail="Reconciliation proposal not found.")
+        if proposal.status != "PENDING":
+            raise HTTPException(status_code=409, detail=f"Proposal in '{proposal.status}' state cannot be rejected.")
+        proposal.status = "REJECTED"
+        proposal.rejected_by = actor_id
+        proposal.rejected_at = datetime.now(timezone.utc)
+        proposal.rejection_reason = reason
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="CompensationReconciliationProposal",
+            entity_id=proposal.id,
+            action="REJECT",
+            company_id=company_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            before_status="PENDING",
+            after_status="REJECTED",
+            reason=reason,
+        )
+        await session.commit()
+        await session.refresh(proposal)
+        return proposal

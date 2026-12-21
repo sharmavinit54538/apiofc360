@@ -96,14 +96,17 @@ class TokenService:
             ) from exc
 
         token_hash = hash_token(refresh_token)
+        token_prefix = token_hash[:12]
 
         # Concurrency Lock: Prevent race conditions from concurrent frontend requests
-        async with redis_client.lock(f"refresh_lock:{token_hash}", ttl_seconds=10):
-            # Locate token record (try raw first for reuse detection, with fallback)
+        async with redis_client.lock(f"refresh_lock:{token_hash}", ttl_seconds=10) as lock_acquired:
+            if not lock_acquired:
+                logger.info("Refresh lock contended (prefix=%s); serializing via DB FOR UPDATE.", token_prefix)
+            # Locate token record (try raw first for reuse detection, with fallback; uses FOR UPDATE in Postgres)
             token_record = None
             if hasattr(self.auth_repository, "get_refresh_token_by_hash_raw"):
                 token_record = await self.auth_repository.get_refresh_token_by_hash_raw(token_hash)
-            
+
             # If get_refresh_token_by_hash_raw is not mocked or returned unconfigured mock/None, check get_refresh_token_by_hash
             if not isinstance(token_record, RefreshToken) and hasattr(self.auth_repository, "get_refresh_token_by_hash"):
                 fallback_record = await self.auth_repository.get_refresh_token_by_hash(token_hash)
@@ -112,7 +115,7 @@ class TokenService:
 
             now = datetime.now(timezone.utc)
             if not token_record:
-                logger.info("Token rotation rejected: token not found in database")
+                logger.info("Token rotation rejected: token not found in database (prefix=%s)", token_prefix)
                 raise AppException(
                     message="Invalid or expired refresh token.",
                     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -120,9 +123,9 @@ class TokenService:
 
             # TOKEN FAMILY REUSE & GRACE WINDOW DETECTION:
             # If a refresh token was already revoked/used, check if it falls within the concurrent grace window
-            # (e.g. multiple tabs or network retries presenting the immediately previous rotated token).
+            # (e.g. multiple tabs, hard reloads aborting in-flight Set-Cookie, or network retries).
             if getattr(token_record, "revoked", False) is True:
-                grace_seconds = getattr(settings, "REFRESH_REUSE_GRACE_SECONDS", None) or getattr(settings, "REFRESH_TOKEN_GRACE_SECONDS", 15)
+                grace_seconds = getattr(settings, "REFRESH_REUSE_GRACE_SECONDS", None) or getattr(settings, "REFRESH_TOKEN_GRACE_SECONDS", 30)
                 revocation_time = getattr(token_record, "rotated_at", None) or token_record.revoked_at or token_record.updated_at
                 if revocation_time:
                     if revocation_time.tzinfo is None:
@@ -131,12 +134,28 @@ class TokenService:
                 else:
                     time_since_revocation = 999999.0
 
-                if time_since_revocation <= grace_seconds and token_record.revoked_reason in (None, "ROTATION", "ROTATED"):
+                replaced_hash = getattr(token_record, "replaced_by", None)
+                replacement_revoked_maliciously = False
+                if replaced_hash and hasattr(self.auth_repository, "get_refresh_token_by_hash_raw"):
+                    child_rec = await self.auth_repository.get_refresh_token_by_hash_raw(replaced_hash)
+                    if (
+                        isinstance(child_rec, RefreshToken)
+                        and getattr(child_rec, "revoked", False)
+                        and getattr(child_rec, "revoked_reason", None) in ("REUSE_ATTEMPT_DETECTED", "EXPLICIT_REVOCATION")
+                    ):
+                        replacement_revoked_maliciously = True
+
+                if (
+                    not replacement_revoked_maliciously
+                    and time_since_revocation <= grace_seconds
+                    and token_record.revoked_reason in (None, "ROTATION", "ROTATED")
+                ):
                     logger.info(
-                        "Refresh token presented was recently rotated within grace window (age=%.1fs <= %ss, family_id=%s). Issuing fresh token pair without revoking family.",
+                        "Refresh token within grace window (age=%.2fs <= %ss, family_id=%s, prefix=%s). Issuing fresh token pair.",
                         time_since_revocation,
                         grace_seconds,
                         getattr(token_record, "family_id", None),
+                        token_prefix,
                     )
                     user = token_record.user
                     if not user or user.is_deleted or not user.is_active:
@@ -228,7 +247,11 @@ class TokenService:
                     Employee.is_deleted == False,
                 ).execution_options(bypass_tenant=True)
             )
-            emp = emp_res.scalar_one_or_none() if hasattr(emp_res, "scalar_one_or_none") and callable(emp_res.scalar_one_or_none) else None
+            emp = (
+                emp_res.scalars().first()
+                if hasattr(emp_res, "scalars")
+                else (emp_res.scalar_one_or_none() if hasattr(emp_res, "scalar_one_or_none") and callable(emp_res.scalar_one_or_none) else None)
+            )
             if isinstance(emp, Employee) and (
                 not emp.is_active
                 or emp.status in ("DISABLED", "INACTIVE", "DEACTIVATED", "ARCHIVED", "TERMINATED", "EXITED", "DELETED")
@@ -250,7 +273,11 @@ class TokenService:
                     Manager.is_deleted == False,
                 ).execution_options(bypass_tenant=True)
             )
-            mgr = mgr_res.scalar_one_or_none() if hasattr(mgr_res, "scalar_one_or_none") and callable(mgr_res.scalar_one_or_none) else None
+            mgr = (
+                mgr_res.scalars().first()
+                if hasattr(mgr_res, "scalars")
+                else (mgr_res.scalar_one_or_none() if hasattr(mgr_res, "scalar_one_or_none") and callable(mgr_res.scalar_one_or_none) else None)
+            )
             if isinstance(mgr, Manager) and (
                 not mgr.is_active
                 or mgr.status in ("DISABLED", "INACTIVE", "DEACTIVATED", "ARCHIVED", "TERMINATED", "EXITED", "DELETED")

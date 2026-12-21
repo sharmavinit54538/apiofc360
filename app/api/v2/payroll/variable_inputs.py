@@ -210,3 +210,51 @@ async def cancel_variable_input(
         reason=payload.reason if payload else None,
     )
     return _ok(_var_dict(item), "Variable input cancelled")
+
+
+@router.get("/variable-inputs/{id}", summary="Get variable input by ID")
+async def get_variable_input(
+    id: uuid.UUID,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
+    item = await VariableInputService.get_input(db, input_id=id, company_id=_require_tenant_id(claims))
+    return _ok(_var_dict(item), "Variable input retrieved successfully")
+
+
+@router.put("/variable-inputs/{id}", summary="Update eligible variable input")
+@router.patch("/variable-inputs/{id}", summary="Partially update eligible variable input")
+async def update_variable_input(
+    id: uuid.UUID,
+    payload: dict[str, Any],
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS, PAYROLL_CALCULATE)
+    item = await VariableInputService.update_input(
+        session=db,
+        input_id=id,
+        company_id=_require_tenant_id(claims),
+        payload=payload,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+    )
+    return _ok(_var_dict(item), "Variable input updated successfully")
+
+
+@router.delete("/variable-inputs/{id}", summary="Delete unfinalized variable input")
+async def delete_variable_input(
+    id: uuid.UUID,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
+    res = await VariableInputService.delete_input(
+        session=db,
+        input_id=id,
+        company_id=_require_tenant_id(claims),
+        user_id=_uid(claims),
+        user_role=_role(claims),
+    )
+    return _ok(res, "Variable input deleted successfully")

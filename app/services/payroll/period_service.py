@@ -111,6 +111,33 @@ class PayrollPeriodService:
                 detail="period_month and period_year are required (provide or derive from start_date)",
             )
 
+        if payload.end_date < payload.start_date:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="end_date must be on or after start_date.",
+            )
+
+        if target_company_id is not None:
+            overlap = (
+                await session.execute(
+                    select(PayrollPeriod)
+                    .where(
+                        PayrollPeriod.company_id == target_company_id,
+                        PayrollPeriod.status != "VOID",
+                        PayrollPeriod.start_date.isnot(None),
+                        PayrollPeriod.end_date.isnot(None),
+                        PayrollPeriod.start_date <= payload.end_date,
+                        PayrollPeriod.end_date >= payload.start_date,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if overlap is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Payroll period dates overlap with '{overlap.name}' ({overlap.start_date} to {overlap.end_date}).",
+                )
+
         # Defaults: processing_date = end_date, payment_date = pay_date
         processing_date = payload.processing_date or payload.end_date
         payment_date = payload.payment_date or payload.pay_date

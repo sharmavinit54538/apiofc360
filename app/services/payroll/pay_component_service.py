@@ -157,6 +157,77 @@ class PayComponentService:
     """Business logic for Pay Component definitions."""
 
     @classmethod
+    async def _assert_no_duplicate_code(
+        cls,
+        session: AsyncSession,
+        code: str,
+        company_id: Optional[uuid.UUID],
+        exclude_id: Optional[uuid.UUID] = None,
+    ) -> None:
+        clean_code = code.strip().upper()
+        stmt = select(PayComponent).where(
+            PayComponent.code == clean_code,
+            PayComponent.is_active == True,  # noqa: E712
+        )
+        if company_id is not None:
+            stmt = stmt.where(PayComponent.company_id == company_id)
+        else:
+            stmt = stmt.where(PayComponent.company_id.is_(None))
+        existing = (await session.execute(stmt)).scalars().all()
+        for row in existing:
+            if exclude_id is None or row.id != exclude_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Pay component code '{clean_code}' already exists for this organization.",
+                )
+
+    @classmethod
+    async def _assert_no_circular_formula(
+        cls,
+        session: AsyncSession,
+        *,
+        target_code: str,
+        formula_expr: str,
+        company_id: Optional[uuid.UUID],
+    ) -> None:
+        target_key = target_code.strip().lower()
+        stmt = select(PayComponent).where(PayComponent.is_active == True)  # noqa: E712
+        if company_id is not None:
+            stmt = stmt.where((PayComponent.company_id == company_id) | (PayComponent.company_id.is_(None)))
+        all_comps = (await session.execute(stmt)).scalars().all()
+
+        graph: dict[str, set[str]] = {}
+        for c in all_comps:
+            c_key = str(c.code or "").strip().lower()
+            if c.calculation_method == "formula" and c.formula_expr:
+                try:
+                    graph[c_key] = SafeFormulaEvaluator.extract_variables(c.formula_expr)
+                except ValueError:
+                    graph[c_key] = set()
+            else:
+                graph.setdefault(c_key, set())
+
+        refs = SafeFormulaEvaluator.extract_variables(formula_expr)
+        graph[target_key] = refs
+
+        # DFS from target_key to ensure it never reaches itself
+        visited: set[str] = set()
+        stack: list[tuple[str, list[str]]] = [(dep, [target_key, dep]) for dep in refs]
+        while stack:
+            node, path = stack.pop()
+            if node == target_key:
+                cycle_str = " -> ".join(p.upper() for p in path)
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Circular formula dependency detected: {cycle_str}",
+                )
+            if node in visited:
+                continue
+            visited.add(node)
+            for nxt in graph.get(node, ()):
+                stack.append((nxt, path + [nxt]))
+
+    @classmethod
     async def list_components(
         cls, session: AsyncSession, company_id: Optional[uuid.UUID] = None
     ) -> List[PayComponent]:
@@ -196,23 +267,37 @@ class PayComponentService:
         payload: PayComponentCreateRequest,
         company_id: Optional[uuid.UUID] = None,
     ) -> PayComponent:
+        clean_code = payload.code.strip().upper()
+        await cls._assert_no_duplicate_code(session, clean_code, company_id)
+
+        known_vars = ["basic", "ctc", "monthly_ctc", "gross", "hra", "special", "paid_days", "lop_days", "total_days"]
+        existing_comps = await cls.list_components(session, company_id=company_id)
+        for ec in existing_comps:
+            known_vars.append(str(ec.code).lower())
+
         if payload.calculation_method == "formula":
             if not payload.formula_expr or not payload.formula_expr.strip():
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="formulaExpr is required when calculationMethod is 'formula'.",
                 )
-            is_valid, err_msg = SafeFormulaEvaluator.validate_formula(payload.formula_expr)
+            is_valid, err_msg = SafeFormulaEvaluator.validate_formula(payload.formula_expr, sample_variables=known_vars)
             if not is_valid:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Invalid formula expression: {err_msg}",
                 )
+            await cls._assert_no_circular_formula(
+                session,
+                target_code=clean_code,
+                formula_expr=payload.formula_expr,
+                company_id=company_id,
+            )
 
         component = PayComponent(
             id=uuid.uuid4(),
             company_id=company_id,
-            code=payload.code.upper(),
+            code=clean_code,
             name=payload.name,
             type=payload.type,
             taxable=payload.taxable,
@@ -244,14 +329,30 @@ class PayComponentService:
                 detail=f"Pay component '{component_id}' not found.",
             )
 
-        if "formula_expr" in payload and payload.get("calculation_method") == "formula":
-            expr = payload.get("formula_expr") or ""
-            is_valid, err_msg = SafeFormulaEvaluator.validate_formula(expr)
+        target_method = str(payload.get("calculation_method") or comp.calculation_method).lower()
+        target_expr = payload.get("formula_expr") if "formula_expr" in payload else comp.formula_expr
+        if target_method == "formula":
+            if not target_expr or not str(target_expr).strip():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="formulaExpr is required when calculationMethod is 'formula'.",
+                )
+            known_vars = ["basic", "ctc", "monthly_ctc", "gross", "hra", "special", "paid_days", "lop_days", "total_days"]
+            existing_comps = await cls.list_components(session, company_id=company_id)
+            for ec in existing_comps:
+                known_vars.append(str(ec.code).lower())
+            is_valid, err_msg = SafeFormulaEvaluator.validate_formula(str(target_expr), sample_variables=known_vars)
             if not is_valid:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Invalid formula expression: {err_msg}",
                 )
+            await cls._assert_no_circular_formula(
+                session,
+                target_code=str(payload.get("code") or comp.code),
+                formula_expr=str(target_expr),
+                company_id=company_id,
+            )
 
         for key, value in payload.items():
             if hasattr(comp, key) and value is not None:

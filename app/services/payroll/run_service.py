@@ -1368,6 +1368,162 @@ class PayrollRunService:
         return {"message": f"Payroll run {run_id} deleted successfully."}
 
     @classmethod
+    async def get_current_run(
+        cls,
+        session: AsyncSession,
+        *,
+        company_id: uuid.UUID,
+        period_id: Optional[uuid.UUID] = None,
+    ) -> Optional[PayrollRun]:
+        stmt = select(PayrollRun).where(
+            PayrollRun.company_id == company_id,
+            PayrollRun.status.notin_(("CANCELLED", "VOID")),
+        )
+        if period_id is not None:
+            stmt = stmt.where(PayrollRun.period_id == period_id)
+        stmt = stmt.order_by(desc(PayrollRun.period_year), desc(PayrollRun.period_month), desc(PayrollRun.created_at)).limit(1)
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @classmethod
+    async def reverse_run(
+        cls,
+        session: AsyncSession,
+        run_id: uuid.UUID,
+        *,
+        reason: str,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> PayrollRun:
+        """Controlled reversal workflow for a finalized/locked run before disbursement."""
+        from app.models.payroll_models import (
+            AccountingJournalEntry,
+            PaymentBatchItem,
+            PayrollCashPayment,
+            PayrollChequePayment,
+            PayrollFinancialReservation,
+        )
+        if not reason or len(reason.strip()) < 5:
+            raise HTTPException(status_code=422, detail="Reversal reason must be at least 5 characters.")
+
+        run = await cls._get_locked_run(session, run_id, company_id=company_id)
+        old_status = str(run.status or "").upper()
+        if old_status not in ("APPROVED", "FINALIZED", "LOCKED"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Only APPROVED, FINALIZED, or LOCKED runs can be reversed (current: '{old_status}').",
+            )
+
+        # Ensure zero settled/cleared payouts exist before allowing reversal
+        settled_batch = (
+            await session.execute(
+                select(PaymentBatchItem.id)
+                .where(
+                    PaymentBatchItem.payroll_run_id == run.id,
+                    PaymentBatchItem.company_id == run.company_id,
+                    PaymentBatchItem.status == "PAID",
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        settled_cheque = (
+            await session.execute(
+                select(PayrollChequePayment.id)
+                .where(
+                    PayrollChequePayment.payroll_run_id == run.id,
+                    PayrollChequePayment.company_id == run.company_id,
+                    PayrollChequePayment.status.in_(("ISSUED", "CLEARED")),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        settled_cash = (
+            await session.execute(
+                select(PayrollCashPayment.id)
+                .where(
+                    PayrollCashPayment.payroll_run_id == run.id,
+                    PayrollCashPayment.company_id == run.company_id,
+                    PayrollCashPayment.status.in_(("PAID", "ACKNOWLEDGED", "RECONCILED")),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if settled_batch or settled_cheque or settled_cash:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot reverse a payroll run that already has issued/paid disbursements.",
+            )
+
+        await cls._check_maker_checker(session, run, user_id, user_role, action="REVERSE")
+
+        # Release financial reservations & unlock synced variable inputs for adjustment
+        await session.execute(
+            update(PayrollFinancialReservation)
+            .where(PayrollFinancialReservation.payroll_run_id == run.id)
+            .values(status="REVERSED")
+        )
+        if run.period_id is not None and await _table_available(session, "variable_inputs"):
+            await session.execute(
+                update(VariableInput)
+                .where(VariableInput.period_id == run.period_id, VariableInput.company_id == run.company_id)
+                .values(is_locked=False)
+            )
+
+        # Reverse existing posted accounting journal entries cleanly with Debit=Credit mirror
+        if await _table_available(session, "accounting_journal_entries"):
+            orig_entries = (
+                await session.execute(
+                    select(AccountingJournalEntry).where(
+                        AccountingJournalEntry.payroll_run_id == run.id,
+                        AccountingJournalEntry.company_id == run.company_id,
+                        AccountingJournalEntry.is_reversed == False,  # noqa: E712
+                    )
+                )
+            ).scalars().all()
+            for je in orig_entries:
+                je.is_reversed = True
+                rev_lines = [
+                    {
+                        **line,
+                        "debit_paise": int(line.get("credit_paise") or 0),
+                        "credit_paise": int(line.get("debit_paise") or 0),
+                    }
+                    for line in (je.journal_lines or [])
+                ]
+                session.add(
+                    AccountingJournalEntry(
+                        id=uuid.uuid4(),
+                        payroll_run_id=run.id,
+                        company_id=run.company_id,
+                        journal_lines=rev_lines,
+                        total_debit_paise=int(je.total_credit_paise or 0),
+                        total_credit_paise=int(je.total_debit_paise or 0),
+                        status="POSTED",
+                        export_format="JSON",
+                        is_reversed=False,
+                    )
+                )
+
+        run.status = "REVERSED"
+        run.is_locked = False
+        run.notes = f"REVERSED: {reason.strip()}"
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="PayrollRun",
+            entity_id=run.id,
+            action="REVERSE",
+            company_id=run.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=old_status,
+            after_status="REVERSED",
+            reason=reason.strip(),
+        )
+        await session.commit()
+        await session.refresh(run)
+        return run
+
+    @classmethod
     async def _evaluate_employee_eligibility(
         cls,
         *,
@@ -3131,8 +3287,10 @@ class PayrollRunService:
         }
         core_codes = {
             "BASIC", "HRA", "SPECIAL_ALLOWANCE", "CONVEYANCE", "LTA",
-            "STATUTORY_BONUS", "REIMBURSEMENT", "PF", "ESI", "PT", "LWF", "TDS",
-            "PF_EMPLOYEE", "PF_EMPLOYER", "ESI_EMPLOYEE", "ESI_EMPLOYER",
+            "STATUTORY_BONUS", "REIMBURSEMENT", "PF", "EPF", "ESI", "ESIC",
+            "PT", "PROFESSIONAL_TAX", "LWF", "LWF_EMPLOYEE", "LWF_EMPLOYER",
+            "TDS", "INCOME_TAX", "PF_EMPLOYEE", "PF_EMPLOYER", "ESI_EMPLOYEE",
+            "ESI_EMPLOYER", "EPS", "EDLI", "PF_ADMIN", "LOAN_RECOVERY",
         }
 
         financial_entries = []
@@ -3478,6 +3636,12 @@ class PayrollRunService:
                     if code in core_codes:
                         continue
                     method = str(component.calculation_method or "flat").lower()
+                    if bool(getattr(component, "statutory", False)) or method == "statutory":
+                        # Avoid double-counting Indian statutory heads already computed by StatutoryService
+                        if run_country == "IN" and any(
+                            tok in code for tok in ("PF", "ESI", "PT", "TDS", "LWF", "EDLI", "EPS")
+                        ):
+                            continue
                     try:
                         if method == "formula" and component.formula_expr:
                             value_paise = SafeFormulaEvaluator.evaluate_paise(component.formula_expr, formula_context)
@@ -3487,6 +3651,10 @@ class PayrollRunService:
                             value_paise = round_paise(
                                 Decimal(monthly_ctc_paise) * day_ratio * as_decimal(component.default_percentage)
                             )
+                        elif method == "percentage_of_gross" and component.default_percentage is not None:
+                            value_paise = round_paise(Decimal(base_gross_paise) * as_decimal(component.default_percentage))
+                        elif method == "flat" and component.default_percentage is not None and str(component.type).lower() != "employer_contribution":
+                            value_paise = round_paise(as_decimal(component.default_percentage) * Decimal(100) * day_ratio)
                         else:
                             continue
                     except ValueError as exc:

@@ -168,11 +168,26 @@ class RateLimiter:
             logger.warning("Failed to load rate limit Lua scripts: %s", e)
 
     def _get_client_key(self, request: Request) -> str:
-        """Extract client identifier from request."""
+        """Extract client identifier from verified claims, verified Bearer JWT, or proxy-safe IP."""
         if hasattr(request.state, "user_claims") and request.state.user_claims:
             user_id = request.state.user_claims.get("sub")
             if user_id:
-                return f"user:{user_id}"
+                co_id = request.state.user_claims.get("company_id") or "no_company"
+                return f"user:{user_id}:co:{co_id}"
+
+        auth_header = request.headers.get("authorization") or request.headers.get("Authorization")
+        if auth_header and auth_header.strip().lower().startswith("bearer "):
+            token = auth_header.strip().split(" ", 1)[1].strip()
+            if token:
+                try:
+                    from app.utils.jwt import decode_token
+                    claims = decode_token(token)
+                    if claims.get("type") == "access" and claims.get("sub"):
+                        request.state._ratelimit_claims = claims
+                        co_id = claims.get("company_id") or "no_company"
+                        return f"user:{claims['sub']}:co:{co_id}"
+                except Exception:
+                    pass
 
         from app.core.proxy import client_ip as resolve_client_ip
         client_ip = resolve_client_ip(request)
@@ -614,7 +629,7 @@ class RateLimitMiddleware:
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers", []))
-                headers.append((b"x-ratelimit-limit", str(settings.API_RATE_LIMIT_PER_MINUTE).encode()))
+                headers.append((b"x-ratelimit-limit", str(rate_limiter.rate_per_minute).encode()))
                 headers.append((b"x-ratelimit-remaining", str(max(0, remaining)).encode()))
                 message["headers"] = headers
             await send(message)

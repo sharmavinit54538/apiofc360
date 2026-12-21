@@ -20,6 +20,7 @@ from app.models.payroll import PayrollRun, Payslip
 from app.api.v2.payroll.accounting import router as accounting_router
 from app.api.v2.payroll.company_bank import router as company_bank_router
 from app.api.v2.payroll.compensation import router as compensation_router
+from app.api.v2.payroll.config import router as config_router
 from app.api.v2.payroll.cycles import router as cycles_router
 from app.api.v2.payroll.dashboard import router as dashboard_router
 from app.api.v2.payroll.employee_payroll import router as employee_payroll_router
@@ -91,6 +92,7 @@ async def get_platform_payroll_metrics(
 router.include_router(accounting_router)
 router.include_router(company_bank_router)
 router.include_router(compensation_router)
+router.include_router(config_router)
 router.include_router(cycles_router)
 router.include_router(dashboard_router)
 router.include_router(employee_payroll_router)

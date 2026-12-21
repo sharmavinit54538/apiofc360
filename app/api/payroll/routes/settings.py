@@ -53,6 +53,14 @@ def _model_to_dict(model) -> dict:
         "company_logo_url": getattr(model, "company_logo_url", None),
         "digital_signature_url": getattr(model, "digital_signature_url", None),
         "approval_levels": getattr(model, "approval_levels", 2) or 2,
+        "payroll_maker_checker_enforced": bool(getattr(model, "payroll_maker_checker_enforced", True)),
+        "allow_reopen_finalized_payroll": bool(getattr(model, "allow_reopen_finalized_payroll", False)),
+        "payment_approval_required": bool(getattr(model, "payment_approval_required", True)),
+        "rounding_policy": getattr(model, "rounding_policy", "HALF_UP") or "HALF_UP",
+        "hourly_salary_basis": getattr(model, "hourly_salary_basis", "MONTHLY_DIV_240") or "MONTHLY_DIV_240",
+        "overtime_weekend_enabled": bool(getattr(model, "overtime_weekend_enabled", True)),
+        "overtime_holiday_enabled": bool(getattr(model, "overtime_holiday_enabled", True)),
+        "cash_payment_warning_threshold_paise": int(getattr(model, "cash_payment_warning_threshold_paise", 1000000) or 1000000),
         "auto_lock_payroll": model.auto_lock_payroll,
         "enable_draft_payroll": model.enable_draft_payroll,
         "enable_retro_payroll": model.enable_retro_payroll,
@@ -147,13 +155,17 @@ async def update_payroll_settings(
                 val = val.strip().upper()
             validated_data[s_key] = val
 
-    # Validate payload if fields match update schema
+    # Validate payload fields matching update schema
+    from pydantic import ValidationError
     try:
-        update_schema = PayrollSettingsUpdateSchema(**validated_data)
+        update_schema = PayrollSettingsUpdateSchema(**{k: v for k, v in validated_data.items() if k in PayrollSettingsUpdateSchema.model_fields})
         dumped = update_schema.model_dump(exclude_unset=True)
         validated_data.update(dumped)
-    except Exception:
-        pass
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "VALIDATION_ERROR", "errors": exc.errors()},
+        ) from exc
 
     updated_config = await PayrollSettingsService.update_settings(
         db=db,

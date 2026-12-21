@@ -523,6 +523,179 @@ class AttendanceToPayrollSyncService:
             "variable_input_ids": [str(r.id) for r in rows],
         }
 
+    @classmethod
+    async def sync_period_inputs(
+        cls,
+        session: AsyncSession,
+        period_or_id,
+        *,
+        commit: bool = True,
+    ) -> dict[str, Any]:
+        """Full idempotent synchronization across Attendance, Leave, Timesheets, and Approved Expenses."""
+        from app.models.leave import LeaveRequest
+        from app.models.payroll import AdvanceLoan, ReimbursementClaim
+        from app.models.timesheet import Timesheet, TimesheetEntry
+        from app.services.payroll.money import rupees_to_paise
+
+        if isinstance(period_or_id, uuid.UUID):
+            period = await session.get(PayrollPeriod, period_or_id)
+        else:
+            period = period_or_id
+        if period is None:
+            raise ValueError("Payroll period is required for input synchronization.")
+
+        att_summary = await cls.sync_on_attendance_lock(session, period, commit=False)
+        start_date, end_date = cls._period_bounds(period)
+        cutoff_date = getattr(period, "processing_date", None) or end_date
+        effective_end = min(end_date, cutoff_date) if cutoff_date >= start_date else end_date
+        company_id = period.company_id
+        now = datetime.now(timezone.utc)
+
+        # 1. Approved ReimbursementClaims (deduplicated via source_reference = REIMB:{claim.id})
+        reimb_stmt = (
+            select(ReimbursementClaim)
+            .join(Employee, Employee.id == ReimbursementClaim.employee_id)
+            .where(
+                ReimbursementClaim.status == "APPROVED",
+                ReimbursementClaim.payout_mode == "CYCLE",
+                ReimbursementClaim.paid_at.is_(None),
+                ReimbursementClaim.claim_date >= start_date,
+                ReimbursementClaim.claim_date <= effective_end,
+            )
+        )
+        if company_id is not None:
+            reimb_stmt = reimb_stmt.where(
+                ReimbursementClaim.company_id == company_id,
+                Employee.company_id == company_id,
+            )
+        claims_rows = (await session.execute(reimb_stmt)).scalars().all()
+        synced_reimb_count = 0
+        synced_reimb_paise = 0
+        skipped_duplicate_reimb = 0
+        for claim in claims_rows:
+            src_ref = f"REIMB:{claim.id}"
+            existing_ref = (
+                await session.execute(
+                    select(VariableInput.id).where(
+                        VariableInput.company_id == company_id,
+                        VariableInput.source_reference == src_ref,
+                        VariableInput.status != "CANCELLED",
+                    ).limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_ref is not None:
+                skipped_duplicate_reimb += 1
+                continue
+            amt_paise = rupees_to_paise(claim.amount)
+            if amt_paise <= 0:
+                continue
+            vi = VariableInput(
+                id=uuid.uuid4(),
+                employee_id=claim.employee_id,
+                company_id=company_id,
+                period_id=period.id,
+                type="reimbursement",
+                amount_paise=amt_paise,
+                description=f"Expense claim reimbursement: {claim.category} ({claim.merchant or claim.claim_date})",
+                source="EXPENSE_SYNC",
+                source_reference=src_ref,
+                effective_date=claim.claim_date,
+                status="APPROVED",
+                is_locked=False,
+                approved_at=claim.approved_at or now,
+                approved_by=claim.approved_by,
+                remarks=f"Synced approved expense claim {claim.id}",
+            )
+            session.add(vi)
+            claim.status = "QUEUED"
+            claim.payment_reference = f"PERIOD:{period.id}"
+            synced_reimb_count += 1
+            synced_reimb_paise += amt_paise
+
+        # 2. Approved Timesheets within period (summary + OT hours only if no OvertimeEntry already present)
+        ts_stmt = (
+            select(Timesheet)
+            .join(Employee, Employee.id == Timesheet.employee_id)
+            .where(
+                Timesheet.status == "APPROVED",
+                Timesheet.week_start_date >= start_date,
+                Timesheet.week_start_date <= effective_end,
+            )
+        )
+        if company_id is not None:
+            ts_stmt = ts_stmt.where(Employee.company_id == company_id)
+        approved_timesheets = (await session.execute(ts_stmt)).scalars().all()
+        approved_ts_hours = Decimal("0")
+        for ts in approved_timesheets:
+            entries = (
+                await session.execute(select(TimesheetEntry).where(TimesheetEntry.timesheet_id == ts.id))
+            ).scalars().all()
+            for te in entries:
+                approved_ts_hours += (
+                    as_decimal(te.monday_hours)
+                    + as_decimal(te.tuesday_hours)
+                    + as_decimal(te.wednesday_hours)
+                    + as_decimal(te.thursday_hours)
+                    + as_decimal(te.friday_hours)
+                    + as_decimal(te.saturday_hours)
+                    + as_decimal(te.sunday_hours)
+                )
+
+        # 3. Leave & Pending Warnings
+        pending_leaves_q = (
+            select(LeaveRequest.id)
+            .join(Employee, Employee.id == LeaveRequest.employee_id)
+            .where(
+                LeaveRequest.status == "PENDING",
+                LeaveRequest.start_date <= effective_end,
+                LeaveRequest.end_date >= start_date,
+            )
+        )
+        approved_unpaid_leaves_q = (
+            select(LeaveRequest.id)
+            .join(Employee, Employee.id == LeaveRequest.employee_id)
+            .where(
+                LeaveRequest.status == "APPROVED",
+                LeaveRequest.start_date <= effective_end,
+                LeaveRequest.end_date >= start_date,
+                LeaveRequest.leave_type.ilike("%unpaid%") | LeaveRequest.leave_type.ilike("%lop%"),
+            )
+        )
+        pending_expenses_q = select(ReimbursementClaim.id).where(
+            ReimbursementClaim.status.in_(("SUBMITTED", "CHANGES_REQUESTED")),
+            ReimbursementClaim.claim_date <= effective_end,
+        )
+        active_loans_q = select(AdvanceLoan.id).where(AdvanceLoan.status == "ACTIVE")
+        if company_id is not None:
+            pending_leaves_q = pending_leaves_q.where(Employee.company_id == company_id)
+            approved_unpaid_leaves_q = approved_unpaid_leaves_q.where(Employee.company_id == company_id)
+            pending_expenses_q = pending_expenses_q.where(ReimbursementClaim.company_id == company_id)
+            active_loans_q = active_loans_q.where(AdvanceLoan.company_id == company_id)
+
+        pending_leaves_count = len((await session.execute(pending_leaves_q)).scalars().all())
+        approved_unpaid_leaves_count = len((await session.execute(approved_unpaid_leaves_q)).scalars().all())
+        pending_expenses_count = len((await session.execute(pending_expenses_q)).scalars().all())
+        active_loans_count = len((await session.execute(active_loans_q)).scalars().all())
+
+        await session.flush()
+        if commit:
+            await session.commit()
+
+        return {
+            **att_summary,
+            "reimbursements_synced_count": synced_reimb_count,
+            "reimbursements_synced_paise": synced_reimb_paise,
+            "duplicate_reimbursements_skipped": skipped_duplicate_reimb,
+            "approved_timesheet_count": len(approved_timesheets),
+            "approved_timesheet_hours": float(approved_ts_hours),
+            "approved_unpaid_leaves_count": approved_unpaid_leaves_count,
+            "active_loans_count": active_loans_count,
+            "warnings": {
+                "pending_leave_requests": pending_leaves_count,
+                "pending_expense_claims": pending_expenses_count,
+            },
+        }
+
     # Common aliases used by jobs and API integrations.
     sync = sync_on_attendance_lock
     sync_period = sync_on_attendance_lock

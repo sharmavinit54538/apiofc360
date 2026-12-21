@@ -42,6 +42,7 @@ MONTH_ABBR = (
 )
 INACTIVE_EMP_STATUSES = (
     "DISABLED", "INACTIVE", "DEACTIVATED", "ARCHIVED", "TERMINATED", "EXITED", "DELETED",
+    "INVITED", "PENDING_INVITE", "EXPIRED",
 )
 EXCLUDED_RUN_STATUSES = ("CANCELLED", "VOID", "REJECTED", "FAILED")
 
@@ -1056,8 +1057,41 @@ class PayrollRepository:
         blocking_count = sum(1 for item in readiness_items if item["status"] == "Error")
         warning_count = sum(1 for item in readiness_items if item["status"] == "Warning")
 
+        pop_stmt = select(Employee.status, Employee.employment_status, Employee.is_active).where(
+            Employee.is_deleted == False,  # noqa: E712
+        )
+        if company_id is not None:
+            pop_stmt = pop_stmt.where(Employee.company_id == company_id)
+        pop_rows = (await self.db.execute(pop_stmt)).all()
+        population_breakdown = {
+            "total": len(pop_rows),
+            "active_eligible": eligible_count,
+            "invited": 0,
+            "expired": 0,
+            "terminated": 0,
+            "exited": 0,
+            "draft": 0,
+            "inactive_other": 0,
+        }
+        for st_val, emp_st_val, is_act in pop_rows:
+            su = str(st_val or "").upper()
+            esu = str(emp_st_val or "").upper()
+            if su in ("INVITED", "PENDING_INVITE"):
+                population_breakdown["invited"] += 1
+            elif su == "EXPIRED":
+                population_breakdown["expired"] += 1
+            elif su == "TERMINATED" or esu == "TERMINATED":
+                population_breakdown["terminated"] += 1
+            elif su == "EXITED" or esu == "EXITED":
+                population_breakdown["exited"] += 1
+            elif su == "DRAFT":
+                population_breakdown["draft"] += 1
+            elif not is_act or su in ("DISABLED", "INACTIVE", "DEACTIVATED", "ARCHIVED", "DELETED"):
+                population_breakdown["inactive_other"] += 1
+
         return {
             "eligible_employees": eligible_count,
+            "population_breakdown": population_breakdown,
             "readiness": {
                 "items": readiness_items,
                 "is_ready": blocking_count == 0 and eligible_count > 0,

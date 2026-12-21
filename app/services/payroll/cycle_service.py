@@ -111,6 +111,27 @@ class PayrollCycleService:
                 detail=f"Payroll period for {period_month}/{period_year} already exists.",
             )
 
+        if start_date and end_date:
+            if end_date < start_date:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="end_date must be on or after start_date.",
+                )
+            overlap_q = select(PayrollPeriod).where(
+                PayrollPeriod.company_id == company_id,
+                PayrollPeriod.status != "VOID",
+                PayrollPeriod.start_date.isnot(None),
+                PayrollPeriod.end_date.isnot(None),
+                PayrollPeriod.start_date <= end_date,
+                PayrollPeriod.end_date >= start_date,
+            ).limit(1)
+            overlap_row = (await session.execute(overlap_q)).scalar_one_or_none()
+            if overlap_row is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Date range overlaps with existing payroll period '{overlap_row.name}' ({overlap_row.start_date} to {overlap_row.end_date}).",
+                )
+
         # Defaults: processing_date = end_date, payment_date = pay_date
         processing_date = processing_date or end_date
         payment_date = payment_date or end_date
@@ -394,6 +415,189 @@ class PayrollCycleService:
         await session.commit()
         await session.refresh(cycle)
         return cycle
+
+    @classmethod
+    async def get_active_cycle(
+        cls,
+        session: AsyncSession,
+        *,
+        company_id: uuid.UUID,
+    ) -> Optional[PayrollPeriod]:
+        stmt = (
+            select(PayrollPeriod)
+            .where(
+                PayrollPeriod.company_id == company_id,
+                PayrollPeriod.status.in_(("OPEN", "LOCKED", "PROCESSING")),
+            )
+            .order_by(desc(PayrollPeriod.period_year), desc(PayrollPeriod.period_month), desc(PayrollPeriod.created_at))
+            .limit(1)
+        )
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @classmethod
+    async def update_cycle(
+        cls,
+        session: AsyncSession,
+        cycle_id: uuid.UUID,
+        updates: dict[str, Any],
+        *,
+        company_id: uuid.UUID,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+    ) -> PayrollPeriod:
+        cycle = await cls.get_cycle(session, cycle_id, company_id=company_id)
+        if cycle.is_locked or str(cycle.status or "").upper() in ("CLOSED", "VOID", "LOCKED"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Payroll period in '{cycle.status}' state cannot be updated.",
+            )
+        await cls._assert_no_immutable_runs(
+            session,
+            cycle_id,
+            detail="Payroll period with approved, finalized, locked, or paid runs cannot be modified.",
+        )
+        new_start = updates.get("start_date") or cycle.start_date
+        new_end = updates.get("end_date") or cycle.end_date
+        if new_start and new_end:
+            if new_end < new_start:
+                raise HTTPException(status_code=422, detail="end_date must be on or after start_date.")
+            overlap = (
+                await session.execute(
+                    select(PayrollPeriod)
+                    .where(
+                        PayrollPeriod.company_id == company_id,
+                        PayrollPeriod.id != cycle_id,
+                        PayrollPeriod.status != "VOID",
+                        PayrollPeriod.start_date.isnot(None),
+                        PayrollPeriod.end_date.isnot(None),
+                        PayrollPeriod.start_date <= new_end,
+                        PayrollPeriod.end_date >= new_start,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if overlap is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Date range overlaps with existing payroll period '{overlap.name}'.",
+                )
+        for field in ("name", "start_date", "end_date", "processing_date", "payment_date", "pay_date", "regularisation_deadline", "remarks"):
+            if field in updates and updates[field] is not None:
+                setattr(cycle, field, updates[field])
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="PayrollPeriod",
+            entity_id=cycle.id,
+            action="UPDATE",
+            company_id=cycle.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=cycle.status,
+            after_status=cycle.status,
+            reason=str(updates.get("remarks") or "Payroll period updated"),
+        )
+        await session.commit()
+        await session.refresh(cycle)
+        return cycle
+
+    @classmethod
+    async def close_cycle(
+        cls,
+        session: AsyncSession,
+        cycle_id: uuid.UUID,
+        *,
+        company_id: uuid.UUID,
+        reason: str = "Period closed",
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+    ) -> PayrollPeriod:
+        cycle = await cls.get_cycle(session, cycle_id, company_id=company_id)
+        if str(cycle.status or "").upper() in ("CLOSED", "VOID"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Payroll period is already '{cycle.status}'.",
+            )
+        open_runs = (
+            await session.execute(
+                select(PayrollRun.id)
+                .where(
+                    PayrollRun.period_id == cycle_id,
+                    PayrollRun.status.in_(("DRAFT", "PROCESSING", "PROCESSED", "CALCULATED", "UNDER_REVIEW", "PENDING_APPROVAL")),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if open_runs is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot close payroll period while in-progress or pending payroll runs remain.",
+            )
+        old_status = cycle.status
+        cycle.status = "CLOSED"
+        cycle.is_locked = True
+        cycle.locked_by = cycle.locked_by or user_id
+        cycle.locked_at = cycle.locked_at or datetime.now()
+        cycle.remarks = reason
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="PayrollPeriod",
+            entity_id=cycle.id,
+            action="CLOSE",
+            company_id=cycle.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=old_status,
+            after_status="CLOSED",
+            reason=reason,
+        )
+        await session.commit()
+        await session.refresh(cycle)
+        return cycle
+
+    @classmethod
+    async def delete_cycle(
+        cls,
+        session: AsyncSession,
+        cycle_id: uuid.UUID,
+        *,
+        company_id: uuid.UUID,
+        user_id: Optional[uuid.UUID] = None,
+        user_role: Optional[str] = None,
+    ) -> dict[str, str]:
+        from app.models.payroll_models import VariableInput
+        cycle = await cls.get_cycle(session, cycle_id, company_id=company_id)
+        if cycle.is_locked or str(cycle.status or "").upper() == "CLOSED":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Closed or locked payroll periods cannot be deleted.")
+        has_runs = (
+            await session.execute(select(PayrollRun.id).where(PayrollRun.period_id == cycle_id).limit(1))
+        ).scalar_one_or_none()
+        has_vars = (
+            await session.execute(
+                select(VariableInput.id)
+                .where(VariableInput.period_id == cycle_id, VariableInput.is_locked == True)  # noqa: E712
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if has_runs is not None or has_vars is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot delete payroll period that has linked payroll runs or locked financial inputs.",
+            )
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="PayrollPeriod",
+            entity_id=cycle.id,
+            action="DELETE",
+            company_id=cycle.company_id,
+            actor_id=user_id,
+            actor_role=user_role,
+            before_status=cycle.status,
+            after_status="DELETED",
+            reason="Deleted unused payroll period",
+        )
+        await session.delete(cycle)
+        await session.commit()
+        return {"id": str(cycle_id), "status": "DELETED"}
 
     @classmethod
     async def get_logs(cls, session: AsyncSession, limit: int = 100) -> list[dict]:

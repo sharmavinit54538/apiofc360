@@ -90,6 +90,20 @@ async def list_payroll_cycles(
     return _ok({"items": items, "total": res["total"], "page": res["page"], "page_size": res["page_size"]}, "Payroll periods retrieved successfully")
 
 
+# GET /api/v2/payroll/cycles/active (registered BEFORE /cycles/{cycleId})
+@router.get("/cycles/active", summary="Resolve current active payroll period (returns null if none)")
+async def get_active_payroll_cycle(
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
+    cycle = await PayrollCycleService.get_active_cycle(db, company_id=c_uuid)
+    if cycle is None:
+        return _ok(None, "No active payroll period found.")
+    return _ok(_period_dict(cycle), "Active payroll period retrieved successfully")
+
+
 # POST /api/v2/payroll/cycles
 @router.post("/cycles", status_code=status.HTTP_201_CREATED, summary="Create new payroll period")
 async def create_payroll_cycle(
@@ -233,3 +247,85 @@ async def void_payroll_cycle(
         company_id=c_uuid,
     )
     return _ok(_period_dict(cycle), f"Payroll period '{cycle.name}' marked as VOID")
+
+
+@router.put("/cycles/{cycleId}", summary="Update an open payroll period")
+@router.patch("/cycles/{cycleId}", summary="Partially update an open payroll period")
+async def update_payroll_cycle(
+    cycleId: uuid.UUID,
+    payload: dict[str, Any],
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_CALCULATE, PAYROLL_PROCESS, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    cycle = await PayrollCycleService.update_cycle(
+        db,
+        cycleId,
+        payload,
+        company_id=c_uuid,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+    )
+    return _ok(_period_dict(cycle), "Payroll period updated successfully")
+
+
+@router.post("/cycles/{cycleId}/close", summary="Close a completed payroll period")
+async def close_payroll_cycle(
+    cycleId: uuid.UUID,
+    payload: Optional[PayrollCycleLockRequest] = None,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_FINALIZE, PAYROLL_SETTINGS_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    reason = (payload.reason if payload and payload.reason else None) or "Payroll period closed"
+    cycle = await PayrollCycleService.close_cycle(
+        db,
+        cycleId,
+        company_id=c_uuid,
+        reason=reason,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+    )
+    return _ok(_period_dict(cycle), f"Payroll period '{cycle.name}' closed successfully")
+
+
+@router.delete("/cycles/{cycleId}", summary="Delete an unused open payroll period")
+async def delete_payroll_cycle(
+    cycleId: uuid.UUID,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_SETTINGS_MANAGE, PAYROLL_FINALIZE)
+    c_uuid = _require_tenant_id(claims)
+    res = await PayrollCycleService.delete_cycle(
+        db,
+        cycleId,
+        company_id=c_uuid,
+        user_id=_uid(claims),
+        user_role=_role(claims),
+    )
+    return _ok(res, "Payroll period deleted successfully")
+
+
+@router.post("/periods/{periodId}/sync-inputs", summary="Idempotently sync attendance, leave, timesheets, and approved expenses")
+@router.post("/cycles/{cycleId}/sync-inputs", include_in_schema=False)
+async def sync_payroll_period_inputs_v2(
+    periodId: Optional[uuid.UUID] = None,
+    cycleId: Optional[uuid.UUID] = None,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    from app.services.payroll.attendance_to_payroll_sync_service import AttendanceToPayrollSyncService
+    _require_payroll_permission(claims, PAYROLL_CALCULATE, PAYROLL_PROCESS)
+    c_uuid = _require_tenant_id(claims)
+    target_id = periodId or cycleId
+    if target_id is None:
+        raise HTTPException(status_code=422, detail="periodId is required.")
+    period = await PayrollCycleService.get_cycle(db, target_id, company_id=c_uuid)
+    try:
+        res = await AttendanceToPayrollSyncService.sync_period_inputs(db, period, commit=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return _ok(res, "Payroll inputs synchronized idempotently")

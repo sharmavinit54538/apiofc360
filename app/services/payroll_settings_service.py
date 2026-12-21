@@ -10,7 +10,9 @@ from fastapi import HTTPException
 from sqlalchemy import select, update, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.middleware.request_id import get_current_correlation_id, get_current_request_id
 from app.models.payroll import StatutoryComplianceConfig, PayrollSettingsHistory, PayrollAuditLog
+from app.services.payroll.audit_service import sanitize_audit_data
 
 
 class PayrollSettingsService:
@@ -104,24 +106,47 @@ class PayrollSettingsService:
     ) -> StatutoryComplianceConfig:
         """Update active settings, write audit log, and create a version history snapshot."""
         config = await PayrollSettingsService.get_active_settings(db, company_id=company_id)
-        
-        # Build diff tracking
+
+        # Normalize optional nested v2 sections into flat StatutoryComplianceConfig / settings_data keys
+        flat_payload: Dict[str, Any] = {}
+        extra_settings_data: Dict[str, Any] = dict(config.settings_data or {})
+        for k, v in (payload or {}).items():
+            if k in {"general", "banking", "attendance_overtime", "approval"} and isinstance(v, dict):
+                for sub_k, sub_v in v.items():
+                    if hasattr(config, sub_k):
+                        flat_payload[sub_k] = sub_v
+                    else:
+                        extra_settings_data.setdefault(k, {})
+                        if isinstance(extra_settings_data.get(k), dict):
+                            extra_settings_data[k][sub_k] = sub_v
+                        else:
+                            extra_settings_data[k] = {sub_k: sub_v}
+            elif hasattr(config, k):
+                flat_payload[k] = v
+            elif k not in {"reason"}:
+                extra_settings_data[k] = v
+        if extra_settings_data != (config.settings_data or {}) and "settings_data" not in flat_payload:
+            flat_payload["settings_data"] = extra_settings_data
+
+        # Build diff tracking (mask sensitive values before writing history/audit)
         diffs = {}
-        for key, new_val in payload.items():
+        for key, new_val in flat_payload.items():
             if hasattr(config, key):
                 old_val = getattr(config, key)
                 if old_val != new_val:
                     diffs[key] = {
-                        "old": str(old_val),
-                        "new": str(new_val)
+                        "old": old_val if isinstance(old_val, (int, float, bool)) else str(old_val),
+                        "new": new_val if isinstance(new_val, (int, float, bool)) else str(new_val),
                     }
                     setattr(config, key, new_val)
 
+        sanitized_diffs = sanitize_audit_data(diffs)
         config.updated_at = datetime.utcnow()
         db.add(config)
 
         # Log audit entry
         reason = payload.get("reason", "Updated payroll configuration settings")
+        corr_id = get_current_correlation_id() or get_current_request_id()
         audit_log = PayrollAuditLog(
             company_id=config.company_id,
             entity_type="StatutoryComplianceConfig",
@@ -132,8 +157,10 @@ class PayrollSettingsService:
             old_status="ACTIVE",
             new_status="ACTIVE",
             reason=reason,
+            request_correlation_id=corr_id,
+            result="SUCCESS",
             extra_data={
-                "diffs": diffs,
+                "diffs": sanitized_diffs,
                 "changed_by": actor_email or "system_admin",
                 "ip_address": ip_address or "127.0.0.1",
                 "user_agent": user_agent or "Web Dashboard",
@@ -151,8 +178,8 @@ class PayrollSettingsService:
         latest_ver = latest_ver_res.scalars().first() or 0
         new_version = latest_ver + 1
 
-        # Snapshot current full config into History table
-        snapshot = {
+        # Snapshot current full config into History table (historical runs remain untouched)
+        snapshot = sanitize_audit_data({
             "company_name": config.company_name,
             "legal_business_name": config.legal_business_name,
             "gst_number": config.gst_number,
@@ -164,13 +191,32 @@ class PayrollSettingsService:
             "timezone": config.timezone,
             "financial_year_start": config.financial_year_start,
             "payroll_start_day": config.payroll_start_day,
+            "payroll_end_day": config.payroll_end_day,
             "salary_payment_date": config.salary_payment_date,
+            "cutoff_date": config.cutoff_date,
             "pay_cycle_type": config.pay_cycle_type,
+            "working_days_policy": config.working_days_policy,
+            "rounding_policy": getattr(config, "rounding_policy", "HALF_UP"),
+            "hourly_salary_basis": getattr(config, "hourly_salary_basis", "MONTHLY_DIV_240"),
+            "lop_basis": config.lop_basis,
+            "overtime_enabled": config.overtime_enabled,
+            "overtime_weekend_enabled": getattr(config, "overtime_weekend_enabled", True),
+            "overtime_holiday_enabled": getattr(config, "overtime_holiday_enabled", True),
+            "overtime_multiplier_holiday": float(config.overtime_multiplier_holiday or 2.0),
+            "overtime_multiplier_weekend": float(config.overtime_multiplier_weekend or 1.5),
+            "approval_levels": config.approval_levels,
+            "payroll_maker_checker_enforced": getattr(config, "payroll_maker_checker_enforced", True),
+            "allow_reopen_finalized_payroll": getattr(config, "allow_reopen_finalized_payroll", False),
+            "payment_approval_required": getattr(config, "payment_approval_required", True),
+            "cash_payment_warning_threshold_paise": int(getattr(config, "cash_payment_warning_threshold_paise", 1000000) or 1000000),
+            "bank_name": config.bank_name,
+            "bank_ifsc": config.bank_ifsc,
+            "salary_transfer_format": config.salary_transfer_format,
             "pf_enabled": config.pf_enabled,
             "esi_enabled": config.esi_enabled,
             "default_tax_regime": config.default_tax_regime,
             "updated_at": config.updated_at.isoformat()
-        }
+        })
 
         history_entry = PayrollSettingsHistory(
             company_id=config.company_id,

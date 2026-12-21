@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date
 from decimal import Decimal
 from typing import Optional
 from pydantic import Field, field_validator
@@ -12,7 +12,8 @@ from app.schemas.payroll_v2.common import PayrollBaseModel
 
 ALLOWED_VARIABLE_TYPES = (
     "overtime", "bonus", "incentive", "commission", "reimbursement",
-    "deduction", "advance_recovery", "lop", "other",
+    "arrears", "adjustment", "additional_allowance", "additional_deduction",
+    "deduction", "advance_recovery", "loan_recovery", "lop", "other",
     "shift_allowance", "comp_off_encashment", "lta", "statutory_bonus"
 )
 
@@ -25,6 +26,9 @@ class VariableInputCreateRequest(PayrollBaseModel):
     description: str = Field(..., min_length=2)
     units: Optional[Decimal] = Field(None)
     rate_per_unit_paise: Optional[int] = Field(None, alias="ratePerUnitPaise")
+    source_reference: Optional[str] = Field(None, alias="sourceReference", max_length=160)
+    pay_component_id: Optional[str] = Field(None, alias="payComponentId")
+    effective_date: Optional[date] = Field(None, alias="effectiveDate")
 
     @field_validator("type")
     @classmethod

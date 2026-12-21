@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import uuid
 from typing import Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
@@ -45,6 +46,48 @@ _PAYROLL_SCOPE_EMPLOYEE_COLUMNS = (
 
 def _ok(data: Any, message: str = "Operation successful") -> dict[str, Any]:
     return {"success": True, "data": data, "message": message}
+
+
+class EmployeePayrollMasterUpdateRequest(BaseModel):
+    bank_account_holder_name: Optional[str] = Field(default=None, max_length=150)
+    bank_account_number: Optional[str] = Field(default=None, max_length=50)
+    bank_name: Optional[str] = Field(default=None, max_length=150)
+    ifsc_code: Optional[str] = Field(default=None, max_length=20)
+    bank_branch: Optional[str] = Field(default=None, max_length=100)
+    account_type: Optional[str] = Field(default=None, max_length=20)
+    bank_verified: Optional[bool] = None
+    pan_number: Optional[str] = Field(default=None, max_length=20)
+    pan: Optional[str] = Field(default=None, max_length=20)
+    uan_number: Optional[str] = Field(default=None, max_length=20)
+    uan: Optional[str] = Field(default=None, max_length=20)
+    esic_number: Optional[str] = Field(default=None, max_length=30)
+    applicable_pt_state: Optional[str] = Field(default=None, max_length=50)
+    payment_mode: Optional[str] = Field(default=None, max_length=20)
+    annual_ctc_paise: Optional[int] = Field(default=None, ge=0)
+    ctc_calculation_mode: Optional[str] = Field(default=None, max_length=32)
+    compensation_effective_date: Optional[str] = None
+    payroll_eligible: Optional[bool] = None
+    reason: Optional[str] = Field(default=None, max_length=255)
+
+
+# GET /api/v2/payroll/employees/readiness (registered BEFORE /employees/{employeeId}/...)
+@router.get("/employees/readiness", summary="Evaluate payroll readiness and population status breakdown")
+async def get_employee_payroll_readiness(
+    month: Optional[int] = Query(None, ge=1, le=12),
+    year: Optional[int] = Query(None, ge=2000, le=2100),
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    from app.api.payroll.repositories.payroll_repository import PayrollRepository
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
+    c_uuid = _require_tenant_id(claims)
+    repo = PayrollRepository(db)
+    period, target_m, target_y = await repo.resolve_period(company_id=c_uuid, month=month, year=year)
+    runs = await repo.get_period_runs(company_id=c_uuid, period=period, month=target_m, year=target_y)
+    data = await repo.get_readiness_and_approvals(
+        company_id=c_uuid, period=period, month=target_m, year=target_y, runs=runs
+    )
+    return _ok(data, "Payroll readiness checks completed successfully")
 
 
 async def _resolve_current_employee(session: AsyncSession, claims: Claims) -> Optional[Employee]:
@@ -178,18 +221,8 @@ async def get_employee_compensation(
     c_uuid = _require_tenant_id(claims)
     await _authorize_employee_scope(db, employeeId, claims, action_label="compensation details")
     comp = await CompensationService.get_employee_compensation(db, employee_id=employeeId, company_id=c_uuid)
-    return _ok({
-        "id": str(comp.id),
-        "employee_id": str(comp.employee_id),
-        "company_id": str(comp.company_id) if comp.company_id else None,
-        "ctc_annual_paise": comp.ctc_annual_paise,
-        "basic_monthly_paise": comp.basic_monthly_paise,
-        "hra_monthly_paise": comp.hra_monthly_paise,
-        "special_allowance_monthly_paise": comp.special_allowance_monthly_paise,
-        "effective_date": str(comp.effective_date),
-        "status": comp.status,
-        "remarks": comp.remarks,
-    }, "Employee compensation retrieved successfully")
+    breakdown = await CompensationService.build_compensation_breakdown(db, comp=comp, company_id=c_uuid)
+    return _ok(breakdown, "Employee compensation retrieved successfully")
 
 
 # POST /api/v2/payroll/employees/{employeeId}/compensation/revisions
@@ -312,3 +345,52 @@ async def reveal_employee_bank_account(
         company_id=c_uuid,
     )
     return _ok(revealed, "Bank account details revealed successfully")
+
+
+@router.get("/employees/{employeeId}/master", summary="Get employee payroll master data (masked)")
+async def get_employee_payroll_master_v2(
+    employeeId: uuid.UUID,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    await _authorize_employee_scope(db, employeeId, claims, action_label="payroll master data")
+    data = await EmployeePayrollService.get_employee_master(
+        db, employee_id=employeeId, company_id=c_uuid
+    )
+    return _ok(data, "Employee payroll master data retrieved successfully")
+
+
+@router.put("/employees/{employeeId}/master", summary="Update employee payroll master data & banking")
+async def update_employee_payroll_master_v2(
+    employeeId: uuid.UUID,
+    payload: EmployeePayrollMasterUpdateRequest,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    data = await EmployeePayrollService.update_employee_master(
+        db,
+        employee_id=employeeId,
+        company_id=c_uuid,
+        payload=payload.model_dump(exclude_unset=True),
+        actor_id=_uid(claims),
+        actor_role=_role(claims),
+    )
+    return _ok(data, "Employee payroll master data updated successfully")
+
+
+@router.get("/employees/{employeeId}/master/history", summary="Get masked employee payroll banking/master change history")
+async def get_employee_payroll_master_history_v2(
+    employeeId: uuid.UUID,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
+    c_uuid = _require_tenant_id(claims)
+    history = await EmployeePayrollService.get_employee_master_history(
+        db, employee_id=employeeId, company_id=c_uuid
+    )
+    return _ok(history, "Employee payroll master change history retrieved successfully")

@@ -386,6 +386,9 @@ from app.models.payroll_models import (
     PayrollPaymentTransaction,
     PayrollValidationException,
     PayoutWebhookEvent,
+    CompensationReconciliationProposal,
+    PayrollChequePayment,
+    PayrollCashPayment,
 )
 from app.models.data_migration import DataMigrationBatch, DataMigrationRecord
 from app.models.leave_balance import LeaveBalance
@@ -794,6 +797,7 @@ __all__ += [
     "TenantIntegration", "IntegrationConnection", "IntegrationSyncLog",
     "PayrollPaymentTransaction", "PayrollValidationException",
     "PayoutWebhookEvent", "StatutoryComplianceSignoff",
+    "CompensationReconciliationProposal", "PayrollChequePayment", "PayrollCashPayment",
 ]
 
 from app.models.automation_jobs import NotificationAutomationRule, AutomationExecution

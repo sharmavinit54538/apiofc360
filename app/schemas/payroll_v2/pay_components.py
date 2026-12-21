@@ -11,7 +11,14 @@ from app.schemas.payroll_v2.common import PayrollBaseModel
 
 
 ALLOWED_TYPES = ("earning", "deduction", "employer_contribution")
-ALLOWED_CALC_METHODS = ("flat", "percentage_of_basic", "percentage_of_ctc", "formula")
+ALLOWED_CALC_METHODS = (
+    "flat",
+    "percentage_of_basic",
+    "percentage_of_ctc",
+    "percentage_of_gross",
+    "formula",
+    "statutory",
+)
 
 
 class PayComponentCreateRequest(PayrollBaseModel):

@@ -112,19 +112,25 @@ def _browser_session(request: Request) -> bool:
     return False
 
 
-def set_auth_cookies(response: Response, refresh_token: str) -> None:
-    """Set HttpOnly, Secure SameSite refresh token cookie for browser session recovery."""
+def set_auth_cookies(response: Response, refresh_token: str, access_token: str | None = None) -> None:
+    """Set HttpOnly, Secure SameSite refresh & media session cookies for browser session recovery."""
     from app.core.config import settings
 
     is_prod = settings.is_production
     secure = is_prod or bool(settings.COOKIE_SECURE)
+    configured_samesite = str(getattr(settings, "COOKIE_SAMESITE", "lax") or "lax").strip().lower()
+    # Cross-origin HTTPS frontends (e.g., vercel/app subdomains -> api.ofc360.com)
+    # require SameSite=None; Secure for XHR/fetch POST /auth/refresh & <img> cookie delivery.
+    samesite = "none" if (secure and configured_samesite == "lax") else configured_samesite
+    if samesite == "none" and not secure:
+        samesite = "lax"
 
     kwargs: dict[str, Any] = {
         "key": settings.COOKIE_NAME,
         "value": refresh_token,
         "httponly": True,
         "secure": secure,
-        "samesite": settings.COOKIE_SAMESITE,
+        "samesite": samesite,
         "max_age": settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600,
         "path": "/api/v1/auth",
     }
@@ -133,20 +139,38 @@ def set_auth_cookies(response: Response, refresh_token: str) -> None:
 
     response.set_cookie(**kwargs)
 
+    if access_token:
+        media_kwargs: dict[str, Any] = {
+            "key": "ofc360_media_token",
+            "value": access_token,
+            "httponly": True,
+            "secure": secure,
+            "samesite": samesite,
+            "max_age": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+            "path": "/api/v1/files",
+        }
+        if settings.COOKIE_DOMAIN:
+            media_kwargs["domain"] = settings.COOKIE_DOMAIN
+        response.set_cookie(**media_kwargs)
+
 
 def clear_auth_cookies(response: Response) -> None:
-    """Clear refresh token cookies across supported names."""
+    """Clear refresh and media cookies across supported names and paths."""
     from app.core.config import settings
 
     cookie_names = {settings.COOKIE_NAME, "ofc360_refresh_token", "refresh_token"}
     for name in cookie_names:
-        response.delete_cookie(
-            key=name,
-            path="/api/v1/auth",
-            domain=settings.COOKIE_DOMAIN,
-        )
-        if settings.COOKIE_DOMAIN:
-            response.delete_cookie(key=name, path="/api/v1/auth")
+        for path_val in ("/api/v1/auth", "/"):
+            response.delete_cookie(
+                key=name,
+                path=path_val,
+                domain=settings.COOKIE_DOMAIN,
+            )
+            if settings.COOKIE_DOMAIN:
+                response.delete_cookie(key=name, path=path_val)
+    response.delete_cookie(key="ofc360_media_token", path="/api/v1/files", domain=settings.COOKIE_DOMAIN)
+    if settings.COOKIE_DOMAIN:
+        response.delete_cookie(key="ofc360_media_token", path="/api/v1/files")
 
 
 def _verify_trusted_origin(request: Request) -> None:
@@ -363,7 +387,7 @@ async def verify_email(
         )
         await auth_service.session.commit()
         user_data = await _resolve_user_login_profile(auth_service.session, verified_user)
-        set_auth_cookies(response, refresh_token)
+        set_auth_cookies(response, refresh_token, access_token=access_token)
         return VerifyEmailResponse(
             success=True,
             message="Email verified successfully.",
@@ -495,7 +519,7 @@ async def login(
     access_token = token_or_vid
     user_data = await _resolve_user_login_profile(auth_service.session, user)
 
-    set_auth_cookies(response, refresh_token)
+    set_auth_cookies(response, refresh_token, access_token=access_token)
 
     return LoginResponse(
         success=True,
@@ -545,7 +569,7 @@ async def verify_email_otp(
 
     user_data = await _resolve_user_login_profile(auth_service.session, user)
 
-    set_auth_cookies(response, refresh_token)
+    set_auth_cookies(response, refresh_token, access_token=access_token)
 
     return LoginResponse(
         success=True,
@@ -704,7 +728,7 @@ async def google_auth(
         company_name=company_name,
     )
 
-    set_auth_cookies(response, refresh_token)
+    set_auth_cookies(response, refresh_token, access_token=access_token)
 
     return LoginResponse(
         success=True,
@@ -834,7 +858,7 @@ async def github_auth(
         company_name=company_name,
     )
 
-    set_auth_cookies(response, refresh_token)
+    set_auth_cookies(response, refresh_token, access_token=access_token)
 
     return LoginResponse(
         success=True,
@@ -906,7 +930,7 @@ async def refresh(
         device=device,
     )
 
-    set_auth_cookies(response, new_refresh_token)
+    set_auth_cookies(response, new_refresh_token, access_token=access_token)
 
     return RefreshTokenResponse(
         success=True,
@@ -1353,7 +1377,7 @@ async def _issue_enterprise_sso_session(*, user, request: Request, response: Res
         device=request.headers.get("user-agent"),
     )
     await db.commit()
-    set_auth_cookies(response, refresh_token)
+    set_auth_cookies(response, refresh_token, access_token=access_token)
     data = {"access_token": access_token, "token_type": "bearer", "expires_in": expires_in, "user_id": str(user.id)}
     if not _browser_session(request):
         data["refresh_token"] = refresh_token

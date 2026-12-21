@@ -141,6 +141,18 @@ async def v1_create_period(
     return _ok(period, "Payroll period created successfully")
 
 
+@router.get("/periods/active", summary="Resolve current active payroll period (v1)")
+async def v1_get_active_period(
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    from app.services.payroll.cycle_service import PayrollCycleService
+    _require_payroll_permission(claims, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
+    period = await PayrollCycleService.get_active_cycle(db, company_id=c_uuid)
+    return _ok(period, "Active payroll period resolved" if period else "No active payroll period found")
+
+
 # 5. GET /api/v1/payroll/periods/{periodId}
 @router.get("/periods/{periodId}", summary="Get payroll period by ID (v1)")
 async def v1_get_period(
@@ -152,6 +164,53 @@ async def v1_get_period(
     c_uuid = _require_tenant_id(claims)
     period = await PayrollPeriodService.get_period(db, periodId, company_id=c_uuid)
     return _ok(period, "Payroll period retrieved successfully")
+
+
+@router.put("/periods/{periodId}", summary="Update an open payroll period (v1)")
+@router.patch("/periods/{periodId}", summary="Partially update an open payroll period (v1)")
+async def v1_update_period(
+    periodId: uuid.UUID,
+    payload: dict[str, Any],
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    from app.services.payroll.cycle_service import PayrollCycleService
+    _require_payroll_permission(claims, PAYROLL_PROCESS, PAYROLL_CALCULATE)
+    c_uuid = _require_tenant_id(claims)
+    period = await PayrollCycleService.update_cycle(
+        db, periodId, payload, company_id=c_uuid, user_id=_uid(claims), user_role=_role(claims)
+    )
+    return _ok(period, "Payroll period updated successfully")
+
+
+@router.post("/periods/{periodId}/close", summary="Close a completed payroll period (v1)")
+async def v1_close_period(
+    periodId: uuid.UUID,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    from app.services.payroll.cycle_service import PayrollCycleService
+    _require_payroll_permission(claims, PAYROLL_FINALIZE, PAYROLL_PROCESS)
+    c_uuid = _require_tenant_id(claims)
+    period = await PayrollCycleService.close_cycle(
+        db, periodId, company_id=c_uuid, user_id=_uid(claims), user_role=_role(claims)
+    )
+    return _ok(period, "Payroll period closed successfully")
+
+
+@router.delete("/periods/{periodId}", summary="Delete an unused open payroll period (v1)")
+async def v1_delete_period(
+    periodId: uuid.UUID,
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    from app.services.payroll.cycle_service import PayrollCycleService
+    _require_payroll_permission(claims, PAYROLL_FINALIZE, PAYROLL_PROCESS)
+    c_uuid = _require_tenant_id(claims)
+    res = await PayrollCycleService.delete_cycle(
+        db, periodId, company_id=c_uuid, user_id=_uid(claims), user_role=_role(claims)
+    )
+    return _ok(res, "Payroll period deleted successfully")
 
 
 # 6. POST /api/v1/payroll/run
@@ -283,6 +342,18 @@ async def v1_get_payroll_stats(
             "tdsTotal": tds_total,
         }
     }, "Payroll stats retrieved successfully")
+
+
+# 7. GET /api/v1/payroll/runs/current (registered BEFORE /runs/{runId})
+@router.get("/runs/current", summary="Resolve current active payroll run safely (v1)")
+async def v1_get_current_run(
+    claims: Claims = None,
+    db: AsyncSession = Depends(get_db_session),
+):
+    _require_payroll_permission(claims, PAYROLL_READ)
+    c_uuid = _require_tenant_id(claims)
+    run = await PayrollRunService.get_current_run(db, company_id=c_uuid)
+    return _ok(run, "Current payroll run resolved" if run else "No active payroll run found")
 
 
 # 7. GET /api/v1/payroll/runs/{runId}

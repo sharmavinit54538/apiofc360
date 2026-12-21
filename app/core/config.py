@@ -95,8 +95,8 @@ class Settings(BaseSettings):
     )
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 365
-    REFRESH_TOKEN_GRACE_SECONDS: int = 15
-    REFRESH_REUSE_GRACE_SECONDS: int = 15
+    REFRESH_TOKEN_GRACE_SECONDS: int = 30
+    REFRESH_REUSE_GRACE_SECONDS: int = 30
 
     # Auth cookie settings
     DIGILOCKER_CLIENT_ID: str = ""
@@ -164,9 +164,9 @@ class Settings(BaseSettings):
     LOGIN_RATE_LIMIT_WINDOW: int = 60
 
     API_RATE_LIMIT_ENABLED: bool = True
-    API_RATE_LIMIT_PER_MINUTE: int = 100
-    API_RATE_LIMIT_PER_HOUR: int = 2000
-    API_RATE_LIMIT_BURST: int = 20
+    API_RATE_LIMIT_PER_MINUTE: int = 300
+    API_RATE_LIMIT_PER_HOUR: int = 10000
+    API_RATE_LIMIT_BURST: int = 60
 
     OTP_EXPIRE_MINUTES: int = 10
     OTP_RESEND_COOLDOWN_SECONDS: int = 30
@@ -534,8 +534,8 @@ class Settings(BaseSettings):
     AI_CONFIDENCE_MAX: float = 1.0
 
     # ── Rate limiting ────────────────────────────────────────────────────────
-    AI_RATE_LIMIT_PER_MINUTE: int = 30
-    AI_RATE_LIMIT_PER_HOUR: int = 500
+    AI_RATE_LIMIT_PER_MINUTE: int = 120
+    AI_RATE_LIMIT_PER_HOUR: int = 2000
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -38,6 +38,14 @@ class PayrollSettingsSchema(BaseModel):
     auto_lock_payroll: bool = True
     enable_draft_payroll: bool = True
     enable_retro_payroll: bool = True
+    payroll_maker_checker_enforced: bool = True
+    allow_reopen_finalized_payroll: bool = False
+    payment_approval_required: bool = True
+    rounding_policy: str = "HALF_UP"
+    hourly_salary_basis: str = "MONTHLY_DIV_240"
+    overtime_weekend_enabled: bool = True
+    overtime_holiday_enabled: bool = True
+    cash_payment_warning_threshold_paise: int = 1000000
 
     pay_cycle_type: str = "MONTHLY"
     grace_period_days: int = 3
@@ -172,9 +180,17 @@ class PayrollSettingsUpdateSchema(BaseModel):
     default_tax_regime: Optional[str] = None
     lop_basis: Optional[str] = None
     overtime_enabled: Optional[bool] = None
+    overtime_weekend_enabled: Optional[bool] = None
+    overtime_holiday_enabled: Optional[bool] = None
     overtime_multiplier_holiday: Optional[float] = None
     overtime_multiplier_weekend: Optional[float] = None
     overtime_multiplier_night: Optional[float] = None
+    hourly_salary_basis: Optional[str] = None
+    rounding_policy: Optional[str] = None
+    payroll_maker_checker_enforced: Optional[bool] = None
+    allow_reopen_finalized_payroll: Optional[bool] = None
+    payment_approval_required: Optional[bool] = None
+    cash_payment_warning_threshold_paise: Optional[int] = None
     bank_name: Optional[str] = None
     bank_ifsc: Optional[str] = None
     salary_transfer_format: Optional[str] = None
@@ -182,6 +198,93 @@ class PayrollSettingsUpdateSchema(BaseModel):
     auto_backup_payroll: Optional[bool] = None
     settings_data: Optional[Dict[str, Any]] = None
     reason: Optional[str] = "Updated payroll configuration settings"
+
+    @field_validator("gst_number")
+    @classmethod
+    def validate_gst(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not str(v).strip():
+            return None
+        v_clean = str(v).strip().upper()
+        if not re.match(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$", v_clean):
+            raise ValueError("Invalid GST Number format (e.g. 36AAACA1234A1Z5)")
+        return v_clean
+
+    @field_validator("pan_number")
+    @classmethod
+    def validate_pan(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not str(v).strip():
+            return None
+        v_clean = str(v).strip().upper()
+        if not re.match(r"^[A-Z]{5}[0-9]{4}[A-Z]{1}$", v_clean):
+            raise ValueError("Invalid PAN Number format (e.g. ABCDE1234F)")
+        return v_clean
+
+    @field_validator("tan_number")
+    @classmethod
+    def validate_tan(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not str(v).strip():
+            return None
+        v_clean = str(v).strip().upper()
+        if not re.match(r"^[A-Z]{4}[0-9]{5}[A-Z]{1}$", v_clean):
+            raise ValueError("Invalid TAN Number format (e.g. ABCD12345E)")
+        return v_clean
+
+    @field_validator("bank_ifsc")
+    @classmethod
+    def validate_bank_ifsc(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not str(v).strip():
+            return None
+        v_clean = str(v).strip().upper()
+        if not re.match(r"^[A-Z]{4}0[A-Z0-9]{6}$", v_clean):
+            raise ValueError("Invalid IFSC code format (e.g. HDFC0001234)")
+        return v_clean
+
+    @field_validator("rounding_policy")
+    @classmethod
+    def validate_rounding_policy(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        clean = str(v).strip().upper()
+        if clean not in {"HALF_UP", "HALF_EVEN", "FLOOR", "CEIL", "NEAREST_RUPEE"}:
+            raise ValueError("rounding_policy must be one of HALF_UP, HALF_EVEN, FLOOR, CEIL, NEAREST_RUPEE")
+        return clean
+
+    @field_validator("hourly_salary_basis")
+    @classmethod
+    def validate_hourly_basis(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        clean = str(v).strip().upper()
+        if clean not in {"MONTHLY_DIV_240", "MONTHLY_DIV_208", "SHIFT_HOURS", "WORKING_DAYS_HOURS"}:
+            raise ValueError("hourly_salary_basis must be one of MONTHLY_DIV_240, MONTHLY_DIV_208, SHIFT_HOURS, WORKING_DAYS_HOURS")
+        return clean
+
+    @field_validator("cash_payment_warning_threshold_paise")
+    @classmethod
+    def validate_cash_threshold(cls, v: Optional[int]) -> Optional[int]:
+        if v is None:
+            return None
+        if int(v) < 0:
+            raise ValueError("cash_payment_warning_threshold_paise must be >= 0")
+        return int(v)
+
+    @field_validator("approval_levels")
+    @classmethod
+    def validate_approval_levels(cls, v: Optional[int]) -> Optional[int]:
+        if v is None:
+            return None
+        if not 1 <= int(v) <= 5:
+            raise ValueError("approval_levels must be between 1 and 5")
+        return int(v)
+
+    @field_validator("payroll_start_day", "payroll_end_day", "salary_payment_date", "cutoff_date")
+    @classmethod
+    def validate_day_of_month(cls, v: Optional[int]) -> Optional[int]:
+        if v is None:
+            return None
+        if not 1 <= int(v) <= 31:
+            raise ValueError("Day of month must be between 1 and 31")
+        return int(v)
 
 
 class PayrollSettingsHistorySchema(BaseModel):

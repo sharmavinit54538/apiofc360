@@ -750,7 +750,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["Authorization", "Content-Type", "Content-Disposition", "X-Request-ID", "X-Correlation-ID", "X-Process-Time", "X-RateLimit-Limit", "X-RateLimit-Remaining"],
+        expose_headers=["Authorization", "Content-Type", "Content-Disposition", "Retry-After", "X-Request-ID", "X-Correlation-ID", "X-Process-Time", "X-RateLimit-Limit", "X-RateLimit-Remaining"],
         max_age=86400,
     )
 

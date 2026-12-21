@@ -2247,21 +2247,94 @@ class StatutoryService:
     async def get_summary(
         cls,
         session: AsyncSession,
-        period_id: uuid.UUID,
+        period_id: Optional[uuid.UUID] = None,
         component: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
     ) -> dict[str, Any]:
-        p_stmt = select(PayrollPeriod).where(PayrollPeriod.id == period_id)
+        comp_name = (component or "ALL").upper()
+        if comp_name not in {"PF", "ESI", "PT", "TDS", "LWF", "ALL"}:
+            raise HTTPException(status_code=400, detail="component must be PF, ESI, PT, TDS, LWF, or ALL")
+
+        cfg = None
         if company_id:
-            p_stmt = p_stmt.where(PayrollPeriod.company_id == company_id)
-        period = (await session.execute(p_stmt)).scalar_one_or_none()
-        if not period:
-            raise HTTPException(status_code=404, detail="Payroll period not found.")
+            cfg = (
+                await session.execute(
+                    select(StatutoryComplianceConfig).where(
+                        StatutoryComplianceConfig.company_id == company_id,
+                        StatutoryComplianceConfig.is_active == True,  # noqa: E712
+                    )
+                )
+            ).scalars().first()
+        ca_flags = (
+            "needs_ca_validation_pf_rates",
+            "needs_ca_validation_esi_rates",
+            "needs_ca_validation_pt_slabs",
+            "needs_ca_validation_tds_slabs",
+            "needs_ca_validation_gratuity",
+            "needs_ca_validation_lwf",
+            "needs_ca_validation_labour_codes",
+        )
+        pending_ca_flags = [f for f in ca_flags if cfg is None or bool(getattr(cfg, f, True))]
+
+        period = None
+        if period_id is not None:
+            p_stmt = select(PayrollPeriod).where(PayrollPeriod.id == period_id)
+            if company_id:
+                p_stmt = p_stmt.where(PayrollPeriod.company_id == company_id)
+            period = (await session.execute(p_stmt)).scalar_one_or_none()
+            if not period:
+                raise HTTPException(status_code=404, detail="Payroll period not found.")
+        elif company_id:
+            p_stmt = (
+                select(PayrollPeriod)
+                .where(
+                    PayrollPeriod.company_id == company_id,
+                    PayrollPeriod.status != "VOID",
+                )
+                .order_by(desc(PayrollPeriod.period_year), desc(PayrollPeriod.period_month), desc(PayrollPeriod.created_at))
+                .limit(1)
+            )
+            period = (await session.execute(p_stmt)).scalar_one_or_none()
+
+        components = ("PF", "ESI", "PT", "TDS", "LWF") if comp_name == "ALL" else (comp_name,)
+        if period is None:
+            zero_breakup = [{
+                "component": name,
+                "employee_count": 0,
+                "employee_total": 0.0,
+                "employer_total": 0.0,
+                "total": 0.0,
+            } for name in components]
+            return {
+                "component": comp_name,
+                "period_id": None,
+                "legal_entity_id": None,
+                "has_active_period": False,
+                "total_employees": 0,
+                "employee_contribution_paise": 0,
+                "employer_contribution_paise": 0,
+                "total_liability_paise": 0,
+                "pf_employee_paise": 0,
+                "pf_employer_paise": 0,
+                "eps_paise": 0,
+                "edli_paise": 0,
+                "pf_admin_paise": 0,
+                "esi_employee_paise": 0,
+                "esi_employer_paise": 0,
+                "professional_tax_paise": 0,
+                "tds_paise": 0,
+                "lwf_employee_paise": 0,
+                "lwf_employer_paise": 0,
+                "ca_verification_required": len(pending_ca_flags) > 0,
+                "ca_verification_pending_flags": pending_ca_flags,
+                "breakup": zero_breakup,
+            }
 
         # Entity-owned periods must not aggregate another entity's same-month run.
         ps_stmt = select(Payslip).join(PayrollRun, PayrollRun.id == Payslip.payroll_run_id).where(
             Payslip.period_month == period.period_month,
             Payslip.period_year == period.period_year,
+            PayrollRun.status.notin_(("CANCELLED", "VOID", "FAILED")),
         )
         if company_id:
             ps_stmt = ps_stmt.where(Payslip.company_id == company_id, PayrollRun.company_id == company_id)
@@ -2271,36 +2344,82 @@ class StatutoryService:
             ps_stmt = ps_stmt.where(PayrollRun.legal_entity_id.is_(None))
         payslips = (await session.execute(ps_stmt)).scalars().all()
 
-        comp_name = (component or "PF").upper()
-        if comp_name not in {"PF", "ESI", "PT", "TDS", "ALL"}:
-            raise HTTPException(status_code=400, detail="component must be PF, ESI, PT, TDS, or ALL")
-        components = ("PF", "ESI", "PT", "TDS") if comp_name == "ALL" else (comp_name,)
         totals = {name: [0, 0] for name in components}
+        pf_emp_p = pf_empr_p = eps_p = edli_p = pf_admin_p = 0
+        esi_emp_p = esi_empr_p = pt_p = tds_p = lwf_emp_p = lwf_empr_p = 0
+
         for ps in payslips:
-            for name in components:
-                if name == "PF":
-                    totals[name][0] += int(ps.employee_pf * 100)
-                    totals[name][1] += int(ps.employer_pf * 100)
-                elif name == "ESI":
-                    totals[name][0] += int(ps.employee_esi * 100)
-                    totals[name][1] += int(ps.employer_esi * 100)
-                elif name == "PT":
-                    totals[name][0] += int(ps.professional_tax * 100)
-                elif name == "TDS":
-                    totals[name][0] += int(ps.tds * 100)
+            bd = ps.deductions_breakup if isinstance(ps.deductions_breakup, dict) else {}
+            ps_pf_emp = int(round((as_decimal(ps.employee_pf or 0) * 100)))
+            ps_pf_empr = int(round((as_decimal(ps.employer_pf or 0) * 100)))
+            ps_eps = int(bd.get("employer_eps_paise") or 0)
+            ps_edli = int(bd.get("employer_edli_paise") or 0)
+            ps_admin = int(bd.get("pf_admin_charges_paise") or 0)
+            ps_esi_emp = int(round((as_decimal(ps.employee_esi or 0) * 100)))
+            ps_esi_empr = int(round((as_decimal(ps.employer_esi or 0) * 100)))
+            ps_pt = int(round((as_decimal(ps.professional_tax or 0) * 100)))
+            ps_tds = int(round((as_decimal(ps.tds or 0) * 100)))
+            ps_lwf_emp = int(bd.get("lwf_employee_paise") or bd.get("employee_lwf_paise") or 0)
+            ps_lwf_empr = int(bd.get("lwf_employer_paise") or bd.get("employer_lwf_paise") or 0)
+
+            pf_emp_p += ps_pf_emp
+            pf_empr_p += ps_pf_empr
+            eps_p += ps_eps
+            edli_p += ps_edli
+            pf_admin_p += ps_admin
+            esi_emp_p += ps_esi_emp
+            esi_empr_p += ps_esi_empr
+            pt_p += ps_pt
+            tds_p += ps_tds
+            lwf_emp_p += ps_lwf_emp
+            lwf_empr_p += ps_lwf_empr
+
+            if "PF" in totals:
+                totals["PF"][0] += ps_pf_emp
+                totals["PF"][1] += ps_pf_empr + ps_edli + ps_admin
+            if "ESI" in totals:
+                totals["ESI"][0] += ps_esi_emp
+                totals["ESI"][1] += ps_esi_empr
+            if "PT" in totals:
+                totals["PT"][0] += ps_pt
+            if "TDS" in totals:
+                totals["TDS"][0] += ps_tds
+            if "LWF" in totals:
+                totals["LWF"][0] += ps_lwf_emp
+                totals["LWF"][1] += ps_lwf_empr
+
         emp_contrib = sum(values[0] for values in totals.values())
         empr_contrib = sum(values[1] for values in totals.values())
         total_liability = emp_contrib + empr_contrib
         breakup = [{
-            "component": name, "employee_count": len(payslips),
-            "employee_total": values[0] / 100.0, "employer_total": values[1] / 100.0,
+            "component": name,
+            "employee_count": len(payslips),
+            "employee_total": values[0] / 100.0,
+            "employer_total": values[1] / 100.0,
             "total": sum(values) / 100.0,
         } for name, values in totals.items()]
         return {
-            "component": comp_name, "period_id": str(period_id),
+            "component": comp_name,
+            "period_id": str(period.id),
             "legal_entity_id": str(period.legal_entity_id) if period.legal_entity_id else None,
-            "total_employees": len(payslips), "employee_contribution_paise": emp_contrib,
-            "employer_contribution_paise": empr_contrib, "total_liability_paise": total_liability,
+            "has_active_period": True,
+            "total_employees": len(payslips),
+            "employee_contribution_paise": emp_contrib,
+            "employer_contribution_paise": empr_contrib,
+            "total_liability_paise": total_liability,
+            "pf_employee_paise": pf_emp_p,
+            "pf_employer_paise": pf_empr_p,
+            "eps_paise": eps_p,
+            "edli_paise": edli_p,
+            "pf_admin_paise": pf_admin_p,
+            "esi_employee_paise": esi_emp_p,
+            "esi_employer_paise": esi_empr_p,
+            "professional_tax_paise": pt_p,
+            "tds_paise": tds_p,
+            "lwf_employee_paise": lwf_emp_p,
+            "lwf_employer_paise": lwf_empr_p,
+            "ca_verification_required": len(pending_ca_flags) > 0,
+            "ca_verification_pending_flags": pending_ca_flags,
             "breakup": breakup,
         }
 
