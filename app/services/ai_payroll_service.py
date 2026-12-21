@@ -7,6 +7,8 @@ from decimal import Decimal
 from uuid import UUID
 
 from fastapi import HTTPException
+from pydantic import ValidationError
+from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis_client import redis_client
@@ -57,7 +59,7 @@ def summarize(runs, rows, batches, *, filtered=False):
                 dept[key] += value
     if not filtered:
         for run in runs:
-            if run.id not in represented:
+            if run.id not in represented and not run.has_slips:
                 totals["net"] += run.total_net
                 if run.id in batches:
                     pending += batches[run.id].pending_paise / Decimal(100)
@@ -116,12 +118,12 @@ class AIPayrollService:
                     cached = schema.PayrollSnapshot.model_validate_json(raw)
                     cached.meta.fallback_to_latest_period = fallback
                     return cached
-            except Exception:
+            except (RedisError, OSError, RuntimeError, ValidationError):
                 logger.warning("Payroll dashboard cache miss due to Redis or invalid payload")
         result = await self._dashboard(resolved, fallback)
         try:
             await asyncio.wait_for(redis_client.set(key, result.model_dump_json(), ttl_seconds=180), timeout=0.1)
-        except Exception:
+        except (RedisError, OSError, RuntimeError, ValidationError):
             logger.warning("Payroll dashboard cache write unavailable")
         return result
 
@@ -152,7 +154,7 @@ class AIPayrollService:
         overdue = 0
         now = today()
         for f in filings:
-            if f.filed_at or f.status in ("FILED", "FILED_ON_TIME", "PAID", "COMPLETED"):
+            if f.filed_at or f.status in ("FILED", "FILED_ON_TIME", "FILED_LATE", "PAID", "COMPLETED"):
                 continue
             late = f.due_date < now or f.is_overdue or f.status == "OVERDUE"
             overdue += int(late)
@@ -213,14 +215,14 @@ class AIPayrollService:
 
     async def get_forecast(self, months_ahead, department_id=None):
         period, _ = await self.resolve()
-        runs, _ = await self.repo.cycles(period)
+        runs, _, current, _, _ = await self.comparison(period)
         currency = runs[0].currency if runs else "INR"
         rows = await self.repo.readiness(period, currency, months_ahead, department_id)
         points = [schema.ForecastDataPoint(label=label(m), forecast_payroll=forecast(rows.get(m)))
                   for m in (month_after(period, i) for i in range(1, months_ahead + 1))]
         return schema.PayrollForecastResponse(
             period=f"Next {months_ahead} Months", data=points,
-            actual_payroll=None if department_id else (await self.get_dashboard(period)).data.monthly_payroll,
+            actual_payroll=None if department_id else current[0]["net"],
             forecast_payroll=points[0].forecast_payroll,
         )
 
@@ -235,10 +237,10 @@ class AIPayrollService:
         drivers = []
         if previous:
             prev = date(previous[0].period_year, previous[0].period_month, 1)
-            trend.append({"month": label(prev), "cost": schema.number(prior[0]["net"])})
-            drivers = [i.code for i in variance(*current[:1], prior[0], current[1], prior[1])]
+            trend.append({"month": label(prev), "cost": prior[0]["net"]})
+            drivers = [i.code for i in variance(current[0], prior[0], current[1], prior[1])]
         if runs:
-            trend.append({"month": label(period), "cost": schema.number(current[0]["net"])})
+            trend.append({"month": label(period), "cost": current[0]["net"]})
         return schema.CostAnalysisResponse(
             total_payroll_cost=current[0]["net"], cost_trend=trend, cost_drivers=drivers,
             payroll_breakdown=current[0] if runs else {},
@@ -247,7 +249,7 @@ class AIPayrollService:
     async def analyze(self, payload):
         period = date.fromisoformat(payload.cycle + "-01")
         cost = await self.get_cost_analysis(period=period, department=payload.department)
-        pct = (change(cost.total_payroll_cost, Decimal(str(cost.cost_trend[0]["cost"])))
+        pct = (change(cost.total_payroll_cost, cost.cost_trend[0].cost)
                if len(cost.cost_trend) == 2 else None)
         return PayrollAnalysisResult(
             cycle=payload.cycle, department=payload.department, totalPayrollCost=cost.total_payroll_cost,
@@ -297,7 +299,7 @@ class AIPayrollService:
         cost = await self.get_cost_analysis()
         departments = await self.get_cost_by_department()
         return schema.PayrollAnalyticsResponse(
-            monthly_trend=[{"month": r["month"], "payroll_cost": r["cost"]} for r in cost.cost_trend],
+            monthly_trend=[{"month": r.month, "payroll_cost": schema.number(r.cost)} for r in cost.cost_trend],
             department_breakdown=[r.model_dump(mode="json") for r in departments.department_costs],
             cost_distribution=[{"category": r.department,
                                 "percentage": schema.number(r.total_cost * 100 / departments.total_payroll_cost)}

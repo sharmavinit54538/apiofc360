@@ -213,11 +213,16 @@ class PayrollHealthScoreResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class CostPoint(BaseModel):
+    month: str
+    cost: Amount
+
+
 class CostAnalysisResponse(BaseModel):
     """Cost Analysis summary."""
 
     total_payroll_cost: Amount
-    cost_trend: list[dict[str, Any]] = Field(default_factory=list)
+    cost_trend: list[CostPoint] = Field(default_factory=list)
     salary_distribution: list[dict[str, Any]] = Field(default_factory=list)
     cost_drivers: list[str] = Field(default_factory=list)
     payroll_breakdown: dict[str, Amount] = Field(default_factory=dict)

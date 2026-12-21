@@ -93,7 +93,7 @@ class SupportRouter:
         )
         
         # Employee payslips are returned directly and never passed to the model.
-        if re.search(r"\b(payroll|pay[ -]?slips?|salary|take[ -]?home|net pay)\b", message, re.I):
+        if re.search(r"\b(payroll|pay[ -]?slips?|salary|take[ -]?home|net pay)\b", message, re.IGNORECASE):
             classification = {"intent": "PAYROLL_SUPPORT"}
         else:
             classification = await self._classify(router_prompt, model)
@@ -337,7 +337,7 @@ Synthesize a complete conversational response to the employee."""
         }
 
     # ------------------------------------------------------------------
-    # Helper Date Parser
+    # Intent and date parsing
     # ------------------------------------------------------------------
 
     async def _classify(self, router_prompt, model):
@@ -351,7 +351,7 @@ Synthesize a complete conversational response to the employee."""
             ), timeout=5)
             classification = ResponseParser.extract_json_object(res_text)
         except Exception as exc:
-            logger.error("Intent routing failed: %s. Defaulting to general RAG.", exc)
+            logger.warning("Intent routing failed (%s)", type(exc).__name__)
             classification = {
                 "intent": "GENERAL_RAG",
                 "confidence": 0.5,
@@ -369,7 +369,3 @@ Synthesize a complete conversational response to the employee."""
             return datetime.strptime(str(val), "%Y-%m-%d").date()
         except ValueError:
             return None
-
-
-# Import Regex helper
-import re

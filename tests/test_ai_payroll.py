@@ -212,3 +212,75 @@ async def test_sidebar_live_family_check(api):
     session.revoked = True
     await db.flush()
     assert (await client.get("/api/v1/sidebar/permissions?role=hr_admin")).status_code == 401
+
+
+async def test_recurring_bonus_locks_exceptions_and_filing(api):
+    from app.models.payroll import PayCycle, BonusPlan, BonusAward
+    from app.models.payroll_models import PayrollPeriod, PayrollValidationException, VariableInput
+    from app.models.payroll_compliance import ComplianceDueDate
+    from app.models.leave import LeaveRequest
+
+    client, db, _, a, b, _ = api
+    current, _ = await seed(db, a, b)
+    emp = await db.scalar(select(Employee).where(Employee.company_id == a))
+    cycle = PayCycle(id=uuid4(), company_id=a, period_month=12, period_year=2026)
+    plan = BonusPlan(id=uuid4(), company_id=a, name="Recurring", plan_type="RECURRING")
+    period = PayrollPeriod(id=uuid4(), company_id=a, name="November", period_year=2026,
+                           period_month=11, start_date=date(2026, 11, 1), end_date=date(2026, 11, 30),
+                           pay_date=date(2026, 11, 30))
+    db.add_all([cycle, plan, period])
+    await db.flush()
+    current.period_id = period.id
+    db.add_all([
+        BonusAward(company_id=a, employee_id=emp.id, pay_cycle_id=cycle.id, bonus_plan_id=plan.id,
+                   amount=Decimal("111.11"), status="APPROVED"),
+        BonusAward(company_id=a, employee_id=emp.id, pay_cycle_id=cycle.id, bonus_plan_id=plan.id,
+                   amount=Decimal("88.12"), status="PENDING"),
+        PayrollValidationException(company_id=a, run_id=current.id, employee_id=emp.id,
+                                   code="MISSING_BANK", message="Test"),
+        VariableInput(company_id=a, employee_id=emp.id, period_id=period.id, type="overtime",
+                      description="Test", amount_paise=4567, status="APPROVED"),
+        ComplianceDueDate(company_id=a, title="PF", period_month=11, period_year=2026,
+                          period="2026-11", due_date=date(2026, 12, 4)),
+        LeaveRequest(employee_id=emp.id, start_date=date(2026, 11, 3), end_date=date(2026, 11, 3),
+                     leave_type="Sick", total_days=1, reason="Test"),
+    ])
+    await db.flush()
+    data = (await client.get(DASH)).json()["data"]
+    assert data["forecast_next_month"] == 4111.12
+    assert data["overtime_cost"] == 45.67 and data["compliance_score"] == 0
+    assert {"FILING_OVERDUE", "OVERTIME_CHANGE", "DEPARTMENT_INCREASE"} <= {i["code"] for i in data["insights"]}
+    checks = {x["code"]: x["count"] for x in data["readiness_checks"]}
+    assert checks["ATTENDANCE_UNLOCKED"] == checks["OPEN_EXCEPTIONS"] == checks["PENDING_LEAVE"] == 1
+    assert (await client.get(HUB + "/anomalies")).json()["data"]["items"][0]["anomalyType"] == "MISSING_BANK"
+
+
+async def test_agent_self_service_and_copilot(api):
+    from app.agents.payroll_agent import PayrollAgent
+    from app.api.payroll.routes.copilot import _generate_copilot_answer, _get_payroll_context
+
+    client, db, _, a, b, _ = api
+    empty = await _get_payroll_context(db, a)
+    assert not _generate_copilot_answer("recent runs", empty)["metadata"]["tableData"]["rows"]
+    _, other = await seed(db, a, b)
+    assert not await PayrollAgent(db).get_latest_payslip(a, other.id)
+    assert (await PayrollAgent(db).get_salary_history(b, other.id))[0]["net_pay"] == 99999.99
+    context = await _get_payroll_context(db, a)
+    assert "1,300.46" in _generate_copilot_answer("summary", context)["content"]
+    result = await client.post("/api/v1/ai-hub/agents/payroll-agent/run", json={})
+    assert result.json()["data"]["result"]["data"]["monthly_payroll"] == 1300.46
+
+
+async def test_no_void_slip_revival_and_redis_unavailable(api, monkeypatch):
+    from unittest.mock import AsyncMock
+    client, db, _, a, _, _ = api
+    r, emp = run(a, 12, amount=888), employee(a)
+    db.add_all([r, emp])
+    await db.flush()
+    db.add(slip(r, emp, "888", "VOID"))
+    await db.flush()
+    monkeypatch.setattr(redis_client, "get", AsyncMock(side_effect=ConnectionError))
+    monkeypatch.setattr(redis_client, "set", AsyncMock(side_effect=TimeoutError))
+    result = (await client.get(DASH)).json()
+    assert result["data"]["monthly_payroll"] == 0
+    assert result["meta"]["period"] == "2026-12" and not result["meta"]["fallback_to_latest_period"]

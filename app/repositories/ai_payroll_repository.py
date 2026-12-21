@@ -69,7 +69,9 @@ class AIPayrollRepository:
                     .having(func.bool_and(Run.status.in_(SETTLED)))
                     .order_by(Run.period_year.desc(), Run.period_month.desc()).limit(1))
         stmt = (select(Run.id, Run.period_year, Run.period_month, Run.status, Run.currency,
-                       Run.total_net, Run.is_locked)
+                       Run.total_net, Run.is_locked,
+                       exists().where(Slip.payroll_run_id == Run.id,
+                                      Slip.company_id == self.company).label("has_slips"))
                 .where(self.runs, or_(period_of(Run) == target, period_of(Run).in_(previous)))
                 .order_by(Run.id))
         rows = (await self.db.execute(stmt)).all()
@@ -152,9 +154,15 @@ class AIPayrollRepository:
                     .select_from(months).join(model, and_(start <= months.c.month,
                         or_(model.effective_to.is_(None), model.effective_to >= months.c.month)))
                     .where(model.company_id == self.company, valid))
-        choices = source(Comp, Comp.effective_date, Comp.ctc_annual_paise / Decimal(100),
+        choices = source(Comp, Comp.effective_date, case(
+            (Comp.ctc_annual_paise > 0, Comp.ctc_annual_paise),
+            else_=(Comp.basic_monthly_paise + Comp.hra_monthly_paise +
+                   Comp.special_allowance_monthly_paise) * 12) / Decimal(100),
                          Comp.status.in_(("ACTIVE", "SCHEDULED", "SUPERSEDED")), literal(0)).union_all(
-            source(Salary, Salary.effective_from, Salary.annual_ctc, Salary.is_active.is_(True), literal(1))
+            source(Salary, Salary.effective_from, case(
+                (Salary.annual_ctc > 0, Salary.annual_ctc),
+                else_=(Salary.basic_monthly + Salary.hra_monthly + Salary.conveyance_monthly +
+                       Salary.special_allowance_monthly) * 12), Salary.is_active.is_(True), literal(1))
         ).subquery()
         c = choices.c
         return (select(c.month, c.employee_id, c.annual, c.currency, c.fx_rate_to_inr,

@@ -28,8 +28,8 @@ from app.services.ai_hub.utils import get_company_id_from_claims
 
 async def guard_payroll_agent(
     request: Request,
-    claims: dict = Depends(get_current_user_claims),
-    session: AsyncSession = Depends(get_db_session),
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
 ):
     if request.path_params.get("agentId") == "payroll-agent":
         await require_payroll_insights_access(request, claims, session)
