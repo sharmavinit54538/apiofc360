@@ -161,8 +161,16 @@ async def download_report_export(
     content_bytes, filename = await PayrollReportService.get_export_download(
         db, export_id=exportId, company_id=company_id
     )
+    if filename.endswith(".csv"):
+        media_type = "text/csv; charset=utf-8"
+    elif filename.endswith(".xlsx"):
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    elif filename.endswith(".pdf"):
+        media_type = "application/pdf"
+    else:
+        media_type = "application/octet-stream"
     return Response(
         content=content_bytes,
-        media_type="text/csv" if filename.endswith(".csv") else "application/octet-stream",
+        media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

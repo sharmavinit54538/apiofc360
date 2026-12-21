@@ -262,7 +262,7 @@ class FullAndFinalService:
         if isinstance(br, dict) and type(br.get('gratuity_paise')) is int and br['gratuity_paise'] > 0:
             from app.services.payroll.gratuity_authorization_service import current_authorization
             if (session.get_bind().dialect.name == 'postgresql' and
-                    await session.scalar(text("SELECT to_regclass('fnf_gratuity_authorizations')"))):
+                    await session.scalar(text("SELECT to_regclass('fnf_gratuity_authorizations')").execution_options(tenant_safe=True))):
                 authorization = await current_authorization(session, settlement)
                 if authorization is not None:
                     return cls._require_reconciled_breakup(settlement, gratuity_authorized=True)
@@ -312,7 +312,7 @@ class FullAndFinalService:
             raise HTTPException(status_code=422, detail="Invalid notice period details.")
         if session.get_bind().dialect.name == "postgresql":
             key = int.from_bytes(hashlib.sha256(f"fnf-create:{company_id}:{employee_id}".encode()).digest()[:8], "big", signed=True)
-            if not await session.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": key}):
+            if not await session.scalar(text("SELECT pg_try_advisory_xact_lock(:key)").execution_options(tenant_safe=True), {"key": key}):
                 raise HTTPException(status_code=409, detail="Concurrent FnF creation in progress.")
         if exit_id is None:
             active = (await session.execute(select(EmployeeExit).where(
@@ -835,7 +835,10 @@ class FullAndFinalService:
                     "big",
                     signed=True,
                 )
-                await session.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock(:lock_id)").execution_options(tenant_safe=True),
+                    {"lock_id": lock_id},
+                )
 
         dup_ref = (
             await session.execute(

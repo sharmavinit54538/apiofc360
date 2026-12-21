@@ -85,6 +85,7 @@ class PayrollSettingsService:
                 salary_transfer_format="NEFT",
                 auto_email_payslips=True,
                 auto_backup_payroll=True,
+                effective_from=date(2020, 4, 1),
                 is_active=True
             )
             db.add(config)

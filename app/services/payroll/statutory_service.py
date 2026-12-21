@@ -32,7 +32,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Optional
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, case, desc, or_, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -195,20 +195,33 @@ class StatutoryService:
     async def get_config(
         cls, session: AsyncSession, company_id: Optional[uuid.UUID] = None
     ) -> StatutoryComplianceConfig:
-        stmt = select(StatutoryComplianceConfig).where(StatutoryComplianceConfig.is_active == True)
+        stmt = select(StatutoryComplianceConfig).where(StatutoryComplianceConfig.is_active == True)  # noqa: E712
         if company_id:
-            stmt = stmt.where(
-                or_(
-                    StatutoryComplianceConfig.company_id == company_id,
-                    StatutoryComplianceConfig.company_id.is_(None),
+            stmt = (
+                stmt.where(
+                    or_(
+                        StatutoryComplianceConfig.company_id == company_id,
+                        StatutoryComplianceConfig.company_id.is_(None),
+                    )
                 )
+                .order_by(
+                    case((StatutoryComplianceConfig.company_id == company_id, 1), else_=0).desc(),
+                    StatutoryComplianceConfig.effective_from.desc(),
+                )
+                .limit(1)
             )
+        else:
+            stmt = stmt.order_by(StatutoryComplianceConfig.effective_from.desc()).limit(1)
         cfg = (await session.execute(stmt)).scalar_one_or_none()
         if not cfg:
             # Multi-tenancy: the auto-provisioned row always belongs to the
-            # requesting tenant.  A company_id-less row is a shared template and
-            # must never be created implicitly on a tenant's behalf.
-            cfg = StatutoryComplianceConfig(is_active=True, company_id=company_id)
+            # requesting tenant and starts from baseline effective date so
+            # current-period/FY runs validate cleanly out of the box.
+            cfg = StatutoryComplianceConfig(
+                is_active=True,
+                company_id=company_id,
+                effective_from=date(2020, 4, 1),
+            )
             session.add(cfg)
             await session.commit()
             await session.refresh(cfg)
@@ -2343,24 +2356,42 @@ class StatutoryService:
         else:
             ps_stmt = ps_stmt.where(PayrollRun.legal_entity_id.is_(None))
         payslips = (await session.execute(ps_stmt)).scalars().all()
+        re_map: dict[tuple[uuid.UUID, uuid.UUID], dict[str, Any]] = {}
+        if payslips:
+            run_ids = list({ps.payroll_run_id for ps in payslips if getattr(ps, "payroll_run_id", None)})
+            if run_ids:
+                re_stmt = select(
+                    PayrollRunEmployee.run_id,
+                    PayrollRunEmployee.employee_id,
+                    PayrollRunEmployee.deductions_breakup,
+                ).where(PayrollRunEmployee.run_id.in_(run_ids))
+                if company_id:
+                    re_stmt = re_stmt.where(PayrollRunEmployee.company_id == company_id)
+                for r_id, e_id, dbk in (await session.execute(re_stmt)).all():
+                    if isinstance(dbk, dict):
+                        re_map[(r_id, e_id)] = dbk
 
         totals = {name: [0, 0] for name in components}
         pf_emp_p = pf_empr_p = eps_p = edli_p = pf_admin_p = 0
         esi_emp_p = esi_empr_p = pt_p = tds_p = lwf_emp_p = lwf_empr_p = 0
 
         for ps in payslips:
-            bd = ps.deductions_breakup if isinstance(ps.deductions_breakup, dict) else {}
+            bd = re_map.get((ps.payroll_run_id, ps.employee_id), {})
             ps_pf_emp = int(round((as_decimal(ps.employee_pf or 0) * 100)))
             ps_pf_empr = int(round((as_decimal(ps.employer_pf or 0) * 100)))
             ps_eps = int(bd.get("employer_eps_paise") or 0)
             ps_edli = int(bd.get("employer_edli_paise") or 0)
-            ps_admin = int(bd.get("pf_admin_charges_paise") or 0)
+            ps_admin = int(bd.get("pf_admin_charges_paise") or bd.get("employer_admin_paise") or 0)
             ps_esi_emp = int(round((as_decimal(ps.employee_esi or 0) * 100)))
             ps_esi_empr = int(round((as_decimal(ps.employer_esi or 0) * 100)))
             ps_pt = int(round((as_decimal(ps.professional_tax or 0) * 100)))
             ps_tds = int(round((as_decimal(ps.tds or 0) * 100)))
-            ps_lwf_emp = int(bd.get("lwf_employee_paise") or bd.get("employee_lwf_paise") or 0)
-            ps_lwf_empr = int(bd.get("lwf_employer_paise") or bd.get("employer_lwf_paise") or 0)
+            ps_lwf_emp = int(bd.get("lwf_paise") or bd.get("lwf_employee_paise") or bd.get("employee_lwf_paise") or 0)
+            ps_lwf_empr = int(
+                bd.get("lwf_employer_paise")
+                or bd.get("employer_lwf_paise")
+                or int(round(as_decimal(bd.get("employer_lwf") or 0) * 100))
+            )
 
             pf_emp_p += ps_pf_emp
             pf_empr_p += ps_pf_empr

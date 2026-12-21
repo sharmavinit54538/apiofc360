@@ -113,7 +113,9 @@ async def authorize(session, *, company_id, settlement_id, actor_id, approved_am
         F._require_actor(actor_id)
         if not isinstance(company_id,UUID) or not company_id.int:
             reject('TENANT_REQUIRED','Organization context required.',403)
-        if session.get_bind().dialect.name != "postgresql" or not await session.scalar(text("SELECT to_regclass('fnf_gratuity_authorizations')")):
+        if session.get_bind().dialect.name != "postgresql" or not await session.scalar(
+            text("SELECT to_regclass('fnf_gratuity_authorizations')").execution_options(tenant_safe=True)
+        ):
             reject('GRATUITY_AUTHORIZATION_SCHEMA_REQUIRED','Authorization schema unavailable.',503)
         settlement=await F.get_settlement(session,settlement_id,company_id=company_id,lock=True)
         user=await session.scalar(select(User).where(User.id==actor_id, User.company_id==company_id,

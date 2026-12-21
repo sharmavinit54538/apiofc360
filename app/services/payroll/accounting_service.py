@@ -2,45 +2,106 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import logging
 import uuid
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from typing import Any, Optional
 
-from fastapi import HTTPException, status
-from sqlalchemy import select
+from fastapi import HTTPException
+from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.payroll import Payslip
-from app.models.payroll_models import PayrollPeriod
+from app.models.accounting import GLAccountMapping
+from app.models.payroll import PayrollRun, Payslip
+from app.models.payroll_models import (
+    PaymentBatch,
+    PaymentBatchItem,
+    PayrollCashPayment,
+    PayrollChequePayment,
+    PayrollPeriod,
+)
+from app.services.payroll.audit_service import PayrollAuditService
 from app.services.payroll.money import paise_to_rupees, rupees_to_paise
 
 logger = logging.getLogger(__name__)
 
 
+def _parse_accounting_fy(financial_year: str) -> list[tuple[int, int]]:
+    try:
+        start_yr = int(str(financial_year).split("-")[0].strip())
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="financialYear must be formatted as YYYY-YYYY (e.g. 2026-2027).",
+        ) from exc
+    return [(m, start_yr) for m in range(4, 13)] + [(m, start_yr + 1) for m in range(1, 4)]
+
+
 class AccountingService:
-    """Generates double-entry general ledger journal entries for payroll periods."""
+    """Generates double-entry general ledger journal entries for payroll periods or FY."""
 
     @classmethod
     async def export_accounting_entries(
         cls,
         session: AsyncSession,
-        period_id: uuid.UUID,
+        period_id: Optional[uuid.UUID] = None,
+        financial_year: Optional[str] = None,
         company_id: Optional[uuid.UUID] = None,
+        export_format: str = "json",
+        actor_id: Optional[uuid.UUID] = None,
+        actor_role: Optional[str] = None,
     ) -> dict[str, Any]:
-        p_stmt = select(PayrollPeriod).where(PayrollPeriod.id == period_id)
-        if company_id is not None:
-            p_stmt = p_stmt.where(PayrollPeriod.company_id == company_id)
-        period = (await session.execute(p_stmt)).scalar_one_or_none()
-        if not period:
-            raise HTTPException(status_code=404, detail="Payroll period not found.")
+        period: Optional[PayrollPeriod] = None
+        if period_id is not None:
+            p_stmt = select(PayrollPeriod).where(PayrollPeriod.id == period_id)
+            if company_id is not None:
+                p_stmt = p_stmt.where(PayrollPeriod.company_id == company_id)
+            period = (await session.execute(p_stmt)).scalar_one_or_none()
+            if not period:
+                raise HTTPException(status_code=404, detail="Payroll period not found.")
+        elif not financial_year and company_id is not None:
+            p_stmt = (
+                select(PayrollPeriod)
+                .where(PayrollPeriod.company_id == company_id, PayrollPeriod.status != "VOID")
+                .order_by(desc(PayrollPeriod.period_year), desc(PayrollPeriod.period_month), desc(PayrollPeriod.created_at))
+                .limit(1)
+            )
+            period = (await session.execute(p_stmt)).scalar_one_or_none()
 
-        ps_stmt = select(Payslip).where(
-            Payslip.period_month == period.period_month,
-            Payslip.period_year == period.period_year,
+        ps_stmt = select(Payslip).join(PayrollRun, PayrollRun.id == Payslip.payroll_run_id).where(
+            PayrollRun.status.notin_(("CANCELLED", "VOID", "FAILED"))
         )
         if company_id:
-            ps_stmt = ps_stmt.where(Payslip.company_id == company_id)
-        payslips = (await session.execute(ps_stmt)).scalars().all()
+            ps_stmt = ps_stmt.where(Payslip.company_id == company_id, PayrollRun.company_id == company_id)
+
+        period_name = "No Active Period"
+        period_month = None
+        period_year = None
+        run_filter_ids: Optional[list[uuid.UUID]] = None
+
+        if period is not None:
+            period_name = period.name
+            period_month = period.period_month
+            period_year = period.period_year
+            ps_stmt = ps_stmt.where(
+                Payslip.period_month == period.period_month,
+                Payslip.period_year == period.period_year,
+            )
+            if period.legal_entity_id is not None:
+                ps_stmt = ps_stmt.where(PayrollRun.legal_entity_id == period.legal_entity_id)
+        elif financial_year:
+            period_name = f"FY {financial_year}"
+            fy_pairs = _parse_accounting_fy(financial_year)
+            ps_stmt = ps_stmt.where(or_(*[and_(Payslip.period_month == m, Payslip.period_year == y) for m, y in fy_pairs]))
+        else:
+            ps_stmt = ps_stmt.where(Payslip.id.is_(None))
+
+        payslips = list((await session.execute(ps_stmt)).scalars().all())
+        if payslips:
+            run_filter_ids = list({ps.payroll_run_id for ps in payslips})
 
         totals = {
             field: sum((rupees_to_paise(getattr(ps, model_field) or 0) for ps in payslips), 0)
@@ -51,6 +112,10 @@ class AccountingService:
                 "pt": "professional_tax", "tds": "tds",
             }.items()
         }
+        loan_recovery_paise = 0
+        lwf_emp_paise = 0
+        lwf_empr_paise = 0
+        reimbursement_paise = 0
         for payslip in payslips:
             gross = rupees_to_paise(payslip.gross_earnings or 0)
             deductions = rupees_to_paise(payslip.total_deductions or 0)
@@ -60,46 +125,145 @@ class AccountingService:
                     status_code=409,
                     detail=f"Payslip {payslip.id} fails gross/deductions/net reconciliation.",
                 )
+            bd = payslip.deductions_breakup if isinstance(payslip.deductions_breakup, dict) else {}
+            eb = payslip.earnings_breakup if isinstance(payslip.earnings_breakup, dict) else {}
+            loan_recovery_paise += int(bd.get("advance_recovery_paise") or bd.get("loan_recovery_paise") or 0)
+            lwf_emp_paise += int(bd.get("lwf_employee_paise") or bd.get("employee_lwf_paise") or 0)
+            lwf_empr_paise += int(bd.get("lwf_employer_paise") or bd.get("employer_lwf_paise") or 0)
+            reimbursement_paise += int(eb.get("reimbursement_paise") or 0)
+
         other_deductions_paise = (
-            totals["deductions"] - totals["employee_pf"] - totals["employee_esi"]
-            - totals["pt"] - totals["tds"]
+            totals["deductions"]
+            - totals["employee_pf"]
+            - totals["employee_esi"]
+            - totals["pt"]
+            - totals["tds"]
+            - lwf_emp_paise
+            - loan_recovery_paise
         )
         if other_deductions_paise < 0:
             raise HTTPException(status_code=409, detail="Payslip statutory deductions exceed total deductions.")
 
+        # Resolve settled Bank/Cheque vs Cash disbursements
+        bank_disbursed_paise = 0
+        cash_disbursed_paise = 0
+        if run_filter_ids and company_id:
+            bank_disbursed_paise += int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(PaymentBatchItem.amount_paise), 0))
+                        .join(PaymentBatch, PaymentBatchItem.batch_id == PaymentBatch.id)
+                        .where(
+                            PaymentBatch.company_id == company_id,
+                            PaymentBatch.run_id.in_(run_filter_ids),
+                            PaymentBatch.payment_mode != "CASH",
+                            PaymentBatchItem.status.in_(("PAID", "SUCCESS")),
+                        )
+                    )
+                ).scalar()
+                or 0
+            )
+            bank_disbursed_paise += int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(PayrollChequePayment.amount_paise), 0)).where(
+                            PayrollChequePayment.company_id == company_id,
+                            PayrollChequePayment.payroll_run_id.in_(run_filter_ids),
+                            PayrollChequePayment.status == "CLEARED",
+                        )
+                    )
+                ).scalar()
+                or 0
+            )
+            cash_disbursed_paise += int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(PayrollCashPayment.amount_paise), 0)).where(
+                            PayrollCashPayment.company_id == company_id,
+                            PayrollCashPayment.payroll_run_id.in_(run_filter_ids),
+                            PayrollCashPayment.status.in_(("PAID", "ACKNOWLEDGED", "RECONCILED")),
+                        )
+                    )
+                ).scalar()
+                or 0
+            )
+        total_settled_paise = min(totals["net"], bank_disbursed_paise + cash_disbursed_paise)
+        bank_clear_p = min(bank_disbursed_paise, total_settled_paise)
+        cash_clear_p = max(0, total_settled_paise - bank_clear_p)
+        unpaid_net_p = max(0, totals["net"] - bank_clear_p - cash_clear_p)
+
+        salary_expense_only_p = max(0, totals["gross"] - reimbursement_paise)
         entries_paise = [
-            # Debits (Expenses)
-            {"account_code": "5001", "account_name": "Salaries & Wages Expense", "debit_paise": totals["gross"], "credit_paise": 0},
-            {"account_code": "5002", "account_name": "Employer PF Contribution", "debit_paise": totals["employer_pf"], "credit_paise": 0},
-            {"account_code": "5003", "account_name": "Employer ESI Contribution", "debit_paise": totals["employer_esi"], "credit_paise": 0},
-            # Credits (Liabilities)
-            {"account_code": "2001", "account_name": "Net Salaries Payable", "debit_paise": 0, "credit_paise": totals["net"]},
-            {"account_code": "2002", "account_name": "PF Payable (Employee + Employer)", "debit_paise": 0, "credit_paise": totals["employee_pf"] + totals["employer_pf"]},
-            {"account_code": "2003", "account_name": "ESI Payable (Employee + Employer)", "debit_paise": 0, "credit_paise": totals["employee_esi"] + totals["employer_esi"]},
-            {"account_code": "2004", "account_name": "Professional Tax Payable", "debit_paise": 0, "credit_paise": totals["pt"]},
-            {"account_code": "2005", "account_name": "TDS on Salaries Payable", "debit_paise": 0, "credit_paise": totals["tds"]},
-            {"account_code": "2006", "account_name": "Other Deductions Payable", "debit_paise": 0, "credit_paise": other_deductions_paise},
+            # Accrual Debits
+            {"account_code": "5001", "account_name": "Salary Expense", "debit_paise": salary_expense_only_p, "credit_paise": 0, "narration": f"Salary expense {period_name}"},
+            {"account_code": "5004", "account_name": "Reimbursement Expense", "debit_paise": reimbursement_paise, "credit_paise": 0, "narration": f"Reimbursements {period_name}"},
+            {"account_code": "5002", "account_name": "Employer Contribution Expense (PF/LWF)", "debit_paise": totals["employer_pf"] + lwf_empr_paise, "credit_paise": 0, "narration": f"Employer PF/LWF {period_name}"},
+            {"account_code": "5003", "account_name": "Employer ESI Expense", "debit_paise": totals["employer_esi"], "credit_paise": 0, "narration": f"Employer ESI {period_name}"},
+            # Accrual Credits & Settlement Clearing
+            {"account_code": "2001", "account_name": "Salary Payable", "debit_paise": 0, "credit_paise": unpaid_net_p, "narration": f"Unpaid net salary payable {period_name}"},
+            {"account_code": "1001", "account_name": "Bank Account", "debit_paise": 0, "credit_paise": bank_clear_p, "narration": f"Bank/Cheque salary disbursement {period_name}"},
+            {"account_code": "1002", "account_name": "Cash Account", "debit_paise": 0, "credit_paise": cash_clear_p, "narration": f"Cash salary disbursement {period_name}"},
+            {"account_code": "2002", "account_name": "PF Payable", "debit_paise": 0, "credit_paise": totals["employee_pf"] + totals["employer_pf"], "narration": f"PF payable {period_name}"},
+            {"account_code": "2003", "account_name": "ESI Payable", "debit_paise": 0, "credit_paise": totals["employee_esi"] + totals["employer_esi"], "narration": f"ESI payable {period_name}"},
+            {"account_code": "2004", "account_name": "Professional Tax Payable", "debit_paise": 0, "credit_paise": totals["pt"], "narration": f"PT payable {period_name}"},
+            {"account_code": "2005", "account_name": "TDS Payable", "debit_paise": 0, "credit_paise": totals["tds"], "narration": f"TDS payable {period_name}"},
+            {"account_code": "2007", "account_name": "LWF Payable", "debit_paise": 0, "credit_paise": lwf_emp_paise + lwf_empr_paise, "narration": f"LWF payable {period_name}"},
+            {"account_code": "2008", "account_name": "Loan Recovery", "debit_paise": 0, "credit_paise": loan_recovery_paise, "narration": f"Loan recovery {period_name}"},
+            {"account_code": "2006", "account_name": "Other Deductions Payable", "debit_paise": 0, "credit_paise": other_deductions_paise, "narration": f"Other deductions {period_name}"},
         ]
 
-        total_debits_paise = sum(e["debit_paise"] for e in entries_paise)
-        total_credits_paise = sum(e["credit_paise"] for e in entries_paise)
+        # Apply tenant GL mapping overrides if configured
+        if company_id is not None:
+            gl_rows = (
+                await session.execute(
+                    select(GLAccountMapping).where(GLAccountMapping.company_id == company_id, GLAccountMapping.is_active == True)  # noqa: E712
+                )
+            ).scalars().all()
+            if gl_rows:
+                by_name = {m.source_key: m for m in gl_rows}
+                for e in entries_paise:
+                    if e["account_code"] == "5001" and "SALARIES_EXPENSE" in by_name:
+                        e["account_code"] = by_name["SALARIES_EXPENSE"].account_code
+                        e["account_name"] = by_name["SALARIES_EXPENSE"].account_name
+
+        # Filter zero lines unless full ledger empty
+        active_entries_paise = [e for e in entries_paise if e["debit_paise"] > 0 or e["credit_paise"] > 0]
+        total_debits_paise = sum(e["debit_paise"] for e in active_entries_paise)
+        total_credits_paise = sum(e["credit_paise"] for e in active_entries_paise)
         if total_debits_paise != total_credits_paise:
             raise HTTPException(status_code=409, detail="Payroll journal does not balance exactly to the paise.")
+
         journal_entries = [
             {
                 **entry,
                 "debit": float(paise_to_rupees(entry["debit_paise"])),
                 "credit": float(paise_to_rupees(entry["credit_paise"])),
             }
-            for entry in entries_paise
+            for entry in active_entries_paise
         ]
 
-        return {
-            "period_id": str(period_id),
-            "period_name": period.name,
-            "period_month": period.period_month,
-            "period_year": period.period_year,
+        await PayrollAuditService.log_event(
+            session=session,
+            entity_type="AccountingExport",
+            entity_id=period.id if period else None,
+            action="EXPORT",
+            company_id=company_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            reason=f"Accounting export ({export_format}) for {period_name}",
+            extra_data={"financial_year": financial_year, "total_debits_paise": total_debits_paise},
+        )
+        await session.commit()
+
+        result: dict[str, Any] = {
+            "journal_reference": f"JV-{period_name.replace(' ', '-')}-{len(payslips)}",
+            "period_id": str(period.id) if period else None,
+            "financial_year": financial_year,
+            "period_name": period_name,
+            "period_month": period_month,
+            "period_year": period_year,
             "currency": "INR",
+            "posting_status": "POSTED" if payslips else "EMPTY",
             "is_balanced": total_debits_paise == total_credits_paise,
             "total_debits": float(paise_to_rupees(total_debits_paise)),
             "total_credits": float(paise_to_rupees(total_credits_paise)),
@@ -107,6 +271,54 @@ class AccountingService:
             "total_credits_paise": total_credits_paise,
             "entries": journal_entries,
         }
+
+        fmt_lower = str(export_format or "json").lower().strip()
+        if fmt_lower in {"csv", "tally_csv"}:
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow(["Journal Ref", "Period", "Account Code", "Account Name", "Debit", "Credit", "Narration", "Currency"])
+            for e in journal_entries:
+                w.writerow([result["journal_reference"], period_name, e["account_code"], e["account_name"], f"{e['debit']:.2f}", f"{e['credit']:.2f}", e["narration"], "INR"])
+            result["file_content"] = buf.getvalue().encode("utf-8-sig")
+            result["media_type"] = "text/csv; charset=utf-8"
+            result["filename"] = f"accounting_{period_name.replace(' ', '_')}.csv"
+        elif fmt_lower == "xlsx":
+            import openpyxl
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Accounting Journal"
+            ws.append(["Journal Ref", "Period", "Account Code", "Account Name", "Debit", "Credit", "Narration", "Currency"])
+            for e in journal_entries:
+                ws.append([result["journal_reference"], period_name, e["account_code"], e["account_name"], e["debit"], e["credit"], e["narration"], "INR"])
+            bio = io.BytesIO()
+            wb.save(bio)
+            result["file_content"] = bio.getvalue()
+            result["media_type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            result["filename"] = f"accounting_{period_name.replace(' ', '_')}.xlsx"
+        elif fmt_lower == "tally_xml":
+            env = ET.Element("ENVELOPE")
+            hdr = ET.SubElement(env, "HEADER")
+            ET.SubElement(hdr, "TALLYREQUEST").text = "Import Data"
+            body = ET.SubElement(env, "BODY")
+            imp = ET.SubElement(ET.SubElement(body, "IMPORTDATA"), "REQUESTDATA")
+            msg = ET.SubElement(imp, "TALLYMESSAGE")
+            vch = ET.SubElement(msg, "VOUCHER", {"VCHTYPE": "Journal", "ACTION": "Create"})
+            vch_date = (period.pay_date.strftime("%Y%m%d") if period and period.pay_date else datetime.now(timezone.utc).strftime("%Y%m%d"))
+            ET.SubElement(vch, "DATE").text = vch_date
+            ET.SubElement(vch, "VOUCHERTYPENAME").text = "Journal"
+            ET.SubElement(vch, "VOUCHERNUMBER").text = result["journal_reference"]
+            ET.SubElement(vch, "NARRATION").text = f"Payroll Journal {period_name}"
+            for e in active_entries_paise:
+                line = ET.SubElement(vch, "ALLLEDGERENTRIES.LIST")
+                ET.SubElement(line, "LEDGERNAME").text = e["account_name"]
+                ET.SubElement(line, "ISDEEMEDPOSITIVE").text = "Yes" if e["debit_paise"] else "No"
+                signed_amt = e["debit_paise"] if e["debit_paise"] else -e["credit_paise"]
+                ET.SubElement(line, "AMOUNT").text = f"{signed_amt / 100:.2f}"
+            result["file_content"] = ET.tostring(env, encoding="unicode").encode("utf-8")
+            result["media_type"] = "application/xml; charset=utf-8"
+            result["filename"] = f"tally_{period_name.replace(' ', '_')}.xml"
+
+        return result
 
 
 class EnterpriseAccountingService:

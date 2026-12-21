@@ -63,11 +63,16 @@ class SalaryOwnershipService:
             return  # Isolated test database; no concurrent ownership guarantee.
         if session.get_bind().dialect.name != "postgresql":
             raise HTTPException(status_code=503, detail="Salary ownership requires PostgreSQL.")
-        isolation = await session.scalar(text("SHOW transaction_isolation"))
+        isolation = await session.scalar(
+            text("SHOW transaction_isolation").execution_options(tenant_safe=True)
+        )
         if str(isolation).lower() != "read committed":
             raise HTTPException(status_code=503, detail="Salary coordination requires READ COMMITTED isolation.")
         for key in keys:
-            if not await session.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": key}):
+            if not await session.scalar(
+                text("SELECT pg_try_advisory_xact_lock(:key)").execution_options(tenant_safe=True),
+                {"key": key},
+            ):
                 raise HTTPException(status_code=409, detail={
                     "code": "SALARY_OWNERSHIP_BUSY",
                     "message": "Concurrent payroll/FnF salary processing; retry after the other transaction completes.",

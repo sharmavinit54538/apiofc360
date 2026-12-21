@@ -118,7 +118,7 @@ class PaymentBatchSubmitRequest(PayrollBaseModel):
 
 class PaymentBatchCreateRequest(PayrollBaseModel):
     run_id: str = Field(..., alias="runId")
-    source_account_id: str = Field(..., alias="sourceAccountId")
+    source_account_id: Optional[str] = Field(None, alias="sourceAccountId")
     payment_mode: str = Field(..., alias="paymentMode")
     held_employee_ids: Optional[List[Any]] = Field(default_factory=list, alias="heldEmployeeIds")
     payment_date: Optional[date] = Field(None, alias="paymentDate")
@@ -128,8 +128,10 @@ class PaymentBatchCreateRequest(PayrollBaseModel):
     @classmethod
     def validate_mode(cls, v: str) -> str:
         mode = v.upper().strip()
-        if mode not in ("NEFT", "RTGS", "IMPS", "UPI"):
-            raise ValueError("paymentMode must be one of: NEFT, RTGS, IMPS, UPI")
+        if mode == "UPI":
+            raise ValueError("UPI payouts are disabled until live provider settlement is integrated.")
+        if mode not in ("NEFT", "RTGS", "IMPS", "CHEQUE", "CASH"):
+            raise ValueError("paymentMode must be one of: NEFT, RTGS, IMPS, CHEQUE, CASH")
         return mode
 
     @field_validator("payment_date", mode="before")

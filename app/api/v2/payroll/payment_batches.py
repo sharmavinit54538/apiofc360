@@ -159,7 +159,7 @@ async def create_payment_batch(
     batch = await PaymentBatchService.create_batch_from_run(
         session=db,
         run_id=run_uuid,
-        source_account_id=str(payload.source_account_id),
+        source_account_id=str(payload.source_account_id) if payload.source_account_id else None,
         payment_mode=payload.payment_mode,
         held_employee_ids=held_items,
         notes=payload.notes,

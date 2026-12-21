@@ -8,7 +8,7 @@ from pydantic import Field, field_validator
 from app.schemas.payroll_v2.common import PayrollBaseModel
 
 
-ALLOWED_REPORT_FORMATS = ("csv", "xlsx")
+ALLOWED_REPORT_FORMATS = ("csv", "xlsx", "pdf")
 
 
 class PayrollReportExportRequest(PayrollBaseModel):

@@ -1383,6 +1383,7 @@ class PayslipService:
         from app.services import notification_service
 
         generated_count = 0
+        pending_notifs: list[tuple[uuid.UUID, uuid.UUID, str, int, int, uuid.UUID, int]] = []
         for (ps, existing_doc, snap, next_version, doc_id, ver_token, row_is_draft), (stored_rel, size_bytes, sha256_hex) in zip(
             pending_render, render_results
         ):
@@ -1429,26 +1430,17 @@ class PayslipService:
                 ps.released_at = now_dt
                 ps.released_by = actor_id
             generated_count += 1
-
-            try:
-                emp = ctx.get("employees", {}).get(ps.employee_id)
-                if emp and emp.user_id and emp.company_id:
-                    await notification_service.notify(
-                        session,
-                        company_id=emp.company_id,
-                        recipient_ids=[emp.user_id],
-                        type="payroll.payslip_published",
-                        category="payroll",
-                        module="payroll",
-                        title=f"Payslip Published: {ps.period_month:02d}/{ps.period_year}",
-                        body=f"Your salary slip ({ps.payslip_number}) for {ps.period_month:02d}/{ps.period_year} is ready.",
-                        link="/dashboard/payroll/payslips",
-                        priority="normal",
-                        entity={"type": "payslip", "id": str(ps.id)},
-                        dedupe_key=f"payroll:payslip:{ps.id}:v{next_version}:published",
-                    )
-            except Exception as exc:
-                logger.warning("Failed emitting payslip notification for emp=%s: %s", ps.employee_id, exc)
+            emp = ctx.get("employees", {}).get(ps.employee_id)
+            if emp and emp.user_id and emp.company_id:
+                pending_notifs.append((
+                    emp.company_id,
+                    emp.user_id,
+                    ps.payslip_number,
+                    ps.period_month,
+                    ps.period_year,
+                    ps.id,
+                    next_version,
+                ))
 
         if generated_count > 0:
             await PayrollAuditService.log_event(
@@ -1463,6 +1455,27 @@ class PayslipService:
                 extra_data={"generated_count": generated_count},
             )
         await session.commit()
+
+        if pending_notifs and generated_count > 0:
+            try:
+                for comp_uid, uid_rec, slip_no, pm, py, ps_uid, ver in pending_notifs:
+                    await notification_service.notify(
+                        session,
+                        company_id=comp_uid,
+                        recipient_ids=[uid_rec],
+                        type="payroll.payslip_published",
+                        category="payroll",
+                        module="payroll",
+                        title=f"Payslip Published: {pm:02d}/{py}",
+                        body=f"Your salary slip ({slip_no}) for {pm:02d}/{py} is ready.",
+                        link="/dashboard/payroll/payslips",
+                        priority="normal",
+                        entity={"type": "payslip", "id": str(ps_uid)},
+                        dedupe_key=f"payroll:payslip:{ps_uid}:v{ver}:published",
+                    )
+                await session.commit()
+            except Exception as exc:
+                logger.warning("Failed emitting post-commit payslip notifications: %s", exc)
         return generated_count
 
     # ── Public Minimal Authenticity Verification (Section 15) ──────────────────

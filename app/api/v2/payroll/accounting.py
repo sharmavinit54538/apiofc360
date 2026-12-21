@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import uuid
 from datetime import date
-from typing import Any
-from fastapi import APIRouter, Depends, Query
+from typing import Any, Optional
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
@@ -18,6 +18,8 @@ from app.api.payroll.permissions import (
     PAYROLL_SETTINGS_MANAGE,
     _require_payroll_permission,
     _require_tenant_id,
+    _role,
+    _uid,
 )
 from app.db.database import get_db_session
 from app.services.payroll.accounting_service import AccountingService
@@ -30,15 +32,40 @@ def _ok(data: Any, message: str = "Operation successful") -> dict[str, Any]:
 
 
 # GET /api/v2/payroll/accounting-export
-@router.get("/accounting-export", summary="Export general ledger accounting journal entries")
+@router.get("/accounting-export", summary="Export general ledger accounting journal entries (period or financialYear)")
 async def export_accounting_entries(
-    periodId: uuid.UUID = Query(..., description="Payroll period UUID"),
+    periodId: Optional[str] = Query(None, description="Optional payroll period UUID"),
+    financialYear: Optional[str] = Query(None, description="Optional FY filter e.g. 2026-2027"),
+    format: str = Query("json", description="json | csv | xlsx | tally_xml | tally_csv"),
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
     _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
     c_uuid = _require_tenant_id(claims)
-    res = await AccountingService.export_accounting_entries(db, period_id=periodId, company_id=c_uuid)
+    parsed_period_id: Optional[uuid.UUID] = None
+    if periodId is not None and str(periodId).strip():
+        try:
+            parsed_period_id = uuid.UUID(str(periodId).strip())
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "INVALID_PERIOD_UUID", "field": "periodId", "message": "periodId must be a valid UUID."},
+            ) from exc
+    res = await AccountingService.export_accounting_entries(
+        db,
+        period_id=parsed_period_id,
+        financial_year=financialYear,
+        company_id=c_uuid,
+        export_format=format,
+        actor_id=_uid(claims),
+        actor_role=_role(claims),
+    )
+    if "file_content" in res:
+        return Response(
+            content=res["file_content"],
+            media_type=res["media_type"],
+            headers={"Content-Disposition": f'attachment; filename="{res["filename"]}"'},
+        )
     return _ok(res, "Accounting entries exported successfully")
 
 

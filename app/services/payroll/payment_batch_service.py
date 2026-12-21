@@ -585,7 +585,7 @@ class PaymentBatchService:
                 "currency": getattr(src_acc, "currency", None) or currency,
                 "is_primary": bool(getattr(src_acc, "is_primary", False)),
                 "is_active": bool(getattr(src_acc, "is_active", True)),
-                "supported_payment_modes": getattr(src_acc, "supported_payment_modes", None) or ["NEFT", "RTGS", "IMPS"],
+                "supported_payment_modes": getattr(src_acc, "supported_payment_modes", None) or ["NEFT", "RTGS", "IMPS", "CHEQUE", "CASH"],
             }
             if src_acc
             else None
@@ -1336,15 +1336,25 @@ class PaymentBatchService:
                 raise HTTPException(status_code=409, detail="Payroll run has already been fully paid.")
 
         mode_upper = payment_mode.strip().upper()
-        if mode_upper not in {"NEFT", "RTGS", "IMPS", "UPI"}:
+        if mode_upper == "UPI":
+            raise HTTPException(
+                status_code=422,
+                detail="UPI payouts are disabled until live provider settlement is integrated.",
+            )
+        if mode_upper not in {"NEFT", "RTGS", "IMPS", "CHEQUE", "CASH"}:
             raise HTTPException(status_code=400, detail="Unsupported payment mode.")
 
-        try:
-            src_uuid = uuid.UUID(str(source_account_id))
-        except (ValueError, TypeError) as exc:
-            if validate_source_account:
-                raise HTTPException(status_code=400, detail="Invalid source bank account ID.") from exc
-            src_uuid = None
+        src_uuid = None
+        if source_account_id is not None and str(source_account_id).strip() and str(source_account_id).lower() != "none":
+            try:
+                src_uuid = uuid.UUID(str(source_account_id))
+            except (ValueError, TypeError) as exc:
+                if validate_source_account and mode_upper != "CASH":
+                    raise HTTPException(status_code=400, detail="Invalid source bank account ID.") from exc
+                src_uuid = None
+        elif mode_upper != "CASH":
+            raise HTTPException(status_code=422, detail=f"sourceAccountId is required for {mode_upper} payment batches.")
+
         if src_uuid is not None:
             src_acc = (
                 await session.execute(
@@ -1362,6 +1372,35 @@ class PaymentBatchService:
                     status_code=400,
                     detail=f"Source bank account '{src_acc.bank_name}' does not support {mode_upper} transfers.",
                 )
+
+        from app.models.payroll_models import PayrollCashPayment, PayrollChequePayment
+        cheque_committed_rows = (
+            await session.execute(
+                select(PayrollChequePayment.employee_id, func.coalesce(func.sum(PayrollChequePayment.amount_paise), 0))
+                .where(
+                    PayrollChequePayment.company_id == run.company_id,
+                    PayrollChequePayment.payroll_run_id == run.id,
+                    PayrollChequePayment.status.in_(("DRAFT", "PENDING_APPROVAL", "APPROVED", "ISSUED", "CLEARED")),
+                )
+                .group_by(PayrollChequePayment.employee_id)
+            )
+        ).all()
+        cash_committed_rows = (
+            await session.execute(
+                select(PayrollCashPayment.employee_id, func.coalesce(func.sum(PayrollCashPayment.amount_paise), 0))
+                .where(
+                    PayrollCashPayment.company_id == run.company_id,
+                    PayrollCashPayment.payroll_run_id == run.id,
+                    PayrollCashPayment.status.in_(("DRAFT", "PENDING_APPROVAL", "APPROVED", "PAID", "ACKNOWLEDGED", "RECONCILED")),
+                )
+                .group_by(PayrollCashPayment.employee_id)
+            )
+        ).all()
+        direct_paid_by_emp: dict[uuid.UUID, int] = {}
+        for e_id, amt_sum in cheque_committed_rows:
+            direct_paid_by_emp[e_id] = direct_paid_by_emp.get(e_id, 0) + int(amt_sum or 0)
+        for e_id, amt_sum in cash_committed_rows:
+            direct_paid_by_emp[e_id] = direct_paid_by_emp.get(e_id, 0) + int(amt_sum or 0)
 
         emp_stmt = select(PayrollRunEmployee).where(
             PayrollRunEmployee.run_id == run_id,
@@ -1403,7 +1442,9 @@ class PaymentBatchService:
         run_employees = [
             row
             for row in run_employees
-            if row.employee_id not in paid_payslip_emp_ids and row.employee_id not in already_batched_emp_ids
+            if row.employee_id not in paid_payslip_emp_ids
+            and row.employee_id not in already_batched_emp_ids
+            and (int(row.net_pay_paise or 0) - direct_paid_by_emp.get(row.employee_id, 0)) > 0
         ]
         if not run_employees:
             raise HTTPException(
@@ -1423,7 +1464,7 @@ class PaymentBatchService:
             batch_number=batch_number,
             operation_key="INITIAL",
             request_fingerprint=fingerprint,
-            source_account_id=str(source_account_id),
+            source_account_id=str(src_uuid) if src_uuid is not None else None,
             payment_mode=mode_upper,
             currency=currency,
             status="DRAFT",
@@ -1463,6 +1504,7 @@ class PaymentBatchService:
 
         for re_row in run_employees:
             emp_id_str = str(re_row.employee_id)
+            remaining_emp_paise = max(0, int(re_row.net_pay_paise or 0) - direct_paid_by_emp.get(re_row.employee_id, 0))
             is_held = emp_id_str in held_map
             item_status = "HELD" if is_held else "PENDING"
             hold_reason = held_map.get(emp_id_str) if is_held else None
@@ -1480,7 +1522,7 @@ class PaymentBatchService:
                 batch_id=batch.id,
                 employee_id=re_row.employee_id,
                 company_id=run.company_id,
-                amount_paise=re_row.net_pay_paise,
+                amount_paise=remaining_emp_paise,
                 status=item_status,
                 hold_reason=hold_reason,
                 held_by=user_id if is_held else None,
@@ -1576,7 +1618,12 @@ class PaymentBatchService:
 
         if payment_mode is not None:
             mode_clean = payment_mode.strip().upper()
-            if mode_clean not in {"NEFT", "RTGS", "IMPS", "UPI"}:
+            if mode_clean == "UPI":
+                raise HTTPException(
+                    status_code=422,
+                    detail="UPI payouts are disabled until live provider settlement is integrated.",
+                )
+            if mode_clean not in {"NEFT", "RTGS", "IMPS", "CHEQUE", "CASH"}:
                 raise HTTPException(status_code=400, detail="Unsupported payment mode.")
             supported = getattr(active_src_acc, "supported_payment_modes", None) if active_src_acc else None
             if supported and mode_clean not in {str(m).upper() for m in supported}:
@@ -1785,61 +1832,80 @@ class PaymentBatchService:
                     }
                 )
 
-            if not acc:
-                error_items.add(item.id)
-                issues.append(
-                    {
-                        "id": f"acc-{item.id}",
-                        "employeeId": str(item.employee_id),
-                        "employeeCode": emp_code,
-                        "employeeName": emp_name,
-                        "department": dept,
-                        "severity": "error",
-                        "blocking": True,
-                        "code": "MISSING_ACCOUNT",
-                        "message": "Employee bank account number is missing.",
-                        "field": "accountNumber",
-                        "suggestedAction": "Update verified primary bank account in Employee Profile.",
-                    }
-                )
-            elif len(acc) < 6 or not acc.isalnum():
-                error_items.add(item.id)
-                issues.append(
-                    {
-                        "id": f"acc-{item.id}",
-                        "employeeId": str(item.employee_id),
-                        "employeeCode": emp_code,
-                        "employeeName": emp_name,
-                        "department": dept,
-                        "severity": "error",
-                        "blocking": True,
-                        "code": "INVALID_ACCOUNT_FORMAT",
-                        "message": "Employee bank account number format is invalid (minimum 6 alphanumeric chars required).",
-                        "field": "accountNumber",
-                        "suggestedAction": "Correct beneficiary bank account number before submission.",
-                    }
-                )
+            batch_mode_upper = str(getattr(batch, "payment_mode", "NEFT") or "NEFT").strip().upper()
+            if batch_mode_upper in ("NEFT", "RTGS", "IMPS"):
+                if not acc:
+                    error_items.add(item.id)
+                    issues.append(
+                        {
+                            "id": f"acc-{item.id}",
+                            "employeeId": str(item.employee_id),
+                            "employeeCode": emp_code,
+                            "employeeName": emp_name,
+                            "department": dept,
+                            "severity": "error",
+                            "blocking": True,
+                            "code": "MISSING_ACCOUNT",
+                            "message": "Employee bank account number is missing.",
+                            "field": "accountNumber",
+                            "suggestedAction": "Update verified primary bank account in Employee Profile.",
+                        }
+                    )
+                elif len(acc) < 6 or not acc.isalnum():
+                    error_items.add(item.id)
+                    issues.append(
+                        {
+                            "id": f"acc-{item.id}",
+                            "employeeId": str(item.employee_id),
+                            "employeeCode": emp_code,
+                            "employeeName": emp_name,
+                            "department": dept,
+                            "severity": "error",
+                            "blocking": True,
+                            "code": "INVALID_ACCOUNT_FORMAT",
+                            "message": "Employee bank account number format is invalid (minimum 6 alphanumeric chars required).",
+                            "field": "accountNumber",
+                            "suggestedAction": "Correct beneficiary bank account number before submission.",
+                        }
+                    )
 
-            if not ifsc or not _IFSC_REGEX.match(ifsc):
-                error_items.add(item.id)
+                if not ifsc or not _IFSC_REGEX.match(ifsc):
+                    error_items.add(item.id)
+                    issues.append(
+                        {
+                            "id": f"ifsc-{item.id}",
+                            "employeeId": str(item.employee_id),
+                            "employeeCode": emp_code,
+                            "employeeName": emp_name,
+                            "department": dept,
+                            "severity": "error",
+                            "blocking": True,
+                            "code": "INVALID_IFSC_FORMAT",
+                            "message": f"IFSC code '{ifsc or 'missing'}' is invalid (expected 11-char RBI IFSC format).",
+                            "field": "ifsc",
+                            "suggestedAction": "Enter valid 11-character IFSC code (e.g., HDFC0000123).",
+                        }
+                    )
+
+                if acc and ifsc:
+                    account_seen.setdefault((acc, ifsc), []).append(item.employee_id)
+            elif batch_mode_upper == "CASH" and amt > 1000000:
+                warning_items.add(item.id)
                 issues.append(
                     {
-                        "id": f"ifsc-{item.id}",
+                        "id": f"cash-warn-{item.id}",
                         "employeeId": str(item.employee_id),
                         "employeeCode": emp_code,
                         "employeeName": emp_name,
                         "department": dept,
-                        "severity": "error",
-                        "blocking": True,
-                        "code": "INVALID_IFSC_FORMAT",
-                        "message": f"IFSC code '{ifsc or 'missing'}' is invalid (expected 11-char RBI IFSC format).",
-                        "field": "ifsc",
-                        "suggestedAction": "Enter valid 11-character IFSC code (e.g., HDFC0000123).",
+                        "severity": "warning",
+                        "blocking": False,
+                        "code": "CASH_THRESHOLD_ADVISORY",
+                        "message": "Cash disbursement exceeds ₹10,000 advisory threshold; review Income Tax Section 40A(3) & signed voucher policy.",
+                        "field": "amount",
+                        "suggestedAction": "Ensure signed cash voucher receipt & compliance review are attached.",
                     }
                 )
-
-            if acc and ifsc:
-                account_seen.setdefault((acc, ifsc), []).append(item.employee_id)
 
             raw_holder = getattr(item, "account_holder_name", None)
             if not (isinstance(raw_holder, str) and raw_holder.strip()):
@@ -3699,8 +3765,10 @@ class PaymentBatchService:
         company_id: Optional[uuid.UUID] = None,
     ) -> list[dict[str, Any]]:
         """Return authoritative bank payment modes enabled for the tenant's active accounts."""
+        from app.services.payroll.company_bank_service import CompanyBankService
         configured_modes: set[str] = set()
         if company_id is not None:
+            meta_map = await CompanyBankService.get_bank_account_metadata(session, company_id)
             accounts = (
                 await session.execute(
                     select(CompanyBankAccount).where(
@@ -3710,7 +3778,8 @@ class PaymentBatchService:
                 )
             ).scalars().all()
             for acc in accounts:
-                modes = getattr(acc, "supported_payment_modes", None) or ["NEFT", "RTGS", "IMPS"]
+                acc_meta = meta_map.get(str(acc.id), {})
+                modes = acc_meta.get("supported_payment_modes") or getattr(acc, "supported_payment_modes", None) or ["NEFT", "RTGS", "IMPS", "CHEQUE", "CASH"]
                 for m in modes:
                     configured_modes.add(str(m).strip().upper())
 
@@ -3740,16 +3809,37 @@ class PaymentBatchService:
                 "settlement_window": "Instant (< 60s)",
             },
             {
+                "code": "CHEQUE",
+                "label": "Bank Cheque Disbursement",
+                "description": "Company bank cheque issuance with approval, bank clearance & bounce reconciliation.",
+                "min_amount_paise": 100,
+                "max_amount_paise": None,
+                "settlement_window": "Bank clearing (1-3 working days)",
+            },
+            {
+                "code": "CASH",
+                "label": "Cash Voucher Disbursement",
+                "description": "Voucher-backed physical cash salary disbursement with acknowledgment & configurable policy warning.",
+                "min_amount_paise": 100,
+                "max_amount_paise": None,
+                "settlement_window": "Direct cash voucher",
+            },
+            {
                 "code": "UPI",
                 "label": "UPI Bulk Payout",
-                "description": "Instant NPCI VPA/account disbursement up to ₹1,00,000 per transaction.",
+                "description": "Disabled until verified live PSP payout provider settlement is configured.",
                 "min_amount_paise": 100,
                 "max_amount_paise": 10000000,
-                "settlement_window": "Instant",
+                "settlement_window": "Disabled",
             },
         ]
         for entry in catalog:
-            entry["enabled"] = (entry["code"] in configured_modes) if configured_modes else (entry["code"] in {"NEFT", "RTGS", "IMPS"})
+            if entry["code"] == "UPI":
+                entry["enabled"] = False
+            elif entry["code"] in {"CHEQUE", "CASH"}:
+                entry["enabled"] = (entry["code"] in configured_modes) if configured_modes else True
+            else:
+                entry["enabled"] = (entry["code"] in configured_modes) if configured_modes else True
         return catalog
 
     @classmethod

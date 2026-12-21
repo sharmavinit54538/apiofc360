@@ -454,6 +454,14 @@ class PayrollRunService:
         )
         await session.commit()
         await session.refresh(run)
+        try:
+            from app.core.redis_client import redis_client
+            if run.company_id:
+                await redis_client.delete(
+                    f"ai_payroll:dashboard:{run.company_id}:{run.period_year:04d}-{run.period_month:02d}"
+                )
+        except Exception:
+            pass
         return run
 
     @classmethod
@@ -491,6 +499,14 @@ class PayrollRunService:
         )
         await session.commit()
         await session.refresh(run)
+        try:
+            from app.core.redis_client import redis_client
+            if run.company_id:
+                await redis_client.delete(
+                    f"ai_payroll:dashboard:{run.company_id}:{run.period_year:04d}-{run.period_month:02d}"
+                )
+        except Exception:
+            pass
         return run
 
     @classmethod
@@ -884,6 +900,14 @@ class PayrollRunService:
         )
         await session.commit()
         await session.refresh(run)
+        try:
+            from app.core.redis_client import redis_client
+            if run.company_id:
+                await redis_client.delete(
+                    f"ai_payroll:dashboard:{run.company_id}:{run.period_year:04d}-{run.period_month:02d}"
+                )
+        except Exception:
+            pass
         return run
 
     @classmethod
@@ -936,6 +960,14 @@ class PayrollRunService:
         )
         await session.commit()
         await session.refresh(run)
+        try:
+            from app.core.redis_client import redis_client
+            if run.company_id:
+                await redis_client.delete(
+                    f"ai_payroll:dashboard:{run.company_id}:{run.period_year:04d}-{run.period_month:02d}"
+                )
+        except Exception:
+            pass
         return run
 
     @classmethod
@@ -1134,6 +1166,14 @@ class PayrollRunService:
         )
         await session.commit()
         await session.refresh(run)
+        try:
+            from app.core.redis_client import redis_client
+            if run.company_id:
+                await redis_client.delete(
+                    f"ai_payroll:dashboard:{run.company_id}:{run.period_year:04d}-{run.period_month:02d}"
+                )
+        except Exception:
+            pass
         return run
 
     @classmethod
@@ -1178,6 +1218,14 @@ class PayrollRunService:
         )
         await session.commit()
         await session.refresh(run)
+        try:
+            from app.core.redis_client import redis_client
+            if run.company_id:
+                await redis_client.delete(
+                    f"ai_payroll:dashboard:{run.company_id}:{run.period_year:04d}-{run.period_month:02d}"
+                )
+        except Exception:
+            pass
         return run
 
     @classmethod
@@ -1217,6 +1265,14 @@ class PayrollRunService:
         )
         await session.commit()
         await session.refresh(run)
+        try:
+            from app.core.redis_client import redis_client
+            if run.company_id:
+                await redis_client.delete(
+                    f"ai_payroll:dashboard:{run.company_id}:{run.period_year:04d}-{run.period_month:02d}"
+                )
+        except Exception:
+            pass
         return run
 
     @classmethod
@@ -1261,6 +1317,14 @@ class PayrollRunService:
         )
         await session.commit()
         await session.refresh(run)
+        try:
+            from app.core.redis_client import redis_client
+            if run.company_id:
+                await redis_client.delete(
+                    f"ai_payroll:dashboard:{run.company_id}:{run.period_year:04d}-{run.period_month:02d}"
+                )
+        except Exception:
+            pass
         return run
 
     @classmethod
@@ -1397,7 +1461,7 @@ class PayrollRunService:
     ) -> PayrollRun:
         """Controlled reversal workflow for a finalized/locked run before disbursement."""
         from app.models.payroll_models import (
-            AccountingJournalEntry,
+            PaymentBatch,
             PaymentBatchItem,
             PayrollCashPayment,
             PayrollChequePayment,
@@ -1418,10 +1482,11 @@ class PayrollRunService:
         settled_batch = (
             await session.execute(
                 select(PaymentBatchItem.id)
+                .join(PaymentBatch, PaymentBatchItem.batch_id == PaymentBatch.id)
                 .where(
-                    PaymentBatchItem.payroll_run_id == run.id,
-                    PaymentBatchItem.company_id == run.company_id,
-                    PaymentBatchItem.status == "PAID",
+                    PaymentBatch.run_id == run.id,
+                    PaymentBatch.company_id == run.company_id,
+                    PaymentBatchItem.status.in_(("PAID", "SUCCESS")),
                 )
                 .limit(1)
             )
@@ -1469,40 +1534,8 @@ class PayrollRunService:
                 .values(is_locked=False)
             )
 
-        # Reverse existing posted accounting journal entries cleanly with Debit=Credit mirror
-        if await _table_available(session, "accounting_journal_entries"):
-            orig_entries = (
-                await session.execute(
-                    select(AccountingJournalEntry).where(
-                        AccountingJournalEntry.payroll_run_id == run.id,
-                        AccountingJournalEntry.company_id == run.company_id,
-                        AccountingJournalEntry.is_reversed == False,  # noqa: E712
-                    )
-                )
-            ).scalars().all()
-            for je in orig_entries:
-                je.is_reversed = True
-                rev_lines = [
-                    {
-                        **line,
-                        "debit_paise": int(line.get("credit_paise") or 0),
-                        "credit_paise": int(line.get("debit_paise") or 0),
-                    }
-                    for line in (je.journal_lines or [])
-                ]
-                session.add(
-                    AccountingJournalEntry(
-                        id=uuid.uuid4(),
-                        payroll_run_id=run.id,
-                        company_id=run.company_id,
-                        journal_lines=rev_lines,
-                        total_debit_paise=int(je.total_credit_paise or 0),
-                        total_credit_paise=int(je.total_debit_paise or 0),
-                        status="POSTED",
-                        export_format="JSON",
-                        is_reversed=False,
-                    )
-                )
+        if await _table_available(session, "payroll_financial_reservations"):
+            pass  # Reservations marked REVERSED above; accounting journal export computes dynamically from non-reversed runs.
 
         run.status = "REVERSED"
         run.is_locked = False
@@ -1521,6 +1554,14 @@ class PayrollRunService:
         )
         await session.commit()
         await session.refresh(run)
+        try:
+            from app.core.redis_client import redis_client
+            if run.company_id:
+                await redis_client.delete(
+                    f"ai_payroll:dashboard:{run.company_id}:{run.period_year:04d}-{run.period_month:02d}"
+                )
+        except Exception:
+            pass
         return run
 
     @classmethod
@@ -4310,6 +4351,9 @@ class PayrollRunService:
                 "message": "Country statutory rules are unconfigured; local payroll review is required before approval.",
             }]
 
+        await session.commit()
+        await session.refresh(run)
+
         if run.company_id:
             try:
                 from app.models.user import User
@@ -4317,7 +4361,7 @@ class PayrollRunService:
                 admins_res = await session.execute(
                     select(User.id).where(
                         User.company_id == run.company_id,
-                        User.role.in_(["hr_admin", "super_admin", "admin", "cfo", "ceo"]),
+                        User.role.in_(["hr_admin", "admin", "cfo", "ceo"]),
                     ).limit(10)
                 )
                 admin_ids = list(admins_res.scalars().all())
@@ -4337,11 +4381,10 @@ class PayrollRunService:
                         dedupe_key=f"payroll:run:{run.id}:approval",
                         mandatory=True,
                     )
+                    await session.commit()
             except Exception as e:
                 logger.warning("Failed to emit payroll approval notification: %s", e)
 
-        await session.commit()
-        await session.refresh(run)
         return run
 
     @classmethod

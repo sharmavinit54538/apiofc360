@@ -448,6 +448,7 @@ class PayrollService:
                 esi_enabled=True, employee_esi_rate=Decimal("0.0075"),
                 employer_esi_rate=Decimal("0.0325"), esi_wage_ceiling=Decimal("21000.00"),
                 pt_state=None, default_tax_regime="NEW", lop_basis="CALENDAR_DAYS",
+                effective_from=date(2020, 4, 1),
             )
             self.db.add(config)
             await self.db.flush()

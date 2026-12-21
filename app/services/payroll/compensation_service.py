@@ -464,6 +464,7 @@ class CompensationService:
         currency: Optional[str] = None,
         fx_rate_to_inr: Optional[Decimal | str | float] = None,
         ctc_calculation_mode: Optional[str] = None,
+        allow_same_day_supersede: bool = False,
     ) -> Compensation:
         from app.services.payroll.global_payroll import normalize_currency, positive_fx_rate
         emp = await cls._require_employee(session, employee_id, company_id)
@@ -542,6 +543,10 @@ class CompensationService:
 
         for existing in versions:
             if existing.effective_date == eff_date and existing.status in {"ACTIVE", "SCHEDULED"}:
+                if allow_same_day_supersede:
+                    existing.effective_to = eff_date
+                    existing.status = "SUPERSEDED"
+                    continue
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=f"Overlapping compensation version already exists effective {eff_date}.",
@@ -1233,6 +1238,7 @@ class CompensationService:
                 effective_date=proposal.effective_date if proposal.effective_date > curr_comp.effective_date else date.today(),
                 remarks=f"CTC reconciliation ({proposal.strategy}): {proposal.reason}",
                 ctc_calculation_mode="CTC_INCLUSIVE",
+                allow_same_day_supersede=True,
             )
         else:
             new_comp = await cls.assign_or_update_compensation(
@@ -1243,6 +1249,7 @@ class CompensationService:
                 effective_date=proposal.effective_date if proposal.effective_date > curr_comp.effective_date else date.today(),
                 remarks=f"CTC reconciliation ({proposal.strategy}): {proposal.reason}",
                 ctc_calculation_mode="CTC_INCLUSIVE",
+                allow_same_day_supersede=True,
             )
 
         now = datetime.now(timezone.utc)
