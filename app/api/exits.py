@@ -237,7 +237,7 @@ async def cancel_my_request(
     summary="Withdraw own resignation request by exit ID",
 )
 async def withdraw_my_request(
-    id: UUID,
+    id: uuid.UUID,
     claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[None]:
