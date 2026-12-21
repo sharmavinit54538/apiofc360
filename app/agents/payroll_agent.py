@@ -8,24 +8,18 @@ Handles:
 
 from __future__ import annotations
 
-import inspect
 import logging
 import uuid
 from typing import Any
-from unittest.mock import NonCallableMock
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.payroll import Payslip
+from app.models.payroll import PayrollRun, Payslip
+from app.repositories.ai_payroll_repository import VOID
+from app.services.payroll.payslip_service import FINALIZED_RUN_STATUSES
 
 logger = logging.getLogger(__name__)
-
-
-async def _await_if_needed(val: Any) -> Any:
-    if inspect.isawaitable(val):
-        return await val
-    return val
 
 
 class PayrollAgent:
@@ -34,18 +28,19 @@ class PayrollAgent:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
-    async def get_latest_payslip(self, employee_id: uuid.UUID) -> dict[str, Any]:
-        """Fetch the most recent real generated payslip details (returns {} if none exists)."""
-        stmt = (
-            select(Payslip)
-            .where(Payslip.employee_id == employee_id)
-            .order_by(Payslip.period_year.desc(), Payslip.period_month.desc())
-            .limit(1)
-        )
-        res = await _await_if_needed(self.db.execute(stmt))
-        payslip = await _await_if_needed(res.scalar_one_or_none()) if res is not None else None
+    @staticmethod
+    def _slips(company_id: uuid.UUID, employee_id: uuid.UUID):
+        if not company_id:
+            raise ValueError("Tenant scope required")
+        return (select(Payslip).join(PayrollRun, Payslip.payroll_run_id == PayrollRun.id)
+                .where(Payslip.company_id == company_id, PayrollRun.company_id == company_id,
+                       Payslip.employee_id == employee_id, PayrollRun.status.in_(FINALIZED_RUN_STATUSES),
+                       Payslip.status.not_in(VOID), Payslip.payment_status.not_in(VOID))
+                .order_by(Payslip.period_year.desc(), Payslip.period_month.desc()))
 
-        if payslip is not None and not isinstance(payslip, NonCallableMock):
+    async def get_latest_payslip(self, company_id: uuid.UUID, employee_id: uuid.UUID) -> dict[str, Any]:
+        payslip = await self.db.scalar(self._slips(company_id, employee_id).limit(1))
+        if payslip is not None:
             return {
                 "payslip_id": str(payslip.id),
                 "number": payslip.payslip_number,
@@ -72,19 +67,8 @@ class PayrollAgent:
 
         return {}
 
-    async def get_salary_history(self, employee_id: uuid.UUID) -> list[dict[str, Any]]:
-        """List historical payslips net pay and status."""
-        stmt = (
-            select(Payslip)
-            .where(Payslip.employee_id == employee_id)
-            .order_by(Payslip.period_year.desc(), Payslip.period_month.desc())
-            .limit(6)
-        )
-        res = await _await_if_needed(self.db.execute(stmt))
-        scalars_obj = await _await_if_needed(res.scalars()) if res is not None else None
-        raw_payslips = await _await_if_needed(scalars_obj.all()) if scalars_obj is not None else []
-        payslips = [p for p in raw_payslips if not isinstance(p, NonCallableMock)] if isinstance(raw_payslips, (list, tuple)) else []
-
+    async def get_salary_history(self, company_id: uuid.UUID, employee_id: uuid.UUID) -> list[dict[str, Any]]:
+        payslips = await self.db.scalars(self._slips(company_id, employee_id).limit(6))
         history = []
         for p in payslips:
             history.append({

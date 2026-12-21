@@ -12,6 +12,8 @@ Classifies incoming user queries and delegates tasks to specialised sub-agents:
 
 from __future__ import annotations
 
+import asyncio
+import re
 import json
 import logging
 import uuid
@@ -54,6 +56,7 @@ class SupportRouter:
 
     async def handle_query(
         self,
+        company_id: uuid.UUID,
         employee_id: uuid.UUID,
         message: str,
         chat_context: Optional[str] = None,
@@ -62,7 +65,7 @@ class SupportRouter:
         """Classify message intent, invoke specialized sub-agent, and generate final response."""
         # 1. Fetch employee context
         from app.models.employee import Employee
-        emp_res = await self.db.execute(select(Employee).where(Employee.id == employee_id))
+        emp_res = await self.db.execute(select(Employee).where(Employee.id == employee_id, Employee.company_id == company_id, Employee.is_deleted.is_(False)))
         emp = emp_res.scalar_one_or_none()
         if not emp:
             return {"answer": "I'm sorry, I couldn't find your employee record in the database."}
@@ -74,43 +77,26 @@ class SupportRouter:
             f"Designation: {emp.designation}\n"
             f"Status: {emp.status}\n"
             f"Joining Date: {emp.joining_date}\n"
-            f"Phone: {emp.phone}\n"
-            f"Pan Number: {emp.pan_number}\n"
         )
 
         # 2. Fetch active support tickets
         tickets = await self.ticket_agent.get_tickets_by_employee(employee_id)
-        ticket_history = "\n".join(
-            f"- [{t.status}] ID: {t.id} - '{t.title}' (Category: {t.category}, Priority: {t.priority})"
-            for t in tickets
-        ) if tickets else "No open or past support tickets."
+        ticket_history = f"Ticket count: {len(tickets)}"
 
         # 3. Classify intent via Ollama
         current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         router_prompt = PromptLibrary.support_router_user(
             message=message,
-            profile_context=profile_context,
+            profile_context="Authenticated employee",
             ticket_history=ticket_history,
             current_time=current_time
         )
         
-        try:
-            res_text = await self.llm.complete(
-                prompt=router_prompt,
-                system=PromptLibrary.SUPPORT_ROUTER_SYSTEM,
-                model=model,
-                json_mode=True,
-                temperature=0.1
-            )
-            classification = ResponseParser.extract_json_object(res_text)
-        except Exception as exc:
-            logger.error("Intent routing failed: %s. Defaulting to general RAG.", exc)
-            classification = {
-                "intent": "GENERAL_RAG",
-                "confidence": 0.5,
-                "parameters": {},
-                "conversational_reply": "Let me lookup company policies for you."
-            }
+        # Employee payslips are returned directly and never passed to the model.
+        if re.search(r"\b(payroll|pay[ -]?slips?|salary|take[ -]?home|net pay)\b", message, re.I):
+            classification = {"intent": "PAYROLL_SUPPORT"}
+        else:
+            classification = await self._classify(router_prompt, model)
 
         intent = classification.get("intent", "GENERAL_RAG").upper()
         params = classification.get("parameters") or {}
@@ -196,14 +182,14 @@ class SupportRouter:
 
         elif intent == "PAYROLL_SUPPORT":
             if "history" in message.lower() or "past" in message.lower():
-                history = await self.payroll_agent.get_salary_history(employee_id)
+                history = await self.payroll_agent.get_salary_history(company_id, employee_id)
                 decision_notes = "**Salary Net Pay History:**\n" + "\n".join(
                     f"- Month: {h['period']} - Net Pay: {h['net_pay']} ({h['status']})"
                     for h in history
                 )
                 agent_data = {"salary_history": history}
             else:
-                payslip = await self.payroll_agent.get_latest_payslip(employee_id)
+                payslip = await self.payroll_agent.get_latest_payslip(company_id, employee_id)
                 if payslip:
                     decision_notes = (
                         f"**Latest Payslip ({payslip['period']}):**\n"
@@ -296,7 +282,7 @@ class SupportRouter:
             # GENERAL_RAG / Policy manual lookups
             # Find matching policy manuals from vector DB
             from app.models.document import CompanyDocument
-            comp_docs_res = await self.db.execute(select(CompanyDocument).where(CompanyDocument.is_deleted == False))
+            comp_docs_res = await self.db.execute(select(CompanyDocument).where(CompanyDocument.company_id == company_id, CompanyDocument.is_deleted.is_(False)))
             comp_docs = comp_docs_res.scalars().all()
             doc_ids = [str(d.id) for d in comp_docs]
 
@@ -316,6 +302,11 @@ class SupportRouter:
                 ans = await self.llm.complete(prompt=message, system=system, model=model, temperature=0.3)
                 decision_notes = ans
                 agent_data = {"fallback": True}
+
+        if intent in {"PAYROLL_SUPPORT", "PROFILE_INFO"}:
+            answer = decision_notes or "No finalized payslip is available."
+            return {"intent": intent, "reply_prologue": "", "sub_agent_notes": answer,
+                    "answer": answer, "data": agent_data}
 
         # 4. Generate final structured conversational response
         system_synth = """You are Aurix Employee Support AI.
@@ -348,6 +339,27 @@ Synthesize a complete conversational response to the employee."""
     # ------------------------------------------------------------------
     # Helper Date Parser
     # ------------------------------------------------------------------
+
+    async def _classify(self, router_prompt, model):
+        try:
+            res_text = await asyncio.wait_for(self.llm.complete(
+                prompt=router_prompt,
+                system=PromptLibrary.SUPPORT_ROUTER_SYSTEM,
+                model=model,
+                json_mode=True,
+                temperature=0.1
+            ), timeout=5)
+            classification = ResponseParser.extract_json_object(res_text)
+        except Exception as exc:
+            logger.error("Intent routing failed: %s. Defaulting to general RAG.", exc)
+            classification = {
+                "intent": "GENERAL_RAG",
+                "confidence": 0.5,
+                "parameters": {},
+                "conversational_reply": "Let me lookup company policies for you."
+            }
+
+        return classification
 
     @staticmethod
     def _parse_date_param(val: Any) -> Optional[date]:

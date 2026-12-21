@@ -285,9 +285,9 @@ class AgentsService:
         elif agent_id == "payroll-agent":
             from app.services.ai_payroll_service import AIPayrollService
 
-            svc = AIPayrollService(session=self.session)
-            res = await svc.get_dashboard(company_id=company_id)
-            return res.model_dump()
+            svc = AIPayrollService(session=self.session, company_id=company_id)
+            res = await svc.get_dashboard()
+            return res.model_dump(mode="json")
 
         elif agent_id == "recruiter-agent":
             from app.services.ai_recruiter_service import AIRecruiterService

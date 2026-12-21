@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import uuid
-from typing import Annotated, Optional
+from typing import Annotated
+from datetime import date
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, status, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims
+from app.services.payroll_insights_access import require_payroll_insights_access
 from app.schemas.auth import APIResponse
 from app.schemas.ai_payroll import (
     AnalyzePayrollPayload,
@@ -33,34 +34,36 @@ router = APIRouter(prefix="/ai/payroll", tags=["AI Payroll Insights"])
 
 
 async def get_ai_payroll_service(
+    company_id: Annotated[uuid.UUID, Depends(require_payroll_insights_access)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> AIPayrollService:
-    return AIPayrollService(session=session)
+    return AIPayrollService(session, company_id)
 
 
-def get_company_id_from_claims(claims: dict) -> Optional[uuid.UUID]:
-    co_id_str = claims.get("company_id") if isinstance(claims, dict) else None
-    return uuid.UUID(str(co_id_str)) if co_id_str else None
+def requested_period(
+    period: str | None = Query(None, pattern=r"^[1-9][0-9]{3}-(0[1-9]|1[0-2])$"),
+    month: int | None = Query(None, ge=1, le=12),
+    year: int | None = Query(None, ge=1000, le=9998),
+) -> date | None:
+    if period and (year or month) or bool(year) != bool(month):
+        raise HTTPException(422, "Supply period or both year and month.")
+    if period:
+        if period.startswith("9999"):
+            raise HTTPException(422, "Period is outside the forecast range.")
+        return date.fromisoformat(period + "-01")
+    return date(year, month, 1) if year else None
 
 
-@router.get(
-    "/dashboard",
-    status_code=status.HTTP_200_OK,
-    response_model=APIResponse[PayrollDashboardResponse],
-    summary="Get AI Payroll Insights Dashboard KPIs",
-)
+@router.get("/dashboard")
 async def get_payroll_dashboard(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
+    period: Annotated[date | None, Depends(requested_period)],
+    refresh: bool = False,
 ) -> APIResponse[PayrollDashboardResponse]:
-    """Retrieve dynamic payroll KPIs: Monthly Payroll, Previous Month Payroll, Forecast Next Month, Growth %, Health Score, Employees Paid, Pending Payroll, Status."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_dashboard(company_id=company_id)
+    snapshot = await service.get_dashboard(period, refresh)
     return APIResponse[PayrollDashboardResponse](
-        success=True,
-        message="Payroll dashboard fetched successfully.",
-        data=data,
-        errors=None,
+        success=True, message="Payroll dashboard fetched successfully.",
+        data=snapshot.data, meta=snapshot.meta.model_dump(mode="json"),
     )
 
 
@@ -71,13 +74,11 @@ async def get_payroll_dashboard(
     summary="Get Payroll Forecast",
 )
 async def get_payroll_forecast(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
-    months_ahead: int = Query(12, description="Forecast horizon in months (1-12)"),
+    months_ahead: int = Query(12, ge=1, le=12, description="Forecast horizon in months (1-12)"),
 ) -> APIResponse[PayrollForecastResponse]:
     """Retrieve predictive payroll cost forecast over next 1, 3, 6, or 12 months."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_forecast(company_id=company_id, months_ahead=months_ahead)
+    data = await service.get_forecast(months_ahead=months_ahead)
     return APIResponse[PayrollForecastResponse](
         success=True,
         message="Payroll forecast fetched successfully.",
@@ -93,12 +94,10 @@ async def get_payroll_forecast(
     summary="Get Payroll Cost Analysis",
 )
 async def get_payroll_cost_analysis(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
 ) -> APIResponse[CostAnalysisResponse]:
     """Retrieve overall cost trends, salary distributions, cost drivers, and wage component breakdown."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_cost_analysis(company_id=company_id)
+    data = await service.get_cost_analysis()
     return APIResponse[CostAnalysisResponse](
         success=True,
         message="Payroll cost analysis fetched successfully.",
@@ -114,12 +113,10 @@ async def get_payroll_cost_analysis(
     summary="Get Cost By Department",
 )
 async def get_cost_by_department(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
 ) -> APIResponse[CostByDepartmentResponse]:
     """Retrieve payroll cost breakdown grouped by department (Total Cost, Avg Salary, Headcount, Overtime, Bonus)."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_cost_by_department(company_id=company_id)
+    data = await service.get_cost_by_department()
     return APIResponse[CostByDepartmentResponse](
         success=True,
         message="Cost by department fetched successfully.",
@@ -135,12 +132,10 @@ async def get_cost_by_department(
     summary="Get Salary Benchmarking Analysis",
 )
 async def get_salary_benchmarking(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
 ) -> APIResponse[SalaryBenchmarkingResponse]:
-    """Compare employee salaries against internal role averages and market standards."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_benchmarking(company_id=company_id)
+    """Compare employee salaries against internal role averages."""
+    data = await service.get_benchmarking()
     return APIResponse[SalaryBenchmarkingResponse](
         success=True,
         message="Salary benchmarking fetched successfully.",
@@ -156,12 +151,10 @@ async def get_salary_benchmarking(
     summary="Get Payroll Anomaly Detections",
 )
 async def get_payroll_anomalies(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
 ) -> APIResponse[PayrollAnomaliesResponse]:
     """Detect unexpected salary spikes, excess overtime, missing deductions, and payroll variance."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_anomalies(company_id=company_id)
+    data = await service.get_anomalies()
     return APIResponse[PayrollAnomaliesResponse](
         success=True,
         message="Payroll anomalies fetched successfully.",
@@ -177,12 +170,10 @@ async def get_payroll_anomalies(
     summary="Get Payroll Fraud Flags",
 )
 async def get_payroll_fraud_detection(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
 ) -> APIResponse[FraudDetectionResponse]:
-    """Identify ghost employees, duplicate bank account numbers, duplicate PAN/Aadhaar references, and suspicious pay changes."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_fraud_detection(company_id=company_id)
+    """Identify duplicate PAN references among active employees."""
+    data = await service.get_fraud_detection()
     return APIResponse[FraudDetectionResponse](
         success=True,
         message="Fraud detection flags fetched successfully.",
@@ -198,12 +189,10 @@ async def get_payroll_fraud_detection(
     summary="Get Payroll Health Index",
 )
 async def get_payroll_health_score(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
 ) -> APIResponse[PayrollHealthScoreResponse]:
-    """Retrieve composite Payroll Health Score (0-100) based on accuracy, processing time, error rate, compliance, and tax precision."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_health_score(company_id=company_id)
+    """Retrieve composite Payroll Health Score (0-100) based on workforce readiness, disbursements, filings and exceptions."""
+    data = await service.get_health_score()
     return APIResponse[PayrollHealthScoreResponse](
         success=True,
         message="Payroll health score fetched successfully.",
@@ -219,12 +208,10 @@ async def get_payroll_health_score(
     summary="Get Payroll Analytics Overview",
 )
 async def get_payroll_analytics(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
 ) -> APIResponse[PayrollAnalyticsResponse]:
     """Retrieve overall payroll analytics, monthly trends, and cost distribution percentages."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_analytics(company_id=company_id)
+    data = await service.get_analytics()
     return APIResponse[PayrollAnalyticsResponse](
         success=True,
         message="Payroll analytics fetched successfully.",
@@ -241,7 +228,6 @@ async def get_payroll_analytics(
 )
 async def get_employee_payroll_detail(
     employee_id: uuid.UUID,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
 ) -> APIResponse[EmployeePayrollDetailResponse]:
     """Retrieve specific employee payroll compensation breakdown, CTC, monthly gross/net pay, and payslips."""
@@ -262,12 +248,10 @@ async def get_employee_payroll_detail(
 )
 async def forecast_payroll(
     payload: PayrollForecastPayload,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
 ) -> APIResponse[PayrollForecastResponse]:
-    """Run AI predictive payroll growth model."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.get_forecast(company_id=company_id, months_ahead=payload.months_ahead)
+    """Project assigned monthly CTC and approved recurring bonuses."""
+    data = await service.get_forecast(months_ahead=payload.months_ahead, department_id=payload.department_id)
     return APIResponse[PayrollForecastResponse](
         success=True,
         message="Payroll forecast generated successfully.",
@@ -284,12 +268,10 @@ async def forecast_payroll(
 )
 async def analyze_payroll(
     payload: AnalyzePayrollPayload,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
 ) -> APIResponse[CostAnalysisResponse]:
-    """Trigger AI LLM cost analysis of a specific payroll run."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.analyze_payroll(company_id=company_id)
+    """Report cost for a specific payroll run."""
+    data = await service.get_cost_analysis(run_id=payload.payroll_run_id)
     return APIResponse[CostAnalysisResponse](
         success=True,
         message="Payroll analysis completed successfully.",
@@ -306,12 +288,10 @@ async def analyze_payroll(
 )
 async def detect_anomalies(
     payload: DetectAnomaliesPayload,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
 ) -> APIResponse[PayrollAnomaliesResponse]:
     """Run AI anomaly detection for unexpected salary variations or statutory discrepancies."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.detect_anomalies(company_id=company_id)
+    data = await service.get_anomalies(payload.department_id)
     return APIResponse[PayrollAnomaliesResponse](
         success=True,
         message="Payroll anomalies detected successfully.",
@@ -328,12 +308,10 @@ async def detect_anomalies(
 )
 async def detect_fraud(
     payload: DetectFraudPayload,
-    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[AIPayrollService, Depends(get_ai_payroll_service)],
 ) -> APIResponse[FraudDetectionResponse]:
     """Run AI fraud detection scanner for ghost employees, duplicate accounts, and unauthorized pay adjustments."""
-    company_id = get_company_id_from_claims(claims)
-    data = await service.detect_fraud(company_id=company_id)
+    data = await service.get_fraud_detection(payload.department_id)
     return APIResponse[FraudDetectionResponse](
         success=True,
         message="Payroll fraud detection completed successfully.",

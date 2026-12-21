@@ -4,33 +4,88 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
-from typing import Any, List, Optional
+from typing import Annotated, Any, Optional
+from decimal import Decimal, ROUND_HALF_UP
+from pydantic import PlainSerializer
 from pydantic import BaseModel, ConfigDict, Field
 
 
+
+def number(value: Decimal) -> float:
+    return float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+Amount = Annotated[Decimal, PlainSerializer(number, return_type=float, when_used="json")]
+
+
+class ReadinessCheck(BaseModel):
+    code: str
+    count: int
+
+
+class HealthFactor(BaseModel):
+    code: str
+    passed: int
+    total: int
+
+
+class Insight(BaseModel):
+    code: str
+    change: Amount | None = None
+    department: str | None = None
+    count: int | None = None
+    due_date: date | None = None
+    title: str | None = None
+
+
 class PayrollDashboardResponse(BaseModel):
-    """Payroll Dashboard KPIs."""
+    monthly_payroll: Amount
+    previous_month_payroll: Amount
+    forecast_next_month: Amount | None
+    payroll_growth_pct: Amount | None
+    payroll_health_score: Amount | None
+    total_employees_paid: int
+    pending_payroll: Amount
+    payroll_processing_status: str
+    health_breakdown: list[HealthFactor]
+    readiness_checks: list[ReadinessCheck]
+    insights: list[Insight]
+    active_employees: int
+    overtime_cost: Amount
+    total_anomalies: int
+    compliance_score: Amount | None
+    failed_payroll_count: int
 
-    monthly_payroll: float = Field(..., description="Current Month Total Payroll in local currency")
-    previous_month_payroll: float = Field(..., description="Previous Month Total Payroll")
-    forecast_next_month: float = Field(..., description="Forecasted Next Month Payroll")
-    payroll_growth_pct: float = Field(..., description="Payroll Growth Percentage month-over-month")
-    payroll_health_score: float = Field(..., description="Overall Payroll Health Index (0-100)")
-    total_employees_paid: int = Field(..., description="Total employees disbursed in latest run")
-    pending_payroll: float = Field(..., description="Pending un-disbursed payroll amount")
-    payroll_processing_status: str = Field("COMPLETED", description="COMPLETED | PROCESSING | DRAFT")
 
-    model_config = ConfigDict(from_attributes=True)
+class PayrollMeta(BaseModel):
+    period: str
+    previous_period: str | None
+    currency: str
+    basis: str = "NET_PAY"
+    forecast_basis: str = "MONTHLY_CTC_PLUS_APPROVED_RECURRING_BONUSES"
+    has_payroll_data: bool
+    reason: str | None
+    source_run_id: uuid.UUID | None
+    source_run_ids: list[uuid.UUID]
+    source_run_status: str | None
+    fallback_to_latest_period: bool
+    last_synced_at: datetime
+    is_ai_narrative_enabled: bool = False
+
+
+class PayrollSnapshot(BaseModel):
+    data: PayrollDashboardResponse
+    meta: PayrollMeta
 
 
 class ForecastDataPoint(BaseModel):
     """Forecast data point for a month or quarter."""
 
     label: str
-    actual_payroll: float = 0.0
-    forecast_payroll: float = 0.0
-    growth_pct: float = 0.0
-    confidence_score: float = 90.0
+    actual_payroll: Amount | None = None
+    forecast_payroll: Amount | None = None
+    growth_pct: Amount | None = None
+    confidence_score: Amount | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -39,10 +94,10 @@ class PayrollForecastResponse(BaseModel):
     """Payroll Forecast series across next month, quarter, 6m, 12m."""
 
     period: str = "Next 12 Months"
-    actual_payroll: float = 0.0
-    forecast_payroll: float = 0.0
-    growth_pct: float = 0.0
-    confidence_score: float = 92.5
+    actual_payroll: Amount | None = None
+    forecast_payroll: Amount | None = None
+    growth_pct: Amount | None = None
+    confidence_score: Amount | None = None
     data: list[ForecastDataPoint] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
@@ -52,11 +107,11 @@ class DepartmentCostItem(BaseModel):
     """Department payroll cost breakdown."""
 
     department: str
-    total_cost: float
-    avg_salary: float
+    total_cost: Amount
+    avg_salary: Amount
     headcount: int
-    overtime_cost: float = 0.0
-    bonus_cost: float = 0.0
+    overtime_cost: Amount
+    bonus_cost: Amount
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -64,7 +119,7 @@ class DepartmentCostItem(BaseModel):
 class CostByDepartmentResponse(BaseModel):
     """Cost by Department list."""
 
-    total_payroll_cost: float
+    total_payroll_cost: Amount
     department_costs: list[DepartmentCostItem] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
@@ -77,11 +132,11 @@ class SalaryBenchmarkItem(BaseModel):
     employee_name: str
     department: str
     role: str
-    experience_years: float = 3.5
-    current_salary: float
-    company_avg: float
-    market_avg: float
-    salary_gap: float
+    experience_years: Amount | None = None
+    current_salary: Amount
+    company_avg: Amount
+    market_avg: Amount | None = None
+    salary_gap: Amount
     recommendation: str
 
     model_config = ConfigDict(from_attributes=True)
@@ -102,9 +157,10 @@ class AnomalyItem(BaseModel):
     employee_id: uuid.UUID
     employee_name: str
     department: str
+    id: uuid.UUID
     issue: str
-    severity: str = Field("HIGH", description="HIGH | MEDIUM | LOW")
-    confidence: float = 90.0
+    severity: str
+    confidence: Amount | None = None
     recommendation: str
 
     model_config = ConfigDict(from_attributes=True)
@@ -123,7 +179,7 @@ class FraudFlagItem(BaseModel):
     """Fraud detection flag record."""
 
     fraud_type: str = Field(..., description="GHOST_EMPLOYEE | DUPLICATE_BANK_ACCOUNT | DUPLICATE_PAN | FAKE_OVERTIME | UNUSUAL_SALARY_INCREASE")
-    risk_level: str = Field("HIGH", description="HIGH | MEDIUM | LOW")
+    risk_level: str
     employee_id: uuid.UUID
     employee_name: str
     department: str
@@ -145,13 +201,13 @@ class FraudDetectionResponse(BaseModel):
 class PayrollHealthScoreResponse(BaseModel):
     """Payroll Health Score (0-100) and factors."""
 
-    health_score: float = Field(..., ge=0.0, le=100.0)
-    accuracy_score: float = 98.0
-    processing_time_score: float = 95.0
-    error_rate: float = 0.5
+    health_score: Amount | None
+    accuracy_score: Amount | None = None
+    processing_time_score: Amount | None = None
+    error_rate: Amount | None = None
     failed_payroll_count: int = 0
-    compliance_score: float = 96.0
-    tax_accuracy_score: float = 97.5
+    compliance_score: Amount | None = None
+    tax_accuracy_score: Amount | None = None
     insights: list[str] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
@@ -160,11 +216,11 @@ class PayrollHealthScoreResponse(BaseModel):
 class CostAnalysisResponse(BaseModel):
     """Cost Analysis summary."""
 
-    total_payroll_cost: float
+    total_payroll_cost: Amount
     cost_trend: list[dict[str, Any]] = Field(default_factory=list)
     salary_distribution: list[dict[str, Any]] = Field(default_factory=list)
     cost_drivers: list[str] = Field(default_factory=list)
-    payroll_breakdown: dict[str, float] = Field(default_factory=dict)
+    payroll_breakdown: dict[str, Amount] = Field(default_factory=dict)
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -186,9 +242,9 @@ class EmployeePayrollDetailResponse(BaseModel):
     employee_name: str
     department: str
     designation: str
-    ctc: float
-    monthly_gross: float
-    monthly_net: float
+    ctc: Amount | None
+    monthly_gross: Amount | None
+    monthly_net: Amount | None
     bank_account_masked: Optional[str] = None
     pan_masked: Optional[str] = None
     payslip_count: int = 0
@@ -200,7 +256,7 @@ class EmployeePayrollDetailResponse(BaseModel):
 class PayrollForecastPayload(BaseModel):
     """Payload to request payroll forecast."""
 
-    months_ahead: int = 12
+    months_ahead: int = Field(12, ge=1, le=12)
     department_id: Optional[uuid.UUID] = None
 
 

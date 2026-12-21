@@ -16,12 +16,26 @@ async def validate_principal(session, claims):
         family_id = uuid.UUID(str(claims["sid"])) if claims.get("sid") else None
     except (KeyError, ValueError, TypeError) as exc:
         raise HTTPException(401, "Invalid identity claims.") from exc
-    user = await session.scalar(
+    # Keep revocation live on every request, including cached sidebar reads.
+    # Check the session family in the identity query to avoid a second round trip.
+    session_active = select(RefreshToken.id).where(
+        RefreshToken.user_id == User.id,
+        RefreshToken.family_id == family_id,
+        RefreshToken.revoked.is_(False),
+        RefreshToken.expires_at > datetime.now(timezone.utc),
+    ).exists()
+    stmt = (
         select(User)
         .options(noload(User.company))
         .where(User.id == actor_id)
         .execution_options(bypass_tenant=True)
     )
+    if family_id:
+        row = (await session.execute(stmt.add_columns(session_active))).first()
+        user, active = row if row else (None, False)
+    else:
+        user = await session.scalar(stmt)
+        active = True
     if not user or user.is_deleted:
         raise HTTPException(401, "User account no longer exists.")
     role = user.role.value if hasattr(user.role, "value") else str(user.role)
@@ -31,10 +45,6 @@ async def validate_principal(session, claims):
         raise HTTPException(403, "User account is inactive or unverified.")
     if role == "super_admin" and (user.email != OFFICIAL_SUPER_ADMIN_EMAIL or company_id is not None):
         raise HTTPException(403, "Invalid platform owner identity.")
-    if family_id:
-        active = await session.scalar(select(RefreshToken.id).where(
-            RefreshToken.user_id == actor_id, RefreshToken.family_id == family_id,
-            RefreshToken.revoked.is_(False), RefreshToken.expires_at > datetime.now(timezone.utc)).limit(1))
-        if not active:
-            raise HTTPException(401, "Login session has expired or been revoked.")
+    if not active:
+        raise HTTPException(401, "Login session has expired or been revoked.")
     return user

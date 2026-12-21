@@ -104,6 +104,7 @@ async def chat_employee_support(
     # Invoke Multi-Agent Support Router
     router_agent = SupportRouter(db)
     result = await router_agent.handle_query(
+        company_id=tenant_id,
         employee_id=emp.id,
         message=body.message,
         chat_context=body.message,

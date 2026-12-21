@@ -17,15 +17,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.payroll.exceptions import ForbiddenException, UnauthorizedException
 from app.api.payroll.permissions import PAYROLL_READ, _require_payroll_permission, _require_tenant_id, _uid
 from app.db.database import get_db_session
-from app.llm.client import get_llm_client
+from app.services.ai_payroll_service import AIPayrollService
 from app.middleware.auth import get_current_user_claims
-from app.models.department import Department
-from app.models.employee import Employee
 from app.models.payroll import (
     AdvanceLoan,
     PayrollRun,
     ReimbursementClaim,
-    SalaryStructure,
     StatutoryComplianceConfig,
 )
 from app.schemas.auth import APIResponse
@@ -42,153 +39,53 @@ _copilot_sessions: Dict[str, List[Dict[str, Any]]] = {}
 
 async def _get_payroll_context(
     session: AsyncSession,
-    company_id: uuid.UUID | None = None,
+    company_id: uuid.UUID,
 ) -> Dict[str, Any]:
-    """Gather tenant-scoped PostgreSQL payroll metrics for AI context safely."""
-    ctx: Dict[str, Any] = {
-        "total_employees": 0,
-        "total_departments": 0,
-        "total_basic_salary": 0.0,
-        "avg_basic_salary": 0.0,
-        "dept_breakdown": [],
-        "payroll_runs": [],
-        "pending_advances": {"count": 0, "amount": 0.0},
-        "pending_reimbursements": {"count": 0, "amount": 0.0},
-        "statutory": {"pf_rate": 0.12, "pf_ceiling": 15000.0, "esi_rate": 0.0075, "esi_ceiling": 21000.0, "tax_regime": "NEW"},
+    """Use the same resolved net-pay cycle and tenant filters as Payroll Insights."""
+    service = AIPayrollService(session, company_id)
+    period, _ = await service.resolve()
+    runs, _, current, _, _ = await service.comparison(period)
+    total = current[0]["net"]
+    departments = current[1]
+    count = current[4]
+    recent = (await session.scalars(
+        select(PayrollRun).where(service.repo.runs)
+        .order_by(PayrollRun.period_year.desc(), PayrollRun.period_month.desc()).limit(5)
+    )).all()
+    advances = (await session.execute(
+        select(func.count(), func.sum(AdvanceLoan.principal_amount)).where(
+            AdvanceLoan.company_id == company_id, AdvanceLoan.status == "PENDING")
+    )).one()
+    claims = (await session.execute(
+        select(func.count(), func.sum(ReimbursementClaim.amount)).where(
+            ReimbursementClaim.company_id == company_id, ReimbursementClaim.status == "SUBMITTED",
+            ReimbursementClaim.deleted_at.is_(None))
+    )).one()
+    config = await session.scalar(
+        select(StatutoryComplianceConfig).where(
+            StatutoryComplianceConfig.company_id == company_id,
+            StatutoryComplianceConfig.is_active.is_(True)).limit(1)
+    )
+    return {
+        "period": period.isoformat()[:7] if runs else None,
+        "currency": runs[0].currency if runs else "INR",
+        "total_employees": count,
+        "total_net": total,
+        "avg_net": total / count if count else None,
+        "dept_breakdown": [
+            {"department": name, "employee_count": row["headcount"],
+             "net": row["net"], "avg_net": row["net"] / row["headcount"]}
+            for name, row in departments.items()
+        ],
+        "payroll_runs": [
+            {"period": f"{r.period_month:02d}/{r.period_year}", "status": r.status, "currency": r.currency,
+             "total_employees": r.total_employees, "total_gross": r.total_gross, "total_net": r.total_net}
+            for r in recent
+        ],
+        "pending_advances": {"count": advances[0], "amount": advances[1] or 0},
+        "pending_reimbursements": {"count": claims[0], "amount": claims[1] or 0},
+        "statutory": config,
     }
-
-    if company_id is None:
-        return ctx
-
-    try:
-        # Total active employees & department counts (strictly tenant-scoped)
-        emp_count_stmt = select(func.count(Employee.id)).where(
-            Employee.company_id == company_id,
-            Employee.is_deleted == False,  # noqa: E712
-        )
-        total_employees = (await session.execute(emp_count_stmt)).scalar() or 0
-        ctx["total_employees"] = total_employees
-
-        dept_count_stmt = select(func.count(Department.id)).where(
-            Department.company_id == company_id,
-            Department.is_deleted == False,  # noqa: E712
-        )
-        total_departments = (await session.execute(dept_count_stmt)).scalar() or 0
-        ctx["total_departments"] = total_departments
-
-        # Salary pool metrics from active tenant employees
-        salary_stmt = select(
-            func.sum(Employee.basic_salary),
-            func.avg(Employee.basic_salary),
-        ).where(
-            Employee.company_id == company_id,
-            Employee.is_deleted == False,  # noqa: E712
-        )
-        sal_res = (await session.execute(salary_stmt)).fetchone()
-        if sal_res:
-            ctx["total_basic_salary"] = float(sal_res[0] or 0)
-            ctx["avg_basic_salary"] = float(sal_res[1] or 0)
-
-        # Department-wise breakdown (tenant-scoped)
-        dept_salary_stmt = (
-            select(
-                Employee.department,
-                func.count(Employee.id),
-                func.sum(Employee.basic_salary),
-            )
-            .where(
-                Employee.company_id == company_id,
-                Employee.is_deleted == False,  # noqa: E712
-            )
-            .group_by(Employee.department)
-        )
-        dept_salaries = (await session.execute(dept_salary_stmt)).fetchall()
-
-        dept_breakdown = []
-        for row in dept_salaries:
-            d_name = row[0] or "General"
-            d_count = row[1] or 0
-            d_sum = float(row[2] or 0)
-            dept_breakdown.append(
-                {
-                    "department": d_name,
-                    "employee_count": d_count,
-                    "total_basic_payroll": d_sum,
-                    "avg_basic": round(d_sum / d_count, 2) if d_count > 0 else 0,
-                }
-            )
-        ctx["dept_breakdown"] = dept_breakdown
-
-        # Recent Payroll Runs (tenant-scoped)
-        pr_stmt = (
-            select(PayrollRun)
-            .where(PayrollRun.company_id == company_id)
-            .order_by(PayrollRun.created_at.desc())
-            .limit(5)
-        )
-        payroll_runs_res = (await session.execute(pr_stmt)).scalars().all()
-        ctx["payroll_runs"] = [
-            {
-                "id": str(pr.id),
-                "period": f"{pr.period_month:02d}/{pr.period_year}",
-                "status": pr.status,
-                "total_gross": float(pr.total_gross or 0),
-                "total_net": float(pr.total_net or 0),
-                "total_employees": pr.total_employees or 0,
-            }
-            for pr in payroll_runs_res
-        ]
-
-        # Pending Advances & Reimbursements (tenant-scoped)
-        try:
-            adv_stmt = select(func.count(AdvanceLoan.id), func.sum(AdvanceLoan.principal_amount)).where(
-                AdvanceLoan.company_id == company_id,
-                AdvanceLoan.status == "PENDING",
-            )
-            adv_res = (await session.execute(adv_stmt)).fetchone()
-            if adv_res:
-                ctx["pending_advances"] = {"count": adv_res[0] or 0, "amount": float(adv_res[1] or 0)}
-        except Exception:
-            pass
-
-        try:
-            reimb_stmt = select(func.count(ReimbursementClaim.id), func.sum(ReimbursementClaim.amount)).where(
-                ReimbursementClaim.company_id == company_id,
-                ReimbursementClaim.status == "SUBMITTED",
-                ReimbursementClaim.deleted_at.is_(None),
-            )
-            reimb_res = (await session.execute(reimb_stmt)).fetchone()
-            if reimb_res:
-                ctx["pending_reimbursements"] = {"count": reimb_res[0] or 0, "amount": float(reimb_res[1] or 0)}
-        except Exception:
-            pass
-
-        # Statutory config check (tenant-scoped)
-        try:
-            stat_stmt = (
-                select(StatutoryComplianceConfig)
-                .where(
-                    StatutoryComplianceConfig.company_id == company_id,
-                    StatutoryComplianceConfig.is_active == True,  # noqa: E712
-                )
-                .limit(1)
-            )
-            stat_cfg = (await session.execute(stat_stmt)).scalar_one_or_none()
-            if stat_cfg:
-                ctx["statutory"] = {
-                    "pf_rate": float(stat_cfg.employee_pf_rate or 0.12),
-                    "pf_ceiling": float(stat_cfg.pf_wage_ceiling or 15000.0),
-                    "esi_rate": float(stat_cfg.employee_esi_rate or 0.0075),
-                    "esi_ceiling": float(stat_cfg.esi_wage_ceiling or 21000.0),
-                    "tax_regime": stat_cfg.default_tax_regime or "NEW",
-                }
-        except Exception:
-            pass
-
-    except Exception as err:
-        logger.warning("Error fetching DB payroll context: %s", err)
-
-    return ctx
 
 
 def _extract_annual_ctc(prompt: str) -> float | None:
@@ -293,8 +190,10 @@ def _generate_copilot_answer(prompt: str, ctx: Dict[str, Any]) -> Dict[str, Any]
     """Generate dynamic AI response based on user prompt and real database context."""
     p_lower = prompt.lower()
     total_emp = ctx.get("total_employees", 0)
-    total_basic = ctx.get("total_basic_salary", 0.0)
-    avg_basic = ctx.get("avg_basic_salary", 0.0)
+    total_net = ctx["total_net"]
+    currency = ctx["currency"]
+    avg_net = ctx["avg_net"]
+    average = f"{currency} {avg_net:,.2f}" if avg_net is not None else "Unavailable"
     dept_breakdown = ctx.get("dept_breakdown", [])
     payroll_runs = ctx.get("payroll_runs", [])
     pending_advances = ctx.get("pending_advances", {})
@@ -309,18 +208,18 @@ def _generate_copilot_answer(prompt: str, ctx: Dict[str, Any]) -> Dict[str, Any]
     if any(k in p_lower for k in ["summary", "overview", "total salary", "headcount", "payroll cost", "basic", "department", "dept", "breakdown"]):
         content = (
             f"📊 Monthly Payroll Overview\n\n"
-            f"Here is the current payroll summary based on real database records:\n\n"
-            f"• Active Employees Processed: {total_emp}\n"
-            f"• Total Monthly Basic Payroll: ₹{total_basic:,.2f}\n"
-            f"• Average Basic Salary: ₹{avg_basic:,.2f}\n"
+            f"{ctx['period'] or 'No payroll runs'}\n\n"
+            f"• Employees with payslips: {total_emp}\n"
+            f"• Total Monthly Net Payroll: {currency} {total_net:,.2f}\n"
+            f"• Average Net Pay: {average}\n"
             f"• Pending Advances: {pending_advances.get('count', 0)} claims (₹{pending_advances.get('amount', 0):,.2f})\n"
             f"• Pending Reimbursements: {pending_reimb.get('count', 0)} claims (₹{pending_reimb.get('amount', 0):,.2f})"
         )
-        headers = ["Department", "Employee Count", "Total Basic (₹)", "Average Basic (₹)"]
+        headers = ["Department", "Employee Count", "Total Net", "Average Net"]
         rows = [
-            [d["department"], str(d["employee_count"]), f"₹{d['total_basic_payroll']:,.2f}", f"₹{d['avg_basic']:,.2f}"]
+            [d["department"], str(d["employee_count"]), f"{currency} {d['net']:,.2f}", f"{currency} {d['avg_net']:,.2f}"]
             for d in dept_breakdown
-        ] if dept_breakdown else [["No department data", "0", "₹0.00", "₹0.00"]]
+        ]
 
         return {
             "content": content,
@@ -332,32 +231,13 @@ def _generate_copilot_answer(prompt: str, ctx: Dict[str, Any]) -> Dict[str, Any]
 
     # Scenario 2: Statutory Compliance / PF / ESI / PT / Tax / TDS
     if any(k in p_lower for k in ["pf", "esi", "pt", "compliance", "regime", "deduction", "statutory"]):
-        stat = ctx.get("statutory", {})
-        content = (
-            f"🛡️ Statutory Compliance & Tax Slab Rules\n\n"
-            f"Here are the active statutory compliance rules applied across your organization:\n\n"
-            f"1. Provident Fund (EPF):\n"
-            f"   • Employee Contribution: {stat.get('pf_rate', 0.12) * 100:.1f}% of basic (wage ceiling ₹{stat.get('pf_ceiling', 15000):,.2f}).\n"
-            f"   • Employer Contribution: {stat.get('pf_rate', 0.12) * 100:.1f}% (3.67% EPF + 8.33% EPS capped at ₹1,250).\n\n"
-            f"2. Employee State Insurance (ESI):\n"
-            f"   • Applicable for monthly gross wages ≤ ₹{stat.get('esi_ceiling', 21000):,.2f}.\n"
-            f"   • Employee Rate: {stat.get('esi_rate', 0.0075) * 100:.2f}% | Employer Rate: 3.25%.\n\n"
-            f"3. Income Tax (TDS - FY 2024-25 / FY 2025-26 New Regime Slabs):\n"
-            f"   • Standard Deduction: ₹75,000\n"
-            f"   • ₹0 - ₹3,00,000: 0%\n"
-            f"   • ₹3,00,001 - ₹7,00,000: 5%\n"
-            f"   • ₹7,00,001 - ₹10,00,000: 10%\n"
-            f"   • ₹10,00,001 - ₹12,00,000: 15%\n"
-            f"   • ₹12,00,001 - ₹15,00,000: 20%\n"
-            f"   • Above ₹15,00,000: 30%"
-        )
-        headers = ["Statutory Head", "Employee Rate", "Employer Rate", "Wage Ceiling"]
+        stat = ctx["statutory"]
+        content = "Configured statutory rates" if stat else "No active statutory configuration."
+        headers = ["Statutory Head", "Employee Rate", "Employer Rate", "Wage Ceiling (INR)"]
         rows = [
-            ["Provident Fund (PF)", "12.00%", "12.00%", f"₹{stat.get('pf_ceiling', 15000):,.0f}"],
-            ["ESI", "0.75%", "3.25%", f"₹{stat.get('esi_ceiling', 21000):,.0f}"],
-            ["Professional Tax (PT)", "Slab-based", "N/A", "State Slabs"],
-            ["Income Tax (TDS)", "Slab-based", "N/A", "Tax Slabs"],
-        ]
+            ["PF", f"{stat.employee_pf_rate:.2%}", f"{stat.employer_pf_rate:.2%}", f"{stat.pf_wage_ceiling:,.2f}"],
+            ["ESI", f"{stat.employee_esi_rate:.2%}", f"{stat.employer_esi_rate:.2%}", f"{stat.esi_wage_ceiling:,.2f}"],
+        ] if stat else []
         return {
             "content": content,
             "metadata": {
@@ -393,11 +273,11 @@ def _generate_copilot_answer(prompt: str, ctx: Dict[str, Any]) -> Dict[str, Any]
             f"⚙️ Recent Payroll Runs & Processing Status\n\n"
             f"Summary of historical and active payroll cycles in OFC360 HRMS:"
         )
-        headers = ["Cycle Period", "Status", "Employees", "Total Gross (₹)", "Total Net (₹)"]
+        headers = ["Cycle Period", "Status", "Employees", "Total Gross", "Total Net"]
         rows = [
-            [pr["period"], pr["status"], str(pr["total_employees"]), f"₹{pr['total_gross']:,.2f}", f"₹{pr['total_net']:,.2f}"]
+            [pr["period"], pr["status"], str(pr["total_employees"]), f"{pr['currency']} {pr['total_gross']:,.2f}", f"{pr['currency']} {pr['total_net']:,.2f}"]
             for pr in payroll_runs
-        ] if payroll_runs else [["Current Month", "DRAFT / ACTIVE", str(total_emp), f"₹{total_basic:,.2f}", f"₹{total_basic * 0.85:,.2f}"]]
+        ]
 
         return {
             "content": content,
@@ -434,9 +314,9 @@ def _generate_copilot_answer(prompt: str, ctx: Dict[str, Any]) -> Dict[str, Any]
         f"✨ OFC360 AI Payroll Copilot\n\n"
         f"I analyzed your request regarding: \"{safe_prompt}\" against your active HR database ({total_emp} employees across {len(dept_breakdown)} departments).\n\n"
         f"Key System Stats:\n"
-        f"• Active Staff: {total_emp}\n"
-        f"• Total Monthly Basic: ₹{total_basic:,.2f}\n"
-        f"• Statutory Tax Regime: {ctx.get('statutory', {}).get('tax_regime', 'NEW')} Regime\n\n"
+        f"• Employees with payslips: {total_emp}\n"
+        f"• Total Monthly Net: {currency} {total_net:,.2f}\n"
+        f"• Statutory Tax Regime: {ctx['statutory'].default_tax_regime if ctx['statutory'] else 'Unavailable'} Regime\n\n"
         f"Feel free to ask me to calculate TDS, compare Old vs New tax regime, show department payroll costs, or check pending reimbursement approvals!"
     )
     return {

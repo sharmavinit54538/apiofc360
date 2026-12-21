@@ -4,38 +4,39 @@ from __future__ import annotations
 
 from typing import Any, Optional
 from pydantic import BaseModel, ConfigDict, Field
+from app.schemas.ai_payroll import Amount, PayrollDashboardResponse
 
 
-class PayrollInsightsOverview(BaseModel):
+class PayrollInsightsOverview(PayrollDashboardResponse):
     model_config = ConfigDict(populate_by_name=True)
 
-    monthlyPayrollCost: float
-    forecastPayrollCost: float
-    overtimeCost: float
+    monthlyPayrollCost: Amount
+    forecastPayrollCost: Amount | None = None
+    overtimeCost: Amount
     totalAnomalies: int
-    healthScore: float
-    complianceScore: float
+    healthScore: Amount | None = None
+    complianceScore: Amount | None = None
     activeEmployeesCount: int
 
 
 class AnalyzePayrollRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    cycle: str
+    cycle: str = Field(pattern=r"^[1-9][0-9]{3}-(0[1-9]|1[0-2])$")
     department: Optional[str] = None
-    thresholdPercentage: float = 5.0
+    thresholdPercentage: Amount = Field(default=5, ge=0)
 
 
 class PayrollAnalysisResult(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    cycle: str
+    cycle: str = Field(pattern=r"^[1-9][0-9]{3}-(0[1-9]|1[0-2])$")
     department: Optional[str] = None
-    totalPayrollCost: float
-    variancePercentage: float
+    totalPayrollCost: Amount
+    variancePercentage: Amount | None = None
     flaggedComponentsCount: int
     costDrivers: list[str] = Field(default_factory=list)
-    breakdown: dict[str, float] = Field(default_factory=dict)
+    breakdown: dict[str, Amount] = Field(default_factory=dict)
     recommendations: list[str] = Field(default_factory=list)
 
 
@@ -47,9 +48,9 @@ class PayrollAnomalyItem(BaseModel):
     employeeName: str
     department: str
     anomalyType: str
-    expectedAmount: float
-    actualAmount: float
-    variancePct: float
+    expectedAmount: Amount | None = None
+    actualAmount: Amount | None = None
+    variancePct: Amount | None = None
     severity: str
     explanation: str
 
@@ -67,21 +68,21 @@ class PayrollAnomaliesPage(BaseModel):
 class TaxAuditRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    taxYear: int
-    quarter: Optional[str] = None
+    taxYear: int = Field(ge=1000, le=9998)
+    quarter: Optional[str] = Field(None, pattern=r"^[Qq]?[1-4]$")
     jurisdiction: Optional[str] = None
 
 
 class TaxAuditResult(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    taxYear: int
-    quarter: Optional[str] = None
+    taxYear: int = Field(ge=1000, le=9998)
+    quarter: Optional[str] = Field(None, pattern=r"^[Qq]?[1-4]$")
     jurisdiction: Optional[str] = None
-    complianceScore: float
-    tdsReconciledPct: float
-    totalTaxDeducted: float
+    complianceScore: Amount | None = None
+    tdsReconciledPct: Amount | None = None
+    totalTaxDeducted: Amount
     discrepanciesCount: int
     discrepancies: list[dict[str, Any]] = Field(default_factory=list)
-    auditReadiness: str  # HIGH, MEDIUM, LOW
+    auditReadiness: str | None = None
     recommendations: list[str] = Field(default_factory=list)

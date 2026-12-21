@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Annotated, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
+from app.services.payroll_insights_access import require_payroll_insights_access
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db_session
@@ -24,7 +25,18 @@ from app.schemas.auth import APIResponse
 from app.services.ai_hub.agents_service import AgentsService
 from app.services.ai_hub.utils import get_company_id_from_claims
 
-router = APIRouter(prefix="/ai-hub/agents", tags=["AI Hub - Agents"])
+
+async def guard_payroll_agent(
+    request: Request,
+    claims: dict = Depends(get_current_user_claims),
+    session: AsyncSession = Depends(get_db_session),
+):
+    if request.path_params.get("agentId") == "payroll-agent":
+        await require_payroll_insights_access(request, claims, session)
+
+
+router = APIRouter(prefix="/ai-hub/agents", tags=["AI Hub - Agents"],
+                   dependencies=[Depends(guard_payroll_agent)])
 
 
 async def get_service(
