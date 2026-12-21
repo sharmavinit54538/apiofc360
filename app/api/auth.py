@@ -449,7 +449,10 @@ async def login(
 ) -> LoginResponse:
     """Verify credentials and issue access and refresh tokens, or trigger OTP verification for unverified emails."""
 
-    ip_address = request.client.host if request.client else None
+    from app.core.proxy import client_ip as resolve_client_ip
+
+    resolved_ip = resolve_client_ip(request)
+    ip_address = None if resolved_ip == "unknown" else resolved_ip
     device = request.headers.get("User-Agent")
 
     user, token_or_vid, refresh_token, expires_in, requires_verification = await auth_service.login(
