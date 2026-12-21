@@ -62,8 +62,11 @@ async def get_hr_ops_overview(
 
     # Pending approvals
     pending_leaves = (await db.execute(
-        select(func.count(LeaveRequest.id)).where(
-            LeaveRequest.company_id == company_id,
+        select(func.count(LeaveRequest.id))
+        .join(Employee, LeaveRequest.employee_id == Employee.id)
+        .where(
+            Employee.company_id == company_id,
+            Employee.is_deleted == False,
             LeaveRequest.status == "PENDING",
         )
     )).scalar_one() or 0

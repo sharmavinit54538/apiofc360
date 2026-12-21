@@ -32,9 +32,18 @@ if celery_app is not None:
         """Publish due scheduled announcements and expire overdue announcements."""
 
         async def _run() -> dict[str, int]:
+            from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+            from sqlalchemy.pool import NullPool
+
+            task_engine = create_async_engine(str(engine.url), poolclass=NullPool)
+            task_session_factory = async_sessionmaker(
+                bind=task_engine,
+                class_=AsyncSession,
+                expire_on_commit=False,
+            )
             try:
-                return await process_due_announcements_once()
+                return await process_due_announcements_once(session_factory=task_session_factory)
             finally:
-                await engine.dispose()
+                await task_engine.dispose()
 
         return asyncio.run(_run())
