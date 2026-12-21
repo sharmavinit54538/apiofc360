@@ -116,6 +116,12 @@ async def require_exit_manager(claims: Annotated[dict, Depends(get_current_user_
 # ---------------------------------------------------------------------------
 
 @router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+    response_model=APIResponse[ExitResponse],
+    summary="Submit employee resignation (canonical alias for /resign)",
+)
+@router.post(
     "/resign",
     status_code=status.HTTP_201_CREATED,
     response_model=APIResponse[ExitResponse],
@@ -176,6 +182,12 @@ async def hr_initiate_exit(
     )
 
 @router.get(
+    "/me",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[ExitResponse],
+    summary="Get currently logged in employee's resignation request (canonical alias for /my-request)",
+)
+@router.get(
     "/my-request",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[ExitResponse],
@@ -213,6 +225,32 @@ async def cancel_my_request(
     return APIResponse[None](
         success=True,
         message="Resignation request cancelled successfully.",
+        data=None,
+        errors=None,
+    )
+
+
+@router.patch(
+    "/{id}/withdraw",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[None],
+    summary="Withdraw own resignation request by exit ID",
+)
+async def withdraw_my_request(
+    id: UUID,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    service: Annotated[ExitService, Depends(get_exit_service)],
+) -> APIResponse[None]:
+    """Withdraw own active resignation request. Verifies ownership before cancelling."""
+    user_id, company_id, _ = _tenant_context(claims)
+    emp = await _own_employee(service, user_id, company_id)
+    existing = await service.get_my_request(user_id)
+    if not existing or existing.id != id or existing.employee_id != emp.id:
+        raise AppException(message="Exit request not found.", status_code=404)
+    await service.cancel_my_request(user_id)
+    return APIResponse[None](
+        success=True,
+        message="Resignation request withdrawn successfully.",
         data=None,
         errors=None,
     )
