@@ -48,6 +48,7 @@ from app.api.assets import router as assets_router
 from app.api.timesheets import router as timesheets_router
 from app.api.leaves import router as leaves_router
 from app.api.v1.manager.leaves import router as manager_leaves_router
+from app.api.v1.manager.approvals import router as manager_approvals_router
 from app.api.careers import router as careers_router
 from app.api.applications import router as applications_router
 from app.api.interviews import router as interviews_router
@@ -200,6 +201,7 @@ def get_v1_router() -> APIRouter:
         timesheets_router,
         leaves_router,
         manager_leaves_router,
+        manager_approvals_router,
         careers_router,
         applications_router,
         interviews_router,

@@ -12,6 +12,7 @@ from app.api.v2.travel_api import (
     create_travel_request,
     update_travel_request,
     advance_travel_request,
+    stage_travel_request,
     delete_travel_request,
 )
 
@@ -47,6 +48,12 @@ router.post(
     status_code=200,
     summary="Advance travel request to the next workflow stage"
 )(advance_travel_request)
+
+router.post(
+    "/{id}/stage",
+    status_code=200,
+    summary="Transition travel request workflow stage"
+)(stage_travel_request)
 
 router.delete(
     "/{id}",

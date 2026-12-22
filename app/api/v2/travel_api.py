@@ -11,12 +11,19 @@ from sqlalchemy import select, or_, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.rbac import require_employee_or_above, require_admin_or_manager, RoleEnum
+from app.core.rbac import (
+    ADMIN_ROLES,
+    EXECUTIVE_ROLES,
+    RoleEnum,
+    require_admin_or_manager,
+    require_employee_or_above,
+)
 from app.db.database import get_db_session
-from app.middleware.auth import get_current_user_claims, get_current_employee, get_current_company
-from app.models.employee import Employee
+from app.middleware.auth import get_current_company, get_current_employee, get_current_user_claims
 from app.models.company import Company
+from app.models.employee import Employee
 from app.models.travel import TravelRequest
+from app.repositories.employee_repository import EmployeeRepository
 from app.schemas.auth import APIResponse
 
 router = APIRouter(
@@ -28,12 +35,12 @@ router = APIRouter(
 # Travel status workflow definition
 TRAVEL_STATUS_WORKFLOW = {
     "draft": ["manager-review", "cancelled"],
-    "manager-review": ["hr-review", "finance-review", "rejected", "draft"],
+    "manager-review": ["hr-review", "finance-review", "approved", "rejected", "draft"],
     "hr-review": ["finance-review", "approved", "rejected", "manager-review"],
     "finance-review": ["approved", "rejected", "hr-review"],
     "approved": ["rejected"],
-    "rejected": ["draft"],
-    "cancelled": ["draft"],
+    "rejected": ["draft", "manager-review"],
+    "cancelled": ["draft", "manager-review"],
 }
 
 # Stage-specific approver roles
@@ -44,6 +51,27 @@ STAGE_APPROVER_ROLES = {
     "approved": {RoleEnum.HR_ADMIN.value, RoleEnum.EXECUTIVE.value, RoleEnum.MANAGER.value, "finance"},
     "rejected": {RoleEnum.MANAGER.value, RoleEnum.HR_ADMIN.value, RoleEnum.EXECUTIVE.value, "finance"},
 }
+
+
+def _normalize_travel_role(raw_role: Optional[str]) -> str:
+    """Normalize role claim to canonical RoleEnum value (preserving 'finance')."""
+    role = (raw_role or "").lower().strip()
+    if role == "finance":
+        return "finance"
+    normalized = RoleEnum.from_str(role)
+    return normalized.value if normalized else role
+
+
+def _is_privileged_travel_creator(raw_role: Optional[str]) -> bool:
+    """Return True if role can create travel requests on behalf of other employees."""
+    raw = (raw_role or "").lower().strip()
+    if raw == RoleEnum.SUPER_ADMIN.value:
+        return False
+    norm = _normalize_travel_role(raw_role)
+    return (
+        norm in {RoleEnum.HR_ADMIN.value, RoleEnum.EXECUTIVE.value, RoleEnum.IT_ADMIN.value}
+        or raw in (ADMIN_ROLES | EXECUTIVE_ROLES) - {RoleEnum.SUPER_ADMIN.value}
+    )
 
 # ---------------- Pydantic Schemas ----------------
 class TravelRequestCreate(BaseModel):
@@ -56,6 +84,10 @@ class TravelRequestCreate(BaseModel):
     currency: str = "INR"
     hotel: Optional[str] = None
     transportation: Optional[str] = None
+    employee_id: Optional[str] = None
+    employee_name: Optional[str] = None
+    status: Optional[str] = None
+    submit: Optional[bool] = None
 
 class TravelRequestUpdate(BaseModel):
     type: Optional[str] = None
@@ -69,8 +101,19 @@ class TravelRequestUpdate(BaseModel):
     transportation: Optional[str] = None
 
 class AdvanceRequest(BaseModel):
-    stage: str
+    stage: Optional[str] = None
+    status: Optional[str] = None
     note: Optional[str] = None
+    reason: Optional[str] = None
+
+    def resolved_stage(self) -> str:
+        val = (self.stage or self.status or "").strip().lower()
+        if not val:
+            raise HTTPException(status_code=400, detail="Target stage is required.")
+        return val
+
+    def resolved_note(self) -> Optional[str]:
+        return self.note or self.reason
 
 class TravelRequestResponse(BaseModel):
     id: uuid.UUID
@@ -171,31 +214,110 @@ async def _get_employee_with_company(db: AsyncSession, employee_id: uuid.UUID, c
     return res.scalar_one_or_none()
 
 
-async def _check_reporting_relationship(db: AsyncSession, manager_employee_id: uuid.UUID, target_employee_id: uuid.UUID) -> bool:
-    """Check if manager_employee_id is in the reporting chain of target_employee_id."""
-    # Direct manager
-    stmt = select(Employee).where(
-        and_(
-            Employee.id == target_employee_id,
-            Employee.manager_id == manager_employee_id
-        )
-    )
-    res = await db.execute(stmt)
-    direct_report = res.scalar_one_or_none()
-    if direct_report:
-        return True
+async def _check_reporting_relationship(
+    db: AsyncSession,
+    manager_employee_id: Optional[uuid.UUID],
+    target_employee_id: uuid.UUID,
+    company_id: Optional[uuid.UUID] = None,
+    manager_user_id: Optional[uuid.UUID] = None,
+) -> bool:
+    """Check if manager is in the reporting chain or authorized team of target_employee_id."""
+    if manager_employee_id is not None:
+        current_id: Optional[uuid.UUID] = target_employee_id
+        visited: set[uuid.UUID] = set()
+        while current_id and current_id not in visited:
+            visited.add(current_id)
+            stmt = select(Employee.reporting_manager_id, Employee.manager_id).where(Employee.id == current_id)
+            res = await db.execute(stmt)
+            row = res.first()
+            if not row:
+                break
+            rep_mgr_id, mgr_id = row[0], row[1]
+            if rep_mgr_id == manager_employee_id or mgr_id == manager_employee_id:
+                return True
+            current_id = rep_mgr_id or mgr_id
 
-    # Check indirect reports (team leads, etc.) - traverse up the chain
-    current_id = target_employee_id
-    visited = set()
-    while current_id and current_id not in visited:
-        visited.add(current_id)
-        stmt = select(Employee.manager_id).where(Employee.id == current_id)
-        res = await db.execute(stmt)
-        current_id = res.scalar_one_or_none()
-        if current_id == manager_employee_id:
+    if company_id is not None and manager_user_id is not None:
+        from app.attendance.services.roster_rbac import get_authorized_manager_employee_ids
+        team_ids = await get_authorized_manager_employee_ids(db, company_id, manager_user_id)
+        if team_ids and target_employee_id in team_ids:
             return True
     return False
+
+
+async def _resolve_optional_current_employee(claims: dict, db: AsyncSession) -> Optional[Employee]:
+    """Resolve current Employee if one exists for claims['sub'], without failing if absent."""
+    user_id_raw = claims.get("sub")
+    if not user_id_raw:
+        return None
+    try:
+        user_id = uuid.UUID(str(user_id_raw))
+    except ValueError:
+        return None
+    return await EmployeeRepository(db).get_by_user_id(user_id)
+
+
+async def _resolve_target_employee_for_create(
+    db: AsyncSession,
+    company_id: uuid.UUID,
+    employee_id_input: Optional[str],
+    employee_name_input: Optional[str],
+) -> Employee:
+    """Resolve a target employee in the same company by UUID, employee_id code, or full name."""
+    emp: Optional[Employee] = None
+    if employee_id_input and employee_id_input.strip():
+        raw_id = employee_id_input.strip()
+        try:
+            emp_uuid = uuid.UUID(raw_id)
+            emp = await _get_employee_with_company(db, emp_uuid, company_id)
+        except ValueError:
+            emp = None
+        if emp is None:
+            stmt = select(Employee).where(
+                and_(
+                    Employee.employee_id == raw_id,
+                    Employee.company_id == company_id,
+                    Employee.is_deleted == False,
+                )
+            )
+            emp = (await db.execute(stmt)).scalar_one_or_none()
+        if emp is None:
+            raise HTTPException(status_code=404, detail="Target employee not found in company.")
+        return emp
+
+    if employee_name_input and employee_name_input.strip():
+        target_name = " ".join(employee_name_input.strip().lower().split())
+        full_name_expr = func.lower(func.trim(func.concat(Employee.first_name, " ", Employee.last_name)))
+        stmt = select(Employee).where(
+            and_(
+                Employee.company_id == company_id,
+                Employee.is_deleted == False,
+                full_name_expr == target_name,
+            )
+        )
+        matches = (await db.execute(stmt)).scalars().all()
+        if not matches:
+            stmt_like = select(Employee).where(
+                and_(
+                    Employee.company_id == company_id,
+                    Employee.is_deleted == False,
+                    full_name_expr.like(f"%{target_name}%"),
+                )
+            )
+            matches = (await db.execute(stmt_like)).scalars().all()
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Multiple employees match '{employee_name_input.strip()}'. Please specify employee_id.",
+            )
+        raise HTTPException(
+            status_code=404,
+            detail=f"Employee '{employee_name_input.strip()}' not found in company.",
+        )
+
+    raise HTTPException(status_code=400, detail="Employee identifier is required.")
 
 
 # ---------------- API Endpoints ----------------
@@ -337,9 +459,11 @@ async def create_travel_request(
     body: TravelRequestCreate,
     claims: dict = Depends(get_current_user_claims),
     db: AsyncSession = Depends(get_db_session),
-    current_employee: Employee = Depends(get_current_employee),
+    current_company: Company = Depends(get_current_company),
 ) -> APIResponse[TravelRequestResponse]:
-    company_id = current_employee.company_id
+    company_id = current_company.id
+    user_role = _normalize_travel_role(claims.get("role"))
+    current_employee = await _resolve_optional_current_employee(claims, db)
 
     # Validate travel type
     if body.type not in ("domestic", "international"):
@@ -355,9 +479,81 @@ async def create_travel_request(
     if body.budget < 0:
         raise HTTPException(status_code=400, detail="Budget cannot be negative.")
 
-    # Employee can only create for themselves
+    # Resolve target employee (respecting employee_id / employee_name for HR Admin / Executive / Manager)
+    has_target_override = bool(
+        (body.employee_id and body.employee_id.strip())
+        or (body.employee_name and body.employee_name.strip())
+    )
+    if has_target_override:
+        if _is_privileged_travel_creator(claims.get("role")):
+            target_employee = await _resolve_target_employee_for_create(
+                db, company_id, body.employee_id, body.employee_name
+            )
+        elif user_role == RoleEnum.MANAGER.value:
+            target_employee = await _resolve_target_employee_for_create(
+                db, company_id, body.employee_id, body.employee_name
+            )
+            is_self = current_employee is not None and target_employee.id == current_employee.id
+            if not is_self:
+                manager_user_id = uuid.UUID(str(claims["sub"])) if claims.get("sub") else None
+                in_team = await _check_reporting_relationship(
+                    db,
+                    current_employee.id if current_employee else None,
+                    target_employee.id,
+                    company_id=company_id,
+                    manager_user_id=manager_user_id,
+                )
+                if not in_team:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Managers can only create travel requests for themselves or their team.",
+                    )
+        else:
+            if current_employee is None:
+                raise HTTPException(status_code=404, detail="Employee profile not found for current user.")
+            own_full_name = f"{current_employee.first_name} {current_employee.last_name}".strip().lower()
+            id_mismatch = bool(
+                body.employee_id
+                and body.employee_id.strip() not in {str(current_employee.id), current_employee.employee_id}
+            )
+            name_mismatch = bool(
+                body.employee_name
+                and " ".join(body.employee_name.strip().lower().split()) != " ".join(own_full_name.split())
+            )
+            if id_mismatch or name_mismatch:
+                raise HTTPException(status_code=403, detail="Employees can only create travel requests for themselves.")
+            target_employee = current_employee
+    else:
+        if current_employee is None:
+            raise HTTPException(status_code=404, detail="Employee profile not found for current user.")
+        target_employee = current_employee
+
+    # Resolve initial status: default to 'manager-review' when submitted, 'draft' only if explicitly requested
+    if body.submit is False:
+        initial_status = "draft"
+    elif body.status and body.status.strip():
+        raw_status = body.status.strip().lower()
+        if raw_status in ("submitted", "pending", "manager-review"):
+            initial_status = "manager-review"
+        elif raw_status == "draft":
+            initial_status = "draft"
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Initial status must be 'manager-review' or 'draft'.",
+            )
+    else:
+        initial_status = "manager-review"
+
+    actor_id = str(current_employee.id) if current_employee else str(claims.get("sub") or "")
+    actor_name = (
+        f"{current_employee.first_name} {current_employee.last_name}".strip()
+        if current_employee
+        else str(claims.get("name") or claims.get("email") or "Admin")
+    )
+
     db_travel = TravelRequest(
-        employee_id=current_employee.id,
+        employee_id=target_employee.id,
         type=body.type,
         purpose=body.purpose,
         destination=body.destination,
@@ -367,13 +563,14 @@ async def create_travel_request(
         currency=body.currency,
         hotel=body.hotel,
         transportation=body.transportation,
-        status="draft",
+        status=initial_status,
         history=[{
-            "stage": "draft",
+            "stage": initial_status,
             "at": datetime.now().isoformat(),
-            "actor_id": str(current_employee.id),
-            "actor_name": f"{current_employee.first_name} {current_employee.last_name}",
-            "note": "Created travel request"
+            "actor_id": actor_id,
+            "actor_name": actor_name,
+            "actor_role": user_role,
+            "note": "Submitted travel request" if initial_status == "manager-review" else "Created travel request"
         }]
     )
 
@@ -488,11 +685,13 @@ async def advance_travel_request(
     body: AdvanceRequest,
     claims: dict = Depends(get_current_user_claims),
     db: AsyncSession = Depends(get_db_session),
-    current_employee: Employee = Depends(get_current_employee),
     current_company: Company = Depends(get_current_company),
 ) -> APIResponse[TravelRequestResponse]:
     company_id = current_company.id
-    user_role = (claims.get("role") or "").lower().strip()
+    user_role = _normalize_travel_role(claims.get("role"))
+    current_employee = await _resolve_optional_current_employee(claims, db)
+    target_stage = body.resolved_stage()
+    note_text = body.resolved_note()
 
     # Fetch with tenant isolation
     stmt = select(TravelRequest).join(Employee).where(
@@ -506,13 +705,14 @@ async def advance_travel_request(
     if not travel:
         raise HTTPException(status_code=404, detail="Travel request not found.")
 
-    if not _validate_travel_status_transition(travel.status, body.stage):
-        raise HTTPException(status_code=400, detail=f"Invalid status transition from '{travel.status}' to '{body.stage}'.")
+    if not _validate_travel_status_transition(travel.status, target_stage):
+        raise HTTPException(status_code=400, detail=f"Invalid status transition from '{travel.status}' to '{target_stage}'.")
 
-    is_owner = travel.employee_id == current_employee.id
-    owner_transition = (travel.status, body.stage) in {
+    is_owner = current_employee is not None and travel.employee_id == current_employee.id
+    owner_transition = (travel.status, target_stage) in {
         ("draft", "manager-review"), ("draft", "cancelled"),
-        ("rejected", "draft"), ("cancelled", "draft"),
+        ("rejected", "draft"), ("rejected", "manager-review"),
+        ("cancelled", "draft"), ("cancelled", "manager-review"),
     }
     if is_owner:
         if not owner_transition:
@@ -523,19 +723,34 @@ async def advance_travel_request(
         if not _validate_approver_authority(user_role, review_stage):
             raise HTTPException(status_code=403, detail="Role cannot review the current travel stage.")
         if user_role == RoleEnum.MANAGER.value:
-            if not await _check_reporting_relationship(db, current_employee.id, travel.employee_id):
+            manager_user_id = uuid.UUID(str(claims["sub"])) if claims.get("sub") else None
+            in_team = await _check_reporting_relationship(
+                db,
+                current_employee.id if current_employee else None,
+                travel.employee_id,
+                company_id=company_id,
+                manager_user_id=manager_user_id,
+            )
+            if not in_team:
                 raise HTTPException(status_code=403, detail="Only the reporting manager can review this request.")
 
+    actor_id = str(current_employee.id) if current_employee else str(claims.get("sub") or "")
+    actor_name = (
+        f"{current_employee.first_name} {current_employee.last_name}".strip()
+        if current_employee
+        else str(claims.get("name") or claims.get("email") or "Admin")
+    )
+
     # Apply transition
-    travel.status = body.stage
+    travel.status = target_stage
     hist = list(travel.history or [])
     hist.append({
-        "stage": body.stage,
+        "stage": target_stage,
         "at": datetime.now().isoformat(),
-        "actor_id": str(current_employee.id),
-        "actor_name": f"{current_employee.first_name} {current_employee.last_name}",
+        "actor_id": actor_id,
+        "actor_name": actor_name,
         "actor_role": user_role,
-        "note": body.note or f"Advanced to {body.stage}"
+        "note": note_text or f"Advanced to {target_stage}"
     })
     travel.history = hist
 
@@ -550,8 +765,30 @@ async def advance_travel_request(
 
     return APIResponse[TravelRequestResponse](
         success=True,
-        message=f"Travel request advanced to {body.stage}.",
+        message=f"Travel request transitioned to {target_stage}.",
         data=TravelRequestResponse.from_orm_model(refreshed_travel)
+    )
+
+
+@router.post(
+    "/{id}/stage",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[TravelRequestResponse],
+    summary="Transition travel request workflow stage"
+)
+async def stage_travel_request(
+    id: uuid.UUID,
+    body: AdvanceRequest,
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+    current_company: Company = Depends(get_current_company),
+) -> APIResponse[TravelRequestResponse]:
+    return await advance_travel_request(
+        id=id,
+        body=body,
+        claims=claims,
+        db=db,
+        current_company=current_company,
     )
 
 
