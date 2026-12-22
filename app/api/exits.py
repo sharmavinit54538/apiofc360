@@ -296,7 +296,7 @@ async def list_exits(
 ) -> APIResponse[ExitListResponse]:
     """List exits. HR/Admin see all tenant exits; employees see only their own."""
     actor_id, company_id, role = _tenant_context(claims)
-    if role in {"hr_admin", "executive", "it_admin"}:
+    if role in {"hr_admin", "it_admin", "executive", "finance_admin", "payroll_admin", "org_owner"}:
         result = await service.list_exits(
             status_filter=status_filter,
             search=search,
@@ -390,8 +390,8 @@ async def get_exit(
     res = await service.get_exit(id)
     actor_id, company_id, role = _tenant_context(claims, hide_platform=True)
     if role != "hr_admin":
-        emp = await _own_employee(service, actor_id, company_id)
-        if emp.id != exit_obj.employee_id:
+        emp = await service.employee_repo.get_by_user_id(actor_id)
+        if not emp or emp.id != exit_obj.employee_id:
             res = res.model_copy(update={"personal_email": None, "personal_phone": None})
     return APIResponse[ExitResponse](
         success=True,
