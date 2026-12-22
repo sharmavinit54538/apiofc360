@@ -80,7 +80,7 @@ async def _direct_report(service: ExitService, exit_obj, actor_id: uuid.UUID, co
 async def _authorize_read(service: ExitService, exit_id: uuid.UUID, claims: dict):
     actor_id, company_id, role = _tenant_context(claims, hide_platform=True)
     exit_obj = await _tenant_exit(service, exit_id, company_id)
-    if role == "hr_admin":
+    if role in {"hr_admin", "it_admin", "executive", "finance_admin", "payroll_admin", "org_owner"}:
         return exit_obj
     if role == "manager":
         await _direct_report(service, exit_obj, actor_id, company_id)
@@ -385,9 +385,14 @@ async def get_exit(
     claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[ExitService, Depends(get_exit_service)],
 ) -> APIResponse[ExitResponse]:
-    """Retrieve full exit details. Manager, HR, and Admin only with tenant validation."""
-    await _authorize_read(service, id, claims)
+    """Retrieve full exit details. Redacts personal contact details for non-HR / non-self callers."""
+    exit_obj = await _authorize_read(service, id, claims)
     res = await service.get_exit(id)
+    actor_id, company_id, role = _tenant_context(claims, hide_platform=True)
+    if role != "hr_admin":
+        emp = await _own_employee(service, actor_id, company_id)
+        if emp.id != exit_obj.employee_id:
+            res = res.model_copy(update={"personal_email": None, "personal_phone": None})
     return APIResponse[ExitResponse](
         success=True,
         message="Exit details retrieved successfully.",

@@ -127,8 +127,8 @@ class ExitResponse(BaseModel):
     last_working_date: date
     reason: str
     comments: str | None
-    personal_email: str
-    personal_phone: str
+    personal_email: str | None = None
+    personal_phone: str | None = None
     status: str
     manager_remarks: str | None
     hr_remarks: str | None
