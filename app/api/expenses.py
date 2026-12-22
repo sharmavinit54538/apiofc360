@@ -10,6 +10,7 @@ from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.schemas.auth import APIResponse
 from app.schemas.expenses import (
+    ExpenseApproval,
     ExpenseCreate,
     ExpenseFilters,
     ExpensePage,
@@ -192,14 +193,14 @@ async def submit_expense(
 )
 async def approve_expense(
     expense_id: uuid.UUID,
-    payload: ExpenseReason | None = None,
+    payload: ExpenseApproval | None = None,
     claims: Annotated[dict, Depends(get_current_user_claims)] = None,
     db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[ExpenseResponse]:
     """Approve a SUBMITTED expense. Requires review permission (not self)."""
     actor = await resolve_expense_actor(db, claims)
     service = ExpenseService(db, actor)
-    reason = payload.reason if payload else None
+    reason = (payload.reason or payload.comment) if payload else None
     claim = await service.transition(expense_id, "APPROVED", reason=reason)
     return APIResponse[ExpenseResponse](
         success=True,

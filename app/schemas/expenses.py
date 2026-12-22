@@ -85,6 +85,7 @@ class ExpenseUpdate(ExpenseInput):
 
 class ExpenseApproval(ExpenseInput):
     comment: str | None = Field(default=None, min_length=1, max_length=500)
+    reason: str | None = Field(default=None, min_length=1, max_length=500)
 
 
 class ExpenseReason(ExpenseInput):
