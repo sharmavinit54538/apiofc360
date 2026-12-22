@@ -760,9 +760,7 @@ async def get_exit_interview(
     await _authorize_read(service, id, claims)
     row = (
         await service.session.execute(
-            select(ExitInterview)
-            .where(ExitInterview.exit_id == id)
-            .order_by(ExitInterview.created_at.desc())
+            select(ExitInterview).where(ExitInterview.exit_id == id)
         )
     ).scalars().first()
     return APIResponse[ExitInterviewResponse | None](
