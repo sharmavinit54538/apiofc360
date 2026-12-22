@@ -6,9 +6,11 @@ import uuid
 from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import PlainTextResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.dependencies import Claims
+from app.models.employee import Employee
 from app.api.payroll.permissions import (
     PAYROLL_APPROVE,
     PAYROLL_FINALIZE,
@@ -114,6 +116,33 @@ async def list_full_and_final(
     }, "Full and final settlements retrieved successfully")
 
 
+async def _resolve_employee_uuid(db: AsyncSession, raw_id: str, company_id: uuid.UUID) -> uuid.UUID:
+    """Accept either a UUID string or an employee_code (e.g. EMP-202612-0002)."""
+    clean = str(raw_id or "").strip()
+    if not clean:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="employeeId is required.")
+    try:
+        parsed_uuid = uuid.UUID(clean)
+        emp_id = await db.scalar(
+            select(Employee.id).where(
+                Employee.id == parsed_uuid,
+                Employee.company_id == company_id,
+                Employee.is_deleted.is_(False),
+            )
+        )
+    except ValueError:
+        emp_id = await db.scalar(
+            select(Employee.id).where(
+                Employee.employee_id == clean,
+                Employee.company_id == company_id,
+                Employee.is_deleted.is_(False),
+            )
+        )
+    if emp_id is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Employee '{clean}' not found.")
+    return emp_id
+
+
 @router.post("/full-and-final", status_code=status.HTTP_201_CREATED, summary="Initiate full and final settlement")
 async def create_full_and_final(
     payload: FullAndFinalCreateRequest,
@@ -122,9 +151,10 @@ async def create_full_and_final(
 ):
     _require_payroll_permission(claims, PAYROLL_FNF_MANAGE)
     c_uuid = _require_tenant_id(claims)
+    employee_uuid = await _resolve_employee_uuid(db, payload.employee_id, c_uuid)
     settlement = await FullAndFinalService.create_settlement(
         session=db,
-        employee_id=uuid.UUID(payload.employee_id),
+        employee_id=employee_uuid,
         exit_details=payload.exit_details,
         remarks=payload.remarks,
         user_id=_uid(claims),

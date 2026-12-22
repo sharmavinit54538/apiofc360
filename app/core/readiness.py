@@ -74,8 +74,13 @@ async def inspect_schema_drift(engine) -> dict:
     }
 
 
+_cached_drift_summary: dict | None = None
+
+
 async def check_schema(engine):
+    global _cached_drift_summary
     report = await inspect_schema_drift(engine)
+    _cached_drift_summary = report
     if report["schema_drift"]:
         logger.error("Schema drift: revisions=%s expected=%s missing_tables=%s missing_columns=%s",
                      report["database_revisions"], report["expected_revisions"],
@@ -89,8 +94,9 @@ async def check_schema(engine):
 
 
 async def readiness(engine):
+    global _cached_drift_summary
     checks = {"database": False, "schema": False, "redis": False, "celery_broker": False}
-    drift_summary = {
+    drift_summary = _cached_drift_summary or {
         "schema_drift": True,
         "missing_tables": 0,
         "missing_columns": 0,
@@ -98,8 +104,15 @@ async def readiness(engine):
         "expected_revisions": sorted(expected_revisions()),
     }
     try:
-        drift_summary = await asyncio.wait_for(inspect_schema_drift(engine), timeout=5)
+        async def _ping_db():
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+
+        await asyncio.wait_for(_ping_db(), timeout=3)
         checks["database"] = True
+        if _cached_drift_summary is None:
+            _cached_drift_summary = await asyncio.wait_for(inspect_schema_drift(engine), timeout=5)
+        drift_summary = _cached_drift_summary
         checks["schema"] = not drift_summary["schema_drift"]
         if drift_summary["schema_drift"]:
             logger.error("Readiness schema drift: revisions=%s expected=%s missing_tables=%s missing_columns=%s",
