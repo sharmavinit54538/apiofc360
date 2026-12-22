@@ -145,6 +145,13 @@ class ExitResponse(BaseModel):
     fnf_settlement: "FnfResponse | None" = None
     documents: list["ExitDocumentResponse"] = Field(default_factory=list)
 
+    @field_validator("clearances", mode="before")
+    @classmethod
+    def _unwrap_clearances_list(cls, v):
+        if isinstance(v, (list, tuple)):
+            return v[0] if v else None
+        return v
+
 
 class ExitListItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)

@@ -318,6 +318,9 @@ async def list_exits(
             {
                 "id": str(r.id),
                 "employee_id": str(r.employee_id),
+                "employee_name": f"{r.employee.first_name} {r.employee.last_name}".strip() if r.employee else None,
+                "employee_code": getattr(r.employee, "employee_id", None) if r.employee else None,
+                "department": getattr(r.employee, "department", None) if r.employee else None,
                 "status": r.status,
                 "last_working_date": str(r.last_working_date),
                 "reason": r.reason,
