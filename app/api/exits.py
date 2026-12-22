@@ -116,12 +116,6 @@ async def require_exit_manager(claims: Annotated[dict, Depends(get_current_user_
 # ---------------------------------------------------------------------------
 
 @router.post(
-    "",
-    status_code=status.HTTP_201_CREATED,
-    response_model=APIResponse[ExitResponse],
-    summary="Submit employee resignation (canonical alias for /resign)",
-)
-@router.post(
     "/resign",
     status_code=status.HTTP_201_CREATED,
     response_model=APIResponse[ExitResponse],
@@ -149,10 +143,16 @@ async def submit_resignation(
 # ---------------------------------------------------------------------------
 
 @router.post(
-    "/hr-initiate",
+    "",
     status_code=status.HTTP_201_CREATED,
     response_model=APIResponse[ExitResponse],
     summary="HR initiates exit (termination, retirement, contract end, etc.)",
+)
+@router.post(
+    "/hr-initiate",
+    status_code=status.HTTP_201_CREATED,
+    response_model=APIResponse[ExitResponse],
+    summary="HR initiates exit (alias for POST /exits)",
 )
 async def hr_initiate_exit(
     payload: ExitInitiationRequest,
@@ -284,25 +284,57 @@ async def get_exit_stats(
     "",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[ExitListResponse],
-    summary="List all exit requests",
+    summary="List exit requests (HR/Admin: tenant-wide; Employee: own record only)",
 )
 async def list_exits(
-    claims: Annotated[dict, Depends(require_tenant_hr_admin)],
+    claims: Annotated[dict, Depends(get_current_user_claims)],
     service: Annotated[ExitService, Depends(get_exit_service)],
     status_filter: str | None = Query(None, alias="status", description="Filter by exit status"),
     search: str | None = Query(None, description="Search by employee name or reason"),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
 ) -> APIResponse[ExitListResponse]:
-    """List exits. Admin and HR only with tenant scoping."""
-    _, company_id, _ = _tenant_context(claims, roles={"hr_admin"})
-    result = await service.list_exits(
-        status_filter=status_filter,
-        search=search,
-        page=page,
-        limit=limit,
-        company_id=company_id,
-    )
+    """List exits. HR/Admin see all tenant exits; employees see only their own."""
+    actor_id, company_id, role = _tenant_context(claims)
+    if role == "hr_admin":
+        result = await service.list_exits(
+            status_filter=status_filter,
+            search=search,
+            page=page,
+            limit=limit,
+            company_id=company_id,
+        )
+    else:
+        emp = await _own_employee(service, actor_id, company_id)
+        try:
+            own = await service.get_my_request(actor_id)
+            items = (
+                [
+                    {
+                        "id": str(own.id),
+                        "employee_id": str(own.employee_id),
+                        "status": own.status,
+                        "last_working_date": str(own.last_working_date),
+                        "reason": own.reason,
+                        "exit_type": getattr(own, "exit_type", "resignation"),
+                        "created_at": own.created_at.isoformat() if own.created_at else None,
+                    }
+                ]
+                if own and own.employee_id == emp.id
+                else []
+            )
+        except AppException as exc:
+            if exc.status_code == 404:
+                items = []
+            else:
+                raise
+        result = ExitListResponse(
+            items=items,
+            total=len(items),
+            page=1,
+            limit=limit,
+            pages=1 if items else 0,
+        )
     return APIResponse[ExitListResponse](
         success=True,
         message="Exit requests retrieved successfully.",
