@@ -16,6 +16,7 @@ from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.models.employee import Employee
 from app.models.leave import LeaveRequest
+from app.models.payroll import ReimbursementClaim
 from app.models.travel import TravelRequest
 from app.schemas.auth import APIResponse
 
@@ -104,10 +105,10 @@ async def _resolve_manager_team_ids(
     "/pending",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[Dict[str, Any]],
-    summary="Get pending team approval requests (travel, leave) for Manager Approvals Center",
+    summary="Get pending team approval requests (travel, leave, expense) for Manager Approvals Center",
 )
 async def get_pending_manager_approvals(
-    request_type: Optional[str] = Query(None, alias="type", description="Filter by type: travel | leave | all"),
+    request_type: Optional[str] = Query(None, alias="type", description="Filter by type: travel | leave | expense | all"),
     claims: dict = Depends(get_current_user_claims),
     db: AsyncSession = Depends(get_db_session),
 ) -> APIResponse[Dict[str, Any]]:
@@ -130,16 +131,19 @@ async def get_pending_manager_approvals(
                     "items": [],
                     "travel": [],
                     "leaves": [],
-                    "counts": {"total": 0, "travel": 0, "leaves": 0},
+                    "expenses": [],
+                    "counts": {"total": 0, "travel": 0, "leaves": 0, "expenses": 0},
                 },
             )
 
     filter_type = (request_type or "all").strip().lower()
     include_travel = filter_type in ("all", "", "travel")
     include_leaves = filter_type in ("all", "", "leave", "leaves")
+    include_expenses = filter_type in ("all", "", "expense", "expenses")
 
     travel_items: List[Dict[str, Any]] = []
     leave_items: List[Dict[str, Any]] = []
+    expense_items: List[Dict[str, Any]] = []
 
     if include_travel:
         t_conds = [
@@ -223,8 +227,50 @@ async def get_pending_manager_approvals(
                 "updated_at": lv.updated_at.isoformat(),
             })
 
+    if include_expenses:
+        e_conds = [
+            ReimbursementClaim.company_id == company_id,
+            Employee.company_id == company_id,
+            Employee.is_deleted == False,  # noqa: E712
+            ReimbursementClaim.deleted_at.is_(None),
+            func.upper(ReimbursementClaim.status) == "SUBMITTED",
+        ]
+        if team_ids is not None:
+            e_conds.append(ReimbursementClaim.employee_id.in_(team_ids))
+
+        e_stmt = (
+            select(ReimbursementClaim)
+            .join(Employee, ReimbursementClaim.employee_id == Employee.id)
+            .options(selectinload(ReimbursementClaim.employee))
+            .where(and_(*e_conds))
+            .order_by(ReimbursementClaim.created_at.desc())
+        )
+        expenses = (await db.execute(e_stmt)).scalars().all()
+        for exp in expenses:
+            emp = exp.employee
+            emp_name = f"{emp.first_name} {emp.last_name}".strip() if emp else "Unknown Employee"
+            expense_items.append({
+                "id": str(exp.id),
+                "request_type": "expense",
+                "category": exp.category,
+                "expense_category": exp.category,
+                "employee_id": str(exp.employee_id),
+                "employee_code": emp.employee_id if emp else None,
+                "employee_name": emp_name,
+                "department": emp.department if emp else None,
+                "amount": float(exp.amount),
+                "currency": exp.currency,
+                "expense_date": exp.claim_date.isoformat(),
+                "description": exp.description,
+                "merchant": exp.merchant,
+                "receipt_url": exp.receipt_url,
+                "status": exp.status.lower(),
+                "created_at": exp.created_at.isoformat(),
+                "updated_at": exp.updated_at.isoformat(),
+            })
+
     unified_items = sorted(
-        travel_items + leave_items,
+        travel_items + leave_items + expense_items,
         key=lambda x: x["created_at"],
         reverse=True,
     )
@@ -236,10 +282,12 @@ async def get_pending_manager_approvals(
             "items": unified_items,
             "travel": travel_items,
             "leaves": leave_items,
+            "expenses": expense_items,
             "counts": {
                 "total": len(unified_items),
                 "travel": len(travel_items),
                 "leaves": len(leave_items),
+                "expenses": len(expense_items),
             },
         },
     )

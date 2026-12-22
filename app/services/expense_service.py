@@ -138,14 +138,104 @@ class ExpenseService:
                 "page": filters.page, "limit": filters.limit, "pages": pages,
                 "has_next": filters.page < pages, "has_previous": filters.page > 1}
 
+    async def _resolve_target_employee_id(self, employee_id_input: str | None, employee_name_input: str | None) -> UUID:
+        has_override = bool(
+            (employee_id_input and employee_id_input.strip())
+            or (employee_name_input and employee_name_input.strip())
+        )
+        if not has_override:
+            if not self.actor.employee_id:
+                raise HTTPException(403, "An active employee profile is required to create a claim.")
+            return self.actor.employee_id
+
+        emp: Employee | None = None
+        if employee_id_input and employee_id_input.strip():
+            raw_id = employee_id_input.strip()
+            try:
+                emp_uuid = UUID(raw_id)
+                emp = (
+                    await self.db.execute(
+                        select(Employee).where(
+                            Employee.id == emp_uuid,
+                            Employee.company_id == self.actor.company_id,
+                            Employee.is_deleted.is_(False),
+                        )
+                    )
+                ).scalar_one_or_none()
+            except ValueError:
+                emp = None
+            if emp is None:
+                emp = (
+                    await self.db.execute(
+                        select(Employee).where(
+                            Employee.employee_id == raw_id,
+                            Employee.company_id == self.actor.company_id,
+                            Employee.is_deleted.is_(False),
+                        )
+                    )
+                ).scalar_one_or_none()
+            if emp is None:
+                raise HTTPException(404, "Target employee not found in company.")
+        elif employee_name_input and employee_name_input.strip():
+            target_name = " ".join(employee_name_input.strip().lower().split())
+            full_name_expr = func.lower(func.trim(func.concat(Employee.first_name, " ", Employee.last_name)))
+            matches = (
+                await self.db.execute(
+                    select(Employee).where(
+                        Employee.company_id == self.actor.company_id,
+                        Employee.is_deleted.is_(False),
+                        full_name_expr == target_name,
+                    )
+                )
+            ).scalars().all()
+            if not matches:
+                matches = (
+                    await self.db.execute(
+                        select(Employee).where(
+                            Employee.company_id == self.actor.company_id,
+                            Employee.is_deleted.is_(False),
+                            full_name_expr.like(f"%{target_name}%"),
+                        )
+                    )
+                ).scalars().all()
+            if len(matches) == 1:
+                emp = matches[0]
+            elif len(matches) > 1:
+                raise HTTPException(400, f"Multiple employees match '{employee_name_input.strip()}'. Please specify employee_id.")
+            else:
+                raise HTTPException(404, f"Employee '{employee_name_input.strip()}' not found in company.")
+
+        assert emp is not None
+        if emp.id == self.actor.employee_id:
+            return emp.id
+        if self.actor.can_manage or self.actor.role in {"hr_admin", "executive", "it_admin", "super_admin"}:
+            return emp.id
+        if self.actor.role == "manager":
+            if emp.id in self.actor.team_employee_ids:
+                return emp.id
+            raise HTTPException(403, "Managers can only create expense claims for themselves or their team.")
+        raise HTTPException(403, "Employees can only create expense claims for themselves.")
+
     async def create(self, payload: ExpenseCreate, *, submitted=False) -> ReimbursementClaim:
-        if not self.actor.employee_id:
-            raise HTTPException(403, "An active employee profile is required to create a claim.")
         values = payload.model_dump()
+        emp_id_input = values.pop("employee_id", None)
+        emp_name_input = values.pop("employee_name", None)
+        body_status = values.pop("status", None)
+        body_submit = values.pop("submit", None)
+
+        target_employee_id = await self._resolve_target_employee_id(emp_id_input, emp_name_input)
+
+        if body_submit is False or (body_status and body_status.lower() == "draft"):
+            is_submitted = False
+        elif submitted or body_submit is True or (body_status and body_status.lower() == "submitted"):
+            is_submitted = True
+        else:
+            is_submitted = False
+
         values["claim_date"] = values.pop("expense_date")
         claim = ReimbursementClaim(
             id=uuid4(), company_id=self.actor.company_id,
-            employee_id=self.actor.employee_id, status="SUBMITTED" if submitted else "DRAFT",
+            employee_id=target_employee_id, status="SUBMITTED" if is_submitted else "DRAFT",
             payout_mode="STANDALONE", **values,
         )
         self.db.add(claim)

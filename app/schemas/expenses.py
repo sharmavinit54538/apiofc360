@@ -33,6 +33,13 @@ class ExpenseInput(BaseModel):
     def normalize_category(cls, value):
         return value.strip().lower() if isinstance(value, str) else value
 
+    @field_validator("receipt_url", mode="before", check_fields=False)
+    @classmethod
+    def normalize_empty_receipt(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("receipt_url", check_fields=False)
     @classmethod
     def validate_receipt(cls, value):
@@ -50,6 +57,10 @@ class ExpenseCreate(ExpenseInput):
     merchant: str | None = Field(default=None, min_length=1, max_length=255)
     receipt_url: str | None = Field(default=None, max_length=500)
     project_id: str | None = Field(default=None, min_length=1, max_length=100)
+    employee_id: str | None = Field(default=None, max_length=100)
+    employee_name: str | None = Field(default=None, max_length=200)
+    status: Literal["draft", "submitted"] | None = None
+    submit: bool | None = None
 
 
 class ExpenseUpdate(ExpenseInput):

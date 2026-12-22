@@ -281,6 +281,29 @@ async def mark_paid_expense(
     )
 
 
+@router.post(
+    "/{expense_id}/mark-reimbursed",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[ExpenseResponse],
+    summary="Mark an approved expense as reimbursed/paid",
+)
+async def mark_reimbursed_expense(
+    expense_id: uuid.UUID,
+    payload: ExpensePayment | None = None,
+    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    db: Annotated[AsyncSession, Depends(get_db_session)] = None,
+) -> APIResponse[ExpenseResponse]:
+    """Alias for mark-paid allowing optional payment metadata with sensible defaults."""
+    from datetime import datetime, timezone
+
+    payment = payload or ExpensePayment(
+        payment_reference=f"REIMB-{str(expense_id)[:8].upper()}",
+        payment_method="bank_transfer",
+        paid_at=datetime.now(timezone.utc),
+    )
+    return await mark_paid_expense(expense_id=expense_id, payload=payment, claims=claims, db=db)
+
+
 @router.patch(
     "/{expense_id}/status",
     status_code=status.HTTP_200_OK,

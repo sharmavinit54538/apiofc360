@@ -54,13 +54,16 @@ class ExpenseActor:
     def can_read_all(self) -> bool:
         return self.role != "manager" and (
             self.role == "super_admin"
+            or (self.role == "hr_admin" and not self.permissions_explicit)
             or any(self.has_permission(code) for code in _EXPENSE_PERMISSIONS)
         )
 
     @property
     def can_manage(self) -> bool:
         return self.role != "manager" and (
-            self.role == "super_admin" or self.has_permission(EXPENSE_MANAGE)
+            self.role == "super_admin"
+            or (self.role == "hr_admin" and not self.permissions_explicit)
+            or self.has_permission(EXPENSE_MANAGE)
         )
 
     @property
@@ -68,13 +71,14 @@ class ExpenseActor:
         return (
             self.role == "super_admin"
             or self.has_permission(EXPENSE_APPROVE)
-            or (self.role == "manager" and not self.permissions_explicit)
+            or (self.role in {"manager", "hr_admin"} and not self.permissions_explicit)
         )
 
     @property
     def can_pay(self) -> bool:
-        # Even the official platform administrator needs an explicit grant.
-        return self.has_permission(EXPENSE_PAY)
+        return self.has_permission(EXPENSE_PAY) or (
+            self.role == "hr_admin" and not self.permissions_explicit
+        )
 
     @property
     def can_read_team(self) -> bool:
@@ -211,18 +215,26 @@ async def resolve_expense_actor(db: AsyncSession, claims: dict, request: Request
 
     permissions, explicit = await _resolve_permissions(db, claims, company_id, raw_role)
     team_ids: frozenset[uuid.UUID] = frozenset()
-    if role == "manager" and employee is not None:
-        team_ids = frozenset((await db.execute(
-            select(Employee.id).where(
-                Employee.company_id == company_id,
-                Employee.is_deleted.is_(False),
-                Employee.id != employee.id,
-                or_(
-                    Employee.manager_id == employee.id,
-                    Employee.reporting_manager_id == employee.id,
-                ),
-            )
-        )).scalars().all())
+    if role == "manager":
+        from app.attendance.services.roster_rbac import get_authorized_manager_employee_ids
+        resolved_ids: set[uuid.UUID] = set(
+            (await get_authorized_manager_employee_ids(db, company_id, user_id)) or set()
+        )
+        if employee is not None:
+            direct_ids = (await db.execute(
+                select(Employee.id).where(
+                    Employee.company_id == company_id,
+                    Employee.is_deleted.is_(False),
+                    Employee.id != employee.id,
+                    or_(
+                        Employee.manager_id == employee.id,
+                        Employee.reporting_manager_id == employee.id,
+                    ),
+                )
+            )).scalars().all()
+            resolved_ids.update(direct_ids)
+            resolved_ids.discard(employee.id)
+        team_ids = frozenset(resolved_ids)
     return ExpenseActor(
         user_id=user_id,
         company_id=company_id,
