@@ -15,7 +15,7 @@ from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.models.employee import Employee
 from app.models.leave import LeaveRequest
-from app.models.attendance import Attendance as AttendanceRecord
+from app.attendance.models.attendance import Attendance as AttendanceRecord
 from app.models.payroll import PayCycle
 from app.models.recruitment import Job, Application
 from app.models.exit import EmployeeExit as ExitRequest
@@ -113,9 +113,9 @@ async def get_hr_ops_overview(
         Employee.company_id == company_id,
         Employee.is_deleted == False,
         Employee.status == "ACTIVE",
-        func.extract("month", Employee.date_of_joining) == today.month,
-        func.extract("day", Employee.date_of_joining) >= today.day,
-        func.extract("day", Employee.date_of_joining) <= week_end.day,
+        func.extract("month", Employee.joining_date) == today.month,
+        func.extract("day", Employee.joining_date) >= today.day,
+        func.extract("day", Employee.joining_date) <= week_end.day,
     )
     anniversaries_this_week = (await db.execute(anniversaries_stmt)).scalar_one() or 0
 
@@ -196,14 +196,14 @@ async def get_analytics_metrics(
 
     # Headcount trend
     headcount_stmt = select(
-        func.date_trunc("month", Employee.date_of_joining).label("month"),
+        func.date_trunc("month", Employee.joining_date).label("month"),
         func.count(Employee.id).label("count"),
     ).where(
         Employee.company_id == company_id,
         Employee.is_deleted == False,
-        Employee.date_of_joining >= date_from,
-        Employee.date_of_joining <= date_to,
-    ).group_by(func.date_trunc("month", Employee.date_of_joining)).order_by("month")
+        Employee.joining_date >= date_from,
+        Employee.joining_date <= date_to,
+    ).group_by(func.date_trunc("month", Employee.joining_date)).order_by("month")
     hc_res = await db.execute(headcount_stmt)
     headcount_trend = [{"month": str(r.month)[:10], "count": r.count} for r in hc_res.all()]
 
@@ -213,8 +213,8 @@ async def get_analytics_metrics(
         func.sum(case((AttendanceRecord.status == "PRESENT", 1), else_=0)).label("present"),
     ).where(
         AttendanceRecord.company_id == company_id,
-        AttendanceRecord.record_date >= date_from,
-        AttendanceRecord.record_date <= date_to,
+        AttendanceRecord.date >= date_from,
+        AttendanceRecord.date <= date_to,
     )
     if department:
         att_stmt = att_stmt.join(Employee).where(Employee.department == department)
@@ -227,8 +227,8 @@ async def get_analytics_metrics(
         LeaveRequest.leave_type,
         func.count(LeaveRequest.id).label("count"),
         func.sum(LeaveRequest.days_requested).label("days"),
-    ).where(
-        LeaveRequest.company_id == company_id,
+    ).join(Employee, LeaveRequest.employee_id == Employee.id).where(
+        Employee.company_id == company_id,
         LeaveRequest.status == "APPROVED",
         LeaveRequest.start_date >= date_from,
         LeaveRequest.start_date <= date_to,
@@ -320,8 +320,8 @@ async def export_analytics_report(
         ).where(
             Employee.company_id == company_id,
             Employee.is_deleted == False,
-            Employee.date_of_joining >= date_from,
-            Employee.date_of_joining <= date_to,
+            Employee.joining_date >= date_from,
+            Employee.joining_date <= date_to,
         ).group_by(Employee.department)
         hc_res = await db.execute(hc_stmt)
         writer.writerow(["Headcount", "", "", ""])
@@ -335,8 +335,8 @@ async def export_analytics_report(
             func.sum(case((AttendanceRecord.status == "PRESENT", 1), else_=0)).label("present"),
         ).where(
             AttendanceRecord.company_id == company_id,
-            AttendanceRecord.record_date >= date_from,
-            AttendanceRecord.record_date <= date_to,
+            AttendanceRecord.date >= date_from,
+            AttendanceRecord.date <= date_to,
         ).join(Employee).group_by(Employee.department)
         att_res = await db.execute(att_stmt)
         writer.writerow(["Attendance", "", "", ""])

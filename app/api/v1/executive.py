@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime, timedelta, timezone
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import and_, case, func, select
@@ -14,7 +14,7 @@ from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.models.employee import Employee
 from app.models.leave import LeaveRequest
-from app.models.attendance import Attendance as AttendanceRecord
+from app.attendance.models.attendance import Attendance as AttendanceRecord
 from app.models.payroll import PayCycle
 from app.models.recruitment import Job, Application
 from app.models.exit import EmployeeExit as ExitRequest
@@ -63,15 +63,17 @@ def _check_executive_access(role: str, requested_role: str) -> bool:
     summary="Get executive overview with key metrics",
 )
 async def get_executive_overview(
-    claims: Annotated[dict, Depends(get_current_user_claims)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    role: Optional[ExecutiveRole] = Query(None, description="Optional executive role view (ceo, cto, cfo, coo, chro, vp_hr, vp_engineering)"),
+    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    db: Annotated[AsyncSession, Depends(get_db_session)] = None,
 ) -> APIResponse[dict]:
     """Get high-level executive overview with key organizational metrics."""
     company_id = await _get_company_id(claims)
     user_role = await _get_user_role(claims)
 
     # Check if user has executive access
-    if not _check_executive_access(user_role, "ceo"):
+    target_role = role or "ceo"
+    if not _check_executive_access(user_role, target_role):
         raise HTTPException(status_code=403, detail="Executive access required")
 
     # Employee headcount
@@ -108,7 +110,7 @@ async def get_executive_overview(
         func.sum(case((AttendanceRecord.status == "LATE", 1), else_=0)).label("late"),
     ).where(
         AttendanceRecord.company_id == company_id,
-        AttendanceRecord.record_date >= thirty_days_ago,
+        AttendanceRecord.date >= thirty_days_ago,
     )
     att_res = await db.execute(att_stmt)
     att = att_res.first()
@@ -127,8 +129,8 @@ async def get_executive_overview(
         func.sum(case((LeaveRequest.status == "APPROVED", 1), else_=0)).label("approved"),
         func.sum(case((LeaveRequest.status == "PENDING", 1), else_=0)).label("pending"),
         func.sum(case((LeaveRequest.status == "REJECTED", 1), else_=0)).label("rejected"),
-    ).where(
-        LeaveRequest.company_id == company_id,
+    ).join(Employee, LeaveRequest.employee_id == Employee.id).where(
+        Employee.company_id == company_id,
         LeaveRequest.start_date >= year_start,
     )
     leave_res = await db.execute(leave_stmt)
