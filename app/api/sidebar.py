@@ -29,6 +29,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "managers": False, "recruitment": False, "attendance": False,
             "rosters": False,
             "leaves": False, "payroll": False, "documents": False,
+            "exits": False,
             "settings": True, "exports": False, "analytics": True,
             "announcements": False,
         }
@@ -40,6 +41,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "managers:read",
             "attendance:read",
             "documents:read", "documents:write",
+            "exits:read",
             "announcements.read", "announcements.create", "announcements.update",
             "announcements.publish", "announcements.schedule", "announcements.archive",
             "announcements.restore", "announcements.delete", "announcements.pin",
@@ -52,6 +54,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "dashboard": True, "employees": True, "departments": True,
             "managers": True, "recruitment": False, "attendance": True,
             "leaves": False, "payroll": False, "documents": True,
+            "exits": True,
             "settings": True, "exports": True, "analytics": True,
             "announcements": True,
         }
@@ -66,6 +69,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "payroll:read",
             "recruitment:read",
             "documents:read",
+            "exits:read",
             "announcements.read", "announcements.create", "announcements.update",
             "announcements.publish", "announcements.schedule", "announcements.archive",
             "announcements.restore", "announcements.delete", "announcements.pin",
@@ -77,6 +81,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "dashboard": True, "employees": True, "departments": True,
             "managers": True, "recruitment": True, "attendance": True,
             "leaves": True, "payroll": True, "documents": True,
+            "exits": True,
             "settings": False, "exports": True, "analytics": True,
             "announcements": True,
         }
@@ -91,6 +96,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "payroll:read",
             "recruitment:read", "recruitment:write",
             "documents:read", "documents:write",
+            "exits:read", "exits:write",
             "announcements.read", "announcements.create", "announcements.update",
             "announcements.publish", "announcements.schedule", "announcements.archive",
             "announcements.restore", "announcements.delete", "announcements.pin",
@@ -102,6 +108,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "dashboard": True, "employees": True, "departments": True,
             "managers": True, "recruitment": True, "attendance": True,
             "leaves": True, "payroll": True, "documents": True,
+            "exits": True,
             "settings": False, "exports": True, "analytics": True,
             "announcements": True,
         }
@@ -114,6 +121,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "leaves:read", "leaves:approve",
             "timesheets:read", "timesheets:approve",
             "documents:read",
+            "exits:read",
             "announcements.read", "announcements.create", "announcements.update",
             "announcements.publish", "announcements.schedule", "announcements.archive",
             "announcements.restore", "announcements.delete", "announcements.pin",
@@ -124,6 +132,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
             "dashboard": True, "employees": True, "departments": True,
             "managers": False, "recruitment": False, "attendance": True,
             "leaves": True, "payroll": False, "documents": True,
+            "exits": True,
             "settings": False, "exports": False, "analytics": False,
             "announcements": True,
         }
@@ -158,6 +167,7 @@ def _get_permissions_for_role(role: str) -> dict[str, Any]:
         {"id": "leaves", "title": "Leave Management", "path": "/leaves", "icon": "plane-takeoff", "visible": modules.get("leaves", False), "permissions": ["leaves:read"]},
         {"id": "payroll", "title": "Payroll", "path": "/payroll", "icon": "banknote", "visible": modules.get("payroll", False), "permissions": ["payroll:read"]},
         {"id": "documents", "title": "Documents", "path": "/documents", "icon": "folder", "visible": modules.get("documents", False), "permissions": ["documents:read"]},
+        {"id": "exits", "title": "Exit Management", "path": "/dashboard/hr-operations/exit-management", "icon": "log-out", "visible": modules.get("exits", False), "permissions": ["exits:read"]},
         {"id": "settings", "title": "Settings", "path": "/settings", "icon": "settings", "visible": modules.get("settings", False), "permissions": ["settings:write"]}
     ]
 
