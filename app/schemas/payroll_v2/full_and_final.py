@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from typing import Any, Optional
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from app.schemas.payroll_v2.common import PayrollBaseModel
 
 
-ALLOWED_EXIT_TYPES = ("resignation", "termination", "retirement", "layoff", "contract_end")
+ALLOWED_EXIT_TYPES = ("resignation", "termination", "retirement", "layoff", "contract_end", "contract_completion")
 
 
 class ExitDetails(PayrollBaseModel):
-    resignation_date: date = Field(..., alias="resignationDate")
+    resignation_date: Optional[date] = Field(None, alias="resignationDate")
     last_working_date: date = Field(..., alias="lastWorkingDate")
     exit_type: str = Field(..., alias="exitType")
     reason: str = Field(...)
@@ -28,6 +28,14 @@ class ExitDetails(PayrollBaseModel):
         if clean not in ALLOWED_EXIT_TYPES:
             raise ValueError(f"exitType must be one of: {', '.join(ALLOWED_EXIT_TYPES)}")
         return clean
+
+    @model_validator(mode="after")
+    def validate_resignation_date(self) -> "ExitDetails":
+        if self.exit_type == "resignation" and self.resignation_date is None:
+            raise ValueError("exitDetails.resignationDate is required for resignation exits.")
+        if self.resignation_date is None:
+            self.resignation_date = self.last_working_date
+        return self
 
 
 class FullAndFinalCreateRequest(PayrollBaseModel):

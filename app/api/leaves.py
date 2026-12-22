@@ -160,6 +160,12 @@ async def get_approver_context(
 
 
 @router.get(
+    "/my",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[list[LeaveRequestDetailResponse]],
+    summary="Get current employee's leave requests (alias for /history)",
+)
+@router.get(
     "/history",
     status_code=status.HTTP_200_OK,
     response_model=APIResponse[list[LeaveRequestDetailResponse]],
