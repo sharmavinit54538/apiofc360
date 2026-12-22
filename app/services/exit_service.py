@@ -1767,6 +1767,19 @@ class ExitService:
                     status_code=status.HTTP_409_CONFLICT,
                 )
 
+            if payroll_fnf is not None and str(payroll_fnf.status or "").upper() in {
+                "UNDER_REVIEW",
+                "APPROVED",
+                "FINALIZED",
+                "PAYMENT_INITIATED",
+                "PAID",
+                "SETTLED",
+            }:
+                raise AppException(
+                    message=f"Cannot modify FnF in '{payroll_fnf.status}' status.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+
             if existing_fnf is None:
                 existing_fnf = FnfSettlement(id=uuid.uuid4(), exit_id=exit_uuid)
                 self.session.add(existing_fnf)
