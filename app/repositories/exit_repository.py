@@ -128,19 +128,29 @@ class ExitRepository:
         limit: int = 20,
         offset: int = 0,
         company_id: Optional[uuid.UUID] = None,
+        manager_id: Optional[uuid.UUID] = None,
     ) -> list[EmployeeExit]:
         stmt = select(EmployeeExit).where(self._active_filter()).options(
             selectinload(EmployeeExit.employee),
         )
+        joined_employee = False
 
         if company_id is not None:
             stmt = stmt.where(EmployeeExit.company_id == company_id)
+        if manager_id is not None:
+            stmt = stmt.join(Employee, EmployeeExit.employee_id == Employee.id).where(
+                Employee.manager_id == manager_id,
+                Employee.company_id == company_id,
+                Employee.is_deleted.is_(False),
+            )
+            joined_employee = True
         if status:
             stmt = stmt.where(EmployeeExit.status == status.upper())
         if search:
             pattern = f"%{search}%"
-            # Join Employee for search
-            stmt = stmt.join(Employee, EmployeeExit.employee_id == Employee.id).where(
+            if not joined_employee:
+                stmt = stmt.join(Employee, EmployeeExit.employee_id == Employee.id)
+            stmt = stmt.where(
                 or_(
                     Employee.first_name.ilike(pattern),
                     Employee.last_name.ilike(pattern),

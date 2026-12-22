@@ -304,6 +304,35 @@ async def list_exits(
             limit=limit,
             company_id=company_id,
         )
+    elif role == "manager":
+        mgr_emp = await _own_employee(service, actor_id, company_id)
+        rows = await service.repo.list_exits(
+            status=status_filter,
+            search=search,
+            limit=limit,
+            offset=(page - 1) * limit,
+            company_id=company_id,
+            manager_id=mgr_emp.id,
+        )
+        items = [
+            {
+                "id": str(r.id),
+                "employee_id": str(r.employee_id),
+                "status": r.status,
+                "last_working_date": str(r.last_working_date),
+                "reason": r.reason,
+                "exit_type": getattr(r, "exit_type", "resignation"),
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ]
+        result = ExitListResponse(
+            items=items,
+            total=len(items),
+            page=page,
+            limit=limit,
+            pages=1 if items else 0,
+        )
     else:
         emp = await _own_employee(service, actor_id, company_id)
         try:
