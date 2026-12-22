@@ -6,7 +6,7 @@ from datetime import date, datetime
 from decimal import Decimal
 import uuid
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # Constants - Use centralized state machine values
@@ -144,6 +144,41 @@ class ExitResponse(BaseModel):
     knowledge_transfer: "KTResponse | None" = None
     fnf_settlement: "FnfResponse | None" = None
     documents: list["ExitDocumentResponse"] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _unwrap_plural_relationships(cls, data):
+        if isinstance(data, dict):
+            result = dict(data)
+            for singular, plural in (
+                ("exit_interview", "exit_interviews"),
+                ("knowledge_transfer", "knowledge_transfers"),
+                ("fnf_settlement", "fnf_settlements"),
+            ):
+                if result.get(singular) is None and result.get(plural):
+                    seq = result[plural]
+                    result[singular] = seq[-1] if isinstance(seq, (list, tuple)) else seq
+            return result
+        # ORM object / SimpleNamespace
+        overrides = {}
+        for singular, plural in (
+            ("exit_interview", "exit_interviews"),
+            ("knowledge_transfer", "knowledge_transfers"),
+            ("fnf_settlement", "fnf_settlements"),
+        ):
+            cur = getattr(data, singular, None)
+            if cur is None:
+                seq = getattr(data, plural, None)
+                if seq:
+                    overrides[singular] = seq[-1] if isinstance(seq, (list, tuple)) else seq
+        if overrides:
+            class _Wrapped:
+                def __getattr__(self, name):
+                    if name in overrides:
+                        return overrides[name]
+                    return getattr(data, name)
+            return _Wrapped()
+        return data
 
     @field_validator("clearances", mode="before")
     @classmethod
