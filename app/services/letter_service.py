@@ -33,6 +33,64 @@ CANONICAL_LETTER_NAMES = tuple(dict.fromkeys(LETTER_TYPES.values()))
 _PLACEHOLDER = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
 
 
+def dedupe_location(value: str | None) -> str:
+    """Deduplicate repeated comma-separated location segments while preserving order."""
+    if not value:
+        return ""
+    parts = [p.strip() for p in str(value).split(",") if p.strip()]
+    seen: set[str] = set()
+    unique: list[str] = []
+    for part in parts:
+        key = part.lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(part)
+    return ", ".join(unique)
+
+
+async def resolve_employee_annual_ctc(session: AsyncSession, employee: Employee) -> float:
+    """Resolve Annual CTC from Compensation -> SalaryStructure -> Employee attributes."""
+    try:
+        from app.models.payroll_v2.compensation import Compensation
+        comp = (
+            await session.execute(
+                select(Compensation)
+                .where(
+                    Compensation.employee_id == employee.id,
+                    Compensation.company_id == employee.company_id,
+                    Compensation.status == "ACTIVE",
+                )
+                .order_by(Compensation.effective_date.desc(), Compensation.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if comp and getattr(comp, "annual_ctc", None):
+            return float(comp.annual_ctc)
+    except Exception:
+        pass
+
+    try:
+        from app.models.payroll import SalaryStructure
+        sal = (
+            await session.execute(
+                select(SalaryStructure)
+                .where(
+                    SalaryStructure.employee_id == employee.id,
+                    SalaryStructure.is_active == True,  # noqa: E712
+                )
+                .order_by(SalaryStructure.effective_from.desc(), SalaryStructure.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if sal and getattr(sal, "annual_ctc", None):
+            return float(sal.annual_ctc)
+    except Exception:
+        pass
+
+    raw_ctc = getattr(employee, "ctc", None) or getattr(employee, "annual_ctc", None) or getattr(employee, "basic_salary", None) or 0
+    return float(raw_ctc or 0)
+
+
 class LetterService:
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -55,12 +113,12 @@ class LetterService:
         latest_exit = (await self.session.execute(select(EmployeeExit).where(
             EmployeeExit.employee_id == employee.id
         ).order_by(EmployeeExit.created_at.desc()).limit(1))).scalar_one_or_none()
-        salary = getattr(employee, "basic_salary", None) or getattr(employee, "ctc", None) or 0
+        salary = await resolve_employee_annual_ctc(self.session, employee)
         location = employee.work_location or employee.branch or ""
         if employee.branch_id:
             branch = await self.session.get(Branch, employee.branch_id)
             if branch:
-                location = branch.name
+                location = branch.name or location
                 if employee.legal_entity_id:
                     legal_entity = await self.session.get(LegalEntity, employee.legal_entity_id)
                     if legal_entity:
@@ -73,15 +131,18 @@ class LetterService:
                 company_name = company.name if company else ""
         else:
             company_name = company.name if company else ""
+        location = dedupe_location(location)
         fields: dict[str, Any] = {
             "employee_name": f"{employee.first_name or ''} {employee.last_name or ''}".strip(),
             "employee_id": employee.employee_id, "company_name": company_name,
             "department": employee.department or "", "designation": employee.designation or "",
             "joining_date": employee.joining_date.isoformat() if employee.joining_date else "",
             "last_working_day": latest_exit.last_working_date.isoformat() if latest_exit and latest_exit.last_working_date else "",
-            "salary": f"{salary:.2f}", "previous_salary": f"{salary:.2f}", "revised_salary": f"{salary:.2f}",
+            "salary": f"{salary:.2f}", "annual_ctc": f"{salary:,.2f}", "ctc": f"{salary:,.2f}",
+            "previous_salary": f"{salary:.2f}", "revised_salary": f"{salary:.2f}",
             "manager_name": f"{manager.first_name} {manager.last_name}".strip() if manager else "",
-            "location": location, "previous_location": location, "new_location": location,
+            "location": location, "work_location": location,
+            "previous_location": location, "new_location": location,
             "previous_department": employee.department or "", "new_department": employee.department or "",
             "new_designation": employee.designation or "", "today": date.today().isoformat(),
             "confirmation_date": date.today().isoformat(), "effective_date": date.today().isoformat(),
@@ -186,4 +247,4 @@ class LetterService:
         return rendered
 
 
-__all__ = ["LetterService", "LETTER_TYPES", "CANONICAL_LETTER_NAMES"]
+__all__ = ["LetterService", "LETTER_TYPES", "CANONICAL_LETTER_NAMES", "dedupe_location", "resolve_employee_annual_ctc"]

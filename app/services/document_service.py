@@ -937,6 +937,7 @@ class DocumentService:
             if comp_obj:
                 company_name = comp_obj.name or ""
 
+        from app.services.letter_service import dedupe_location as _dedupe_loc
         replacements: dict[str, str] = {
             "{{employee_name}}": f"{emp.first_name or ''} {emp.last_name or ''}".strip(),
             "{{employee_id}}": str(emp.employee_id or ""),
@@ -947,7 +948,8 @@ class DocumentService:
             "{{company_name}}": company_name,
             "{{today}}": date.today().isoformat(),
             "{{manager_name}}": manager_name,
-            "{{location}}": str(emp.work_location or emp.branch or ""),
+            "{{location}}": _dedupe_loc(str(emp.work_location or emp.branch or "")),
+            "{{work_location}}": _dedupe_loc(str(emp.work_location or emp.branch or "")),
         }
 
         # Extra dynamic fields with HTML escaping (Rule 3.7)
@@ -1036,20 +1038,53 @@ class DocumentService:
         from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image, KeepTogether
 
         buf = io.BytesIO()
-        doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=54, rightMargin=54, topMargin=54, bottomMargin=54)
+        doc = SimpleDocTemplate(
+            buf,
+            pagesize=A4,
+            leftMargin=54,
+            rightMargin=54,
+            topMargin=54,
+            bottomMargin=54,
+            pageCompression=1,
+        )
         styles = getSampleStyleSheet()
 
         title_style = styles["Heading1"]
         body_style = styles["Normal"]
         story = []
 
+        def _optimize_image_bytes(raw: bytes, max_width: int, max_height: int) -> bytes:
+            """Downscale and compress large branding images so generated PDFs stay small (<100 KB)."""
+            try:
+                from PIL import Image as PILImage
+                with PILImage.open(io.BytesIO(raw)) as img:
+                    target_w = max_width * 2
+                    target_h = max_height * 2
+                    if img.width > target_w or img.height > target_h or len(raw) > 50 * 1024:
+                        img.thumbnail((target_w, target_h), PILImage.Resampling.LANCZOS)
+                        if img.mode in ("RGBA", "LA", "P"):
+                            bg = PILImage.new("RGB", img.size, (255, 255, 255))
+                            if img.mode == "P":
+                                img = img.convert("RGBA")
+                            bg.paste(img, mask=img.split()[-1] if "A" in img.mode else None)
+                            img = bg
+                        elif img.mode != "RGB":
+                            img = img.convert("RGB")
+                        out = io.BytesIO()
+                        img.save(out, format="JPEG", quality=82, optimize=True)
+                        return out.getvalue()
+            except Exception:
+                pass
+            return raw
+
         def fitted_image(raw: bytes | None, max_width: int, max_height: int):
             if not raw:
                 return None
             try:
-                width, height = ImageReader(io.BytesIO(raw)).getSize()
+                optimized = _optimize_image_bytes(raw, max_width, max_height)
+                width, height = ImageReader(io.BytesIO(optimized)).getSize()
                 scale = min(max_width / width, max_height / height, 1)
-                return Image(io.BytesIO(raw), width=width * scale, height=height * scale)
+                return Image(io.BytesIO(optimized), width=width * scale, height=height * scale)
             except Exception:
                 return None
 
@@ -1418,6 +1453,33 @@ class DocumentService:
         employee_ids: list[uuid.UUID] | None = None,
     ) -> dict[str, int]:
         return await self.repo.get_summary(company_id=company_id, employee_ids=employee_ids)
+
+    async def send_employee_document(
+        self,
+        *,
+        actor_user_id: uuid.UUID,
+        doc_uuid: uuid.UUID,
+        company_id: uuid.UUID | None = None,
+        ip_address: str | None = None,
+    ) -> EmployeeDocumentResponse:
+        doc = await self.repo.get_employee_document_by_id(doc_uuid, company_id=company_id)
+        if not doc or doc.is_deleted:
+            raise AppException(message="Document not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+        self._apply_status(doc, "SENT", actor_user_id)
+        await self.repo.update_employee_document(doc_uuid, status="SENT", is_verified=doc.is_verified)
+        await self.repo.create_audit_log(
+            company_id=company_id,
+            user_id=actor_user_id,
+            action="SENT_TO_EMPLOYEE",
+            target_type="EMPLOYEE_DOC",
+            target_id=doc_uuid,
+            ip_address=ip_address,
+            details="Document sent to employee; status updated to SENT.",
+        )
+        await self.session.commit()
+        updated = await self.repo.get_employee_document_by_id(doc_uuid, company_id=company_id)
+        return self._enrich_employee_doc(updated or doc)
 
 
 async def get_document_service(

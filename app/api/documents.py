@@ -459,6 +459,42 @@ async def update_employee_document(
     )
 
 
+@router.post(
+    "/employees/{id}/send",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[EmployeeDocumentResponse],
+    summary="Mark employee document as Sent to Employee",
+)
+@router.patch(
+    "/employees/{id}/send",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[EmployeeDocumentResponse],
+    summary="Mark employee document as Sent to Employee",
+)
+async def send_employee_document(
+    id: uuid.UUID,
+    request: Request,
+    claims: Annotated[dict, Depends(require_tenant_admin)],
+    service: Annotated[DocumentService, Depends(get_document_service)],
+) -> APIResponse[EmployeeDocumentResponse]:
+    """Update document status to SENT when Send to Employee is triggered."""
+    company_id = _extract_company_id(claims)
+    actor_id = uuid.UUID(claims["sub"])
+    ip_addr = request.client.host if request.client else None
+    res = await service.send_employee_document(
+        actor_user_id=actor_id,
+        doc_uuid=id,
+        company_id=company_id,
+        ip_address=ip_addr,
+    )
+    return APIResponse[EmployeeDocumentResponse](
+        success=True,
+        message="Document marked as Sent.",
+        data=res,
+        errors=None,
+    )
+
+
 @router.delete(
     "/employees/{id}",
     status_code=status.HTTP_200_OK,

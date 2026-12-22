@@ -407,12 +407,35 @@ async def generate_document(
     if not employee:
         raise HTTPException(status_code=404, detail="Employee not found")
 
-    from app.services.letter_service import LetterService
+    from app.services.letter_service import LetterService, dedupe_location, resolve_employee_annual_ctc
     from app.services.document_service import DocumentService
     from app.services.ai_hub.document_generator_service import DocumentGeneratorService
+
     variables = dict(payload.variables)
-    variables.update(employee_name=f"{employee.first_name} {employee.last_name}".strip(),
-                     employee_id=str(employee.id))
+    # Deduplicate repeated location segments (e.g. "Hyderabad, Telangana, India, Hyderabad, Telangana, India")
+    for loc_key in ("work_location", "location", "previous_location", "new_location", "branch_location", "office_location", "address"):
+        if loc_key in variables and isinstance(variables[loc_key], str):
+            variables[loc_key] = dedupe_location(variables[loc_key])
+
+    if not variables.get("work_location") and not variables.get("location"):
+        default_loc = dedupe_location(employee.work_location or employee.branch or "")
+        if default_loc:
+            variables.setdefault("work_location", default_loc)
+            variables.setdefault("location", default_loc)
+
+    # Populate Annual CTC cleanly from Compensation / SalaryStructure / Employee if missing or zero
+    annual_ctc_val = await resolve_employee_annual_ctc(db, employee)
+    if not variables.get("annual_ctc") or str(variables.get("annual_ctc")).strip() in {"", "0", "0.0", "0.00", "N/A"}:
+        variables["annual_ctc"] = f"{annual_ctc_val:,.2f}"
+    if not variables.get("ctc") or str(variables.get("ctc")).strip() in {"", "0", "0.0", "0.00", "N/A"}:
+        variables["ctc"] = f"{annual_ctc_val:,.2f}"
+    if not variables.get("salary") or str(variables.get("salary")).strip() in {"", "0", "0.0", "0.00", "N/A"}:
+        variables["salary"] = f"{annual_ctc_val:.2f}"
+
+    variables.update(
+        employee_name=f"{employee.first_name} {employee.last_name}".strip(),
+        employee_id=str(employee.id),
+    )
     missing = set(DocumentGeneratorService.extract_placeholders(template.template_body)) - variables.keys()
     if missing:
         raise HTTPException(422, "Missing template variables: " + ", ".join(sorted(missing)))
@@ -435,8 +458,46 @@ async def generate_document(
             "template_name": template.name,
             "employee_id": str(employee.id),
             "employee_name": f"{employee.first_name} {employee.last_name}".strip(),
+            "status": document.status,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "download_url": f"/api/v1/documents/employees/{document_id}/download",
+        },
+        errors=None,
+    )
+
+
+@router.post(
+    "/documents/{document_id}/send",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[dict],
+    summary="Mark a generated document as Sent to Employee",
+)
+async def send_generated_document_to_employee(
+    document_id: uuid.UUID,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> APIResponse[dict]:
+    """Update generated document status to SENT when Send to Employee is triggered."""
+    company_id = await _get_company_id(claims)
+    user_role = claims.get("role", "").lower()
+    if user_role not in {"super_admin", "hr_admin", "hr_manager"}:
+        raise HTTPException(status_code=403, detail="Document management access required")
+
+    from app.services.document_service import get_document_service
+    service = await get_document_service(db)
+    actor_id = await _get_user_id(claims)
+    res = await service.send_employee_document(
+        actor_user_id=actor_id,
+        doc_uuid=document_id,
+        company_id=company_id,
+    )
+    return APIResponse[dict](
+        success=True,
+        message="Document marked as Sent.",
+        data={
+            "document_id": str(res.id),
+            "status": res.status,
+            "sent_at": datetime.now(timezone.utc).isoformat(),
         },
         errors=None,
     )

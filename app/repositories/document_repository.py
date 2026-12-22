@@ -692,24 +692,31 @@ class DocumentRepository:
         in_30 = today + timedelta(days=30)
         in_90 = today + timedelta(days=90)
 
+        from sqlalchemy import or_
         base_stmt = (
             select(
                 func.count(EmployeeDocument.id).label("total_documents"),
                 func.count(EmployeeDocument.id).filter(
-                    and_(EmployeeDocument.status == "VERIFIED", EmployeeDocument.is_verified == True)  # noqa: E712
+                    and_(
+                        func.upper(EmployeeDocument.status) != "REJECTED",
+                        or_(
+                            func.upper(EmployeeDocument.status) == "VERIFIED",
+                            EmployeeDocument.is_verified == True,  # noqa: E712
+                        ),
+                    )
                 ).label("verified_documents"),
                 func.count(EmployeeDocument.id).filter(
-                    EmployeeDocument.status == "PENDING"
+                    func.upper(EmployeeDocument.status) == "PENDING"
                 ).label("pending_verification"),
                 func.count(EmployeeDocument.id).filter(
-                    EmployeeDocument.status == "REJECTED"
+                    func.upper(EmployeeDocument.status) == "REJECTED"
                 ).label("rejected_documents"),
                 func.count(EmployeeDocument.id).filter(
-                    EmployeeDocument.status == "REQUIRES_SIGNATURE"
+                    func.upper(EmployeeDocument.status) == "REQUIRES_SIGNATURE"
                 ).label("requires_signature"),
                 func.count(EmployeeDocument.id).filter(
                     and_(
-                        EmployeeDocument.status != "REJECTED",
+                        func.upper(EmployeeDocument.status) != "REJECTED",
                         EmployeeDocument.expiry_date != None,  # noqa: E711
                         EmployeeDocument.expiry_date >= today,
                         EmployeeDocument.expiry_date <= in_30,
@@ -717,7 +724,7 @@ class DocumentRepository:
                 ).label("expiring_soon"),
                 func.count(EmployeeDocument.id).filter(
                     and_(
-                        EmployeeDocument.status != "REJECTED",
+                        func.upper(EmployeeDocument.status) != "REJECTED",
                         EmployeeDocument.expiry_date != None,  # noqa: E711
                         EmployeeDocument.expiry_date >= today,
                         EmployeeDocument.expiry_date <= in_90,
@@ -725,7 +732,7 @@ class DocumentRepository:
                 ).label("expiring_90_days"),
                 func.count(EmployeeDocument.id).filter(
                     and_(
-                        EmployeeDocument.status != "REJECTED",
+                        func.upper(EmployeeDocument.status) != "REJECTED",
                         EmployeeDocument.expiry_date != None,  # noqa: E711
                         EmployeeDocument.expiry_date < today,
                     )
@@ -742,15 +749,26 @@ class DocumentRepository:
 
         res = await self.session.execute(base_stmt)
         row = res.one()
+        total = row.total_documents or 0
+        verified = row.verified_documents or 0
+        pending = row.pending_verification or 0
+        rejected = row.rejected_documents or 0
+        expiring_soon = row.expiring_soon or 0
+        expired = row.expired_documents or 0
         return {
-            "total_documents": row.total_documents or 0,
-            "verified_documents": row.verified_documents or 0,
-            "pending_verification": row.pending_verification or 0,
-            "rejected_documents": row.rejected_documents or 0,
+            "total": total,
+            "pending": pending,
+            "verified": verified,
+            "rejected": rejected,
+            "expiring_soon": expiring_soon,
+            "expired": expired,
+            "total_documents": total,
+            "verified_documents": verified,
+            "pending_verification": pending,
+            "rejected_documents": rejected,
             "requires_signature": row.requires_signature or 0,
-            "expiring_soon": row.expiring_soon or 0,
             "expiring_90_days": row.expiring_90_days or 0,
-            "expired_documents": row.expired_documents or 0,
+            "expired_documents": expired,
         }
 
     # ------------------------------------------------------------------

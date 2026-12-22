@@ -220,9 +220,42 @@ async def get_employee_compensation(
     _require_payroll_permission(claims, PAYROLL_PAYSLIP_SELF, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
     c_uuid = _require_tenant_id(claims)
     await _authorize_employee_scope(db, employeeId, claims, action_label="compensation details")
-    comp = await CompensationService.get_employee_compensation(db, employee_id=employeeId, company_id=c_uuid)
-    breakdown = await CompensationService.build_compensation_breakdown(db, comp=comp, company_id=c_uuid)
-    return _ok(breakdown, "Employee compensation retrieved successfully")
+    try:
+        comp = await CompensationService.get_employee_compensation(db, employee_id=employeeId, company_id=c_uuid)
+        breakdown = await CompensationService.build_compensation_breakdown(db, comp=comp, company_id=c_uuid)
+        return _ok(breakdown, "Employee compensation retrieved successfully")
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        from sqlalchemy import select
+        from app.models.employee import Employee
+        from app.services.letter_service import resolve_employee_annual_ctc
+
+        emp = (
+            await db.execute(
+                select(Employee).where(
+                    Employee.id == employeeId,
+                    Employee.company_id == c_uuid,
+                    Employee.is_deleted == False,  # noqa: E712
+                )
+            )
+        ).scalar_one_or_none()
+        if emp is None:
+            raise
+        annual_ctc = await resolve_employee_annual_ctc(db, emp)
+        monthly_ctc = round(annual_ctc / 12.0, 2) if annual_ctc else 0.0
+        return _ok(
+            {
+                "employee_id": str(employeeId),
+                "company_id": str(c_uuid),
+                "annual_ctc": annual_ctc,
+                "monthly_ctc": monthly_ctc,
+                "currency": "INR",
+                "configured": annual_ctc > 0,
+                "components": [],
+            },
+            "Employee compensation retrieved successfully",
+        )
 
 
 # POST /api/v2/payroll/employees/{employeeId}/compensation/revisions
