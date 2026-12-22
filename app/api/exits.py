@@ -296,7 +296,7 @@ async def list_exits(
 ) -> APIResponse[ExitListResponse]:
     """List exits. HR/Admin see all tenant exits; employees see only their own."""
     actor_id, company_id, role = _tenant_context(claims)
-    if role == "hr_admin":
+    if role in {"hr_admin", "executive", "it_admin"}:
         result = await service.list_exits(
             status_filter=status_filter,
             search=search,
@@ -626,7 +626,7 @@ async def update_clearance(
     """Verify and check IT, HR, Finance, Admin clearance statuses. Admin and HR only with tenant validation.
     Creates auditable DepartmentalClearance records with approver identity and timestamp."""
     actor_user_id, company_id, role = _tenant_context(
-        claims, roles={"hr_admin", "it_admin", "finance_admin", "payroll_admin", "org_owner", "manager"}
+        claims, roles={"hr_admin", "it_admin", "executive", "finance_admin", "payroll_admin", "org_owner", "manager"}
     )
     await _tenant_exit(service, id, company_id)
     res = await service.update_clearance(id, payload, actor_user_id, role)
@@ -634,6 +634,133 @@ async def update_clearance(
         success=True,
         message="Department clearances status updated.",
         data=res,
+        errors=None,
+    )
+
+
+_CLEARANCE_REQUIRED_ROLES: dict[str, list[str]] = {
+    "IT": ["it_admin"],
+    "HR": ["hr_admin"],
+    "FINANCE": ["executive", "finance_admin", "hr_admin", "payroll_admin"],
+    "ADMIN": ["executive", "hr_admin", "org_owner"],
+    "MANAGER": ["manager"],
+    "SECURITY": ["it_admin"],
+}
+
+
+@router.get(
+    "/{id}/clearances",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[dict],
+    summary="Get departmental clearances and legacy clearance summary",
+)
+async def get_exit_clearances(
+    id: uuid.UUID,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    service: Annotated[ExitService, Depends(get_exit_service)],
+) -> APIResponse[dict]:
+    """Return all departmental clearance rows, legacy clearance summary, and required roles."""
+    from sqlalchemy import select
+    from app.models.exit import ClearanceRequest, DepartmentalClearance
+
+    await _authorize_read(service, id, claims)
+    dept_rows = (
+        await service.session.execute(
+            select(DepartmentalClearance)
+            .where(DepartmentalClearance.exit_id == id)
+            .order_by(DepartmentalClearance.department.asc())
+        )
+    ).scalars().all()
+    legacy = (
+        await service.session.execute(
+            select(ClearanceRequest).where(ClearanceRequest.exit_id == id)
+        )
+    ).scalars().first()
+    return APIResponse[dict](
+        success=True,
+        message="Exit clearances retrieved successfully.",
+        data={
+            "departmental_clearances": [
+                {
+                    "id": str(r.id),
+                    "exit_id": str(r.exit_id),
+                    "department": r.department,
+                    "status": r.status,
+                    "approver_id": str(r.approver_id) if r.approver_id else None,
+                    "approver_name": getattr(r, "approver_name", None),
+                    "approver_role": r.approver_role,
+                    "comments": r.comments,
+                    "evidence_reference": getattr(r, "evidence_reference", None),
+                    "actioned_at": r.actioned_at.isoformat() if r.actioned_at else None,
+                    "created_at": r.created_at.isoformat() if getattr(r, "created_at", None) else None,
+                    "updated_at": r.updated_at.isoformat() if getattr(r, "updated_at", None) else None,
+                }
+                for r in dept_rows
+            ],
+            "clearances": ClearanceResponse.model_validate(legacy).model_dump(mode="json") if legacy else None,
+            "overall_status": legacy.overall_status if legacy else "PENDING",
+            "required_roles": _CLEARANCE_REQUIRED_ROLES,
+        },
+        errors=None,
+    )
+
+
+@router.get(
+    "/{id}/exit-interview",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[ExitInterviewResponse | None],
+    summary="Get saved exit interview for an exit request",
+)
+async def get_exit_interview(
+    id: uuid.UUID,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    service: Annotated[ExitService, Depends(get_exit_service)],
+) -> APIResponse[ExitInterviewResponse | None]:
+    """Return latest saved exit interview or null."""
+    from sqlalchemy import select
+    from app.models.exit import ExitInterview
+
+    await _authorize_read(service, id, claims)
+    row = (
+        await service.session.execute(
+            select(ExitInterview)
+            .where(ExitInterview.exit_id == id)
+            .order_by(ExitInterview.created_at.desc())
+        )
+    ).scalars().first()
+    return APIResponse[ExitInterviewResponse | None](
+        success=True,
+        message="Exit interview retrieved successfully.",
+        data=ExitInterviewResponse.model_validate(row) if row else None,
+        errors=None,
+    )
+
+
+@router.get(
+    "/{id}/knowledge-transfer",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[KTResponse | None],
+    summary="Get saved knowledge transfer record for an exit request",
+)
+async def get_knowledge_transfer(
+    id: uuid.UUID,
+    claims: Annotated[dict, Depends(get_current_user_claims)],
+    service: Annotated[ExitService, Depends(get_exit_service)],
+) -> APIResponse[KTResponse | None]:
+    """Return saved knowledge transfer handover details or null."""
+    from sqlalchemy import select
+    from app.models.exit import KnowledgeTransfer
+
+    await _authorize_read(service, id, claims)
+    row = (
+        await service.session.execute(
+            select(KnowledgeTransfer).where(KnowledgeTransfer.exit_id == id)
+        )
+    ).scalars().first()
+    return APIResponse[KTResponse | None](
+        success=True,
+        message="Knowledge transfer details retrieved successfully.",
+        data=KTResponse.model_validate(row) if row else None,
         errors=None,
     )
 

@@ -1273,8 +1273,8 @@ class ExitService:
             role_by_field = {
                 "it_clearance": {"it_admin"},
                 "hr_clearance": {"hr_admin"},
-                "finance_clearance": {"finance_admin", "payroll_admin"},
-                "admin_clearance": {"org_owner", "hr_admin"},
+                "finance_clearance": {"executive", "hr_admin", "finance_admin", "payroll_admin"},
+                "admin_clearance": {"hr_admin", "executive", "org_owner"},
                 "manager_clearance": {"manager"},
                 "security_clearance": {"it_admin"},
             }
@@ -1293,7 +1293,7 @@ class ExitService:
                     raise AppException(message="Access denied: cross-tenant clearance approval is forbidden.", status_code=status.HTTP_403_FORBIDDEN)
                 if actor_employee.id == exit_obj.employee_id:
                     raise AppException(message="Employees cannot approve their own exit clearances.", status_code=status.HTTP_403_FORBIDDEN)
-            elif actor_role_norm == "org_owner":
+            elif actor_role_norm in {"org_owner", "executive"}:
                 from app.models.user import User
 
                 user_res = await self.session.execute(select(User).where(User.id == actor_user_id))
@@ -1309,7 +1309,11 @@ class ExitService:
                 if field not in role_by_field:
                     raise AppException(message=f"Unsupported clearance field '{field}'.", status_code=status.HTTP_400_BAD_REQUEST)
                 if actor_role_norm not in role_by_field[field]:
-                    raise AppException(message=f"Role '{actor_role}' cannot approve {dept_mapping[field]} clearance.", status_code=status.HTTP_403_FORBIDDEN)
+                    allowed = ", ".join(sorted(role_by_field[field]))
+                    raise AppException(
+                        message=f"Role '{actor_role}' cannot approve {dept_mapping[field]} clearance. Allowed roles: {allowed}.",
+                        status_code=status.HTTP_403_FORBIDDEN,
+                    )
                 if field == "manager_clearance":
                     await self._verify_manager_authority(exit_obj, actor_user_id)
 

@@ -102,6 +102,23 @@ class ResignationRequest(ExitInitiationRequest):
         return v
 
 
+class DepartmentalClearanceResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    exit_id: uuid.UUID
+    department: str
+    status: str
+    approver_id: uuid.UUID | None = None
+    approver_name: str | None = None
+    approver_role: str | None = None
+    comments: str | None = None
+    evidence_reference: str | None = None
+    actioned_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
 class ExitResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -121,6 +138,12 @@ class ExitResponse(BaseModel):
     effective_date: date | None = None
     initiated_by: uuid.UUID | None = None
     initiated_by_role: str | None = None
+    departmental_clearances: list[DepartmentalClearanceResponse] = Field(default_factory=list)
+    clearances: "ClearanceResponse | None" = None
+    exit_interview: "ExitInterviewResponse | None" = None
+    knowledge_transfer: "KTResponse | None" = None
+    fnf_settlement: "FnfResponse | None" = None
+    documents: list["ExitDocumentResponse"] = Field(default_factory=list)
 
 
 class ExitListItem(BaseModel):
