@@ -37,7 +37,7 @@ def test_manager_leaves_calendar_accepts_start_end_dates_and_defaults():
 
     try:
         with (
-            patch("app.api.v1.manager.leaves._get_manager_employee_id", new=AsyncMock(return_value=mgr_emp_id)),
+            patch("app.api.v1.manager.leaves._get_manager_team_scope", new=AsyncMock(return_value={mgr_emp_id})),
             patch("app.api.v1.manager.leaves.LeaveService") as mock_svc_cls,
         ):
             mock_svc_cls.return_value.get_all_leave_requests = AsyncMock(return_value=([], 0))
@@ -49,6 +49,7 @@ def test_manager_leaves_calendar_accepts_start_end_dates_and_defaults():
             call_kwargs = mock_svc_cls.return_value.get_all_leave_requests.call_args.kwargs
             assert call_kwargs["from_date"] == date(2026, 12, 1)
             assert call_kwargs["to_date"] == date(2026, 12, 31)
+            assert call_kwargs["team_employee_ids"] == {mgr_emp_id}
 
             # 2. Without any date params (defaults to current month)
             resp_default = client.get("/api/v1/manager/leaves/calendar")
@@ -105,6 +106,38 @@ def test_leaves_requests_returns_reviewed_by_and_reviewed_at():
 
     dto = LeaveRepository._row_to_leave_detail_dto(row)
     assert dto.reviewed_by == "Priya Manager"
+
+
+def test_manager_leaves_requests_and_history_use_team_scope():
+    company_id = uuid.uuid4()
+    mgr_user_id = uuid.uuid4()
+    ruble_emp_id = uuid.uuid4()
+
+    mock_db = AsyncMock()
+    app.dependency_overrides[get_db_session] = lambda: mock_db
+    app.dependency_overrides[get_current_user_claims] = lambda: {
+        "sub": str(mgr_user_id),
+        "company_id": str(company_id),
+        "role": RoleEnum.MANAGER.value,
+    }
+
+    try:
+        with (
+            patch("app.api.v1.manager.leaves._get_manager_team_scope", new=AsyncMock(return_value={ruble_emp_id})),
+            patch("app.api.v1.manager.leaves.LeaveService") as mock_svc_cls,
+        ):
+            mock_svc_cls.return_value.get_all_leave_requests = AsyncMock(return_value=([], 0))
+            client = TestClient(app)
+
+            req_resp = client.get("/api/v1/manager/leaves/requests")
+            assert req_resp.status_code == 200, req_resp.text
+            assert mock_svc_cls.return_value.get_all_leave_requests.call_args.kwargs["team_employee_ids"] == {ruble_emp_id}
+
+            hist_resp = client.get("/api/v1/manager/leaves/history")
+            assert hist_resp.status_code == 200, hist_resp.text
+            assert mock_svc_cls.return_value.get_all_leave_requests.call_args.kwargs["team_employee_ids"] == {ruble_emp_id}
+    finally:
+        app.dependency_overrides.clear()
     assert dto.reviewed_by_name == "Priya Manager"
     assert dto.reviewed_at == now
 
@@ -152,3 +185,35 @@ def test_leave_detail_response_coerces_user_orm_reviewed_by():
         )
     )
     assert dto.reviewed_by == "Priya Manager"
+
+
+def test_manager_leaves_requests_and_history_use_team_scope():
+    company_id = uuid.uuid4()
+    mgr_user_id = uuid.uuid4()
+    ruble_emp_id = uuid.uuid4()
+
+    mock_db = AsyncMock()
+    app.dependency_overrides[get_db_session] = lambda: mock_db
+    app.dependency_overrides[get_current_user_claims] = lambda: {
+        "sub": str(mgr_user_id),
+        "company_id": str(company_id),
+        "role": RoleEnum.MANAGER.value,
+    }
+
+    try:
+        with (
+            patch("app.api.v1.manager.leaves._get_manager_team_scope", new=AsyncMock(return_value={ruble_emp_id})),
+            patch("app.api.v1.manager.leaves.LeaveService") as mock_svc_cls,
+        ):
+            mock_svc_cls.return_value.get_all_leave_requests = AsyncMock(return_value=([], 0))
+            client = TestClient(app)
+
+            req_resp = client.get("/api/v1/manager/leaves/requests")
+            assert req_resp.status_code == 200, req_resp.text
+            assert mock_svc_cls.return_value.get_all_leave_requests.call_args.kwargs["team_employee_ids"] == {ruble_emp_id}
+
+            hist_resp = client.get("/api/v1/manager/leaves/history")
+            assert hist_resp.status_code == 200, hist_resp.text
+            assert mock_svc_cls.return_value.get_all_leave_requests.call_args.kwargs["team_employee_ids"] == {ruble_emp_id}
+    finally:
+        app.dependency_overrides.clear()

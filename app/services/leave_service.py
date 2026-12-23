@@ -1984,6 +1984,7 @@ class LeaveService:
         self,
         company_id: uuid.UUID,
         manager_employee_id: uuid.UUID | None = None,
+        team_employee_ids: set[uuid.UUID] | list[uuid.UUID] | None = None,
         executive_employee_id: uuid.UUID | None = None,
         executive_user_id: uuid.UUID | None = None,
         exclude_hr_admin: bool = False,
@@ -2002,6 +2003,7 @@ class LeaveService:
         items = await self.repo.get_all_leave_requests(
             company_id=company_id,
             manager_employee_id=manager_employee_id,
+            team_employee_ids=team_employee_ids,
             executive_employee_id=executive_employee_id,
             executive_user_id=executive_user_id,
             exclude_hr_admin=exclude_hr_admin,
@@ -2018,6 +2020,7 @@ class LeaveService:
         total = await self.repo.count_all_leave_requests(
             company_id=company_id,
             manager_employee_id=manager_employee_id,
+            team_employee_ids=team_employee_ids,
             executive_employee_id=executive_employee_id,
             executive_user_id=executive_user_id,
             exclude_hr_admin=exclude_hr_admin,

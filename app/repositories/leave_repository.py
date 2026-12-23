@@ -808,6 +808,7 @@ class LeaveRepository:
         *,
         company_id: uuid.UUID,
         manager_employee_id: uuid.UUID | None = None,
+        team_employee_ids: set[uuid.UUID] | list[uuid.UUID] | None = None,
         executive_employee_id: uuid.UUID | None = None,
         executive_user_id: uuid.UUID | None = None,
         exclude_hr_admin: bool = False,
@@ -828,7 +829,9 @@ class LeaveRepository:
         else:
             if exclude_hr_admin:
                 conditions.append(build_non_hr_admin_applicant_clause())
-            if manager_employee_id is not None:
+            if team_employee_ids is not None:
+                conditions.append(LeaveRequest.employee_id.in_(list(team_employee_ids)))
+            elif manager_employee_id is not None:
                 conditions.append(
                     or_(
                         Employee.reporting_manager_id == manager_employee_id,
@@ -869,6 +872,7 @@ class LeaveRepository:
         self,
         company_id: uuid.UUID,
         manager_employee_id: uuid.UUID | None = None,
+        team_employee_ids: set[uuid.UUID] | list[uuid.UUID] | None = None,
         executive_employee_id: uuid.UUID | None = None,
         executive_user_id: uuid.UUID | None = None,
         exclude_hr_admin: bool = False,
@@ -883,9 +887,12 @@ class LeaveRepository:
         offset: int = 0,
     ) -> list[LeaveRequest]:
         """Get leave requests scoped to caller role with filters."""
+        if team_employee_ids is not None and len(team_employee_ids) == 0:
+            return []
         conditions = self._build_all_leave_conditions(
             company_id=company_id,
             manager_employee_id=manager_employee_id,
+            team_employee_ids=team_employee_ids,
             executive_employee_id=executive_employee_id,
             executive_user_id=executive_user_id,
             exclude_hr_admin=exclude_hr_admin,
@@ -913,6 +920,7 @@ class LeaveRepository:
         self,
         company_id: uuid.UUID,
         manager_employee_id: uuid.UUID | None = None,
+        team_employee_ids: set[uuid.UUID] | list[uuid.UUID] | None = None,
         executive_employee_id: uuid.UUID | None = None,
         executive_user_id: uuid.UUID | None = None,
         exclude_hr_admin: bool = False,
@@ -925,9 +933,12 @@ class LeaveRepository:
         to_date: date | None = None,
     ) -> int:
         """Count leave requests scoped to caller role with filters."""
+        if team_employee_ids is not None and len(team_employee_ids) == 0:
+            return 0
         conditions = self._build_all_leave_conditions(
             company_id=company_id,
             manager_employee_id=manager_employee_id,
+            team_employee_ids=team_employee_ids,
             executive_employee_id=executive_employee_id,
             executive_user_id=executive_user_id,
             exclude_hr_admin=exclude_hr_admin,

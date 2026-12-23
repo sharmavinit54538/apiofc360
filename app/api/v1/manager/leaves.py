@@ -49,6 +49,23 @@ def _resolve_company_id(claims: dict) -> uuid.UUID:
         )
 
 
+async def _get_manager_team_scope(claims: dict, db: AsyncSession, company_id: uuid.UUID) -> set[uuid.UUID]:
+    """Resolve manager's authorized team employee IDs using the same logic as /manager/approvals/pending."""
+    role = str(claims.get("role") or "").strip().lower()
+    if role != "manager":
+        from app.core.exceptions import AppException
+        raise AppException(
+            message="Access denied. Manager role required.",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+    user_id_raw = claims.get("sub")
+    if not user_id_raw:
+        from app.core.exceptions import AppException
+        raise AppException(message="Invalid user association.", status_code=status.HTTP_401_UNAUTHORIZED)
+    from app.api.v1.manager.approvals import _resolve_manager_team_ids
+    return await _resolve_manager_team_ids(db, company_id, uuid.UUID(str(user_id_raw)))
+
+
 async def _get_manager_employee_id(claims: dict, db: AsyncSession) -> uuid.UUID:
     """Resolve current manager's employee ID from logged-in user claims."""
     role = str(claims.get("role") or "").strip().lower()
@@ -91,12 +108,12 @@ async def get_manager_team_requests(
     db: AsyncSession = Depends(get_db_session),
 ) -> APIResponse[list[LeaveRequestDetailResponse]]:
     company_id = _resolve_company_id(claims)
-    manager_employee_id = await _get_manager_employee_id(claims, db)
+    team_ids = await _get_manager_team_scope(claims, db, company_id)
 
     service = LeaveService(db)
     items, total = await service.get_all_leave_requests(
         company_id=company_id,
-        manager_employee_id=manager_employee_id,
+        team_employee_ids=team_ids,
         exclude_hr_admin=True,
         status=status_filter,
         department=department,
@@ -111,7 +128,7 @@ async def get_manager_team_requests(
     return APIResponse[list[LeaveRequestDetailResponse]](
         success=True,
         message="Team leave requests retrieved.",
-        data=[LeaveRequestDetailResponse.model_validate(l) for l in items],
+        data=[service.repo.serialize_leave_detail(l, include_attachments=True) for l in items],
         meta={"total": total, "page": page, "limit": limit},
     )
 
@@ -145,12 +162,12 @@ async def get_manager_team_calendar(
         raise BadRequestException(message="from_date/start_date must be before or equal to to_date/end_date.")
 
     company_id = _resolve_company_id(claims)
-    manager_employee_id = await _get_manager_employee_id(claims, db)
+    team_ids = await _get_manager_team_scope(claims, db, company_id)
 
     service = LeaveService(db)
     items, _ = await service.get_all_leave_requests(
         company_id=company_id,
-        manager_employee_id=manager_employee_id,
+        team_employee_ids=team_ids,
         exclude_hr_admin=True,
         department=department,
         employee_id=employee_id,
@@ -187,12 +204,12 @@ async def get_manager_team_history(
     db: AsyncSession = Depends(get_db_session),
 ) -> APIResponse[list[LeaveRequestDetailResponse]]:
     company_id = _resolve_company_id(claims)
-    manager_employee_id = await _get_manager_employee_id(claims, db)
+    team_ids = await _get_manager_team_scope(claims, db, company_id)
 
     service = LeaveService(db)
     items, total = await service.get_all_leave_requests(
         company_id=company_id,
-        manager_employee_id=manager_employee_id,
+        team_employee_ids=team_ids,
         exclude_hr_admin=True,
         status=status_filter,
         department=department,
@@ -207,7 +224,7 @@ async def get_manager_team_history(
     return APIResponse[list[LeaveRequestDetailResponse]](
         success=True,
         message="Team leave history retrieved.",
-        data=[LeaveRequestDetailResponse.model_validate(l) for l in items],
+        data=[service.repo.serialize_leave_detail(l, include_attachments=True) for l in items],
         meta={"total": total, "page": page, "limit": limit},
     )
 
@@ -224,17 +241,17 @@ async def get_manager_team_member_balances(
     db: AsyncSession = Depends(get_db_session),
 ) -> APIResponse[list[LeaveBalanceResponse]]:
     company_id = _resolve_company_id(claims)
-    manager_employee_id = await _get_manager_employee_id(claims, db)
+    team_ids = await _get_manager_team_scope(claims, db, company_id)
 
     service = LeaveService(db)
 
-    # Verify target employee belongs to caller's company and is a direct report
+    # Verify target employee belongs to caller's company and is in the manager's team
     target_emp = await service.repo.get_employee_by_id(employee_id)
     if not target_emp or target_emp.company_id != company_id:
         from app.core.exceptions import NotFoundException
         raise NotFoundException(message="Employee profile not found.")
 
-    if target_emp.reporting_manager_id != manager_employee_id and target_emp.manager_id != manager_employee_id:
+    if employee_id not in team_ids:
         from app.core.exceptions import AppException
         raise AppException(message="You can only view direct reports' balances.", status_code=403)
 
@@ -299,12 +316,12 @@ async def export_manager_team_leaves(
     db: AsyncSession = Depends(get_db_session),
 ) -> APIResponse[dict]:
     company_id = _resolve_company_id(claims)
-    manager_employee_id = await _get_manager_employee_id(claims, db)
+    team_ids = await _get_manager_team_scope(claims, db, company_id)
 
     service = LeaveService(db)
     items, _ = await service.get_all_leave_requests(
         company_id=company_id,
-        manager_employee_id=manager_employee_id,
+        team_employee_ids=team_ids,
         exclude_hr_admin=True,
         status=status_filter,
         department=department,
