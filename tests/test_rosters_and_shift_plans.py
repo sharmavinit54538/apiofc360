@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 os.environ.setdefault("SECRET_KEY", "test-secret-key-at-least-32-characters-long")
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://user:pass@localhost:5432/testdb")
 
-from app.attendance.routers.rosters import require_entry_write, require_plan_create  # noqa: E402
+from app.attendance.routers.rosters import require_entry_write, require_plan_create, require_plan_read  # noqa: E402
 from app.attendance.schemas.shift import RosterEntryCreate, RosterPlanCreateRequest  # noqa: E402
 from app.db.database import get_db_session  # noqa: E402
 from app.main import app  # noqa: E402
@@ -136,5 +136,41 @@ def test_post_v2_shifts_plans_accepts_employee_ids_and_department_scope():
                 },
             )
             assert resp_dept.status_code == 201, resp_dept.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_get_attendance_rosters_includes_draft_pending_and_accepts_date_from_to():
+    from zoneinfo import ZoneInfo
+
+    company_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    claims = {"sub": str(user_id), "company_id": str(company_id), "role": "hr_admin"}
+
+    app.dependency_overrides[get_db_session] = lambda: AsyncMock()
+    app.dependency_overrides[require_plan_read] = lambda: claims
+
+    try:
+        with (
+            patch("app.attendance.routers.rosters.get_company_tz", new=AsyncMock(return_value=ZoneInfo("Asia/Kolkata"))),
+            patch("app.attendance.routers.rosters.RosterService") as mock_svc_cls,
+        ):
+            mock_svc_cls.return_value.list_entries = AsyncMock(
+                return_value=(
+                    [{"id": str(uuid.uuid4()), "plan_status": "DRAFT", "approval_status": "PENDING"}],
+                    1,
+                )
+            )
+            client = TestClient(app)
+            resp = client.get("/api/v1/attendance/rosters?date_from=2026-12-21&date_to=2026-12-27")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        assert data["total"] == 1
+        assert data["items"][0]["plan_status"] == "DRAFT"
+        assert data["items"][0]["approval_status"] == "PENDING"
+        kwargs = mock_svc_cls.return_value.list_entries.call_args.kwargs
+        assert kwargs["include_drafts"] is True
+        assert kwargs["date_from"] == date(2026, 12, 21)
+        assert kwargs["date_to"] == date(2026, 12, 27)
     finally:
         app.dependency_overrides.clear()

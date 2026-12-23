@@ -464,13 +464,15 @@ async def validate_roster_conflicts(
 async def list_rosters(
     start_date: Optional[date] = Query(None, description="Start date (defaults to first day of current month)"),
     end_date: Optional[date] = Query(None, description="End date (defaults to last day of current month)"),
+    date_from: Optional[date] = Query(None, description="Start date alias"),
+    date_to: Optional[date] = Query(None, description="End date alias"),
     employee_id: Optional[uuid.UUID] = Query(None),
     department: Optional[str] = Query(None, max_length=100),
     shift_type: Optional[str] = Query(None, max_length=30),
     plan_id: Optional[uuid.UUID] = Query(None),
     approval_status: Optional[str] = Query(None, pattern=r"^(PENDING|APPROVED|REJECTED)$"),
     plan_status: Optional[str] = Query(None, pattern=r"^(DRAFT|SUBMITTED|APPROVED|PUBLISHED|LOCKED|REVISED|ARCHIVED)$"),
-    include_drafts: bool = Query(False),
+    include_drafts: bool = Query(True),
     page: int = Query(1, ge=1),
     limit: int = Query(50, ge=1, le=200),
     claims: Annotated[dict, Depends(require_plan_read)] = None,
@@ -485,15 +487,16 @@ async def list_rosters(
             raise AppException(message="Employee is outside your authorized team scope.", status_code=403)
     tz = await get_company_tz(db, str(company_id))
     today = company_today(tz)
-    s_date = start_date or date(today.year, today.month, 1)
-    if end_date is None:
+    s_date = start_date or date_from or date(today.year, today.month, 1)
+    eff_end = end_date or date_to
+    if eff_end is None:
         e_date = (
             date(today.year + 1, 1, 1) - timedelta(days=1)
             if today.month == 12
             else date(today.year, today.month + 1, 1) - timedelta(days=1)
         )
     else:
-        e_date = end_date
+        e_date = eff_end
     if s_date > e_date:
         s_date, e_date = e_date, s_date
 
