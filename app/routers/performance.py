@@ -535,7 +535,65 @@ async def get_team_performance(
     claims: dict = Depends(require_tenant_admin_or_manager),
     session: AsyncSession = Depends(get_db_session),
 ):
-    return _ok({"team_average_rating": 4.25, "active_evaluations": 8, "top_performer": "Dev Team"})
+    cid = get_company_id(claims)
+    caller_id = get_user_id(claims)
+    caller_role = normalize_operational_role(claims)
+
+    emp_conds = [
+        Employee.company_id == cid,
+        Employee.is_deleted == False,  # noqa: E712
+    ]
+    if caller_role == "manager":
+        from app.api.v1.manager.approvals import _resolve_manager_team_ids
+        team_ids = await _resolve_manager_team_ids(session, cid, caller_id)
+        if not team_ids:
+            return _ok({
+                "team_average_rating": 0.0,
+                "active_evaluations": 0,
+                "top_performer": None,
+                "team_size": 0,
+            })
+        emp_conds.append(Employee.id.in_(team_ids))
+
+    team_size = int(
+        (await session.execute(select(func.count(Employee.id)).where(*emp_conds))).scalar() or 0
+    )
+
+    rating_expr = func.coalesce(PerformanceReview.reviewer_rating, PerformanceReview.self_rating)
+    avg_stmt = (
+        select(func.avg(rating_expr))
+        .join(Employee, PerformanceReview.employee_id == Employee.id)
+        .where(*emp_conds, rating_expr.isnot(None))
+    )
+    avg_raw = (await session.execute(avg_stmt)).scalar()
+    team_average_rating = round(float(avg_raw), 2) if avg_raw is not None else 0.0
+
+    active_stmt = (
+        select(func.count(PerformanceReview.id))
+        .join(Employee, PerformanceReview.employee_id == Employee.id)
+        .where(
+            *emp_conds,
+            func.upper(PerformanceReview.status).in_(["DRAFT", "SUBMITTED", "IN_PROGRESS", "PENDING"]),
+        )
+    )
+    active_evaluations = int((await session.execute(active_stmt)).scalar() or 0)
+
+    top_stmt = (
+        select(Employee.first_name, Employee.last_name, rating_expr.label("score"))
+        .join(PerformanceReview, PerformanceReview.employee_id == Employee.id)
+        .where(*emp_conds, rating_expr.isnot(None))
+        .order_by(desc("score"), PerformanceReview.updated_at.desc())
+        .limit(1)
+    )
+    top_row = (await session.execute(top_stmt)).first()
+    top_performer = f"{top_row[0]} {top_row[1]}".strip() if top_row else None
+
+    return _ok({
+        "team_average_rating": team_average_rating,
+        "active_evaluations": active_evaluations,
+        "top_performer": top_performer,
+        "team_size": team_size,
+    })
 
 
 @router.get("/history")

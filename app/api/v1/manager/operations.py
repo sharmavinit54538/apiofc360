@@ -6,7 +6,7 @@ import uuid
 from datetime import date, timedelta
 from typing import Annotated, Any, Dict, List, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -29,6 +29,7 @@ from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.models.employee import Employee
 from app.models.leave import LeaveRequest
+from app.models.performance import EmployeePerformanceGoal, PerformanceReview, TrainingAssignment
 from app.models.timesheet import Timesheet
 from app.schemas.auth import APIResponse
 from app.schemas.core_modules.attendance import AttendanceRegularizationActionRequest
@@ -639,4 +640,330 @@ async def reject_manager_timesheet(
         payload=TimesheetApprovalRequest(status="REJECTED", rejection_reason=str(reason)),
         claims=claims,
         db=db,
+    )
+
+
+# ── Manager Performance & Hierarchy ─────────────────────────────────────────
+
+async def _build_manager_performance_data(
+    db: AsyncSession,
+    company_id: uuid.UUID,
+    user_id: uuid.UUID,
+    role: str,
+) -> Dict[str, Any]:
+    employees = await _get_scoped_employees(db, company_id, user_id, role)
+    emp_ids = [e.id for e in employees]
+    if not emp_ids:
+        return {
+            "summary": {
+                "team_size": 0,
+                "team_average_rating": 0.0,
+                "active_evaluations": 0,
+                "completed_evaluations": 0,
+                "goals_total": 0,
+                "goals_achieved": 0,
+                "trainings_total": 0,
+                "trainings_completed": 0,
+                "top_performer": None,
+            },
+            "members": [],
+            "reviews": [],
+            "goals": [],
+            "trainings": [],
+        }
+
+    emp_map = {e.id: e for e in employees}
+
+    reviews = list(
+        (
+            await db.execute(
+                select(PerformanceReview)
+                .where(PerformanceReview.employee_id.in_(emp_ids))
+                .order_by(PerformanceReview.created_at.desc())
+            )
+        ).scalars().all()
+    )
+    goals = list(
+        (
+            await db.execute(
+                select(EmployeePerformanceGoal)
+                .where(EmployeePerformanceGoal.employee_id.in_(emp_ids))
+                .order_by(EmployeePerformanceGoal.due_date.asc())
+            )
+        ).scalars().all()
+    )
+    trainings = list(
+        (
+            await db.execute(
+                select(TrainingAssignment)
+                .options(selectinload(TrainingAssignment.training))
+                .where(TrainingAssignment.employee_id.in_(emp_ids))
+                .order_by(TrainingAssignment.assigned_at.desc())
+            )
+        ).scalars().all()
+    )
+
+    reviews_by_emp: Dict[uuid.UUID, List[PerformanceReview]] = {}
+    for rev in reviews:
+        reviews_by_emp.setdefault(rev.employee_id, []).append(rev)
+
+    goals_by_emp: Dict[uuid.UUID, List[EmployeePerformanceGoal]] = {}
+    for g in goals:
+        goals_by_emp.setdefault(g.employee_id, []).append(g)
+
+    trainings_by_emp: Dict[uuid.UUID, List[TrainingAssignment]] = {}
+    for tr in trainings:
+        trainings_by_emp.setdefault(tr.employee_id, []).append(tr)
+
+    ratings: List[float] = []
+    active_evaluations = 0
+    completed_evaluations = 0
+    top_performer: Optional[str] = None
+    top_score = -1.0
+
+    serialized_reviews: List[Dict[str, Any]] = []
+    for rev in reviews:
+        emp = emp_map.get(rev.employee_id)
+        emp_name = f"{emp.first_name} {emp.last_name}".strip() if emp else "Unknown Employee"
+        score_val = rev.reviewer_rating if rev.reviewer_rating is not None else rev.self_rating
+        score_num = float(score_val) if score_val is not None else None
+        if score_num is not None:
+            ratings.append(score_num)
+            if score_num > top_score:
+                top_score = score_num
+                top_performer = emp_name
+        st_upper = (rev.status or "").upper()
+        if st_upper == "COMPLETED":
+            completed_evaluations += 1
+        elif st_upper in {"DRAFT", "SUBMITTED", "IN_PROGRESS", "PENDING"}:
+            active_evaluations += 1
+
+        serialized_reviews.append({
+            "id": str(rev.id),
+            "cycle_id": str(rev.cycle_id),
+            "employee_id": str(rev.employee_id),
+            "employee_name": emp_name,
+            "self_rating": float(rev.self_rating) if rev.self_rating is not None else None,
+            "reviewer_rating": float(rev.reviewer_rating) if rev.reviewer_rating is not None else None,
+            "ai_overall_score": float(rev.ai_overall_score) if rev.ai_overall_score is not None else None,
+            "promotion_recommendation": bool(rev.promotion_recommendation),
+            "status": rev.status,
+            "created_at": rev.created_at.isoformat() if rev.created_at else None,
+        })
+
+    serialized_goals = []
+    for g in goals:
+        emp = emp_map.get(g.employee_id)
+        emp_name = f"{emp.first_name} {emp.last_name}".strip() if emp else "Unknown Employee"
+        serialized_goals.append({
+            "id": str(g.id),
+            "employee_id": str(g.employee_id),
+            "employee_name": emp_name,
+            "title": g.title,
+            "description": g.description,
+            "target_value": g.target_value,
+            "current_value": g.current_value,
+            "due_date": g.due_date.isoformat() if g.due_date else None,
+            "status": g.status,
+        })
+
+    serialized_trainings = []
+    for tr in trainings:
+        emp = emp_map.get(tr.employee_id)
+        emp_name = f"{emp.first_name} {emp.last_name}".strip() if emp else "Unknown Employee"
+        serialized_trainings.append({
+            "id": str(tr.id),
+            "employee_id": str(tr.employee_id),
+            "employee_name": emp_name,
+            "training_id": str(tr.training_id),
+            "course_title": tr.training.title if getattr(tr, "training", None) else None,
+            "due_date": tr.due_date.isoformat() if tr.due_date else None,
+            "priority": tr.priority,
+            "status": tr.status,
+            "progress": tr.progress,
+        })
+
+    members: List[Dict[str, Any]] = []
+    for emp in employees:
+        emp_revs = reviews_by_emp.get(emp.id, [])
+        emp_goals = goals_by_emp.get(emp.id, [])
+        emp_trains = trainings_by_emp.get(emp.id, [])
+        latest_rev = emp_revs[0] if emp_revs else None
+        latest_rating = None
+        if latest_rev is not None:
+            raw_r = latest_rev.reviewer_rating if latest_rev.reviewer_rating is not None else latest_rev.self_rating
+            latest_rating = float(raw_r) if raw_r is not None else None
+        members.append({
+            "employee_id": str(emp.id),
+            "employee_code": emp.employee_id,
+            "name": f"{emp.first_name} {emp.last_name}".strip(),
+            "department": emp.department,
+            "designation": emp.designation,
+            "latest_rating": latest_rating,
+            "review_status": latest_rev.status if latest_rev else "NOT_STARTED",
+            "goals_total": len(emp_goals),
+            "goals_achieved": sum(1 for g in emp_goals if (g.status or "").upper() == "ACHIEVED"),
+            "trainings_total": len(emp_trains),
+            "trainings_completed": sum(1 for t in emp_trains if (t.status or "").lower() == "completed"),
+        })
+
+    team_avg = round(sum(ratings) / len(ratings), 2) if ratings else 0.0
+    return {
+        "summary": {
+            "team_size": len(employees),
+            "team_average_rating": team_avg,
+            "active_evaluations": active_evaluations,
+            "completed_evaluations": completed_evaluations,
+            "goals_total": len(goals),
+            "goals_achieved": sum(1 for g in goals if (g.status or "").upper() == "ACHIEVED"),
+            "trainings_total": len(trainings),
+            "trainings_completed": sum(1 for t in trainings if (t.status or "").lower() == "completed"),
+            "top_performer": top_performer,
+        },
+        "members": members,
+        "reviews": serialized_reviews,
+        "goals": serialized_goals,
+        "trainings": serialized_trainings,
+    }
+
+
+@router.get(
+    "/performance",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="Get manager team performance summary, reviews, goals, and training",
+)
+async def get_manager_performance(
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    company_id = _resolve_company_id(claims)
+    role = _require_manager_or_admin(claims)
+    user_id = _user_uuid(claims)
+    data = await _build_manager_performance_data(db, company_id, user_id, role)
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Manager team performance retrieved successfully.",
+        data=data,
+    )
+
+
+@router.get(
+    "/performance/export",
+    summary="Export manager team performance as CSV",
+)
+async def export_manager_performance(
+    export_format: str = Query("csv", alias="format", pattern="^(csv|excel|xlsx)$"),
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> Response:
+    import csv
+    import io
+
+    company_id = _resolve_company_id(claims)
+    role = _require_manager_or_admin(claims)
+    user_id = _user_uuid(claims)
+    data = await _build_manager_performance_data(db, company_id, user_id, role)
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "Employee Code",
+        "Employee Name",
+        "Department",
+        "Designation",
+        "Latest Rating",
+        "Review Status",
+        "Goals Total",
+        "Goals Achieved",
+        "Trainings Total",
+        "Trainings Completed",
+    ])
+    for m in data["members"]:
+        writer.writerow([
+            m.get("employee_code") or "",
+            m.get("name") or "",
+            m.get("department") or "",
+            m.get("designation") or "",
+            m.get("latest_rating") if m.get("latest_rating") is not None else "",
+            m.get("review_status") or "",
+            m.get("goals_total", 0),
+            m.get("goals_achieved", 0),
+            m.get("trainings_total", 0),
+            m.get("trainings_completed", 0),
+        ])
+
+    filename = f"manager_team_performance_{date.today().isoformat()}.csv"
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Type": "text/csv; charset=utf-8",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get(
+    "/hierarchy",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="Get manager team reporting hierarchy",
+)
+async def get_manager_hierarchy(
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    company_id = _resolve_company_id(claims)
+    role = _require_manager_or_admin(claims)
+    user_id = _user_uuid(claims)
+
+    mgr_emp = (
+        await db.execute(
+            select(Employee).where(
+                Employee.user_id == user_id,
+                Employee.company_id == company_id,
+                Employee.is_deleted == False,  # noqa: E712
+            )
+        )
+    ).scalar_one_or_none()
+
+    employees = await _get_scoped_employees(db, company_id, user_id, role)
+    nodes = [
+        {
+            "id": str(e.id),
+            "employee_id": e.employee_id,
+            "name": f"{e.first_name} {e.last_name}".strip(),
+            "department": e.department,
+            "designation": e.designation,
+            "email": e.company_email or e.personal_email,
+            "status": e.status,
+            "reporting_manager_id": str(e.reporting_manager_id) if e.reporting_manager_id else None,
+            "manager_id": str(e.manager_id) if e.manager_id else None,
+        }
+        for e in employees
+    ]
+
+    root = None
+    if mgr_emp is not None:
+        root = {
+            "id": str(mgr_emp.id),
+            "employee_id": mgr_emp.employee_id,
+            "name": f"{mgr_emp.first_name} {mgr_emp.last_name}".strip(),
+            "department": mgr_emp.department,
+            "designation": mgr_emp.designation,
+            "email": mgr_emp.company_email or mgr_emp.personal_email,
+            "status": mgr_emp.status,
+            "direct_reports": nodes,
+        }
+
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Manager team hierarchy retrieved successfully.",
+        data={
+            "root": root,
+            "nodes": nodes,
+            "total": len(nodes),
+        },
     )

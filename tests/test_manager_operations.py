@@ -36,6 +36,9 @@ def test_manager_operation_routes_registered():
     assert "/api/v1/manager/timesheets/{timesheet_id}/review" in routes
     assert "/api/v1/manager/timesheets/{timesheet_id}/approve" in routes
     assert "/api/v1/manager/timesheets/{timesheet_id}/reject" in routes
+    assert "/api/v1/manager/performance" in routes
+    assert "/api/v1/manager/performance/export" in routes
+    assert "/api/v1/manager/hierarchy" in routes
 
 
 def test_manager_shifts_schedule_returns_team_schedule():
@@ -409,5 +412,111 @@ def test_manager_timesheets_list_approve_reject_and_pending_tab():
             assert pend_resp.status_code == 200, pend_resp.text
             assert pend_resp.json()["data"]["counts"]["timesheets"] == 1
             assert pend_resp.json()["data"]["timesheets"][0]["employee_name"] == "Ruble Thakur"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_manager_performance_and_export_and_hierarchy():
+    company_id = uuid.uuid4()
+    mgr_user_id = uuid.uuid4()
+    ruble = SimpleNamespace(
+        id=uuid.uuid4(),
+        employee_id="EMP801",
+        first_name="Ruble",
+        last_name="Thakur",
+        department="QA",
+        designation="QA Engineer",
+        company_email="ruble@ofc360.com",
+        personal_email="ruble@gmail.com",
+        status="ACTIVE",
+        reporting_manager_id=uuid.uuid4(),
+        manager_id=None,
+    )
+    mgr_emp = SimpleNamespace(
+        id=ruble.reporting_manager_id,
+        employee_id="MGR100",
+        first_name="QA",
+        last_name="Manager",
+        department="QA",
+        designation="QA Manager",
+        company_email="qa.manager@ofc360.com",
+        personal_email=None,
+        status="ACTIVE",
+    )
+
+    mock_db = AsyncMock()
+    res_empty = MagicMock()
+    res_empty.scalars.return_value.all.return_value = []
+    res_mgr = MagicMock()
+    res_mgr.scalar_one_or_none.return_value = mgr_emp
+    # 3 queries in _build_manager_performance_data (reviews, goals, trainings) x 2 + 1 in /hierarchy
+    mock_db.execute = AsyncMock(side_effect=[res_empty, res_empty, res_empty, res_empty, res_empty, res_empty, res_mgr])
+
+    app.dependency_overrides[get_db_session] = lambda: mock_db
+    app.dependency_overrides[get_current_user_claims] = lambda: {
+        "sub": str(mgr_user_id),
+        "company_id": str(company_id),
+        "role": RoleEnum.MANAGER.value,
+    }
+
+    try:
+        with patch("app.api.v1.manager.operations._get_scoped_employees", new=AsyncMock(return_value=[ruble])):
+            client = TestClient(app)
+
+            perf_resp = client.get("/api/v1/manager/performance")
+            assert perf_resp.status_code == 200, perf_resp.text
+            pdata = perf_resp.json()["data"]
+            assert pdata["summary"]["team_size"] == 1
+            assert pdata["summary"]["team_average_rating"] == 0.0
+            assert pdata["summary"]["top_performer"] is None
+            assert pdata["members"][0]["name"] == "Ruble Thakur"
+
+            exp_resp = client.get("/api/v1/manager/performance/export")
+            assert exp_resp.status_code == 200, exp_resp.text
+            assert "text/csv" in exp_resp.headers["content-type"]
+            assert "Ruble Thakur" in exp_resp.text
+
+            hier_resp = client.get("/api/v1/manager/hierarchy")
+            assert hier_resp.status_code == 200, hier_resp.text
+            hdata = hier_resp.json()["data"]
+            assert hdata["total"] == 1
+            assert hdata["root"]["name"] == "QA Manager"
+            assert hdata["nodes"][0]["name"] == "Ruble Thakur"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_performance_team_computes_real_zero_metrics_when_no_reviews():
+    company_id = uuid.uuid4()
+    mgr_user_id = uuid.uuid4()
+
+    mock_db = AsyncMock()
+    res_size = MagicMock()
+    res_size.scalar.return_value = 1
+    res_avg = MagicMock()
+    res_avg.scalar.return_value = None
+    res_active = MagicMock()
+    res_active.scalar.return_value = 0
+    res_top = MagicMock()
+    res_top.first.return_value = None
+    mock_db.execute = AsyncMock(side_effect=[res_size, res_avg, res_active, res_top])
+
+    app.dependency_overrides[get_db_session] = lambda: mock_db
+    app.dependency_overrides[get_current_user_claims] = lambda: {
+        "sub": str(mgr_user_id),
+        "company_id": str(company_id),
+        "role": RoleEnum.MANAGER.value,
+    }
+
+    try:
+        with patch("app.api.v1.manager.approvals._resolve_manager_team_ids", new=AsyncMock(return_value={uuid.uuid4()})):
+            client = TestClient(app)
+            resp = client.get("/api/v1/performance/team")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        assert data["team_average_rating"] == 0.0
+        assert data["active_evaluations"] == 0
+        assert data["top_performer"] is None
+        assert data["team_size"] == 1
     finally:
         app.dependency_overrides.clear()
