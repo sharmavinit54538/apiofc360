@@ -110,6 +110,7 @@ class AnalyticsReportsService:
         ctx: AnalyticsContext,
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
+        department: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         assert_can_view_payroll_cost(ctx)
         validate_date_range(start_date, end_date)
@@ -117,6 +118,7 @@ class AnalyticsReportsService:
             company_id=ctx.company_id,
             start_date=start_date,
             end_date=end_date,
+            department=department,
         )
 
     async def get_compliance_analytics(
@@ -124,6 +126,7 @@ class AnalyticsReportsService:
         ctx: AnalyticsContext,
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
+        department: Optional[str] = None,
     ) -> Dict[str, Any]:
         validate_date_range(start_date, end_date)
         return await self.repo.get_compliance_analytics(
@@ -131,6 +134,7 @@ class AnalyticsReportsService:
             allowed_employee_ids=ctx.allowed_employee_ids,
             start_date=start_date,
             end_date=end_date,
+            department=department,
         )
 
     async def get_report_stats(self, ctx: AnalyticsContext) -> Dict[str, Any]:
@@ -249,13 +253,13 @@ class AnalyticsReportsService:
 
         elif clean_ds in ["payroll", "payroll-cost", "payroll_cost"]:
             assert_can_view_payroll_cost(ctx)
-            data = await self.get_payroll_cost_analytics(ctx, start_date, end_date)
+            data = await self.get_payroll_cost_analytics(ctx, start_date, end_date, department)
             writer.writerow(["Period", "Total Gross", "Total Net", "Employees Count"])
             for row in data:
                 writer.writerow([row.get("period"), row.get("total_gross"), row.get("total_net"), row.get("total_employees")])
 
         elif clean_ds in ["compliance"]:
-            data = await self.get_compliance_analytics(ctx, start_date, end_date)
+            data = await self.get_compliance_analytics(ctx, start_date, end_date, department)
             writer.writerow(["Compliance Metric", "Value"])
             writer.writerow(["Total Obligations", data.get("total", 0)])
             writer.writerow(["Compliant Count", data.get("compliant", 0)])
@@ -271,3 +275,29 @@ class AnalyticsReportsService:
             )
 
         return output.getvalue()
+
+    async def export_dataset_pdf(
+        self,
+        ctx: AnalyticsContext,
+        dataset: str,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        department: Optional[str] = None,
+        status_filter: Optional[str] = None,
+    ) -> bytes:
+        """Export analytics dataset as a compact PDF report."""
+        csv_text = await self.export_dataset_csv(
+            ctx,
+            dataset=dataset,
+            start_date=start_date,
+            end_date=end_date,
+            department=department,
+            status_filter=status_filter,
+        )
+        from app.services.document_service import DocumentService
+        lines = [line.replace(",", "  |  ") for line in csv_text.splitlines() if line.strip()]
+        header_meta = f"Dataset: {dataset}  |  Department: {department or 'All'}"
+        if start_date or end_date:
+            header_meta += f"  |  Range: {start_date or '...'} to {end_date or '...'}"
+        content = header_meta + "\n\n" + "\n".join(lines)
+        return DocumentService._render_text_to_pdf(f"Analytics Report - {dataset.title()}", content)

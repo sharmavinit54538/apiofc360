@@ -14,10 +14,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.core_modules import ComplianceRecord
 from app.models.employee import Employee
 from app.models.exit import EmployeeExit
-from app.models.payroll import PayrollRun
+from app.models.payroll import PayrollRun, Payslip
 from app.models.report import Report
 
 logger = logging.getLogger(__name__)
+
+
+def _apply_department_filter(stmt: Any, department: Optional[str]) -> Any:
+    """Filter an Employee-joined or Employee-targeted statement by department name or UUID."""
+    if not department:
+        return stmt
+    clean = department.strip()
+    if not clean or clean.lower() == "all":
+        return stmt
+    try:
+        dept_uuid = uuid.UUID(clean)
+        return stmt.where(
+            or_(
+                Employee.department_id == dept_uuid,
+                func.lower(func.trim(Employee.department)) == clean.lower(),
+            )
+        )
+    except ValueError:
+        return stmt.where(func.lower(func.trim(Employee.department)) == clean.lower())
 
 
 class AnalyticsReportsRepository:
@@ -47,8 +66,7 @@ class AnalyticsReportsRepository:
             if not allowed_employee_ids:
                 return []
             stmt = stmt.where(Employee.id.in_(allowed_employee_ids))
-        if department:
-            stmt = stmt.where(Employee.department == department)
+        stmt = _apply_department_filter(stmt, department)
         if status_filter and status_filter.lower() != "all":
             stmt = stmt.where(Employee.status == status_filter)
 
@@ -101,8 +119,7 @@ class AnalyticsReportsRepository:
             if not allowed_employee_ids:
                 return []
             stmt = stmt.where(Employee.id.in_(allowed_employee_ids))
-        if department:
-            stmt = stmt.where(Employee.department == department)
+        stmt = _apply_department_filter(stmt, department)
         if status_filter and status_filter.lower() != "all":
             stmt = stmt.where(Employee.status == status_filter)
         if start_date:
@@ -141,8 +158,7 @@ class AnalyticsReportsRepository:
             if not allowed_employee_ids:
                 return []
             stmt = stmt.where(Employee.id.in_(allowed_employee_ids))
-        if department:
-            stmt = stmt.where(Employee.department == department)
+        stmt = _apply_department_filter(stmt, department)
         if status_filter and status_filter.lower() != "all":
             stmt = stmt.where(Employee.status == status_filter)
         if start_date:
@@ -192,8 +208,7 @@ class AnalyticsReportsRepository:
             if not allowed_employee_ids:
                 return []
             headcount_stmt = headcount_stmt.where(Employee.id.in_(allowed_employee_ids))
-        if department:
-            headcount_stmt = headcount_stmt.where(Employee.department == department)
+        headcount_stmt = _apply_department_filter(headcount_stmt, department)
 
         base_headcount = (await self.session.execute(headcount_stmt)).scalar() or 0
 
@@ -206,6 +221,9 @@ class AnalyticsReportsRepository:
             EmployeeExit.is_deleted == False,
             EmployeeExit.last_working_date.isnot(None),
         )
+        if department and department.strip() and department.strip().lower() != "all":
+            exit_stmt = exit_stmt.join(Employee, EmployeeExit.employee_id == Employee.id)
+            exit_stmt = _apply_department_filter(exit_stmt, department)
         if allowed_employee_ids is not None:
             exit_stmt = exit_stmt.where(EmployeeExit.employee_id.in_(allowed_employee_ids))
         if start_date:
@@ -249,55 +267,110 @@ class AnalyticsReportsRepository:
         company_id: uuid.UUID,
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
+        department: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Compute monthly payroll cost totals."""
-        run_stmt = (
-            select(
-                PayrollRun.period_year,
-                PayrollRun.period_month,
-                func.sum(PayrollRun.total_gross),
-                func.sum(PayrollRun.total_net),
-                func.sum(PayrollRun.total_employees),
-            )
-            .where(
-                PayrollRun.company_id == company_id,
-                PayrollRun.status.notin_(["VOID", "FAILED", "CANCELLED", "REJECTED"]),
-            )
-            .group_by(PayrollRun.period_year, PayrollRun.period_month)
-            .order_by(PayrollRun.period_year.asc(), PayrollRun.period_month.asc())
-        )
-        if start_date:
-            run_stmt = run_stmt.where(
-                or_(
-                    PayrollRun.period_year > start_date.year,
-                    and_(
-                        PayrollRun.period_year == start_date.year,
-                        PayrollRun.period_month >= start_date.month,
-                    ),
-                )
-            )
-        if end_date:
-            run_stmt = run_stmt.where(
-                or_(
-                    PayrollRun.period_year < end_date.year,
-                    and_(
-                        PayrollRun.period_year == end_date.year,
-                        PayrollRun.period_month <= end_date.month,
-                    ),
-                )
-            )
+        """Compute monthly payroll cost totals, optionally filtered by department."""
+        has_dept = bool(department and department.strip() and department.strip().lower() != "all")
 
-        runs = (await self.session.execute(run_stmt)).all()
-        if runs:
-            return [
-                {
-                    "period": f"{r[0]}-{r[1]:02d}",
-                    "total_gross": float(r[2] or 0),
-                    "total_net": float(r[3] or 0),
-                    "total_employees": int(r[4] or 0),
-                }
-                for r in runs
-            ]
+        if has_dept:
+            slip_stmt = (
+                select(
+                    PayrollRun.period_year,
+                    PayrollRun.period_month,
+                    func.sum(Payslip.gross_earnings),
+                    func.sum(Payslip.net_pay),
+                    func.count(distinct(Payslip.employee_id)),
+                )
+                .join(PayrollRun, Payslip.payroll_run_id == PayrollRun.id)
+                .join(Employee, Payslip.employee_id == Employee.id)
+                .where(
+                    PayrollRun.company_id == company_id,
+                    PayrollRun.status.notin_(["VOID", "FAILED", "CANCELLED", "REJECTED"]),
+                    Employee.is_deleted == False,
+                )
+                .group_by(PayrollRun.period_year, PayrollRun.period_month)
+                .order_by(PayrollRun.period_year.asc(), PayrollRun.period_month.asc())
+            )
+            slip_stmt = _apply_department_filter(slip_stmt, department)
+            if start_date:
+                slip_stmt = slip_stmt.where(
+                    or_(
+                        PayrollRun.period_year > start_date.year,
+                        and_(
+                            PayrollRun.period_year == start_date.year,
+                            PayrollRun.period_month >= start_date.month,
+                        ),
+                    )
+                )
+            if end_date:
+                slip_stmt = slip_stmt.where(
+                    or_(
+                        PayrollRun.period_year < end_date.year,
+                        and_(
+                            PayrollRun.period_year == end_date.year,
+                            PayrollRun.period_month <= end_date.month,
+                        ),
+                    )
+                )
+            runs = (await self.session.execute(slip_stmt)).all()
+            if runs:
+                return [
+                    {
+                        "period": f"{r[0]}-{r[1]:02d}",
+                        "total_gross": float(r[2] or 0),
+                        "total_net": float(r[3] or 0),
+                        "total_employees": int(r[4] or 0),
+                    }
+                    for r in runs
+                ]
+        else:
+            run_stmt = (
+                select(
+                    PayrollRun.period_year,
+                    PayrollRun.period_month,
+                    func.sum(PayrollRun.total_gross),
+                    func.sum(PayrollRun.total_net),
+                    func.sum(PayrollRun.total_employees),
+                )
+                .where(
+                    PayrollRun.company_id == company_id,
+                    PayrollRun.status.notin_(["VOID", "FAILED", "CANCELLED", "REJECTED"]),
+                )
+                .group_by(PayrollRun.period_year, PayrollRun.period_month)
+                .order_by(PayrollRun.period_year.asc(), PayrollRun.period_month.asc())
+            )
+            if start_date:
+                run_stmt = run_stmt.where(
+                    or_(
+                        PayrollRun.period_year > start_date.year,
+                        and_(
+                            PayrollRun.period_year == start_date.year,
+                            PayrollRun.period_month >= start_date.month,
+                        ),
+                    )
+                )
+            if end_date:
+                run_stmt = run_stmt.where(
+                    or_(
+                        PayrollRun.period_year < end_date.year,
+                        and_(
+                            PayrollRun.period_year == end_date.year,
+                            PayrollRun.period_month <= end_date.month,
+                        ),
+                    )
+                )
+
+            runs = (await self.session.execute(run_stmt)).all()
+            if runs:
+                return [
+                    {
+                        "period": f"{r[0]}-{r[1]:02d}",
+                        "total_gross": float(r[2] or 0),
+                        "total_net": float(r[3] or 0),
+                        "total_employees": int(r[4] or 0),
+                    }
+                    for r in runs
+                ]
 
         # Fallback to employee base salary pool if no finalized PayrollRuns exist
         emp_stmt = select(
@@ -308,6 +381,7 @@ class AnalyticsReportsRepository:
             Employee.is_deleted == False,
             Employee.status == "ACTIVE",
         )
+        emp_stmt = _apply_department_filter(emp_stmt, department)
         emp_res = (await self.session.execute(emp_stmt)).one_or_none()
         total_sal = float(emp_res[0] or 0) if emp_res else 0.0
         emp_cnt = int(emp_res[1] or 0) if emp_res else 0
@@ -331,6 +405,7 @@ class AnalyticsReportsRepository:
         allowed_employee_ids: Optional[List[uuid.UUID]] = None,
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
+        department: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Compute counts and distribution of compliance obligations."""
         stmt = select(
@@ -340,6 +415,9 @@ class AnalyticsReportsRepository:
         ).where(
             ComplianceRecord.company_id == company_id,
         )
+        if department and department.strip() and department.strip().lower() != "all":
+            stmt = stmt.join(Employee, ComplianceRecord.employee_id == Employee.id)
+            stmt = _apply_department_filter(stmt, department)
         if allowed_employee_ids is not None:
             if not allowed_employee_ids:
                 return {"total": 0, "compliant": 0, "pending": 0, "overdue": 0, "by_type": []}

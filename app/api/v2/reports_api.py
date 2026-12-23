@@ -231,6 +231,13 @@ async def delete_report(
 
 # ---------------- Dynamic Analytics Aggregates ----------------
 
+def _resolve_department(department: Optional[str], department_id: Optional[str]) -> Optional[str]:
+    val = (department or department_id or "").strip()
+    if not val or val.lower() == "all":
+        return None
+    return val
+
+
 @router.api_route(
     "/analytics/headcount",
     methods=["GET", "HEAD"],
@@ -243,14 +250,15 @@ async def get_headcount_analytics(
     service: Annotated[AnalyticsReportsService, Depends(get_analytics_service)],
     start_date: Optional[date] = Query(None, description="Start date filter (YYYY-MM-DD)"),
     end_date: Optional[date] = Query(None, description="End date filter (YYYY-MM-DD)"),
-    department: Optional[str] = Query(None, alias="department_id", description="Department filter"),
+    department: Optional[str] = Query(None, description="Department filter"),
+    department_id: Optional[str] = Query(None, description="Department ID/name alias"),
     status_filter: Optional[str] = Query(None, alias="status", description="Employee status filter"),
 ) -> APIResponse[List[HeadcountAnalyticsItem]]:
     data = await service.get_headcount_analytics(
         ctx,
         start_date=start_date,
         end_date=end_date,
-        department=department,
+        department=_resolve_department(department, department_id),
         status_filter=status_filter,
     )
     return APIResponse[List[HeadcountAnalyticsItem]](
@@ -272,14 +280,15 @@ async def get_department_analytics(
     service: Annotated[AnalyticsReportsService, Depends(get_analytics_service)],
     start_date: Optional[date] = Query(None, description="Start date filter"),
     end_date: Optional[date] = Query(None, description="End date filter"),
-    department: Optional[str] = Query(None, alias="department_id", description="Department filter"),
+    department: Optional[str] = Query(None, description="Department filter"),
+    department_id: Optional[str] = Query(None, description="Department ID/name alias"),
     status_filter: Optional[str] = Query(None, alias="status", description="Employee status filter"),
 ) -> APIResponse[List[DepartmentAnalyticsItem]]:
     data = await service.get_department_analytics(
         ctx,
         start_date=start_date,
         end_date=end_date,
-        department=department,
+        department=_resolve_department(department, department_id),
         status_filter=status_filter,
     )
     return APIResponse[List[DepartmentAnalyticsItem]](
@@ -301,14 +310,15 @@ async def get_tenure_analytics(
     service: Annotated[AnalyticsReportsService, Depends(get_analytics_service)],
     start_date: Optional[date] = Query(None, description="Start date filter"),
     end_date: Optional[date] = Query(None, description="End date filter"),
-    department: Optional[str] = Query(None, alias="department_id", description="Department filter"),
+    department: Optional[str] = Query(None, description="Department filter"),
+    department_id: Optional[str] = Query(None, description="Department ID/name alias"),
     status_filter: Optional[str] = Query(None, alias="status", description="Employee status filter"),
 ) -> APIResponse[List[TenureAnalyticsItem]]:
     data = await service.get_tenure_analytics(
         ctx,
         start_date=start_date,
         end_date=end_date,
-        department=department,
+        department=_resolve_department(department, department_id),
         status_filter=status_filter,
     )
     return APIResponse[List[TenureAnalyticsItem]](
@@ -330,13 +340,14 @@ async def get_turnover_analytics(
     service: Annotated[AnalyticsReportsService, Depends(get_analytics_service)],
     start_date: Optional[date] = Query(None, description="Start date filter"),
     end_date: Optional[date] = Query(None, description="End date filter"),
-    department: Optional[str] = Query(None, alias="department_id", description="Department filter"),
+    department: Optional[str] = Query(None, description="Department filter"),
+    department_id: Optional[str] = Query(None, description="Department ID/name alias"),
 ) -> APIResponse[List[TurnoverAnalyticsItem]]:
     data = await service.get_turnover_analytics(
         ctx,
         start_date=start_date,
         end_date=end_date,
-        department=department,
+        department=_resolve_department(department, department_id),
     )
     return APIResponse[List[TurnoverAnalyticsItem]](
         success=True,
@@ -357,11 +368,14 @@ async def get_payroll_cost_analytics(
     service: Annotated[AnalyticsReportsService, Depends(get_analytics_service)],
     start_date: Optional[date] = Query(None, description="Start date filter"),
     end_date: Optional[date] = Query(None, description="End date filter"),
+    department: Optional[str] = Query(None, description="Department filter"),
+    department_id: Optional[str] = Query(None, description="Department ID/name alias"),
 ) -> APIResponse[List[PayrollCostAnalyticsItem]]:
     data = await service.get_payroll_cost_analytics(
         ctx,
         start_date=start_date,
         end_date=end_date,
+        department=_resolve_department(department, department_id),
     )
     return APIResponse[List[PayrollCostAnalyticsItem]](
         success=True,
@@ -382,11 +396,14 @@ async def get_compliance_analytics(
     service: Annotated[AnalyticsReportsService, Depends(get_analytics_service)],
     start_date: Optional[date] = Query(None, description="Start date filter"),
     end_date: Optional[date] = Query(None, description="End date filter"),
+    department: Optional[str] = Query(None, description="Department filter"),
+    department_id: Optional[str] = Query(None, description="Department ID/name alias"),
 ) -> APIResponse[ComplianceAnalyticsResponse]:
     data = await service.get_compliance_analytics(
         ctx,
         start_date=start_date,
         end_date=end_date,
+        department=_resolve_department(department, department_id),
     )
     return APIResponse[ComplianceAnalyticsResponse](
         success=True,
@@ -395,33 +412,73 @@ async def get_compliance_analytics(
     )
 
 
-# ---------------- CSV Export Engine ----------------
+# ---------------- CSV / PDF Export Engine ----------------
 
 @router.get(
+    "/analytics/export",
+    summary="Export analytics dataset as CSV or PDF (supports ?probe=1 capability check)",
+)
+@router.get(
     "/export",
-    summary="Export analytics dataset as CSV",
+    summary="Export analytics dataset as CSV or PDF",
 )
 async def export_analytics_dataset(
     ctx: Annotated[AnalyticsContext, Depends(require_analytics_access)],
     service: Annotated[AnalyticsReportsService, Depends(get_analytics_service)],
-    dataset: str = Query(
-        "headcount",
+    dataset: Optional[str] = Query(
+        None,
         description="Dataset to export: headcount | department | tenure | turnover | payroll-cost | compliance",
     ),
+    report_type: Optional[str] = Query(None, alias="type", description="Alias for dataset"),
+    file_format: str = Query("csv", alias="format", description="Export format: csv | pdf"),
+    probe: Optional[str] = Query(None, description="Capability check (?probe=1)"),
     start_date: Optional[date] = Query(None, description="Start date filter"),
     end_date: Optional[date] = Query(None, description="End date filter"),
-    department: Optional[str] = Query(None, alias="department_id", description="Department filter"),
+    department: Optional[str] = Query(None, description="Department filter"),
+    department_id: Optional[str] = Query(None, description="Department ID/name alias"),
     status_filter: Optional[str] = Query(None, alias="status", description="Status filter"),
-) -> Response:
+) -> Any:
+    if probe and probe.strip().lower() in {"1", "true", "yes"}:
+        return APIResponse[Dict[str, Any]](
+            success=True,
+            message="Analytics export capability available.",
+            data={
+                "available": True,
+                "formats": ["csv", "pdf"],
+                "datasets": ["headcount", "department", "tenure", "turnover", "payroll-cost", "compliance"],
+            },
+        )
+
+    resolved_dataset = (dataset or report_type or "headcount").strip()
+    resolved_dept = _resolve_department(department, department_id)
+    clean_ds = resolved_dataset.lower().replace("-", "_")
+    fmt = (file_format or "csv").strip().lower()
+
+    if fmt == "pdf":
+        pdf_bytes = await service.export_dataset_pdf(
+            ctx,
+            dataset=resolved_dataset,
+            start_date=start_date,
+            end_date=end_date,
+            department=resolved_dept,
+            status_filter=status_filter,
+        )
+        filename = f"report_{clean_ds}_{date.today().isoformat()}.pdf"
+        headers = {
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Type": "application/pdf",
+            "X-Content-Type-Options": "nosniff",
+        }
+        return Response(content=pdf_bytes, media_type="application/pdf", headers=headers)
+
     csv_content = await service.export_dataset_csv(
         ctx,
-        dataset=dataset,
+        dataset=resolved_dataset,
         start_date=start_date,
         end_date=end_date,
-        department=department,
+        department=resolved_dept,
         status_filter=status_filter,
     )
-    clean_ds = dataset.lower().replace("-", "_")
     filename = f"report_{clean_ds}_{date.today().isoformat()}.csv"
     headers = {
         "Content-Disposition": f'attachment; filename="{filename}"',
