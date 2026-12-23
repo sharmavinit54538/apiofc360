@@ -189,12 +189,18 @@ def _serialize_shift_version(ver: ShiftVersion) -> dict[str, Any]:
     }
 
 
-def _serialize_change_request_model(r: Any) -> dict[str, Any]:
+def _serialize_change_request_model(
+    r: Any,
+    shifts_map: Optional[dict[uuid.UUID, str]] = None,
+) -> dict[str, Any]:
+    s_map = shifts_map or {}
     return {
         "id": str(r.id),
         "employee_id": str(r.employee_id),
         "current_shift_id": str(r.current_shift_id) if r.current_shift_id else None,
+        "current_shift_name": s_map.get(r.current_shift_id) if r.current_shift_id else None,
         "requested_shift_id": str(r.requested_shift_id),
+        "requested_shift_name": s_map.get(r.requested_shift_id),
         "effective_date": r.effective_date.isoformat(),
         "end_date": r.end_date.isoformat() if getattr(r, "end_date", None) else None,
         "reason": r.reason,
@@ -203,6 +209,18 @@ def _serialize_change_request_model(r: Any) -> dict[str, Any]:
         "reviewed_at": r.reviewed_at.isoformat() if r.reviewed_at else None,
         "review_note": r.review_note,
     }
+
+
+async def _load_shift_names_for_request(
+    db: AsyncSession, company_id: uuid.UUID, r: Any
+) -> dict[uuid.UUID, str]:
+    ids = {r.requested_shift_id}
+    if r.current_shift_id:
+        ids.add(r.current_shift_id)
+    rows = (
+        await db.execute(select(Shift.id, Shift.name).where(Shift.company_id == company_id, Shift.id.in_(ids)))
+    ).all()
+    return {row[0]: row[1] for row in rows}
 
 
 # Static & literal routes MUST come before /{shift_id} to avoid path capture
@@ -406,10 +424,11 @@ async def approve_shift_change_request(
         note=payload.note if payload else None,
         reviewer_role=_get_role(claims),
     )
+    s_map = await _load_shift_names_for_request(db, company_id, req)
     return APIResponse[dict](
         success=True,
         message="Shift change request approved.",
-        data=_serialize_change_request_model(req),
+        data=_serialize_change_request_model(req, s_map),
         errors=None,
     )
 
@@ -436,10 +455,11 @@ async def reject_shift_change_request(
         note=payload.note,
         reviewer_role=_get_role(claims),
     )
+    s_map = await _load_shift_names_for_request(db, company_id, req)
     return APIResponse[dict](
         success=True,
         message="Shift change request rejected.",
-        data=_serialize_change_request_model(req),
+        data=_serialize_change_request_model(req, s_map),
         errors=None,
     )
 

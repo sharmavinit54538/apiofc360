@@ -264,22 +264,6 @@ class ShiftManagementService:
                 "split_shift_allowed": bool(split_shift_allowed),
             },
         )
-        record_roster_audit(
-            self.db,
-            company_id=company_id,
-            actor_id=updated_by,
-            entity_type="shift",
-            entity_id=str(shift.id),
-            action="SHIFT_UPDATED",
-            new_values={
-                "version": shift.version,
-                "effective_from": eff_from.isoformat(),
-                "start_time": new_start.strftime("%H:%M"),
-                "end_time": new_end.strftime("%H:%M"),
-                "night_premium_percent": str(new_premium),
-            },
-            reason=change_reason,
-        )
         try:
             await self.db.commit()
         except IntegrityError as exc:

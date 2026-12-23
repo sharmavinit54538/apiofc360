@@ -290,6 +290,16 @@ async def get_pending_manager_approvals(
             .order_by(ShiftChangeRequest.created_at.desc())
         )
         shift_changes = (await db.execute(sc_stmt)).all()
+        sc_shift_ids = {sc.requested_shift_id for sc, _ in shift_changes} | {
+            sc.current_shift_id for sc, _ in shift_changes if sc.current_shift_id
+        }
+        sc_shifts_map: Dict[uuid.UUID, str] = {}
+        if sc_shift_ids:
+            from app.models.shift import Shift
+            s_rows = (
+                await db.execute(select(Shift.id, Shift.name).where(Shift.company_id == company_id, Shift.id.in_(sc_shift_ids)))
+            ).all()
+            sc_shifts_map = {r[0]: r[1] for r in s_rows}
         for sc, emp in shift_changes:
             emp_name = f"{emp.first_name} {emp.last_name}".strip() if emp else "Unknown Employee"
             shift_change_items.append({
@@ -301,7 +311,9 @@ async def get_pending_manager_approvals(
                 "employee_name": emp_name,
                 "department": emp.department if emp else None,
                 "current_shift_id": str(sc.current_shift_id) if sc.current_shift_id else None,
+                "current_shift_name": sc_shifts_map.get(sc.current_shift_id) if sc.current_shift_id else None,
                 "requested_shift_id": str(sc.requested_shift_id),
+                "requested_shift_name": sc_shifts_map.get(sc.requested_shift_id),
                 "effective_date": sc.effective_date.isoformat(),
                 "end_date": sc.end_date.isoformat() if sc.end_date else None,
                 "reason": sc.reason,

@@ -45,12 +45,12 @@ def test_manager_shifts_schedule_returns_team_schedule():
         department="Engineering",
     )
     resolved_day = SimpleNamespace(
-        date=date.today(),
+        business_date=date.today(),
         shift_id=uuid.uuid4(),
         shift_name="General Shift",
-        start_time=time(9, 0),
-        end_time=time(18, 0),
-        is_week_off=False,
+        start_dt=datetime.combine(date.today(), time(9, 0)),
+        end_dt=datetime.combine(date.today(), time(18, 0)),
+        is_off=False,
         is_holiday=False,
         scheduled_gross_hours=9.0,
     )
@@ -87,6 +87,21 @@ def test_manager_shift_change_requests_and_approve():
     company_id = uuid.uuid4()
     mgr_user_id = uuid.uuid4()
     req_id = uuid.uuid4()
+    cur_shift_id = uuid.uuid4()
+    req_shift_id = uuid.uuid4()
+    req_obj = SimpleNamespace(
+        id=req_id,
+        employee_id=uuid.uuid4(),
+        current_shift_id=cur_shift_id,
+        requested_shift_id=req_shift_id,
+        effective_date=date.today(),
+        end_date=None,
+        reason="Need evening shift",
+        status="APPROVED",
+        reviewed_by=mgr_user_id,
+        reviewed_at=datetime.now(timezone.utc),
+        review_note="OK",
+    )
 
     mock_db = AsyncMock()
     app.dependency_overrides[get_db_session] = lambda: mock_db
@@ -97,24 +112,63 @@ def test_manager_shift_change_requests_and_approve():
     }
 
     try:
-        with patch("app.api.v1.manager.operations.ShiftManagementService") as mock_svc_cls:
+        with (
+            patch("app.api.v1.manager.operations.ShiftManagementService") as mock_svc_cls,
+            patch(
+                "app.attendance.routers.shifts._load_shift_names_for_request",
+                new=AsyncMock(return_value={cur_shift_id: "General Shift", req_shift_id: "QA Evening Shift"}),
+            ),
+        ):
             mock_svc_cls.return_value.list_change_requests = AsyncMock(
-                return_value=([{"id": str(req_id), "status": "PENDING"}], 1)
+                return_value=([{"id": str(req_id), "status": "PENDING", "requested_shift_name": "QA Evening Shift"}], 1)
             )
-            mock_svc_cls.return_value.approve_change_request = AsyncMock(
-                return_value=SimpleNamespace(id=req_id, status="APPROVED")
-            )
+            mock_svc_cls.return_value.approve_change_request = AsyncMock(return_value=req_obj)
             client = TestClient(app)
 
             list_resp = client.get("/api/v1/manager/shifts/change-requests")
             assert list_resp.status_code == 200, list_resp.text
             assert list_resp.json()["data"]["total"] == 1
+            assert list_resp.json()["data"]["items"][0]["requested_shift_name"] == "QA Evening Shift"
 
             app_resp = client.post(f"/api/v1/manager/shifts/change-requests/{req_id}/approve", json={"note": "OK"})
             assert app_resp.status_code == 200, app_resp.text
             assert app_resp.json()["data"]["status"] == "APPROVED"
+            assert app_resp.json()["data"]["requested_shift_name"] == "QA Evening Shift"
+            assert app_resp.json()["data"]["current_shift_name"] == "General Shift"
     finally:
         app.dependency_overrides.clear()
+
+
+async def test_create_shift_succeeds_without_name_error():
+    from app.attendance.services.shift_management_service import ShiftManagementService
+
+    company_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    mock_db = AsyncMock()
+    mock_db.add = MagicMock()
+    mock_db.flush = AsyncMock()
+    mock_db.commit = AsyncMock()
+    mock_db.refresh = AsyncMock()
+
+    svc = ShiftManagementService(mock_db)
+    svc._resolve_or_validate_code = AsyncMock(return_value="QA_EVENING")
+    svc._check_duplicate_shift = AsyncMock()
+    svc._invalidate_cache_safe = AsyncMock()
+
+    with (
+        patch("app.attendance.services.shift_management_service.create_audit_entry", return_value=SimpleNamespace()),
+        patch("app.attendance.services.shift_management_service.record_roster_audit"),
+    ):
+        shift = await svc.create_shift(
+            company_id=company_id,
+            created_by=user_id,
+            name="QA Evening Shift",
+            code="QA_EVENING",
+            start_time="14:00",
+            end_time="23:00",
+        )
+    assert shift.name == "QA Evening Shift"
+    assert shift.code == "QA_EVENING"
 
 
 def test_manager_attendance_and_regularization():

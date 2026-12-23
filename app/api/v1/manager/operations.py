@@ -115,13 +115,16 @@ async def get_manager_shifts_schedule(
             if primary_shift_id is None and rs.shift_id is not None:
                 primary_shift_id = str(rs.shift_id)
                 primary_shift_name = rs.shift_name
+            rs_date = getattr(rs, "business_date", None) or getattr(rs, "date", None)
+            rs_start = getattr(rs, "start_dt", None) or getattr(rs, "start_time", None)
+            rs_end = getattr(rs, "end_dt", None) or getattr(rs, "end_time", None)
             daily_schedule.append({
-                "date": rs.date.isoformat(),
+                "date": rs_date.isoformat() if rs_date else None,
                 "shift_id": str(rs.shift_id) if rs.shift_id else None,
                 "shift_name": rs.shift_name,
-                "start_time": rs.start_time.strftime("%H:%M") if rs.start_time else None,
-                "end_time": rs.end_time.strftime("%H:%M") if rs.end_time else None,
-                "is_week_off": getattr(rs, "is_week_off", False),
+                "start_time": rs_start.strftime("%H:%M") if rs_start else None,
+                "end_time": rs_end.strftime("%H:%M") if rs_end else None,
+                "is_week_off": getattr(rs, "is_off", getattr(rs, "is_week_off", False)),
                 "is_holiday": getattr(rs, "is_holiday", False),
                 "working_hours": rs.scheduled_gross_hours,
             })
@@ -194,6 +197,7 @@ async def approve_manager_shift_change_request(
     company_id = _resolve_company_id(claims)
     _require_manager_or_admin(claims)
     reviewer_id = _user_uuid(claims)
+    from app.attendance.routers.shifts import _load_shift_names_for_request, _serialize_change_request_model
     req = await ShiftManagementService(db).approve_change_request(
         request_id=request_id,
         company_id=company_id,
@@ -201,10 +205,11 @@ async def approve_manager_shift_change_request(
         note=payload.note if payload else None,
         reviewer_role=canonical_roster_role(claims),
     )
+    s_map = await _load_shift_names_for_request(db, company_id, req)
     return APIResponse[Dict[str, Any]](
         success=True,
         message="Shift change request approved.",
-        data={"id": str(req.id), "status": req.status},
+        data=_serialize_change_request_model(req, s_map),
     )
 
 
@@ -223,6 +228,7 @@ async def reject_manager_shift_change_request(
     company_id = _resolve_company_id(claims)
     _require_manager_or_admin(claims)
     reviewer_id = _user_uuid(claims)
+    from app.attendance.routers.shifts import _load_shift_names_for_request, _serialize_change_request_model
     req = await ShiftManagementService(db).reject_change_request(
         request_id=request_id,
         company_id=company_id,
@@ -230,10 +236,11 @@ async def reject_manager_shift_change_request(
         note=payload.note,
         reviewer_role=canonical_roster_role(claims),
     )
+    s_map = await _load_shift_names_for_request(db, company_id, req)
     return APIResponse[Dict[str, Any]](
         success=True,
         message="Shift change request rejected.",
-        data={"id": str(req.id), "status": req.status},
+        data=_serialize_change_request_model(req, s_map),
     )
 
 
