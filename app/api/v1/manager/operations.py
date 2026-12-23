@@ -1,0 +1,439 @@
+"""Manager Operations API routes (/api/v1/manager/shifts/*, /attendance*, /calendar)."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import date, timedelta
+from typing import Annotated, Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import and_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.api.v1.manager.approvals import (
+    _require_manager_or_admin,
+    _resolve_company_id,
+    _resolve_manager_team_ids,
+)
+from app.attendance.schemas.response import AttendanceResponse
+from app.attendance.schemas.shift import ShiftChangeRejectRequest, ShiftChangeRequestAction
+from app.attendance.services.history_service import AttendanceHistoryService
+from app.attendance.services.roster_rbac import canonical_roster_role, is_org_wide_roster_operator
+from app.attendance.services.shift_management_service import ShiftManagementService
+from app.attendance.services.shift_service import ShiftService
+from app.attendance.utils.timezone import company_today, get_company_tz, get_employee_tz
+from app.core.exceptions import AppException
+from app.core.rbac import RoleEnum, normalize_operational_role
+from app.db.database import get_db_session
+from app.middleware.auth import get_current_user_claims
+from app.models.employee import Employee
+from app.models.leave import LeaveRequest
+from app.schemas.auth import APIResponse
+from app.schemas.core_modules.attendance import AttendanceRegularizationActionRequest
+from app.services.calendar_service import CalendarService, get_calendar_service
+from app.services.core_modules.attendance_service import AttendanceCoreService
+
+router = APIRouter(prefix="/manager", tags=["Manager Operations"])
+
+
+def _user_uuid(claims: dict) -> uuid.UUID:
+    raw = claims.get("sub")
+    if not raw:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid user association.")
+    return uuid.UUID(str(raw))
+
+
+async def _get_scoped_employees(
+    db: AsyncSession,
+    company_id: uuid.UUID,
+    user_id: uuid.UUID,
+    role: str,
+    employee_id: Optional[uuid.UUID] = None,
+) -> List[Employee]:
+    """Return active employees scoped to the manager's team (or whole company for HR Admin/Executive)."""
+    conds = [
+        Employee.company_id == company_id,
+        Employee.is_deleted == False,  # noqa: E712
+        Employee.is_active == True,  # noqa: E712
+    ]
+    if role == RoleEnum.MANAGER.value:
+        team_ids = await _resolve_manager_team_ids(db, company_id, user_id)
+        if not team_ids:
+            return []
+        conds.append(Employee.id.in_(team_ids))
+    if employee_id is not None:
+        conds.append(Employee.id == employee_id)
+    stmt = (
+        select(Employee)
+        .where(and_(*conds))
+        .order_by(Employee.first_name.asc(), Employee.last_name.asc())
+        .limit(200)
+    )
+    return list((await db.execute(stmt)).scalars().all())
+
+
+# ── Manager Shifts ──────────────────────────────────────────────────────────
+
+@router.get(
+    "/shifts/schedule",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="Get team shift schedule for manager",
+)
+async def get_manager_shifts_schedule(
+    start_date: Optional[date] = Query(None, description="Start date (YYYY-MM-DD)"),
+    end_date: Optional[date] = Query(None, description="End date (YYYY-MM-DD)"),
+    employee_id: Optional[uuid.UUID] = Query(None, description="Optional team member filter"),
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    company_id = _resolve_company_id(claims)
+    role = _require_manager_or_admin(claims)
+    user_id = _user_uuid(claims)
+
+    comp_tz = await get_company_tz(db, str(company_id))
+    today = company_today(comp_tz)
+    s_date = start_date or today
+    e_date = end_date or (s_date + timedelta(days=6))
+    if s_date > e_date:
+        s_date, e_date = e_date, s_date
+    if (e_date - s_date).days > 90:
+        raise AppException(message="Schedule range cannot exceed 90 days.", status_code=400)
+
+    employees = await _get_scoped_employees(db, company_id, user_id, role, employee_id=employee_id)
+    shift_svc = ShiftService(db)
+    items: List[Dict[str, Any]] = []
+
+    for emp in employees:
+        emp_tz = await get_employee_tz(db, emp, fallback_company_tz=comp_tz)
+        resolved_days = await shift_svc.resolve_range(emp, s_date, e_date, tz=emp_tz)
+        daily_schedule = []
+        primary_shift_id = None
+        primary_shift_name = None
+        for rs in resolved_days:
+            if primary_shift_id is None and rs.shift_id is not None:
+                primary_shift_id = str(rs.shift_id)
+                primary_shift_name = rs.shift_name
+            daily_schedule.append({
+                "date": rs.date.isoformat(),
+                "shift_id": str(rs.shift_id) if rs.shift_id else None,
+                "shift_name": rs.shift_name,
+                "start_time": rs.start_time.strftime("%H:%M") if rs.start_time else None,
+                "end_time": rs.end_time.strftime("%H:%M") if rs.end_time else None,
+                "is_week_off": getattr(rs, "is_week_off", False),
+                "is_holiday": getattr(rs, "is_holiday", False),
+                "working_hours": rs.scheduled_gross_hours,
+            })
+        items.append({
+            "employee_id": str(emp.id),
+            "employee_code": emp.employee_id,
+            "employee_name": f"{emp.first_name} {emp.last_name}".strip(),
+            "department": emp.department,
+            "shift_id": primary_shift_id,
+            "shift_name": primary_shift_name,
+            "schedule": daily_schedule,
+        })
+
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Manager team shift schedule retrieved.",
+        data={
+            "start_date": s_date.isoformat(),
+            "end_date": e_date.isoformat(),
+            "total": len(items),
+            "items": items,
+        },
+    )
+
+
+@router.get(
+    "/shifts/change-requests",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="List team shift change requests for manager",
+)
+async def get_manager_shift_change_requests(
+    status_filter: Optional[str] = Query(None, alias="status", pattern=r"^(PENDING|APPROVED|REJECTED|CANCELLED)$"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    company_id = _resolve_company_id(claims)
+    _require_manager_or_admin(claims)
+    user_id = _user_uuid(claims)
+
+    manager_user_id = None if is_org_wide_roster_operator(claims) else user_id
+    items, total = await ShiftManagementService(db).list_change_requests(
+        company_id,
+        status=status_filter,
+        page=page,
+        limit=limit,
+        manager_user_id=manager_user_id,
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Shift change requests retrieved.",
+        data={"items": items, "total": total, "page": page, "limit": limit},
+    )
+
+
+@router.post(
+    "/shifts/change-requests/{request_id}/approve",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="Approve a team shift change request",
+)
+async def approve_manager_shift_change_request(
+    request_id: uuid.UUID,
+    payload: Optional[ShiftChangeRequestAction] = None,
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    company_id = _resolve_company_id(claims)
+    _require_manager_or_admin(claims)
+    reviewer_id = _user_uuid(claims)
+    req = await ShiftManagementService(db).approve_change_request(
+        request_id=request_id,
+        company_id=company_id,
+        reviewed_by=reviewer_id,
+        note=payload.note if payload else None,
+        reviewer_role=canonical_roster_role(claims),
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Shift change request approved.",
+        data={"id": str(req.id), "status": req.status},
+    )
+
+
+@router.post(
+    "/shifts/change-requests/{request_id}/reject",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="Reject a team shift change request",
+)
+async def reject_manager_shift_change_request(
+    request_id: uuid.UUID,
+    payload: ShiftChangeRejectRequest,
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    company_id = _resolve_company_id(claims)
+    _require_manager_or_admin(claims)
+    reviewer_id = _user_uuid(claims)
+    req = await ShiftManagementService(db).reject_change_request(
+        request_id=request_id,
+        company_id=company_id,
+        reviewed_by=reviewer_id,
+        note=payload.note,
+        reviewer_role=canonical_roster_role(claims),
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Shift change request rejected.",
+        data={"id": str(req.id), "status": req.status},
+    )
+
+
+# ── Manager Attendance & Regularization ─────────────────────────────────────
+
+@router.get(
+    "/attendance",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="Get team attendance logs for manager",
+)
+async def get_manager_team_attendance(
+    start_date: Optional[date] = Query(None, description="Start date filter (YYYY-MM-DD)"),
+    end_date: Optional[date] = Query(None, description="End date filter (YYYY-MM-DD)"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    company_id = _resolve_company_id(claims)
+    _require_manager_or_admin(claims)
+    user_id = _user_uuid(claims)
+
+    items, total = await AttendanceHistoryService(db).get_team_attendance(
+        user_id,
+        company_id=company_id,
+        page=page,
+        limit=limit,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    serialized = [AttendanceResponse.model_validate(item).model_dump(mode="json") for item in items]
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Team attendance logs retrieved.",
+        data={"page": page, "limit": limit, "total": total, "items": serialized},
+    )
+
+
+@router.get(
+    "/attendance/regularization",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="Get team attendance regularization requests for manager",
+)
+async def get_manager_attendance_regularizations(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    company_id = _resolve_company_id(claims)
+    role = _require_manager_or_admin(claims)
+    user_id = _user_uuid(claims)
+
+    employee_ids: Optional[List[uuid.UUID]] = None
+    if role == RoleEnum.MANAGER.value:
+        team_ids = await _resolve_manager_team_ids(db, company_id, user_id)
+        if not team_ids:
+            return APIResponse[Dict[str, Any]](
+                success=True,
+                message="Attendance regularization requests retrieved.",
+                data={"items": [], "total": 0, "page": page, "limit": limit},
+            )
+        employee_ids = list(team_ids)
+
+    res = await AttendanceCoreService(db).list_regularizations(
+        company_id=company_id,
+        employee_ids=employee_ids,
+        status=status_filter,
+        page=page,
+        limit=limit,
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Attendance regularization requests retrieved.",
+        data=res,
+    )
+
+
+@router.post(
+    "/attendance/regularization/{regularization_id}/review",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="Approve or reject a team attendance regularization request",
+)
+async def review_manager_attendance_regularization(
+    regularization_id: uuid.UUID,
+    payload: AttendanceRegularizationActionRequest,
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    company_id = _resolve_company_id(claims)
+    _require_manager_or_admin(claims)
+    reviewer_id = _user_uuid(claims)
+    decision = {"APPROVE": "APPROVED", "REJECT": "REJECTED"}.get(payload.action.upper(), payload.action.upper())
+    req = await AttendanceCoreService(db).review_regularization(
+        regularization_id,
+        decision=decision,
+        reviewer_id=reviewer_id,
+        reviewer_role=normalize_operational_role(claims),
+        reviewer_company_id=company_id,
+        remarks=payload.remarks,
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message=f"Regularization request {req.status.lower()}.",
+        data={"id": str(req.id), "status": req.status},
+    )
+
+
+# ── Manager Calendar ────────────────────────────────────────────────────────
+
+@router.get(
+    "/calendar",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="Get manager team calendar (events, holidays, approved team leaves)",
+)
+async def get_manager_calendar(
+    start_date: Optional[date] = Query(None, description="Start date (YYYY-MM-DD)"),
+    end_date: Optional[date] = Query(None, description="End date (YYYY-MM-DD)"),
+    event_type: Optional[str] = Query(None),
+    department: Optional[str] = Query(None),
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+    calendar_service: CalendarService = Depends(get_calendar_service),
+) -> APIResponse[Dict[str, Any]]:
+    company_id = _resolve_company_id(claims)
+    role = _require_manager_or_admin(claims)
+    user_id = _user_uuid(claims)
+
+    comp_tz = await get_company_tz(db, str(company_id))
+    today = company_today(comp_tz)
+    s_date = start_date or today.replace(day=1)
+    if end_date:
+        e_date = end_date
+    else:
+        next_month = (s_date.replace(day=28) + timedelta(days=4)).replace(day=1)
+        e_date = next_month - timedelta(days=1)
+
+    events = await calendar_service.list_events(
+        company_id,
+        event_type=event_type,
+        department=department,
+        start_date=s_date,
+        end_date=e_date,
+    )
+    holidays = await calendar_service.list_holidays(
+        company_id,
+        department=department,
+        year=s_date.year,
+    )
+
+    # Team approved leaves overlapping [s_date, e_date]
+    team_ids: Optional[set[uuid.UUID]] = None
+    if role == RoleEnum.MANAGER.value:
+        team_ids = await _resolve_manager_team_ids(db, company_id, user_id)
+
+    team_leaves: List[Dict[str, Any]] = []
+    if team_ids is None or team_ids:
+        leave_conds = [
+            Employee.company_id == company_id,
+            Employee.is_deleted == False,  # noqa: E712
+            LeaveRequest.status == "APPROVED",
+            LeaveRequest.start_date <= e_date,
+            LeaveRequest.end_date >= s_date,
+        ]
+        if team_ids is not None:
+            leave_conds.append(LeaveRequest.employee_id.in_(team_ids))
+        leave_stmt = (
+            select(LeaveRequest)
+            .join(Employee, LeaveRequest.employee_id == Employee.id)
+            .options(selectinload(LeaveRequest.employee))
+            .where(and_(*leave_conds))
+            .order_by(LeaveRequest.start_date.asc())
+        )
+        leaves = (await db.execute(leave_stmt)).scalars().all()
+        for lv in leaves:
+            emp = lv.employee
+            team_leaves.append({
+                "id": str(lv.id),
+                "employee_id": str(lv.employee_id),
+                "employee_name": f"{emp.first_name} {emp.last_name}".strip() if emp else "Unknown Employee",
+                "leave_type": lv.leave_type,
+                "start_date": lv.start_date.isoformat(),
+                "end_date": lv.end_date.isoformat(),
+                "total_days": float(lv.total_days),
+                "status": lv.status,
+            })
+
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Manager calendar retrieved successfully.",
+        data={
+            "start_date": s_date.isoformat(),
+            "end_date": e_date.isoformat(),
+            "events": [e.model_dump(mode="json") if hasattr(e, "model_dump") else e for e in events],
+            "holidays": [h.model_dump(mode="json") if hasattr(h, "model_dump") else h for h in holidays],
+            "team_leaves": team_leaves,
+        },
+    )
