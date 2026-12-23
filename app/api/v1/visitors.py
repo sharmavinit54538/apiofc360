@@ -27,7 +27,7 @@ from app.models.company import Company
 from app.models.security_setting import RolePermission, SecurityPermission, SecurityRole
 
 
-ADMIN_ROLES = {"org_owner"}
+ADMIN_ROLES = {"org_owner", "hr_admin", "hr_manager", "admin", "company_admin", "it_admin", "executive"}
 INACTIVE_HOST_STATES = {"DISABLED", "INACTIVE", "DEACTIVATED", "ARCHIVED", "TERMINATED", "EXITED", "DELETED"}
 VISIT_STATUSES = {"scheduled", "checked_in", "checked_out", "cancelled"}
 
@@ -71,9 +71,7 @@ async def _visitor_access(claims: dict, db: AsyncSession, action: str) -> uuid.U
     )).scalar_one_or_none()
     if granted is not None:
         return None
-    if action == "read" and employee is not None:
-        return employee.id
-    raise HTTPException(status_code=403, detail="Visitor permission denied")
+    raise HTTPException(status_code=403, detail="HR or Admin access required for visitor operations")
 
 
 async def _validate_host(db: AsyncSession, company_id: uuid.UUID, host_id: uuid.UUID) -> Employee:
@@ -501,6 +499,95 @@ async def visitor_statistics(
             cancelled_visitors=row[5],
             average_completed_duration_seconds=float(row[6]) if row[6] is not None else None,
         ), errors=None,
+    )
+
+
+@router.get(
+    "/export",
+    status_code=status.HTTP_200_OK,
+    summary="Export visitors as CSV",
+)
+async def export_visitors(
+    status_filter: str | None = Query(None, alias="status", description="Filter by status"),
+    host_employee_id: uuid.UUID | None = Query(None, description="Filter by host employee"),
+    date_from: date | None = Query(None, description="Filter from date (YYYY-MM-DD)"),
+    date_to: date | None = Query(None, description="Filter to date (YYYY-MM-DD)"),
+    search: str | None = Query(None, max_length=100, description="Search in name, contact, purpose"),
+    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    db: Annotated[AsyncSession, Depends(get_db_session)] = None,
+) -> Response:
+    """Export tenant-scoped visitors to CSV. Restricted to HR/Admin or permitted roles."""
+    import csv
+    import io
+
+    company_id = await _get_company_id(claims)
+    scoped_host = await _visitor_access(claims, db, "read")
+    if status_filter and status_filter not in VISIT_STATUSES:
+        raise HTTPException(status_code=422, detail="Invalid visitor status")
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=422, detail="date_from must precede date_to")
+    company_tz = await _company_timezone(db, company_id) if date_from or date_to else None
+
+    stmt = select(Visitor).where(Visitor.company_id == company_id)
+    if scoped_host is not None:
+        stmt = stmt.where(Visitor.host_employee_id == scoped_host)
+    if status_filter:
+        stmt = stmt.where(Visitor.status == status_filter)
+    if host_employee_id:
+        stmt = stmt.where(Visitor.host_employee_id == host_employee_id)
+    if date_from:
+        stmt = stmt.where(Visitor.scheduled_at >= datetime.combine(date_from, time.min, tzinfo=company_tz).astimezone(timezone.utc))
+    if date_to:
+        if date_to < date.max:
+            end_dt = datetime.combine(date_to + timedelta(days=1), time.min, tzinfo=company_tz).astimezone(timezone.utc)
+            stmt = stmt.where(Visitor.scheduled_at < end_dt)
+        else:
+            end_dt = datetime.combine(date.max, time.max, tzinfo=company_tz).astimezone(timezone.utc)
+            stmt = stmt.where(Visitor.scheduled_at <= end_dt)
+    if search:
+        escaped = search.replace("%", "\\%").replace("_", "\\_")
+        term = f"%{escaped}%"
+        stmt = stmt.where(
+            Visitor.name.ilike(term) |
+            Visitor.contact.ilike(term) |
+            Visitor.purpose.ilike(term) |
+            Visitor.organization.ilike(term)
+        )
+
+    visitors = (await db.execute(stmt.order_by(desc(Visitor.scheduled_at), desc(Visitor.id)).limit(5000))).scalars().all()
+    host_ids = {v.host_employee_id for v in visitors}
+    host_names: dict[uuid.UUID, str] = {}
+    if host_ids:
+        host_res = await db.execute(select(Employee).where(Employee.id.in_(host_ids), Employee.company_id == company_id))
+        for h in host_res.scalars().all():
+            host_names[h.id] = f"{h.first_name} {h.last_name}".strip()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["ID", "Name", "Contact", "Organization", "Purpose", "Host Employee", "Status", "Scheduled At", "Checked In At", "Checked Out At"])
+    for v in visitors:
+        writer.writerow([
+            str(v.id),
+            v.name,
+            v.contact,
+            v.organization or "",
+            v.purpose,
+            host_names.get(v.host_employee_id, ""),
+            v.status,
+            v.scheduled_at.isoformat() if v.scheduled_at else "",
+            v.checked_in_at.isoformat() if getattr(v, "checked_in_at", None) else "",
+            v.checked_out_at.isoformat() if getattr(v, "checked_out_at", None) else "",
+        ])
+
+    filename = f"visitors_export_{date.today().isoformat()}.csv"
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Type": "text/csv; charset=utf-8",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
