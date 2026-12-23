@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Optional
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class EducationEntrySchema(BaseModel):
@@ -183,7 +183,7 @@ class CandidateListItemSchema(BaseModel):
     current_company: Optional[str] = None
     current_role: Optional[str] = None
     years_experience: float = 0.0
-    ats_score: float = 0.0
+    ats_score: Optional[float] = 0.0
     rank: int = 1
     match_tier: str = "Good Match"
     status: str = "PENDING"
@@ -191,6 +191,13 @@ class CandidateListItemSchema(BaseModel):
     applied_at: Optional[datetime] = None
 
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("ats_score", "years_experience", mode="before")
+    @classmethod
+    def _coerce_null_numbers(cls, v: Any) -> float:
+        if v is None:
+            return 0.0
+        return float(v)
 
 
 class CandidateProfileDetailResponse(BaseModel):

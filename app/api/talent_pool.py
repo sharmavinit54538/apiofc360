@@ -30,6 +30,8 @@ async def create_candidate(
     service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
 ) -> APIResponse[CandidateResponse]:
     """Create candidate profile. Admin and HR only."""
+    if payload.company_id is None and isinstance(claims, dict) and claims.get("company_id"):
+        payload = payload.model_copy(update={"company_id": uuid.UUID(str(claims["company_id"]))})
     cand = await service.create_candidate(payload)
     return APIResponse[CandidateResponse](
         success=True,

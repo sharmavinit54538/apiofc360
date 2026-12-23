@@ -1206,6 +1206,13 @@ class RecruitmentService:
             app = await self.repo.get_application_by_id(app_uuid)
             if not app:
                 raise AppException(message="Application not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+            existing_offer = await self.repo.get_offer_by_application_id(app_uuid)
+            if existing_offer:
+                raise AppException(
+                    message="An offer already exists for this application.",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
             self._check_app_tenant(app, company_id)
             return ApplicationResponse.model_validate(app)
         except AppException:
@@ -1224,6 +1231,13 @@ class RecruitmentService:
             app = await self.repo.get_application_by_id(app_uuid)
             if not app:
                 raise AppException(message="Application not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+            existing_offer = await self.repo.get_offer_by_application_id(app_uuid)
+            if existing_offer:
+                raise AppException(
+                    message="An offer already exists for this application.",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
             self._check_app_tenant(app, company_id)
             await self.repo.update_application_status(app_uuid, new_status)
 
@@ -1476,6 +1490,13 @@ class RecruitmentService:
             if not app:
                 raise AppException(message="Application not found.", status_code=status.HTTP_404_NOT_FOUND)
 
+            existing_offer = await self.repo.get_offer_by_application_id(app_uuid)
+            if existing_offer:
+                raise AppException(
+                    message="An offer already exists for this application.",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
+
             offer_kwargs = {
                 "application_id": app_uuid,
                 "ctc": payload.ctc,
@@ -1504,7 +1525,7 @@ class RecruitmentService:
                 await self.email_service.send_recruitment_offer_email(
                     email=app.email,
                     name=app.first_name,
-                    job_title=app.job.title,
+                    job_title=app.job.title if getattr(app, "job", None) else "Position",
                     ctc=str(payload.ctc),
                     joining_date=str(payload.joining_date),
                     expiry_date=str(payload.offer_expiry_date),
@@ -1525,6 +1546,13 @@ class RecruitmentService:
             await self.session.rollback()
             logger.exception("create_offer: db error", exc_info=exc)
             raise DatabaseException() from exc
+        except Exception as exc:
+            await self.session.rollback()
+            logger.exception("create_offer: unexpected error", exc_info=exc)
+            raise AppException(
+                message="Failed to create offer.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ) from exc
 
     async def update_offer_status(self, offer_uuid: uuid.UUID, new_status: str) -> OfferResponse:
         try:
@@ -1592,6 +1620,13 @@ class RecruitmentService:
             app = await self.repo.get_application_by_id(app_uuid)
             if not app:
                 raise AppException(message="Application not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+            existing_offer = await self.repo.get_offer_by_application_id(app_uuid)
+            if existing_offer:
+                raise AppException(
+                    message="An offer already exists for this application.",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
             
             # Check status must be OFFER_ACCEPTED
             if app.status != "OFFER_ACCEPTED":
@@ -1730,12 +1765,52 @@ class RecruitmentService:
         try:
             cand_data = payload.model_dump()
             cand = await self.repo.create_candidate(**cand_data)
+            # Load/construct response before commit (with explicit empty applications)
+            # so async lazy-loading of `applications` never triggers MissingGreenlet,
+            # and any validation failure rolls back cleanly without committing an orphan row.
+            response = CandidateResponse(
+                id=cand.id,
+                company_id=cand.company_id,
+                first_name=cand.first_name,
+                last_name=cand.last_name,
+                email=cand.email,
+                phone=cand.phone,
+                location=cand.location,
+                summary=cand.summary,
+                skills=cand.skills,
+                tags=cand.tags,
+                years_experience=cand.years_experience,
+                current_company=cand.current_company,
+                current_role=cand.current_role,
+                expected_salary=cand.expected_salary,
+                notice_days=cand.notice_days,
+                resume_path=cand.resume_path,
+                resume_name=cand.resume_name,
+                source=cand.source,
+                is_talent_pool=cand.is_talent_pool,
+                vendor_id=cand.vendor_id,
+                created_at=cand.created_at,
+                updated_at=cand.updated_at,
+                ats_score=None,
+                job_match=None,
+                applications=[],
+            )
             await self.session.commit()
-            return CandidateResponse.model_validate(cand)
+            return response
+        except AppException:
+            await self.session.rollback()
+            raise
         except SQLAlchemyError as exc:
             await self.session.rollback()
             logger.exception("create_candidate: db error", exc_info=exc)
             raise DatabaseException() from exc
+        except Exception as exc:
+            await self.session.rollback()
+            logger.exception("create_candidate: unexpected error", exc_info=exc)
+            raise AppException(
+                message="Failed to create candidate profile.",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            ) from exc
 
     async def _recalculate_candidate_ats_score(self, candidate: Any) -> dict[str, Any]:
         """Recalculate dynamic ATS score on the fly and optionally save to DB if resume document exists."""

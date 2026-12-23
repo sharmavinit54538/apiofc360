@@ -63,8 +63,10 @@ async def create_job(
     user_id = uuid.UUID(claims["sub"])
     company_id = _extract_company_id(claims)
     if company_id is not None and getattr(service, "session", None) is not None:
-        from app.services.entitlement_service import assert_feature_enabled
-        await assert_feature_enabled(service.session, company_id, "recruitment")
+        job_status = (getattr(payload, "status", None) or "DRAFT").strip().upper()
+        if job_status != "DRAFT":
+            from app.services.entitlement_service import assert_feature_enabled
+            await assert_feature_enabled(service.session, company_id, "recruitment")
     idem_key = request.headers.get("Idempotency-Key")
     job = await service.create_job(user_id, payload, company_id, idempotency_key=idem_key) if idem_key else await service.create_job(user_id, payload, company_id)
     return APIResponse[JobResponse](
