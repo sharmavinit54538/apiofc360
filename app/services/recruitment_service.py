@@ -341,6 +341,16 @@ class RecruitmentService:
                     if resolved.get(field) is not None:
                         job_data[field] = resolved[field]
 
+            if not job_data.get("department"):
+                job_data["department"] = "General"
+            if not job_data.get("designation"):
+                job_data["designation"] = (str(job_data.get("title") or "Staff").strip())[:100]
+            if not job_data.get("location"):
+                work_mode = str(job_data.get("work_mode") or "").strip().lower()
+                job_data["location"] = "Remote" if work_mode == "remote" else "Headquarters"
+
+            job_data["status"] = str(job_data.get("status") or "DRAFT").strip().upper()
+
             if company_id is not None and job_data.get("location"):
                 dup_stmt = select(Job.id).where(
                     Job.company_id == company_id,
@@ -365,20 +375,21 @@ class RecruitmentService:
             job = await self.repo.create_job(**job_data)
 
             # Add optional required skills
-            for s in payload.skills:
+            for s in (payload.skills or []):
                 if s and s.strip():
                     await self.repo.add_job_skill(job.id, s)
 
-            if payload.status == "PUBLISHED":
+            if job_data["status"] == "PUBLISHED":
                 await self._ensure_publish_channels_for_job(job, activate=True)
 
+            job_id = job.id
             self.session.add(
                 RecruitmentAuditLog(
                     user_id=user_id,
                     company_id=company_id,
                     action="JOB_CREATED",
                     entity_type="Job",
-                    entity_id=str(job.id),
+                    entity_id=str(job_id),
                     after_state={"title": job.title, "department": job.department, "location": job.location, "status": job.status},
                 )
             )
@@ -386,8 +397,8 @@ class RecruitmentService:
             await self.session.commit()
 
             # Re-fetch full job details
-            full_job = await self.repo.get_job_by_id(job.id, company_id=company_id)
-            return await self._serialize_job_response(full_job)
+            full_job = await self.repo.get_job_by_id(job_id, company_id=company_id)
+            return await self._serialize_job_response(full_job or job)
 
         except AppException:
             await self.session.rollback()
@@ -396,6 +407,13 @@ class RecruitmentService:
             await self.session.rollback()
             logger.exception("create_job: db error", exc_info=exc)
             raise DatabaseException() from exc
+        except Exception as exc:
+            await self.session.rollback()
+            logger.exception("create_job: unexpected error", exc_info=exc)
+            raise AppException(
+                message=f"Failed to create job posting: {exc}",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ) from exc
 
     async def list_jobs(
         self,

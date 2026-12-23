@@ -328,3 +328,211 @@ async def test_publish_job_allows_direct_draft_to_published_and_non_prod_publish
 
     routes = {r.path for r in app.routes}
     assert "/api/v1/jobs/{id}/approve" in routes
+
+
+async def test_create_job_draft_and_published_handle_missing_department_and_designation():
+    from app.schemas.recruitment import JobCreate
+
+    company_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+
+    for target_status in ("DRAFT", "PUBLISHED"):
+        job_id = uuid.uuid4()
+        captured = {}
+
+        async def _fake_create_job(**kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                id=job_id,
+                company_id=company_id,
+                title=kwargs["title"],
+                slug=kwargs["slug"],
+                department=kwargs["department"],
+                designation=kwargs["designation"],
+                department_id=kwargs.get("department_id"),
+                designation_id=kwargs.get("designation_id"),
+                location=kwargs["location"],
+                location_id=kwargs.get("location_id"),
+                work_mode=kwargs.get("work_mode", "ONSITE"),
+                employment_type=kwargs.get("employment_type", "FULL_TIME"),
+                experience_required=kwargs.get("experience_required"),
+                min_experience=kwargs.get("min_experience", 0),
+                max_experience=kwargs.get("max_experience"),
+                min_salary=kwargs.get("min_salary"),
+                max_salary=kwargs.get("max_salary"),
+                currency=kwargs.get("currency", "INR"),
+                job_description=kwargs["job_description"],
+                requirements=kwargs.get("requirements"),
+                responsibilities=kwargs.get("responsibilities"),
+                benefits=kwargs.get("benefits"),
+                status=kwargs["status"],
+                vacancies=kwargs.get("vacancies", 1),
+                category=kwargs.get("category"),
+                office_location_id=kwargs.get("office_location_id"),
+                branch_id=kwargs.get("branch_id"),
+                hiring_manager_id=kwargs.get("hiring_manager_id"),
+                created_by=kwargs.get("created_by"),
+                required_skills=[],
+                publish_channels=[],
+                applications=[],
+                rounds=kwargs.get("rounds"),
+                application_form_config=kwargs.get("application_form_config"),
+                is_published=kwargs["status"] == "PUBLISHED",
+                published_at=now if kwargs["status"] == "PUBLISHED" else None,
+                is_deleted=False,
+                created_at=now,
+                updated_at=now,
+            )
+
+        mock_session = AsyncMock()
+        mock_dup_result = MagicMock()
+        mock_dup_result.scalar_one_or_none.return_value = None
+        mock_session.execute = AsyncMock(return_value=mock_dup_result)
+        mock_session.add = MagicMock()
+        mock_session.flush = AsyncMock()
+        mock_session.commit = AsyncMock()
+        mock_session.rollback = AsyncMock()
+
+        svc = RecruitmentService.__new__(RecruitmentService)
+        svc.session = mock_session
+        svc.repo = AsyncMock()
+        svc.repo.create_job = AsyncMock(side_effect=_fake_create_job)
+        svc.repo.get_job_by_slug = AsyncMock(return_value=None)
+        svc.repo.get_job_by_id = AsyncMock(return_value=None)
+        svc.repo.add_job_skill = AsyncMock()
+        svc._ensure_publish_channels_for_job = AsyncMock()
+
+        payload = JobCreate(
+            title="QA Automation Engineer",
+            department_id=uuid.uuid4(),
+            job_description="Build and maintain automated QA test suites for backend APIs.",
+            status=target_status.lower(),
+            work_mode="REMOTE",
+            skills=[],
+        )
+
+        with patch(
+            "app.services.recruitment_service.validate_and_resolve_recruitment_refs",
+            new=AsyncMock(return_value=payload.model_dump(exclude={"skills"})),
+        ):
+            res = await svc.create_job(user_id=user_id, payload=payload, company_id=company_id)
+
+        assert captured["department"] == "General"
+        assert captured["designation"] == "QA Automation Engineer"
+        assert captured["location"] == "Remote"
+        assert captured["status"] == target_status
+        assert res.status == target_status
+        assert mock_session.commit.await_count == 1
+        if target_status == "PUBLISHED":
+            svc._ensure_publish_channels_for_job.assert_awaited_once()
+        else:
+            svc._ensure_publish_channels_for_job.assert_not_awaited()
+
+
+def test_post_jobs_endpoint_draft_and_publish_return_201():
+    company_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    claims = {"sub": str(user_id), "company_id": str(company_id), "role": "hr_admin"}
+    now = datetime.now(timezone.utc)
+
+    for target_status in ("DRAFT", "PUBLISHED"):
+        job_id = uuid.uuid4()
+        mock_session = AsyncMock()
+        mock_dup_result = MagicMock()
+        mock_dup_result.scalar_one_or_none.return_value = None
+        mock_session.execute = AsyncMock(return_value=mock_dup_result)
+        mock_session.add = MagicMock()
+        mock_session.flush = AsyncMock()
+        mock_session.commit = AsyncMock()
+        mock_session.rollback = AsyncMock()
+
+        svc = RecruitmentService.__new__(RecruitmentService)
+        svc.session = mock_session
+        svc.repo = AsyncMock()
+        svc.repo.get_job_by_slug = AsyncMock(return_value=None)
+        svc.repo.get_job_by_id = AsyncMock(return_value=None)
+        svc._ensure_publish_channels_for_job = AsyncMock()
+
+        async def _fake_create_job(**kwargs):
+            return SimpleNamespace(
+                id=job_id,
+                company_id=company_id,
+                title=kwargs["title"],
+                slug=kwargs["slug"],
+                department=kwargs["department"],
+                designation=kwargs["designation"],
+                department_id=None,
+                designation_id=None,
+                location=kwargs["location"],
+                location_id=None,
+                work_mode=kwargs.get("work_mode", "ONSITE"),
+                employment_type=kwargs.get("employment_type", "FULL_TIME"),
+                experience_required=None,
+                min_experience=0,
+                max_experience=None,
+                min_salary=None,
+                max_salary=None,
+                currency="INR",
+                job_description=kwargs["job_description"],
+                requirements=None,
+                responsibilities=None,
+                benefits=None,
+                status=kwargs["status"],
+                vacancies=1,
+                category=None,
+                office_location_id=None,
+                branch_id=None,
+                hiring_manager_id=None,
+                created_by=user_id,
+                required_skills=[],
+                publish_channels=[],
+                applications=[],
+                rounds=None,
+                application_form_config=None,
+                is_published=kwargs["status"] == "PUBLISHED",
+                published_at=now if kwargs["status"] == "PUBLISHED" else None,
+                is_deleted=False,
+                created_at=now,
+                updated_at=now,
+            )
+
+        svc.repo.create_job = AsyncMock(side_effect=_fake_create_job)
+
+        app.dependency_overrides[require_recruitment_writer] = lambda: claims
+        app.dependency_overrides[get_recruitment_service] = lambda: svc
+        try:
+            with patch(
+                "app.services.recruitment_service.validate_and_resolve_recruitment_refs",
+                new=AsyncMock(
+                    return_value={
+                        "title": "Backend Engineer",
+                        "job_description": "Design and build scalable FastAPI services.",
+                        "status": target_status,
+                        "work_mode": "ONSITE",
+                        "employment_type": "FULL_TIME",
+                        "experience_min": 0,
+                        "currency": "INR",
+                        "openings_count": 1,
+                    }
+                ),
+            ):
+                client = TestClient(app)
+                resp = client.post(
+                    "/api/v1/jobs",
+                    json={
+                        "title": "Backend Engineer",
+                        "department_id": str(uuid.uuid4()),
+                        "work_mode": "REMOTE",
+                        "job_description": "Design and build scalable FastAPI services.",
+                        "status": target_status,
+                    },
+                )
+            assert resp.status_code == 201, resp.text
+            body = resp.json()
+            data = body["data"]
+            assert data["status"] == target_status
+            assert data["department"] == "General"
+            assert data["designation"] == "Backend Engineer"
+        finally:
+            app.dependency_overrides.clear()
