@@ -5,10 +5,11 @@ from __future__ import annotations
 import uuid
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.payroll.permissions import _require_admin_or_manager, _uid
+from app.core.rbac import normalize_operational_role
 from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.services.core_modules.misc_service import ManagersService
@@ -30,14 +31,16 @@ def _get_cid(claims: dict) -> Optional[uuid.UUID]:
 
 @router.get("/team")
 async def get_manager_team(
+    limit: int = Query(50, ge=1, le=1000),
     claims: dict = Depends(get_current_user_claims),
     session: AsyncSession = Depends(get_db_session),
 ):
     _require_admin_or_manager(claims)
     uid = _uid(claims)
     cid = _get_cid(claims)
+    role = normalize_operational_role(claims)
     srv = ManagersService(session)
-    team = await srv.get_team(uid, cid)
+    team = await srv.get_team(uid, cid, limit=limit, role=role)
     return _ok(team)
 
 

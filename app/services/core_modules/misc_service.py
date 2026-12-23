@@ -177,23 +177,39 @@ class ManagersService:
         self.session = session
 
     async def get_team(
-        self, manager_user_id: uuid.UUID, company_id: Optional[uuid.UUID]
+        self,
+        manager_user_id: uuid.UUID,
+        company_id: Optional[uuid.UUID],
+        *,
+        limit: int = 50,
+        role: str = "manager",
     ) -> List[Dict[str, Any]]:
-        # Find employee profile of manager
-        m_stmt = select(Employee).where(Employee.user_id == manager_user_id, Employee.is_deleted == False)
-        manager_emp = (await self.session.execute(m_stmt)).scalar_one_or_none()
+        if not company_id:
+            return []
 
-        stmt = select(Employee).where(Employee.is_deleted == False)
-        if manager_emp:
-            stmt = stmt.where(Employee.reporting_manager_id == manager_emp.id)
-        elif company_id:
-            stmt = stmt.where(Employee.company_id == company_id)
+        stmt = select(Employee).where(
+            Employee.company_id == company_id,
+            Employee.is_deleted == False,
+        )
+        if role == "manager":
+            from app.api.v1.manager.approvals import _resolve_manager_team_ids
+            team_ids = await _resolve_manager_team_ids(self.session, company_id, manager_user_id)
+            if not team_ids:
+                return []
+            stmt = stmt.where(Employee.id.in_(team_ids))
 
-        items = (await self.session.execute(stmt.limit(50))).scalars().all()
+        items = (
+            await self.session.execute(
+                stmt.order_by(Employee.first_name.asc(), Employee.last_name.asc()).limit(limit)
+            )
+        ).scalars().all()
         return [
             {
                 "id": str(e.id),
-                "name": f"{e.first_name} {e.last_name}",
+                "employee_id": e.employee_id,
+                "name": f"{e.first_name} {e.last_name}".strip(),
+                "first_name": e.first_name,
+                "last_name": e.last_name,
                 "email": e.company_email or e.personal_email,
                 "department": e.department,
                 "designation": e.designation,

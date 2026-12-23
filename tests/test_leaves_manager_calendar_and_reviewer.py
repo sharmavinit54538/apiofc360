@@ -138,6 +138,49 @@ def test_manager_leaves_requests_and_history_use_team_scope():
             assert mock_svc_cls.return_value.get_all_leave_requests.call_args.kwargs["team_employee_ids"] == {ruble_emp_id}
     finally:
         app.dependency_overrides.clear()
+
+
+def test_managers_team_endpoint_returns_reporting_team_with_limit():
+    company_id = uuid.uuid4()
+    mgr_user_id = uuid.uuid4()
+    ruble_emp = SimpleNamespace(
+        id=uuid.uuid4(),
+        employee_id="EMP500",
+        first_name="Ruble",
+        last_name="Thakur",
+        company_email="ruble@ofc360.com",
+        personal_email="ruble@gmail.com",
+        department="QA",
+        designation="QA Engineer",
+        status="ACTIVE",
+    )
+
+    mock_db = AsyncMock()
+    res_emps = MagicMock()
+    res_emps.scalars.return_value.all.return_value = [ruble_emp]
+    mock_db.execute = AsyncMock(return_value=res_emps)
+
+    app.dependency_overrides[get_db_session] = lambda: mock_db
+    app.dependency_overrides[get_current_user_claims] = lambda: {
+        "sub": str(mgr_user_id),
+        "company_id": str(company_id),
+        "role": RoleEnum.MANAGER.value,
+    }
+
+    try:
+        with patch(
+            "app.api.v1.manager.approvals._resolve_manager_team_ids",
+            new=AsyncMock(return_value={ruble_emp.id}),
+        ):
+            client = TestClient(app)
+            resp = client.get("/api/v1/managers/team?limit=500")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        assert len(data) == 1
+        assert data[0]["name"] == "Ruble Thakur"
+        assert data[0]["id"] == str(ruble_emp.id)
+    finally:
+        app.dependency_overrides.clear()
     assert dto.reviewed_by_name == "Priya Manager"
     assert dto.reviewed_at == now
 
@@ -215,5 +258,48 @@ def test_manager_leaves_requests_and_history_use_team_scope():
             hist_resp = client.get("/api/v1/manager/leaves/history")
             assert hist_resp.status_code == 200, hist_resp.text
             assert mock_svc_cls.return_value.get_all_leave_requests.call_args.kwargs["team_employee_ids"] == {ruble_emp_id}
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_managers_team_endpoint_returns_reporting_team_with_limit():
+    company_id = uuid.uuid4()
+    mgr_user_id = uuid.uuid4()
+    ruble_emp = SimpleNamespace(
+        id=uuid.uuid4(),
+        employee_id="EMP500",
+        first_name="Ruble",
+        last_name="Thakur",
+        company_email="ruble@ofc360.com",
+        personal_email="ruble@gmail.com",
+        department="QA",
+        designation="QA Engineer",
+        status="ACTIVE",
+    )
+
+    mock_db = AsyncMock()
+    res_emps = MagicMock()
+    res_emps.scalars.return_value.all.return_value = [ruble_emp]
+    mock_db.execute = AsyncMock(return_value=res_emps)
+
+    app.dependency_overrides[get_db_session] = lambda: mock_db
+    app.dependency_overrides[get_current_user_claims] = lambda: {
+        "sub": str(mgr_user_id),
+        "company_id": str(company_id),
+        "role": RoleEnum.MANAGER.value,
+    }
+
+    try:
+        with patch(
+            "app.api.v1.manager.approvals._resolve_manager_team_ids",
+            new=AsyncMock(return_value={ruble_emp.id}),
+        ):
+            client = TestClient(app)
+            resp = client.get("/api/v1/managers/team?limit=500")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        assert len(data) == 1
+        assert data[0]["name"] == "Ruble Thakur"
+        assert data[0]["id"] == str(ruble_emp.id)
     finally:
         app.dependency_overrides.clear()
