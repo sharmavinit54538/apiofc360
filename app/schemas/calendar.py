@@ -192,6 +192,8 @@ class HolidayCreate(BaseModel):
     state: str | None = Field(default=None, max_length=100)
     department: str | None = Field(default=None, max_length=100)
     description: str | None = Field(default=None, max_length=1000)
+    color: str | None = Field(default=None, max_length=50)
+    notes: str | None = Field(default=None, max_length=1000)
     is_recurring: bool = False
     is_optional: bool | None = None
 
@@ -212,13 +214,15 @@ class HolidayCreate(BaseModel):
             )
         return cleaned
 
-    @field_validator("branch", "country", "state", "department", "description")
+    @field_validator("branch", "country", "state", "department", "description", "color", "notes")
     @classmethod
     def sanitize_optional_strings(cls, v: str | None) -> str | None:
         return _clean_optional_text(v)
 
     @model_validator(mode="after")
     def finalize_optional_flag(self) -> HolidayCreate:
+        if not self.description and self.notes:
+            self.description = self.notes
         if self.is_optional is None:
             self.is_optional = self.holiday_type in OPTIONAL_HOLIDAY_TYPES
         elif self.is_optional is False and self.holiday_type in OPTIONAL_HOLIDAY_TYPES:
@@ -250,6 +254,8 @@ class HolidayUpdate(BaseModel):
     state: str | None = Field(default=None, max_length=100)
     department: str | None = Field(default=None, max_length=100)
     description: str | None = Field(default=None, max_length=1000)
+    color: str | None = Field(default=None, max_length=50)
+    notes: str | None = Field(default=None, max_length=1000)
     is_recurring: bool | None = None
     is_optional: bool | None = None
 
@@ -274,10 +280,16 @@ class HolidayUpdate(BaseModel):
             )
         return cleaned
 
-    @field_validator("branch", "country", "state", "department", "description")
+    @field_validator("branch", "country", "state", "department", "description", "color", "notes")
     @classmethod
     def sanitize_optional_strings(cls, v: str | None) -> str | None:
         return _clean_optional_text(v)
+
+    @model_validator(mode="after")
+    def map_notes_to_description(self) -> HolidayUpdate:
+        if self.description is None and self.notes is not None:
+            self.description = self.notes
+        return self
 
 
 class HolidayResponse(BaseModel):
@@ -326,6 +338,8 @@ class HolidayImportRow(BaseModel):
     state: str | None = Field(default=None, max_length=100)
     department: str | None = Field(default=None, max_length=100)
     description: str | None = Field(default=None, max_length=500)
+    color: str | None = Field(default=None, max_length=50)
+    notes: str | None = Field(default=None, max_length=1000)
     is_recurring: bool = False
     is_optional: bool | None = None
 
@@ -344,13 +358,15 @@ class HolidayImportRow(BaseModel):
             raise ValueError(f"Unsupported holiday_type '{v}'.")
         return cleaned
 
-    @field_validator("branch", "country", "state", "department", "description")
+    @field_validator("branch", "country", "state", "department", "description", "color", "notes")
     @classmethod
     def sanitize_strings(cls, v: str | None) -> str | None:
         return _clean_optional_text(v)
 
     @model_validator(mode="after")
     def finalize_optional_flag(self) -> HolidayImportRow:
+        if not self.description and self.notes:
+            self.description = self.notes
         if self.is_optional is None:
             self.is_optional = self.holiday_type in OPTIONAL_HOLIDAY_TYPES
         return self
