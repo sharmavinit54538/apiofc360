@@ -63,8 +63,9 @@ async def create_job(
     user_id = uuid.UUID(claims["sub"])
     company_id = _extract_company_id(claims)
     if company_id is not None and getattr(service, "session", None) is not None:
+        from app.core.config import settings
         job_status = (getattr(payload, "status", None) or "DRAFT").strip().upper()
-        if job_status != "DRAFT":
+        if job_status != "DRAFT" and (settings.ENVIRONMENT or "").strip().lower() in {"production", "prod"}:
             from app.services.entitlement_service import assert_feature_enabled
             await assert_feature_enabled(service.session, company_id, "recruitment")
     idem_key = request.headers.get("Idempotency-Key")
@@ -254,6 +255,28 @@ async def publish_job(
         success=True,
         message=f"Job published to {payload.channel_name} successfully." if payload.is_active else f"Job unpublished from {payload.channel_name} successfully.",
         data=chan,
+        errors=None,
+    )
+
+
+@router.post(
+    "/{id}/approve",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[JobResponse],
+    summary="Approve a draft job posting",
+)
+async def approve_job(
+    id: uuid.UUID,
+    claims: Annotated[dict, Depends(require_recruitment_writer)],
+    service: Annotated[RecruitmentService, Depends(get_recruitment_service)],
+) -> APIResponse[JobResponse]:
+    """Transition a DRAFT job posting to APPROVED."""
+    company_id = _extract_company_id(claims)
+    job = await service.update_job_status(id, "APPROVED", company_id=company_id)
+    return APIResponse[JobResponse](
+        success=True,
+        message="Job posting approved successfully.",
+        data=job,
         errors=None,
     )
 

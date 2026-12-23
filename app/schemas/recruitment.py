@@ -1316,6 +1316,7 @@ class CandidateCreate(BaseModel):
     is_talent_pool: bool = False
     vendor_id: uuid.UUID | None = None
     company_id: uuid.UUID | None = None
+    job_id: uuid.UUID | None = None
 
 
 class CandidateUpdate(BaseModel):
@@ -1380,6 +1381,7 @@ class CandidateResponse(BaseModel):
     updated_at: datetime
     ats_score: int | None = None
     job_match: int | None = None
+    application_id: uuid.UUID | None = None
     applications: list[CandidateApplicationResponse] = []
 
 

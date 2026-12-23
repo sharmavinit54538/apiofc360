@@ -38,6 +38,8 @@ from app.schemas.recruitment import (
     ApplicationListItem,
     ApplicationListResponse,
     ApplicationResponse,
+    CandidateApplicationJobResponse,
+    CandidateApplicationResponse,
     CareerPortalJobDetail,
     CompleteRoundRequest,
     EmployeeReferralLinkResponse,
@@ -547,7 +549,7 @@ class RecruitmentService:
 
     # Valid job status transitions
     VALID_JOB_TRANSITIONS = {
-        "DRAFT": {"APPROVED", "ARCHIVED", "CLOSED"},
+        "DRAFT": {"APPROVED", "PUBLISHED", "ARCHIVED", "CLOSED"},
         "APPROVED": {"PUBLISHED", "DRAFT", "CLOSED", "ARCHIVED"},
         "PUBLISHED": {"ON_HOLD", "CLOSED", "ARCHIVED"},
         "ON_HOLD": {"PUBLISHED", "CLOSED", "ARCHIVED"},
@@ -575,10 +577,10 @@ class RecruitmentService:
                     status_code=status.HTTP_400_BAD_REQUEST
                 )
             
-            # Prevent unauthorized publishing - only HR Admin and above can publish
-            if target_status == "PUBLISHED" and current_status != "APPROVED":
+            # Prevent unauthorized publishing - allow DRAFT/APPROVED/ON_HOLD -> PUBLISHED
+            if target_status == "PUBLISHED" and current_status not in {"APPROVED", "DRAFT", "ON_HOLD"}:
                 raise AppException(
-                    message="Jobs must be approved before publishing.",
+                    message="Jobs must be in DRAFT, APPROVED, or ON_HOLD state before publishing.",
                     status_code=status.HTTP_403_FORBIDDEN
                 )
             
@@ -1764,8 +1766,49 @@ class RecruitmentService:
     async def create_candidate(self, payload: CandidateCreate) -> CandidateResponse:
         try:
             cand_data = payload.model_dump()
+            job_id = cand_data.pop("job_id", None)
             cand = await self.repo.create_candidate(**cand_data)
-            # Load/construct response before commit (with explicit empty applications)
+
+            application_id = None
+            applications_list: list[CandidateApplicationResponse] = []
+            if job_id is not None:
+                job = await self.repo.get_job_by_id(job_id, company_id=cand.company_id)
+                if not job:
+                    raise AppException(
+                        message="Target job posting not found.",
+                        status_code=status.HTTP_404_NOT_FOUND,
+                    )
+                app_obj = await self.repo.create_application(
+                    company_id=cand.company_id or job.company_id,
+                    job_id=job.id,
+                    candidate_id=cand.id,
+                    first_name=cand.first_name,
+                    last_name=cand.last_name,
+                    email=cand.email,
+                    phone=cand.phone,
+                    current_location=cand.location,
+                    skills=cand.skills,
+                    source=cand.source or "DIRECT",
+                    status="APPLIED",
+                    current_stage="Applied",
+                )
+                application_id = app_obj.id
+                applications_list = [
+                    CandidateApplicationResponse(
+                        id=app_obj.id,
+                        job_id=app_obj.job_id,
+                        status=app_obj.status,
+                        created_at=app_obj.created_at,
+                        updated_at=app_obj.updated_at,
+                        job=CandidateApplicationJobResponse(
+                            id=job.id,
+                            title=job.title,
+                            department=job.department,
+                        ),
+                    )
+                ]
+
+            # Construct response before commit (with explicit applications)
             # so async lazy-loading of `applications` never triggers MissingGreenlet,
             # and any validation failure rolls back cleanly without committing an orphan row.
             response = CandidateResponse(
@@ -1793,7 +1836,8 @@ class RecruitmentService:
                 updated_at=cand.updated_at,
                 ats_score=None,
                 job_match=None,
-                applications=[],
+                application_id=application_id,
+                applications=applications_list,
             )
             await self.session.commit()
             return response

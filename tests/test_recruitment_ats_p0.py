@@ -238,3 +238,93 @@ def test_recruitment_candidates_limit_100_handles_null_ats_score():
         assert data["items"][0]["ats_score"] == 0.0
     finally:
         app.dependency_overrides.clear()
+
+
+async def test_create_candidate_with_job_id_creates_application_and_returns_application_id():
+    company_id = uuid.uuid4()
+    job_id = uuid.uuid4()
+    app_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+
+    cand = SimpleNamespace(
+        id=uuid.uuid4(),
+        company_id=company_id,
+        first_name="Priya",
+        last_name="Nair",
+        email="priya@example.com",
+        phone="9876543210",
+        location="Bengaluru",
+        summary=None,
+        skills=["QA"],
+        tags=None,
+        years_experience=Decimal("4.0"),
+        current_company="TechCorp",
+        current_role="QA Lead",
+        expected_salary=Decimal("1800000"),
+        notice_days=30,
+        resume_path=None,
+        resume_name=None,
+        source="SOURCING",
+        is_talent_pool=False,
+        vendor_id=None,
+        created_at=now,
+        updated_at=now,
+    )
+    job = SimpleNamespace(id=job_id, company_id=company_id, title="Senior QA", department="QA")
+    app_obj = SimpleNamespace(
+        id=app_id,
+        job_id=job_id,
+        status="APPLIED",
+        created_at=now,
+        updated_at=now,
+    )
+
+    mock_session = AsyncMock()
+    mock_session.commit = AsyncMock()
+    mock_session.rollback = AsyncMock()
+
+    svc = RecruitmentService.__new__(RecruitmentService)
+    svc.session = mock_session
+    svc.repo = AsyncMock()
+    svc.repo.create_candidate = AsyncMock(return_value=cand)
+    svc.repo.get_job_by_id = AsyncMock(return_value=job)
+    svc.repo.create_application = AsyncMock(return_value=app_obj)
+
+    payload = CandidateCreate(
+        first_name="Priya",
+        last_name="Nair",
+        email="priya@example.com",
+        phone="9876543210",
+        location="Bengaluru",
+        company_id=company_id,
+        job_id=job_id,
+        source="SOURCING",
+    )
+    res = await svc.create_candidate(payload)
+    assert res.application_id == app_id
+    assert len(res.applications) == 1
+    assert res.applications[0].id == app_id
+    assert res.applications[0].job.title == "Senior QA"
+    assert mock_session.commit.await_count == 1
+
+
+async def test_publish_job_allows_direct_draft_to_published_and_non_prod_publish():
+    company_id = uuid.uuid4()
+    job_id = uuid.uuid4()
+    job = SimpleNamespace(id=job_id, company_id=company_id, status="DRAFT")
+
+    svc = RecruitmentService.__new__(RecruitmentService)
+    svc.session = AsyncMock()
+    svc.session.commit = AsyncMock()
+    svc.repo = AsyncMock()
+    svc.repo.get_job_by_id = AsyncMock(return_value=job)
+    svc.repo.update_job = AsyncMock()
+    svc._ensure_publish_channels_for_job = AsyncMock()
+    svc._serialize_job_response = AsyncMock(return_value={"id": str(job_id), "status": "PUBLISHED"})
+
+    res = await svc.update_job_status(job_id, "PUBLISHED", company_id=company_id)
+    assert res["status"] == "PUBLISHED"
+    svc.repo.update_job.assert_awaited_once_with(job_id, status="PUBLISHED")
+
+    routes = {r.path for r in app.routes}
+    assert "/api/v1/jobs/{id}/approve" in routes
