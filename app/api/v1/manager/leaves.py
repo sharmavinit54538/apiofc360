@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import date, timedelta
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, Query, status
@@ -123,16 +123,26 @@ async def get_manager_team_requests(
     summary="Get team leave calendar for manager",
 )
 async def get_manager_team_calendar(
-    from_date: date = Query(..., description="Start date for calendar view"),
-    to_date: date = Query(..., description="End date for calendar view"),
+    from_date: Optional[date] = Query(None, description="Start date for calendar view"),
+    to_date: Optional[date] = Query(None, description="End date for calendar view"),
+    start_date: Optional[date] = Query(None, description="Start date alias for calendar view"),
+    end_date: Optional[date] = Query(None, description="End date alias for calendar view"),
     department: Optional[str] = Query(None, description="Filter by department"),
     employee_id: Optional[uuid.UUID] = Query(None, description="Filter by employee ID"),
     claims: dict = Depends(get_current_user_claims),
     db: AsyncSession = Depends(get_db_session),
 ) -> APIResponse[list[LeaveRequestResponse]]:
-    if from_date > to_date:
+    today = date.today()
+    eff_from = from_date or start_date or today.replace(day=1)
+    if to_date or end_date:
+        eff_to = to_date or end_date
+    else:
+        next_month = (eff_from.replace(day=28) + timedelta(days=4)).replace(day=1)
+        eff_to = next_month - timedelta(days=1)
+
+    if eff_from > eff_to:
         from app.core.exceptions import BadRequestException
-        raise BadRequestException(message="from_date must be before or equal to to_date.")
+        raise BadRequestException(message="from_date/start_date must be before or equal to to_date/end_date.")
 
     company_id = _resolve_company_id(claims)
     manager_employee_id = await _get_manager_employee_id(claims, db)
@@ -144,8 +154,8 @@ async def get_manager_team_calendar(
         exclude_hr_admin=True,
         department=department,
         employee_id=employee_id,
-        from_date=from_date,
-        to_date=to_date,
+        from_date=eff_from,
+        to_date=eff_to,
         status="APPROVED",
         page=1,
         limit=1000,
@@ -326,7 +336,7 @@ async def export_manager_team_leaves(
 
     import csv
     import io
-    from datetime import datetime
+    from datetime import date, timedeltatime
 
     output = io.StringIO()
     if export_data:

@@ -129,12 +129,21 @@ class LeaveRequestDetailResponse(LeaveRequestResponse):
     assigned_executive_designation: Optional[str] = None
     assigned_executive_department: Optional[str] = None
     reviewed_by_id: Optional[uuid.UUID] = None
+    reviewed_by: Optional[str] = None
     reviewed_by_name: Optional[str] = None
     reviewed_by_role: Optional[str] = None
     reviewed_at: Optional[datetime] = None
     submitted_at: Optional[datetime] = None
     attachments: list[LeaveAttachmentSummary] = Field(default_factory=list)
     timeline: list[LeaveTimelineEvent] = Field(default_factory=list)
+
+    @field_validator("reviewed_by", mode="before")
+    @classmethod
+    def _coerce_reviewed_by(cls, v):
+        if v is None or isinstance(v, str):
+            return v
+        name = getattr(v, "name", None)
+        return str(name).strip() if name else None
 
 
 class LeaveBalanceResponse(BaseModel):

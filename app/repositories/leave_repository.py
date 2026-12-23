@@ -249,6 +249,7 @@ class LeaveRepository:
             approved_by_id=row.approved_by_id,
             rejection_reason=row.rejection_reason,
             reviewed_by_id=row.reviewed_by_id,
+            reviewed_by=rev_name,
             reviewed_by_name=rev_name,
             reviewed_by_role=rev_role_str,
             reviewed_at=row.reviewed_at,
@@ -310,7 +311,7 @@ class LeaveRepository:
             select(*self._projected_leave_columns())
             .join(Employee, LeaveRequest.employee_id == Employee.id)
             .outerjoin(Department, Employee.department_id == Department.id)
-            .outerjoin(User, LeaveRequest.reviewed_by_id == User.id)
+            .outerjoin(User, func.coalesce(LeaveRequest.reviewed_by_id, LeaveRequest.approved_by_id) == User.id)
             .outerjoin(_AssignedApproverEmp, LeaveRequest.assigned_approver_id == _AssignedApproverEmp.id)
             .outerjoin(
                 _ReportingManagerEmp,
@@ -361,7 +362,7 @@ class LeaveRepository:
             select(*self._projected_leave_columns())
             .join(Employee, LeaveRequest.employee_id == Employee.id)
             .outerjoin(Department, Employee.department_id == Department.id)
-            .outerjoin(User, LeaveRequest.reviewed_by_id == User.id)
+            .outerjoin(User, func.coalesce(LeaveRequest.reviewed_by_id, LeaveRequest.approved_by_id) == User.id)
             .outerjoin(_AssignedApproverEmp, LeaveRequest.assigned_approver_id == _AssignedApproverEmp.id)
             .outerjoin(
                 _ReportingManagerEmp,
@@ -1171,6 +1172,11 @@ class LeaveRepository:
             if hasattr(role_val, "value"):
                 role_val = role_val.value
             dto.reviewed_by_role = str(role_val).lower() if role_val else None
+            if not dto.reviewed_by:
+                rev_user_name = getattr(leave.reviewed_by, "name", None)
+                dto.reviewed_by = str(rev_user_name).strip() if rev_user_name else None
+        if not dto.reviewed_by and dto.reviewed_by_name:
+            dto.reviewed_by = dto.reviewed_by_name
         if include_attachments:
             attachments_list = leave.__dict__.get("attachments") or []
             dto.attachments = [
