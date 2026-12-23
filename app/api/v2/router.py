@@ -22,6 +22,7 @@ from app.api.v2.performance_api import router as performance_router
 from app.api.v2.policy_api import router as policy_router
 from app.api.v2.wellness_api import router as wellness_router
 from app.api.v2.travel_api import router as travel_router
+from app.api.v2.shift_plans import router as shift_plans_v2_router
 from app.api.v2.reports_api import router as reports_router
 from app.api.v2.productivity_api import router as productivity_router
 from app.api.v2.goal_generator_api import router as goals_router
@@ -102,6 +103,7 @@ def get_v2_router() -> APIRouter:
         policy_router,
         wellness_router,
         travel_router,
+        shift_plans_v2_router,
         reports_router,
         productivity_router,
         goals_router,

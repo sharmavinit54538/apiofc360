@@ -515,6 +515,10 @@ class RosterEntryBase(BaseModel):
                 d["shift_date"] = d.pop("date")
             if "work_location" not in d and "location" in d:
                 d["work_location"] = d.pop("location")
+            if "break_duration_minutes" not in d and "break_minutes" in d:
+                raw_bm = d.pop("break_minutes")
+                if raw_bm is not None:
+                    d["break_duration_minutes"] = int(raw_bm)
             if "break_duration_minutes" not in d and "break_time" in d:
                 raw_bt = d.pop("break_time")
                 if raw_bt is not None:
@@ -707,6 +711,8 @@ class RosterPlanCreateRequest(BaseModel):
     period_start: date
     period_end: date
     allow_split_shifts: bool = False
+    employee_ids: Optional[List[uuid.UUID]] = None
+    shift_id: Optional[uuid.UUID] = None
 
     @model_validator(mode="after")
     def validate_period(self) -> "RosterPlanCreateRequest":
