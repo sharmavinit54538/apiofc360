@@ -32,6 +32,10 @@ def test_manager_operation_routes_registered():
     assert "/api/v1/manager/attendance/regularization" in routes
     assert "/api/v1/manager/attendance/regularization/{regularization_id}/review" in routes
     assert "/api/v1/manager/calendar" in routes
+    assert "/api/v1/manager/timesheets" in routes
+    assert "/api/v1/manager/timesheets/{timesheet_id}/review" in routes
+    assert "/api/v1/manager/timesheets/{timesheet_id}/approve" in routes
+    assert "/api/v1/manager/timesheets/{timesheet_id}/reject" in routes
 
 
 def test_manager_shifts_schedule_returns_team_schedule():
@@ -276,5 +280,134 @@ def test_manager_operations_reject_employee_role():
         ):
             resp = client.get(path)
             assert resp.status_code == 403, f"{path} returned {resp.status_code}"
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_timesheet_submit_succeeds_without_name_error():
+    from app.services.timesheet_service import TimesheetService
+
+    company_id = uuid.uuid4()
+    emp_id = uuid.uuid4()
+    monday = date(2026, 12, 21)
+    emp = SimpleNamespace(id=emp_id, company_id=company_id, is_deleted=False)
+    entry = SimpleNamespace(
+        project_id="proj_core",
+        monday_hours=Decimal("8.0"),
+        tuesday_hours=Decimal("8.0"),
+        wednesday_hours=Decimal("8.0"),
+        thursday_hours=Decimal("8.0"),
+        friday_hours=Decimal("8.0"),
+        saturday_hours=Decimal("0.0"),
+        sunday_hours=Decimal("0.0"),
+    )
+    ts = SimpleNamespace(
+        id=uuid.uuid4(),
+        employee_id=emp_id,
+        week_start_date=monday,
+        status="DRAFT",
+        entries=[entry],
+        submitted_at=None,
+    )
+
+    mock_db = AsyncMock()
+    res_emp = MagicMock()
+    res_emp.scalar_one_or_none.return_value = emp
+    mock_db.execute = AsyncMock(return_value=res_emp)
+    mock_db.commit = AsyncMock()
+    mock_db.refresh = AsyncMock()
+
+    svc = TimesheetService(mock_db)
+    svc.repo.get_timesheet_by_week = AsyncMock(return_value=ts)
+    svc._validate_roster_and_shift_bounds = AsyncMock()
+
+    result = await svc.submit_timesheet(emp_id, monday, company_id)
+    assert result.status == "PENDING"
+    assert result.submitted_at is not None
+
+
+def test_manager_timesheets_list_approve_reject_and_pending_tab():
+    company_id = uuid.uuid4()
+    mgr_user_id = uuid.uuid4()
+    team_emp = SimpleNamespace(
+        id=uuid.uuid4(),
+        employee_id="EMP701",
+        first_name="Ruble",
+        last_name="Thakur",
+        department="QA",
+    )
+    now = datetime.now(timezone.utc)
+    entry = SimpleNamespace(
+        id=uuid.uuid4(),
+        timesheet_id=uuid.uuid4(),
+        project_id="proj_qa",
+        monday_hours=Decimal("8.0"),
+        tuesday_hours=Decimal("8.0"),
+        wednesday_hours=Decimal("0.0"),
+        thursday_hours=Decimal("0.0"),
+        friday_hours=Decimal("0.0"),
+        saturday_hours=Decimal("0.0"),
+        sunday_hours=Decimal("0.0"),
+        description="Testing",
+        created_at=now,
+        updated_at=now,
+    )
+    ts = SimpleNamespace(
+        id=uuid.uuid4(),
+        employee_id=team_emp.id,
+        employee=team_emp,
+        week_start_date=date(2026, 12, 21),
+        status="PENDING",
+        submitted_at=now,
+        approved_by_id=None,
+        rejection_reason=None,
+        entries=[entry],
+        created_at=now,
+        updated_at=now,
+    )
+
+    mock_db = AsyncMock()
+    res_count = MagicMock()
+    res_count.scalar.return_value = 1
+    res_rows = MagicMock()
+    res_rows.scalars.return_value.all.return_value = [ts]
+    res_mgr_emp = MagicMock()
+    res_mgr_emp.scalar_one_or_none.return_value = uuid.uuid4()
+    res_pending = MagicMock()
+    res_pending.scalars.return_value.all.return_value = [ts]
+    mock_db.execute = AsyncMock(side_effect=[res_count, res_rows, res_mgr_emp, res_pending])
+
+    app.dependency_overrides[get_db_session] = lambda: mock_db
+    app.dependency_overrides[get_current_user_claims] = lambda: {
+        "sub": str(mgr_user_id),
+        "company_id": str(company_id),
+        "role": RoleEnum.MANAGER.value,
+    }
+
+    try:
+        with (
+            patch("app.api.v1.manager.operations._resolve_manager_team_ids", new=AsyncMock(return_value={team_emp.id})),
+            patch("app.api.v1.manager.approvals._resolve_manager_team_ids", new=AsyncMock(return_value={team_emp.id})),
+            patch("app.api.v1.manager.operations.TimesheetService") as mock_ts_svc,
+        ):
+            mock_ts_svc.return_value.review_timesheet = AsyncMock(
+                return_value=SimpleNamespace(id=ts.id, status="APPROVED")
+            )
+            client = TestClient(app)
+
+            list_resp = client.get("/api/v1/manager/timesheets?page=1&limit=20&status=PENDING")
+            assert list_resp.status_code == 200, list_resp.text
+            assert list_resp.json()["data"]["total"] == 1
+            assert list_resp.json()["data"]["items"][0]["employee_name"] == "Ruble Thakur"
+            assert list_resp.json()["data"]["items"][0]["total_hours"] == 16.0
+
+            app_resp = client.post(f"/api/v1/manager/timesheets/{ts.id}/approve")
+            assert app_resp.status_code == 200, app_resp.text
+            assert app_resp.json()["data"]["status"] == "APPROVED"
+
+            pend_resp = client.get("/api/v1/manager/approvals/pending?type=timesheet")
+            assert pend_resp.status_code == 200, pend_resp.text
+            assert pend_resp.json()["data"]["counts"]["timesheets"] == 1
+            assert pend_resp.json()["data"]["timesheets"][0]["employee_name"] == "Ruble Thakur"
     finally:
         app.dependency_overrides.clear()

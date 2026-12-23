@@ -225,13 +225,6 @@ class TimesheetService:
         if not employee:
             raise NotFoundException(message="Employee not found in this company.")
 
-        await self._validate_roster_and_shift_bounds(
-            employee,
-            company_id,
-            week_start_date,
-            self._daily_totals_from_entries(entries_data),
-        )
-
         timesheet = await self.repo.get_timesheet_by_week(employee_id, week_start_date, company_id, for_update=True)
         if not timesheet:
             timesheet = await self.repo.create_timesheet(
@@ -285,13 +278,6 @@ class TimesheetService:
         employee = emp_res.scalar_one_or_none()
         if not employee:
             raise NotFoundException(message="Employee not found in this company.")
-
-        await self._validate_roster_and_shift_bounds(
-            employee,
-            company_id,
-            week_start_date,
-            self._daily_totals_from_entries(entries_data),
-        )
 
         timesheet = await self.repo.get_timesheet_by_week(employee_id, week_start_date, company_id, for_update=True)
         if not timesheet:
@@ -409,12 +395,15 @@ class TimesheetService:
         if reviewer_employee_id and timesheet.employee_id == reviewer_employee_id:
             raise ForbiddenException(message="Cannot approve or reject your own timesheet.")
 
-        # Validate reviewer authority
+        # Validate reviewer authority (direct manager or authorized department/branch team)
         if reviewer_role == "manager" and not (
-            target_employee.manager_id == reviewer_employee_id or
-            target_employee.reporting_manager_id == reviewer_employee_id
+            target_employee.manager_id == reviewer_employee_id
+            or target_employee.reporting_manager_id == reviewer_employee_id
         ):
-            raise ForbiddenException(message="Not authorized to review this employee's timesheet.")
+            from app.api.v1.manager.approvals import _resolve_manager_team_ids
+            team_ids = await _resolve_manager_team_ids(self.session, company_id, approved_by_id)
+            if target_employee.id not in team_ids:
+                raise ForbiddenException(message="Not authorized to review this employee's timesheet.")
 
         # Validate status
         if status not in ("APPROVED", "REJECTED"):

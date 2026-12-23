@@ -316,7 +316,9 @@ def test_manager_approvals_pending_returns_team_travel_and_leaves():
     res_expense.scalars.return_value.all.return_value = []
     res_shift_change = MagicMock()
     res_shift_change.all.return_value = []
-    mock_db.execute = AsyncMock(side_effect=[res_travel, res_leave, res_expense, res_shift_change])
+    res_timesheet = MagicMock()
+    res_timesheet.scalars.return_value.all.return_value = []
+    mock_db.execute = AsyncMock(side_effect=[res_travel, res_leave, res_expense, res_shift_change, res_timesheet])
 
     claims = {"sub": str(mgr_user_id), "company_id": str(company_id), "role": RoleEnum.MANAGER.value}
     app.dependency_overrides[get_db_session] = lambda: mock_db

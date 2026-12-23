@@ -18,6 +18,7 @@ from app.models.employee import Employee
 from app.models.leave import LeaveRequest
 from app.models.payroll import ReimbursementClaim
 from app.models.shift import ShiftChangeRequest
+from app.models.timesheet import Timesheet
 from app.models.travel import TravelRequest
 from app.schemas.auth import APIResponse
 
@@ -134,7 +135,8 @@ async def get_pending_manager_approvals(
                     "leaves": [],
                     "expenses": [],
                     "shift_changes": [],
-                    "counts": {"total": 0, "travel": 0, "leaves": 0, "expenses": 0, "shift_changes": 0},
+                    "timesheets": [],
+                    "counts": {"total": 0, "travel": 0, "leaves": 0, "expenses": 0, "shift_changes": 0, "timesheets": 0},
                 },
             )
 
@@ -143,11 +145,13 @@ async def get_pending_manager_approvals(
     include_leaves = filter_type in ("all", "", "leave", "leaves")
     include_expenses = filter_type in ("all", "", "expense", "expenses")
     include_shift_changes = filter_type in ("all", "", "shift", "shifts", "shift_change", "shift_changes")
+    include_timesheets = filter_type in ("all", "", "timesheet", "timesheets")
 
     travel_items: List[Dict[str, Any]] = []
     leave_items: List[Dict[str, Any]] = []
     expense_items: List[Dict[str, Any]] = []
     shift_change_items: List[Dict[str, Any]] = []
+    timesheet_items: List[Dict[str, Any]] = []
 
     if include_travel:
         t_conds = [
@@ -322,8 +326,56 @@ async def get_pending_manager_approvals(
                 "updated_at": sc.updated_at.isoformat(),
             })
 
+    if include_timesheets:
+        ts_conds = [
+            Employee.company_id == company_id,
+            Employee.is_deleted == False,  # noqa: E712
+            func.upper(Timesheet.status).in_(["PENDING", "SUBMITTED"]),
+        ]
+        if team_ids is not None:
+            ts_conds.append(Timesheet.employee_id.in_(team_ids))
+
+        ts_stmt = (
+            select(Timesheet)
+            .join(Employee, Timesheet.employee_id == Employee.id)
+            .options(selectinload(Timesheet.employee), selectinload(Timesheet.entries))
+            .where(and_(*ts_conds))
+            .order_by(Timesheet.week_start_date.desc(), Timesheet.created_at.desc())
+        )
+        timesheets = (await db.execute(ts_stmt)).scalars().all()
+        for ts in timesheets:
+            emp = ts.employee
+            emp_name = f"{emp.first_name} {emp.last_name}".strip() if emp else "Unknown Employee"
+            total_hours = sum(
+                float(
+                    (e.monday_hours or 0)
+                    + (e.tuesday_hours or 0)
+                    + (e.wednesday_hours or 0)
+                    + (e.thursday_hours or 0)
+                    + (e.friday_hours or 0)
+                    + (e.saturday_hours or 0)
+                    + (e.sunday_hours or 0)
+                )
+                for e in (ts.entries or [])
+            )
+            timesheet_items.append({
+                "id": str(ts.id),
+                "request_type": "timesheet",
+                "category": "timesheet",
+                "employee_id": str(ts.employee_id),
+                "employee_code": emp.employee_id if emp else None,
+                "employee_name": emp_name,
+                "department": emp.department if emp else None,
+                "week_start_date": ts.week_start_date.isoformat(),
+                "total_hours": round(total_hours, 2),
+                "status": ts.status,
+                "submitted_at": ts.submitted_at.isoformat() if ts.submitted_at else None,
+                "created_at": ts.created_at.isoformat(),
+                "updated_at": ts.updated_at.isoformat(),
+            })
+
     unified_items = sorted(
-        travel_items + leave_items + expense_items + shift_change_items,
+        travel_items + leave_items + expense_items + shift_change_items + timesheet_items,
         key=lambda x: x["created_at"],
         reverse=True,
     )
@@ -337,12 +389,14 @@ async def get_pending_manager_approvals(
             "leaves": leave_items,
             "expenses": expense_items,
             "shift_changes": shift_change_items,
+            "timesheets": timesheet_items,
             "counts": {
                 "total": len(unified_items),
                 "travel": len(travel_items),
                 "leaves": len(leave_items),
                 "expenses": len(expense_items),
                 "shift_changes": len(shift_change_items),
+                "timesheets": len(timesheet_items),
             },
         },
     )

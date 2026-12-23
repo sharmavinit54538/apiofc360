@@ -6,8 +6,8 @@ import uuid
 from datetime import date, timedelta
 from typing import Annotated, Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import and_, select
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -29,10 +29,13 @@ from app.db.database import get_db_session
 from app.middleware.auth import get_current_user_claims
 from app.models.employee import Employee
 from app.models.leave import LeaveRequest
+from app.models.timesheet import Timesheet
 from app.schemas.auth import APIResponse
 from app.schemas.core_modules.attendance import AttendanceRegularizationActionRequest
+from app.schemas.timesheet import TimesheetApprovalRequest, TimesheetResponse
 from app.services.calendar_service import CalendarService, get_calendar_service
 from app.services.core_modules.attendance_service import AttendanceCoreService
+from app.services.timesheet_service import TimesheetService
 
 router = APIRouter(prefix="/manager", tags=["Manager Operations"])
 
@@ -443,4 +446,197 @@ async def get_manager_calendar(
             "holidays": [h.model_dump(mode="json") if hasattr(h, "model_dump") else h for h in holidays],
             "team_leaves": team_leaves,
         },
+    )
+
+
+# ── Manager Timesheets ──────────────────────────────────────────────────────
+
+def _serialize_manager_timesheet(ts: Timesheet) -> Dict[str, Any]:
+    emp = ts.employee
+    emp_name = f"{emp.first_name} {emp.last_name}".strip() if emp else "Unknown Employee"
+    total_hours = sum(
+        float(
+            (e.monday_hours or 0)
+            + (e.tuesday_hours or 0)
+            + (e.wednesday_hours or 0)
+            + (e.thursday_hours or 0)
+            + (e.friday_hours or 0)
+            + (e.saturday_hours or 0)
+            + (e.sunday_hours or 0)
+        )
+        for e in (ts.entries or [])
+    )
+    payload = TimesheetResponse.model_validate(ts).model_dump(mode="json")
+    payload.update({
+        "employee_name": emp_name,
+        "employee_code": emp.employee_id if emp else None,
+        "department": emp.department if emp else None,
+        "total_hours": round(total_hours, 2),
+    })
+    return payload
+
+
+@router.get(
+    "/timesheets",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="List team timesheets for manager",
+)
+async def get_manager_timesheets(
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    employee_id: Optional[uuid.UUID] = Query(None),
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    company_id = _resolve_company_id(claims)
+    role = _require_manager_or_admin(claims)
+    user_id = _user_uuid(claims)
+
+    team_ids: Optional[set[uuid.UUID]] = None
+    if role == RoleEnum.MANAGER.value:
+        team_ids = await _resolve_manager_team_ids(db, company_id, user_id)
+        if not team_ids:
+            return APIResponse[Dict[str, Any]](
+                success=True,
+                message="Team timesheets retrieved.",
+                data={"items": [], "total": 0, "page": page, "limit": limit},
+                meta={"total": 0, "page": page, "limit": limit},
+            )
+
+    conds = [
+        Employee.company_id == company_id,
+        Employee.is_deleted == False,  # noqa: E712
+    ]
+    if team_ids is not None:
+        conds.append(Timesheet.employee_id.in_(team_ids))
+    if employee_id is not None:
+        conds.append(Timesheet.employee_id == employee_id)
+    if status_filter and status_filter.strip().lower() != "all":
+        norm_status = status_filter.strip().upper()
+        if norm_status == "SUBMITTED":
+            norm_status = "PENDING"
+        conds.append(func.upper(Timesheet.status) == norm_status)
+    if start_date is not None:
+        conds.append(Timesheet.week_start_date >= start_date)
+    if end_date is not None:
+        conds.append(Timesheet.week_start_date <= end_date)
+
+    count_stmt = (
+        select(func.count(Timesheet.id))
+        .join(Employee, Timesheet.employee_id == Employee.id)
+        .where(and_(*conds))
+    )
+    total = int((await db.execute(count_stmt)).scalar() or 0)
+
+    stmt = (
+        select(Timesheet)
+        .join(Employee, Timesheet.employee_id == Employee.id)
+        .options(selectinload(Timesheet.employee), selectinload(Timesheet.entries))
+        .where(and_(*conds))
+        .order_by(Timesheet.week_start_date.desc(), Timesheet.created_at.desc())
+        .offset((page - 1) * limit)
+        .limit(limit)
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+    items = [_serialize_manager_timesheet(ts) for ts in rows]
+
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message="Team timesheets retrieved.",
+        data={"items": items, "total": total, "page": page, "limit": limit},
+        meta={"total": total, "page": page, "limit": limit},
+    )
+
+
+async def _get_reviewer_employee_id(db: AsyncSession, company_id: uuid.UUID, user_id: uuid.UUID) -> uuid.UUID:
+    emp_id = (
+        await db.execute(
+            select(Employee.id).where(
+                Employee.user_id == user_id,
+                Employee.company_id == company_id,
+                Employee.is_deleted == False,  # noqa: E712
+            )
+        )
+    ).scalar_one_or_none()
+    return emp_id or user_id
+
+
+@router.post(
+    "/timesheets/{timesheet_id}/review",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="Approve or reject a team timesheet",
+)
+async def review_manager_timesheet(
+    timesheet_id: uuid.UUID,
+    payload: TimesheetApprovalRequest,
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    company_id = _resolve_company_id(claims)
+    role = _require_manager_or_admin(claims)
+    user_id = _user_uuid(claims)
+    reviewer_emp_id = await _get_reviewer_employee_id(db, company_id, user_id)
+
+    ts = await TimesheetService(db).review_timesheet(
+        timesheet_id=timesheet_id,
+        status=payload.status,
+        approved_by_id=user_id,
+        rejection_reason=payload.rejection_reason,
+        company_id=company_id,
+        reviewer_employee_id=reviewer_emp_id,
+        reviewer_role=role,
+    )
+    return APIResponse[Dict[str, Any]](
+        success=True,
+        message=f"Timesheet successfully {payload.status.lower()}.",
+        data={"id": str(ts.id), "status": ts.status},
+    )
+
+
+@router.post(
+    "/timesheets/{timesheet_id}/approve",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="Approve a team timesheet",
+)
+async def approve_manager_timesheet(
+    timesheet_id: uuid.UUID,
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    return await review_manager_timesheet(
+        timesheet_id=timesheet_id,
+        payload=TimesheetApprovalRequest(status="APPROVED"),
+        claims=claims,
+        db=db,
+    )
+
+
+@router.post(
+    "/timesheets/{timesheet_id}/reject",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[Dict[str, Any]],
+    summary="Reject a team timesheet",
+)
+async def reject_manager_timesheet(
+    timesheet_id: uuid.UUID,
+    body: Optional[Dict[str, Any]] = Body(None),
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_session),
+) -> APIResponse[Dict[str, Any]]:
+    reason = None
+    if isinstance(body, dict):
+        reason = body.get("rejection_reason") or body.get("reason") or body.get("note")
+    if not reason:
+        raise HTTPException(status_code=422, detail="Rejection reason is required.")
+    return await review_manager_timesheet(
+        timesheet_id=timesheet_id,
+        payload=TimesheetApprovalRequest(status="REJECTED", rejection_reason=str(reason)),
+        claims=claims,
+        db=db,
     )
