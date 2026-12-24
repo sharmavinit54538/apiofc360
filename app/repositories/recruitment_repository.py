@@ -104,8 +104,9 @@ class RecruitmentRepository:
     async def get_job_by_slug_raw(self, slug: str) -> Job | None:
         result = await self.session.execute(
             select(Job)
-            .where(and_(Job.slug == slug.lower(), self._active_job_filter()))
+            .where(Job.slug == slug.lower())
             .options(selectinload(Job.skills))
+            .limit(1)
         )
         return result.scalar_one_or_none()
 

@@ -151,16 +151,16 @@ def _validate_resume_magic_bytes(data: bytes, ext: str) -> bool:
 
 async def generate_job_slug(title: str, repo: RecruitmentRepository) -> str:
     # URL safe slug
-    base_slug = re.sub(r"[^a-zA-Z0-9\-]+", "-", title.lower()).strip("-")
-    base_slug = re.sub(r"-+", "-", base_slug)
-    
+    base_slug = re.sub(r"[^a-zA-Z0-9\-]+", "-", (title or "").lower()).strip("-")
+    base_slug = re.sub(r"-+", "-", base_slug)[:180].strip("-") or "job"
+
     slug = base_slug
     for i in range(1, 100):
         existing = await repo.get_job_by_slug_raw(slug)
         if not existing:
             return slug
         slug = f"{base_slug}-{i}"
-    return f"{base_slug}-{uuid.uuid4().hex[:6]}"
+    return f"{base_slug}-{uuid.uuid4().hex[:6]}"[:200]
 
 
 class RecruitmentService:
@@ -196,10 +196,34 @@ class RecruitmentService:
     # ------------------------------------------------------------------
 
     async def _serialize_job_response(self, job: Job) -> JobResponse:
-        resp = JobResponse.model_validate(job)
-        hm = getattr(job, "hiring_manager", None)
-        if hm is not None and not resp.hiring_manager_name:
-            resp.hiring_manager_name = getattr(hm, "name", None)
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy.exc import NoInspectionAvailable
+
+        unloaded: set[str] = set()
+        try:
+            unloaded = set(sa_inspect(job).unloaded)
+        except NoInspectionAvailable:
+            unloaded = set()
+
+        if "skills" in unloaded or "hiring_manager" in unloaded:
+            job_payload = {}
+            for field_name, field_info in JobResponse.model_fields.items():
+                if field_name in {"skills", "hiring_manager_name", "company_name", "unique_key", "public_url"}:
+                    continue
+                val = getattr(job, field_name, None)
+                if val is not None or field_info.is_required():
+                    job_payload[field_name] = val
+            job_payload["skills"] = [] if "skills" in unloaded else (getattr(job, "skills", None) or [])
+            if "hiring_manager" not in unloaded:
+                hm = getattr(job, "hiring_manager", None)
+                if hm is not None:
+                    job_payload["hiring_manager_name"] = getattr(hm, "name", None)
+            resp = JobResponse.model_validate(job_payload)
+        else:
+            resp = JobResponse.model_validate(job)
+            hm = getattr(job, "hiring_manager", None)
+            if hm is not None and not resp.hiring_manager_name:
+                resp.hiring_manager_name = getattr(hm, "name", None)
         try:
             stmt = select(JobPublishChannel).where(
                 JobPublishChannel.job_id == job.id,
@@ -308,8 +332,7 @@ class RecruitmentService:
                     return await self._serialize_job_response(existing_idem)
 
             job_data = payload.model_dump(exclude={"rounds", "skills"})
-            if eff_idem_key:
-                job_data["idempotency_key"] = eff_idem_key
+            job_data["idempotency_key"] = eff_idem_key
 
             if company_id is not None:
                 resolved = await validate_and_resolve_recruitment_refs(
@@ -349,6 +372,13 @@ class RecruitmentService:
                 work_mode = str(job_data.get("work_mode") or "").strip().lower()
                 job_data["location"] = "Remote" if work_mode == "remote" else "Headquarters"
 
+            job_data["department"] = str(job_data["department"]).strip()[:100]
+            job_data["designation"] = str(job_data["designation"]).strip()[:100]
+            job_data["location"] = str(job_data["location"]).strip()[:100]
+            if job_data.get("work_mode"):
+                job_data["work_mode"] = str(job_data["work_mode"]).strip()[:30]
+            if job_data.get("employment_type"):
+                job_data["employment_type"] = str(job_data["employment_type"]).strip()[:30]
             job_data["status"] = str(job_data.get("status") or "DRAFT").strip().upper()
 
             if company_id is not None and job_data.get("location"):
@@ -383,22 +413,32 @@ class RecruitmentService:
                 await self._ensure_publish_channels_for_job(job, activate=True)
 
             job_id = job.id
-            self.session.add(
-                RecruitmentAuditLog(
-                    user_id=user_id,
-                    company_id=company_id,
-                    action="JOB_CREATED",
-                    entity_type="Job",
-                    entity_id=str(job_id),
-                    after_state={"title": job.title, "department": job.department, "location": job.location, "status": job.status},
-                )
-            )
-            await self.session.flush()
-            await self.session.commit()
+            try:
+                async with self.session.begin_nested():
+                    self.session.add(
+                        RecruitmentAuditLog(
+                            user_id=user_id,
+                            company_id=company_id,
+                            action="JOB_CREATED",
+                            entity_type="Job",
+                            entity_id=str(job_id),
+                            after_state={
+                                "title": job.title,
+                                "department": job.department,
+                                "location": job.location,
+                                "status": job.status,
+                            },
+                        )
+                    )
+                    await self.session.flush()
+            except Exception as audit_exc:
+                logger.warning("create_job: audit log skipped: %s", audit_exc)
 
-            # Re-fetch full job details
+            # Re-fetch full job details before commit while transaction/RLS context is active
             full_job = await self.repo.get_job_by_id(job_id, company_id=company_id)
-            return await self._serialize_job_response(full_job or job)
+            response = await self._serialize_job_response(full_job or job)
+            await self.session.commit()
+            return response
 
         except AppException:
             await self.session.rollback()

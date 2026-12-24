@@ -536,3 +536,41 @@ def test_post_jobs_endpoint_draft_and_publish_return_201():
             assert data["designation"] == "Backend Engineer"
         finally:
             app.dependency_overrides.clear()
+
+
+async def test_serialize_job_response_handles_unloaded_orm_relationships():
+    from app.models.recruitment import Job
+
+    now = datetime.now(timezone.utc)
+    job = Job(
+        id=uuid.uuid4(),
+        company_id=uuid.uuid4(),
+        title="Platform Engineer",
+        slug="platform-engineer",
+        department="Engineering",
+        designation="Platform Engineer",
+        employment_type="FULL_TIME",
+        work_mode="REMOTE",
+        currency="INR",
+        min_experience=2,
+        location="Remote",
+        vacancies=1,
+        job_description="Build resilient backend systems.",
+        status="PUBLISHED",
+        is_deleted=False,
+        created_at=now,
+        updated_at=now,
+    )
+
+    mock_session = AsyncMock()
+    mock_chan_result = MagicMock()
+    mock_chan_result.scalar_one_or_none.return_value = None
+    mock_session.execute = AsyncMock(return_value=mock_chan_result)
+
+    svc = RecruitmentService.__new__(RecruitmentService)
+    svc.session = mock_session
+
+    res = await svc._serialize_job_response(job)
+    assert res.title == "Platform Engineer"
+    assert res.skills == []
+    assert res.status == "PUBLISHED"

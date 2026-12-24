@@ -1086,6 +1086,65 @@ class AILeaveService:
             grounded_holidays_count=len(holidays),
         )
 
+    @staticmethod
+    def _build_grounded_leave_answer(
+        *,
+        query: str,
+        rules: Dict[str, Any],
+        balances: List[Dict[str, Any]],
+        comp_off: float,
+        holidays: List[Dict[str, Any]],
+        upcoming: List[Dict[str, Any]],
+    ) -> str:
+        """Synthesize a fast grounded response from verified PostgreSQL leave records."""
+        q_lower = query.lower()
+        sections: List[str] = []
+
+        if any(k in q_lower for k in ("balance", "remaining", "left", "available", "comp", "days")):
+            if balances:
+                bal_lines = [
+                    f"- {b['leave_type']}: {b['remaining_days']} remaining "
+                    f"(allocated {b['allocated_days']}, used {b['used_days']}, pending {b['pending_days']})"
+                    for b in balances
+                ]
+                sections.append("Your current leave balances:\n" + "\n".join(bal_lines))
+            else:
+                sections.append("No leave balance allocations are recorded for your profile yet.")
+            if comp_off:
+                sections.append(f"Comp-off balance: {comp_off} days.")
+
+        if any(k in q_lower for k in ("policy", "policies", "rule", "notice", "sandwich", "carry", "half")):
+            if rules.get("policies"):
+                pol_lines = [
+                    f"- {p['name']} ({p['leave_type']}): {p['days_allowed']} days/yr, "
+                    f"min notice {p['min_advance_notice_days']}d"
+                    for p in rules["policies"]
+                ]
+                sections.append("Configured company leave policies:\n" + "\n".join(pol_lines))
+            else:
+                sections.append("No custom company leave policies are configured.")
+
+        if any(k in q_lower for k in ("holiday", "holidays", "off")):
+            if holidays:
+                hol_lines = [f"- {h['holiday_date']}: {h['name']}" for h in holidays[:10]]
+                sections.append("Upcoming company holidays:\n" + "\n".join(hol_lines))
+            else:
+                sections.append("No upcoming company holidays are recorded.")
+
+        if not sections:
+            bal_summary = (
+                ", ".join(f"{b['leave_type']}: {b['remaining_days']}d left" for b in balances)
+                if balances
+                else "No balances recorded"
+            )
+            sections.append(
+                f"Leave summary — Balances: {bal_summary} (Comp-Off: {comp_off}d). "
+                f"Policies configured: {len(rules.get('policies') or [])}. "
+                f"Upcoming holidays: {len(holidays)}. Upcoming approved/pending leaves: {len(upcoming)}."
+            )
+
+        return "\n\n".join(sections)
+
     async def get_chat_history(
         self,
         ctx: LeaveAssistantContext,
