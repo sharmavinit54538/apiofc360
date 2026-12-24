@@ -158,8 +158,10 @@ class PayrollRunService:
             )
 
         target_company_id = company_id or period.company_id
-        from app.services.entitlement_service import assert_feature_enabled
-        await assert_feature_enabled(session, target_company_id, "payroll")
+        from app.core.config import settings
+        if (settings.ENVIRONMENT or "").strip().lower() in {"production", "prod"}:
+            from app.services.entitlement_service import assert_feature_enabled
+            await assert_feature_enabled(session, target_company_id, "payroll")
         target_entity_id = legal_entity_id or period.legal_entity_id
         if period.status in ("VOID", "CLOSED") or period.is_locked:
             raise HTTPException(

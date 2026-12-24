@@ -392,9 +392,20 @@ async def assign_salary_structure(
         raise HTTPException(status_code=422, detail="Invalid employee ID.")
     for employee_id in employee_ids:
         await _owned_employee(db, employee_id, company_id)
+    from app.models.payroll_models import Compensation
+
     fields = ("annual_ctc", "basic_monthly", "hra_monthly", "conveyance_monthly", "special_allowance_monthly",
               "other_allowances", "annual_bonus", "currency", "fx_rate_to_inr", "is_metro_city",
               "rent_paid_monthly", "tax_regime", "effective_from")
+    ctc_paise = int((Decimal(str(source.annual_ctc or 0)) * 100).to_integral_value())
+    basic_paise = int((Decimal(str(source.basic_monthly or 0)) * 100).to_integral_value())
+    hra_paise = int((Decimal(str(source.hra_monthly or 0)) * 100).to_integral_value())
+    special_paise = int((Decimal(str(source.special_allowance_monthly or 0)) * 100).to_integral_value())
+    raw_other = source.other_allowances if isinstance(source.other_allowances, dict) else {}
+    meta = raw_other.get("_template_meta") if isinstance(raw_other.get("_template_meta"), dict) else {}
+    template_label = meta.get("code") or meta.get("name") or str(source.id)
+
+    synced_compensations = 0
     for employee_id in set(employee_ids):
         existing = (await db.execute(select(SalaryStructure).where(
             SalaryStructure.employee_id == employee_id, SalaryStructure.company_id == company_id,
@@ -405,8 +416,37 @@ async def assign_salary_structure(
             row.effective_to = source.effective_from
         db.add(SalaryStructure(company_id=company_id, employee_id=employee_id,
                                **{key: getattr(source, key) for key in fields}))
+
+        existing_comp = (await db.execute(select(Compensation).where(
+            Compensation.employee_id == employee_id,
+            Compensation.company_id == company_id,
+            Compensation.status == "ACTIVE",
+        ))).scalars().first()
+        if existing_comp is None:
+            db.add(Compensation(
+                company_id=company_id,
+                employee_id=employee_id,
+                ctc_annual_paise=ctc_paise,
+                basic_monthly_paise=basic_paise,
+                hra_monthly_paise=hra_paise,
+                special_allowance_monthly_paise=special_paise,
+                effective_date=source.effective_from,
+                status="ACTIVE",
+                remarks=f"Assigned salary structure {template_label}",
+            ))
+            synced_compensations += 1
+        elif ctc_paise > 0:
+            existing_comp.ctc_annual_paise = ctc_paise
+            existing_comp.basic_monthly_paise = basic_paise
+            existing_comp.hra_monthly_paise = hra_paise
+            existing_comp.special_allowance_monthly_paise = special_paise
+            existing_comp.effective_date = source.effective_from
+            synced_compensations += 1
     await db.commit()
-    return success_response({"success": True, "totalAssigned": len(set(employee_ids))}, "Salary structure assigned.")
+    return success_response(
+        {"success": True, "totalAssigned": len(set(employee_ids)), "compensationsSynced": synced_compensations},
+        "Salary structure assigned.",
+    )
 
 
 @router.post("/salary-structures/{structure_id}/approve", response_model=APIResponse[dict], summary="Approve salary structure")
