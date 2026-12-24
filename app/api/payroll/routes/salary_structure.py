@@ -432,13 +432,70 @@ async def assign_salary_structure(
         await _owned_employee(db, employee_id, company_id)
     from app.models.payroll_models import Compensation
 
-    fields = ("annual_ctc", "basic_monthly", "hra_monthly", "conveyance_monthly", "special_allowance_monthly",
-              "other_allowances", "annual_bonus", "currency", "fx_rate_to_inr", "is_metro_city",
-              "rent_paid_monthly", "tax_regime", "effective_from")
-    ctc_paise = int((Decimal(str(source.annual_ctc or 0)) * 100).to_integral_value())
-    basic_paise = int((Decimal(str(source.basic_monthly or 0)) * 100).to_integral_value())
-    hra_paise = int((Decimal(str(source.hra_monthly or 0)) * 100).to_integral_value())
-    special_paise = int((Decimal(str(source.special_allowance_monthly or 0)) * 100).to_integral_value())
+    raw_ctc = (
+        payload.get("annual_ctc")
+        if payload.get("annual_ctc") not in (None, "")
+        else payload.get("annualCtc")
+        if payload.get("annualCtc") not in (None, "")
+        else payload.get("ctc")
+    )
+    raw_ctc_paise = payload.get("ctc_annual_paise")
+    if raw_ctc not in (None, ""):
+        try:
+            eff_annual_ctc = Decimal(str(raw_ctc))
+        except (InvalidOperation, TypeError):
+            raise HTTPException(status_code=422, detail="Invalid annual_ctc.")
+    elif raw_ctc_paise not in (None, ""):
+        try:
+            eff_annual_ctc = Decimal(int(raw_ctc_paise)) / Decimal("100")
+        except (InvalidOperation, TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="Invalid ctc_annual_paise.")
+    else:
+        eff_annual_ctc = Decimal(str(source.annual_ctc or 0))
+
+    if not eff_annual_ctc.is_finite() or eff_annual_ctc < 0:
+        raise HTTPException(status_code=422, detail="annual_ctc must be a non-negative number.")
+
+    def _opt_dec(*keys, fallback: Decimal = Decimal("0")) -> Decimal:
+        for k in keys:
+            v = payload.get(k)
+            if v not in (None, ""):
+                try:
+                    d = Decimal(str(v))
+                    if not d.is_finite() or d < 0:
+                        raise HTTPException(status_code=422, detail=f"Invalid {k}.")
+                    return d
+                except (InvalidOperation, TypeError):
+                    raise HTTPException(status_code=422, detail=f"Invalid {k}.")
+        return fallback
+
+    eff_basic = _opt_dec("basic_monthly", "basicMonthly", fallback=Decimal(str(source.basic_monthly or 0)))
+    eff_hra = _opt_dec("hra_monthly", "hraMonthly", fallback=Decimal(str(source.hra_monthly or 0)))
+    eff_conveyance = _opt_dec("conveyance_monthly", "conveyanceMonthly", fallback=Decimal(str(source.conveyance_monthly or 0)))
+    eff_special = _opt_dec("special_allowance_monthly", "specialAllowanceMonthly", fallback=Decimal(str(source.special_allowance_monthly or 0)))
+
+    # Auto-derive standard monthly component split when assigning a template with CTC > 0 and zeroed components
+    if eff_annual_ctc > 0 and eff_basic == 0 and eff_hra == 0 and eff_special == 0:
+        monthly_ctc = eff_annual_ctc / Decimal("12")
+        eff_basic = (monthly_ctc * Decimal("0.50")).quantize(Decimal("0.01"))
+        eff_hra = (eff_basic * Decimal("0.40")).quantize(Decimal("0.01"))
+        eff_special = max(Decimal("0.00"), (monthly_ctc - eff_basic - eff_hra - eff_conveyance).quantize(Decimal("0.01")))
+
+    raw_eff_from = payload.get("effective_from") or payload.get("effectiveFrom")
+    if raw_eff_from:
+        try:
+            eff_from = date.fromisoformat(str(raw_eff_from)[:10])
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid effective_from.")
+    else:
+        eff_from = source.effective_from or date.today()
+
+    fields = ("other_allowances", "annual_bonus", "currency", "fx_rate_to_inr", "is_metro_city",
+              "rent_paid_monthly", "tax_regime")
+    ctc_paise = int((eff_annual_ctc * 100).to_integral_value())
+    basic_paise = int((eff_basic * 100).to_integral_value())
+    hra_paise = int((eff_hra * 100).to_integral_value())
+    special_paise = int((eff_special * 100).to_integral_value())
     raw_other = source.other_allowances if isinstance(source.other_allowances, dict) else {}
     meta = raw_other.get("_template_meta") if isinstance(raw_other.get("_template_meta"), dict) else {}
     template_label = meta.get("code") or meta.get("name") or str(source.id)
@@ -451,9 +508,19 @@ async def assign_salary_structure(
         ))).scalars().all()
         for row in existing:
             row.is_active = False
-            row.effective_to = source.effective_from
-        db.add(SalaryStructure(company_id=company_id, employee_id=employee_id, is_active=True,
-                               **{key: getattr(source, key) for key in fields}))
+            row.effective_to = eff_from
+        db.add(SalaryStructure(
+            company_id=company_id,
+            employee_id=employee_id,
+            is_active=True,
+            annual_ctc=eff_annual_ctc,
+            basic_monthly=eff_basic,
+            hra_monthly=eff_hra,
+            conveyance_monthly=eff_conveyance,
+            special_allowance_monthly=eff_special,
+            effective_from=eff_from,
+            **{key: getattr(source, key) for key in fields},
+        ))
 
         existing_comp = (await db.execute(select(Compensation).where(
             Compensation.employee_id == employee_id,
@@ -468,7 +535,7 @@ async def assign_salary_structure(
                 basic_monthly_paise=basic_paise,
                 hra_monthly_paise=hra_paise,
                 special_allowance_monthly_paise=special_paise,
-                effective_date=source.effective_from,
+                effective_date=eff_from,
                 status="ACTIVE",
                 remarks=f"Assigned salary structure {template_label}",
             ))
@@ -478,11 +545,23 @@ async def assign_salary_structure(
             existing_comp.basic_monthly_paise = basic_paise
             existing_comp.hra_monthly_paise = hra_paise
             existing_comp.special_allowance_monthly_paise = special_paise
-            existing_comp.effective_date = source.effective_from
+            existing_comp.effective_date = eff_from
             synced_compensations += 1
     await db.commit()
     return success_response(
-        {"success": True, "totalAssigned": len(set(employee_ids)), "compensationsSynced": synced_compensations},
+        {
+            "success": True,
+            "totalAssigned": len(set(employee_ids)),
+            "compensationsSynced": synced_compensations,
+            "annual_ctc": float(eff_annual_ctc),
+            "basic_monthly": float(eff_basic),
+            "hra_monthly": float(eff_hra),
+            "special_allowance_monthly": float(eff_special),
+            "ctc_annual_paise": ctc_paise,
+            "basic_monthly_paise": basic_paise,
+            "hra_monthly_paise": hra_paise,
+            "special_allowance_monthly_paise": special_paise,
+        },
         "Salary structure assigned.",
     )
 

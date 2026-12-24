@@ -171,3 +171,83 @@ async def test_list_compensations_backfills_missing_active_salary_structures():
     assert comp.ctc_annual_paise == 60000000
     assert comp.status == "ACTIVE"
     mock_session.commit.assert_awaited_once()
+
+
+def test_assign_zero_ctc_template_computes_split_from_annual_ctc():
+    from app.models.payroll import SalaryStructure
+
+    company_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    structure_id = uuid.uuid4()
+    emp_id = uuid.uuid4()
+    claims = {"sub": str(user_id), "company_id": str(company_id), "role": "hr_admin"}
+
+    zero_template = SimpleNamespace(
+        id=structure_id,
+        company_id=company_id,
+        annual_ctc=Decimal("0.00"),
+        basic_monthly=Decimal("0.00"),
+        hra_monthly=Decimal("0.00"),
+        conveyance_monthly=Decimal("0.00"),
+        special_allowance_monthly=Decimal("0.00"),
+        other_allowances={"_template_meta": {"is_template": True, "code": "STD_MONTHLY", "name": "Standard Monthly"}},
+        annual_bonus=Decimal("0.00"),
+        currency="INR",
+        fx_rate_to_inr=Decimal("1"),
+        is_metro_city=False,
+        rent_paid_monthly=None,
+        tax_regime="NEW",
+        effective_from=date(2026, 12, 1),
+    )
+
+    def _result(scalar=None, scalars_list=None):
+        r = MagicMock()
+        r.scalar_one_or_none.return_value = scalar
+        sc = MagicMock()
+        sc.all.return_value = scalars_list if scalars_list is not None else []
+        sc.first.return_value = scalars_list[0] if scalars_list else None
+        r.scalars.return_value = sc
+        return r
+
+    added = []
+    mock_db = AsyncMock()
+    mock_db.add = MagicMock(side_effect=lambda obj: added.append(obj))
+    mock_db.commit = AsyncMock()
+    mock_db.execute = AsyncMock(
+        side_effect=[
+            _result(scalar=zero_template),  # fetch source template
+            _result(scalar=emp_id),         # _owned_employee
+            _result(scalars_list=[]),       # existing SalaryStructure
+            _result(scalars_list=[]),       # existing Compensation
+        ]
+    )
+
+    app.dependency_overrides[get_current_user_claims] = lambda: claims
+    app.dependency_overrides[get_db_session] = lambda: mock_db
+    try:
+        client = TestClient(app)
+        resp = client.post(
+            f"/api/v1/payroll/salary-structures/{structure_id}/assign",
+            json={"employeeIds": [str(emp_id)], "annual_ctc": 600000},
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        assert data["annual_ctc"] == 600000.0
+        assert data["basic_monthly"] == 25000.0
+        assert data["hra_monthly"] == 10000.0
+        assert data["special_allowance_monthly"] == 15000.0
+        assert data["ctc_annual_paise"] == 60000000
+
+        ss = next(o for o in added if isinstance(o, SalaryStructure))
+        assert ss.annual_ctc == Decimal("600000")
+        assert ss.basic_monthly == Decimal("25000.00")
+        assert ss.hra_monthly == Decimal("10000.00")
+        assert ss.special_allowance_monthly == Decimal("15000.00")
+
+        comp = next(o for o in added if isinstance(o, Compensation))
+        assert comp.ctc_annual_paise == 60000000
+        assert comp.basic_monthly_paise == 2500000
+        assert comp.hra_monthly_paise == 1000000
+        assert comp.special_allowance_monthly_paise == 1500000
+    finally:
+        app.dependency_overrides.clear()
