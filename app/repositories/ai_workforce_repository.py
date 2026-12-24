@@ -30,16 +30,28 @@ class AIWorkforceRepository:
         department_id: Optional[uuid.UUID] = None,
     ) -> Dict[str, Any]:
         """Compute dynamic Workforce Planning dashboard KPIs."""
-        # 1. Total Active Employees
+        # 1. Active Employees (aligned with AnalyticsCenterRepository._active_emp_filters)
         emp_stmt = select(func.count(Employee.id)).where(
-            and_(Employee.is_deleted == False, Employee.status.ilike("ACTIVE"))
+            and_(
+                Employee.is_deleted == False,  # noqa: E712
+                Employee.is_active == True,  # noqa: E712
+                Employee.status == "ACTIVE",
+            )
+        )
+        total_emp_stmt = select(func.count(Employee.id)).where(
+            Employee.is_deleted == False  # noqa: E712
         )
         if company_id:
             emp_stmt = emp_stmt.where(Employee.company_id == company_id)
+            total_emp_stmt = total_emp_stmt.where(Employee.company_id == company_id)
+        if department_id:
+            emp_stmt = emp_stmt.where(Employee.department_id == department_id)
+            total_emp_stmt = total_emp_stmt.where(Employee.department_id == department_id)
 
         try:
             res = await self.session.execute(emp_stmt)
             active_emp = int(res.scalar() or 0)
+            total_emp = int((await self.session.execute(total_emp_stmt)).scalar() or 0)
         except Exception as exc:
             logger.error("Failed to count active employees for workforce KPI: %s", exc)
             raise
@@ -68,6 +80,7 @@ class AIWorkforceRepository:
             "capacity_utilization_pct": 0.0 if active_emp == 0 else round((active_emp / max(1, active_emp + open_jobs)) * 100.0, 1),
             "workforce_size": active_emp,
             "active_employees": active_emp,
+            "total_employees": total_emp,
             "total_departments": total_depts,
             "forecast_horizon": "Q3 2026 - Q2 2027",
             "hiring_budget": 0.0,
