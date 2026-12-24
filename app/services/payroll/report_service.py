@@ -185,6 +185,54 @@ class PayrollReportService:
         totals: dict[str, Any] = {}
 
         if norm == "headcount":
+            from calendar import monthrange
+            from datetime import date as _date
+
+            today = _date.today()
+            period_start: Optional[_date] = None
+            period_end: Optional[_date] = None
+
+            raw_start = filters.get("start_date") or filters.get("startDate") or filters.get("from_date")
+            raw_end = filters.get("end_date") or filters.get("endDate") or filters.get("to_date")
+            if raw_start:
+                try:
+                    period_start = _date.fromisoformat(str(raw_start)[:10])
+                except ValueError:
+                    pass
+            if raw_end:
+                try:
+                    period_end = _date.fromisoformat(str(raw_end)[:10])
+                except ValueError:
+                    pass
+
+            pid = filters.get("periodId") or filters.get("period_id")
+            if pid and (period_start is None or period_end is None):
+                try:
+                    p_uuid = uuid.UUID(str(pid))
+                    p_obj = (
+                        await session.execute(
+                            select(PayrollPeriod).where(
+                                PayrollPeriod.id == p_uuid,
+                                PayrollPeriod.company_id == company_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if p_obj is not None:
+                        period_start = period_start or getattr(p_obj, "start_date", None)
+                        period_end = period_end or getattr(p_obj, "end_date", None)
+                        if (period_start is None or period_end is None) and getattr(p_obj, "period_year", None) and getattr(p_obj, "period_month", None):
+                            yr, mo = int(p_obj.period_year), int(p_obj.period_month)
+                            _, last_day = monthrange(yr, mo)
+                            period_start = period_start or _date(yr, mo, 1)
+                            period_end = period_end or _date(yr, mo, last_day)
+                except (ValueError, TypeError):
+                    pass
+
+            if period_start is None or period_end is None:
+                _, last_day = monthrange(today.year, today.month)
+                period_start = period_start or _date(today.year, today.month, 1)
+                period_end = period_end or _date(today.year, today.month, last_day)
+
             emp_stmt = select(Employee).where(Employee.company_id == company_id, Employee.is_deleted == False)  # noqa: E712
             if filters.get("department"):
                 emp_stmt = emp_stmt.where(Employee.department == filters["department"])
@@ -197,28 +245,99 @@ class PayrollReportService:
             by_dept: dict[str, dict[str, Any]] = {}
             for e in emps:
                 dept = e.department or "Unassigned"
-                b = by_dept.setdefault(dept, {"department": dept, "total": 0, "active": 0, "invited": 0, "terminated": 0, "exited": 0})
+                b = by_dept.setdefault(
+                    dept,
+                    {
+                        "department": dept,
+                        "total": 0,
+                        "active": 0,
+                        "active_headcount": 0,
+                        "invited": 0,
+                        "terminated": 0,
+                        "exited": 0,
+                        "opening_headcount": 0,
+                        "joiners": 0,
+                        "exits": 0,
+                        "closing_headcount": 0,
+                    },
+                )
                 b["total"] += 1
-                su = str(e.status or "").upper()
-                esu = str(e.employment_status or "").upper()
-                if su in ("INVITED", "PENDING_INVITE"):
+                su = str(getattr(e, "status", "") or "").upper()
+                esu = str(getattr(e, "employment_status", "") or "").upper()
+                is_invited = su in ("INVITED", "PENDING_INVITE")
+                is_terminated = su == "TERMINATED" or esu == "TERMINATED"
+                is_exited = su == "EXITED" or esu == "EXITED"
+                is_sep = is_terminated or is_exited
+
+                if is_invited:
                     b["invited"] += 1
-                elif su == "TERMINATED" or esu == "TERMINATED":
+                    continue
+                elif is_terminated:
                     b["terminated"] += 1
-                elif su == "EXITED" or esu == "EXITED":
+                elif is_exited:
                     b["exited"] += 1
-                elif bool(e.is_active):
+                elif bool(getattr(e, "is_active", False)) and su == "ACTIVE":
                     b["active"] += 1
+                    b["active_headcount"] += 1
+
+                join_d = getattr(e, "joining_date", None)
+                if join_d is None:
+                    ca = getattr(e, "created_at", None)
+                    join_d = ca.date() if ca is not None and hasattr(ca, "date") else None
+                exit_d = (
+                    getattr(e, "last_working_date", None)
+                    or getattr(e, "exit_date", None)
+                    or getattr(e, "termination_date", None)
+                )
+
+                joined_before = join_d is None or join_d < period_start
+                joined_during = join_d is not None and period_start <= join_d <= period_end
+                exited_before = is_sep and exit_d is not None and exit_d < period_start
+                exited_during = is_sep and ((exit_d is not None and period_start <= exit_d <= period_end) or exit_d is None)
+
+                if joined_before and not exited_before:
+                    b["opening_headcount"] += 1
+                if joined_during:
+                    b["joiners"] += 1
+                if exited_during and (joined_before or joined_during) and not exited_before:
+                    b["exits"] += 1
+
+            for b in by_dept.values():
+                b["closing_headcount"] = max(0, b["opening_headcount"] + b["joiners"] - b["exits"])
+
             rows = list(by_dept.values())
+            opening_total = sum(r["opening_headcount"] for r in rows)
+            joiners_total = sum(r["joiners"] for r in rows)
+            exits_total = sum(r["exits"] for r in rows)
+            closing_total = opening_total + joiners_total - exits_total
+            active_total = sum(r["active"] for r in rows)
             totals = {
                 "total": sum(r["total"] for r in rows),
-                "active": sum(r["active"] for r in rows),
+                "active": active_total,
+                "active_headcount": active_total,
                 "invited": sum(r["invited"] for r in rows),
                 "terminated": sum(r["terminated"] for r in rows),
                 "exited": sum(r["exited"] for r in rows),
+                "opening_headcount": opening_total,
+                "joiners": joiners_total,
+                "exits": exits_total,
+                "closing_headcount": closing_total,
+                "is_balanced": (opening_total + joiners_total - exits_total == closing_total),
+                "period_start": period_start.isoformat(),
+                "period_end": period_end.isoformat(),
             }
             paged, total = cls._sort_and_paginate(rows, page=page, limit=limit, sort_by=sort_by, sort_dir=sort_dir)
-            return {"report_key": norm, "total_records": total, "totals": totals, "data": paged}
+            return {
+                "report_key": norm,
+                "total_records": total,
+                "totals": totals,
+                "opening_headcount": opening_total,
+                "joiners": joiners_total,
+                "exits": exits_total,
+                "closing_headcount": closing_total,
+                "active_headcount": active_total,
+                "data": paged,
+            }
 
         if norm == "accounting_journal":
             pid = filters.get("periodId") or filters.get("period_id")
