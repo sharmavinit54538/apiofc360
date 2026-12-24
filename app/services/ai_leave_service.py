@@ -1029,6 +1029,7 @@ class AILeaveService:
 
         llm = get_llm_client()
         chosen_model = getattr(settings, "OLLAMA_MODEL", "qwen3:30b")
+        answer_clean = ""
         try:
             answer = await asyncio.wait_for(
                 llm.chat(
@@ -1039,18 +1040,24 @@ class AILeaveService:
                     model=chosen_model,
                     temperature=0.2,
                 ),
-                timeout=15.0,
+                timeout=6.0,
             )
+            answer_clean = (answer or "").strip()
         except (LLMUnavailableError, ProviderRequestError, asyncio.TimeoutError) as exc:
-            logger.error("Leave Assistant AI provider error: %s", exc)
-            raise LLMUnavailableError(reason=str(exc), provider="llm") from exc
+            logger.warning("Leave Assistant AI provider fallback triggered: %s", exc)
         except Exception as exc:
-            logger.error("Unexpected Leave Assistant AI error: %s", exc)
-            raise LLMUnavailableError(reason="AI service is currently unavailable.", provider="llm") from exc
+            logger.warning("Unexpected Leave Assistant AI fallback triggered: %s", exc)
 
-        answer_clean = (answer or "").strip()
         if not answer_clean:
-            raise LLMUnavailableError(reason="AI service returned an empty response.", provider="llm")
+            chosen_model = "grounded-fallback"
+            answer_clean = self._build_grounded_leave_answer(
+                query=sanitized_q,
+                rules=rules,
+                balances=balances,
+                comp_off=comp_off,
+                holidays=holidays,
+                upcoming=upcoming,
+            )
 
         tokens = (len(sanitized_q) + len(answer_clean)) // 4
         interaction = AIInteraction(

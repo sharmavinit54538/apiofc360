@@ -37,6 +37,21 @@ async def get_chat_service(
     return ChatAssistantService(session=session)
 
 
+async def _enforce_ai_copilot_entitlement(
+    service: ChatAssistantService,
+    company_id: Optional[uuid.UUID],
+) -> None:
+    """Enforce AI Copilot entitlement in production and record usage."""
+    if company_id is None or getattr(service, "session", None) is None:
+        return
+    from app.core.config import settings
+    from app.services.entitlement_service import assert_feature_enabled, increment_ai_usage
+
+    if (settings.ENVIRONMENT or "").strip().lower() in {"production", "prod"}:
+        await assert_feature_enabled(service.session, company_id, "ai_copilot")
+    await increment_ai_usage(service.session, company_id, delta=1)
+
+
 def get_company_id_from_claims(claims: dict) -> Optional[uuid.UUID]:
     """Extract and validate company_id from JWT claims enforcing tenant isolation.
 
@@ -123,10 +138,7 @@ async def chat_with_assistant(
 ) -> APIResponse[ChatAssistantResponse]:
     """Process enterprise HRMS natural language user queries with RAG knowledge search, SQL analytics, markdown answers, citations, charts, tables, and follow-up prompts."""
     company_id = get_company_id_from_claims(claims)
-    if company_id is not None and getattr(service, "session", None) is not None:
-        from app.services.entitlement_service import assert_feature_enabled, increment_ai_usage
-        await assert_feature_enabled(service.session, company_id, "ai_copilot")
-        await increment_ai_usage(service.session, company_id, delta=1)
+    await _enforce_ai_copilot_entitlement(service, company_id)
     user_uuid = _get_user_uuid_from_claims(claims)
     kwargs: dict[str, Any] = {
         "request": request,
@@ -157,10 +169,7 @@ async def stream_chat_with_assistant(
 ) -> StreamingResponse:
     """Stream real AI response chunks in real time using Server-Sent Events (SSE)."""
     company_id = get_company_id_from_claims(claims)
-    if company_id is not None and getattr(service, "session", None) is not None:
-        from app.services.entitlement_service import assert_feature_enabled, increment_ai_usage
-        await assert_feature_enabled(service.session, company_id, "ai_copilot")
-        await increment_ai_usage(service.session, company_id, delta=1)
+    await _enforce_ai_copilot_entitlement(service, company_id)
     user_uuid = _get_user_uuid_from_claims(claims)
     stream_kwargs: dict[str, Any] = {
         "request": request,
@@ -266,10 +275,7 @@ async def create_chat_conversation(
 ) -> APIResponse[ChatAssistantResponse]:
     """Start a new chat conversation with an optional initial prompt or title."""
     company_id = get_company_id_from_claims(claims)
-    if company_id is not None and getattr(service, "session", None) is not None:
-        from app.services.entitlement_service import assert_feature_enabled, increment_ai_usage
-        await assert_feature_enabled(service.session, company_id, "ai_copilot")
-        await increment_ai_usage(service.session, company_id, delta=1)
+    await _enforce_ai_copilot_entitlement(service, company_id)
     user_uuid = _get_user_uuid_from_claims(claims)
     if user_uuid is None:
         raise HTTPException(
@@ -380,10 +386,7 @@ async def generate_hr_report(
 ) -> APIResponse[ChatAssistantResponse]:
     """Generate specialized export-ready HR reports (Attendance, Payroll, Leave, Performance, Recruitment, Compliance)."""
     company_id = get_company_id_from_claims(claims)
-    if company_id is not None and getattr(service, "session", None) is not None:
-        from app.services.entitlement_service import assert_feature_enabled, increment_ai_usage
-        await assert_feature_enabled(service.session, company_id, "ai_copilot")
-        await increment_ai_usage(service.session, company_id, delta=1)
+    await _enforce_ai_copilot_entitlement(service, company_id)
     user_uuid = _get_user_uuid_from_claims(claims)
     kwargs: dict[str, Any] = {"payload": payload, "company_id": company_id, "user_id": user_uuid}
     if _accepts_claims_arg(service.generate_hr_report):
@@ -410,10 +413,7 @@ async def run_workforce_analytics(
 ) -> APIResponse[ChatAssistantResponse]:
     """Analyze headcount, attrition, hiring, productivity, utilization, and overtime metrics."""
     company_id = get_company_id_from_claims(claims)
-    if company_id is not None and getattr(service, "session", None) is not None:
-        from app.services.entitlement_service import assert_feature_enabled, increment_ai_usage
-        await assert_feature_enabled(service.session, company_id, "ai_copilot")
-        await increment_ai_usage(service.session, company_id, delta=1)
+    await _enforce_ai_copilot_entitlement(service, company_id)
     user_uuid = _get_user_uuid_from_claims(claims)
     kwargs: dict[str, Any] = {"payload": payload, "company_id": company_id, "user_id": user_uuid}
     if _accepts_claims_arg(service.generate_analytics):
@@ -440,10 +440,7 @@ async def generate_ai_recommendations(
 ) -> APIResponse[ChatAssistantResponse]:
     """Generate promotion, retention, hiring, training, and cost optimization recommendations."""
     company_id = get_company_id_from_claims(claims)
-    if company_id is not None and getattr(service, "session", None) is not None:
-        from app.services.entitlement_service import assert_feature_enabled, increment_ai_usage
-        await assert_feature_enabled(service.session, company_id, "ai_copilot")
-        await increment_ai_usage(service.session, company_id, delta=1)
+    await _enforce_ai_copilot_entitlement(service, company_id)
     user_uuid = _get_user_uuid_from_claims(claims)
     kwargs: dict[str, Any] = {"payload": payload, "company_id": company_id, "user_id": user_uuid}
     if _accepts_claims_arg(service.generate_recommendations):
