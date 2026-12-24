@@ -28,7 +28,7 @@ from app.schemas.auth import APIResponse
 router = APIRouter()
 
 
-def _structure_values(payload: dict, *, partial: bool = False) -> dict:
+def _structure_values(payload: dict, *, partial: bool = False, is_template: bool = False) -> dict:
     aliases = {"annualCtc": "annual_ctc", "basicMonthly": "basic_monthly", "hraMonthly": "hra_monthly",
                "conveyanceMonthly": "conveyance_monthly", "specialAllowanceMonthly": "special_allowance_monthly",
                "annualBonus": "annual_bonus", "effectiveFrom": "effective_from", "otherAllowances": "other_allowances"}
@@ -36,14 +36,14 @@ def _structure_values(payload: dict, *, partial: bool = False) -> dict:
     money = ("annual_ctc", "basic_monthly", "hra_monthly", "conveyance_monthly", "special_allowance_monthly", "annual_bonus")
     values = {}
     for key in money:
-        if key in normalized:
+        if key in normalized and normalized[key] not in (None, ""):
             try:
                 values[key] = Decimal(str(normalized[key]))
             except (InvalidOperation, TypeError):
                 raise HTTPException(status_code=422, detail=f"Invalid {key}.")
             if not values[key].is_finite() or values[key] < 0:
                 raise HTTPException(status_code=422, detail=f"Invalid {key}.")
-    if "effective_from" in normalized:
+    if "effective_from" in normalized and normalized["effective_from"]:
         try:
             values["effective_from"] = date.fromisoformat(str(normalized["effective_from"]))
         except ValueError:
@@ -51,8 +51,29 @@ def _structure_values(payload: dict, *, partial: bool = False) -> dict:
     for key in ("other_allowances", "is_metro_city", "rent_paid_monthly", "tax_regime", "currency", "fx_rate_to_inr"):
         if key in normalized:
             values[key] = normalized[key]
+
+    meta_keys = ("code", "name", "description", "components")
+    if is_template or any(k in normalized for k in meta_keys):
+        other = dict(values.get("other_allowances")) if isinstance(values.get("other_allowances"), dict) else {}
+        existing_meta = dict(other.get("_template_meta")) if isinstance(other.get("_template_meta"), dict) else {}
+        if is_template:
+            existing_meta["is_template"] = True
+        for mk in meta_keys:
+            if mk in normalized and normalized[mk] is not None:
+                existing_meta[mk] = normalized[mk]
+        if existing_meta:
+            other["_template_meta"] = existing_meta
+            values["other_allowances"] = other
+
     if not partial:
-        if "annual_ctc" not in values or "basic_monthly" not in values:
+        if is_template:
+            values.setdefault("annual_ctc", Decimal("0"))
+            values.setdefault("basic_monthly", Decimal("0"))
+            values.setdefault("hra_monthly", Decimal("0"))
+            values.setdefault("conveyance_monthly", Decimal("0"))
+            values.setdefault("special_allowance_monthly", Decimal("0"))
+            values.setdefault("annual_bonus", Decimal("0"))
+        elif "annual_ctc" not in values or "basic_monthly" not in values:
             raise HTTPException(status_code=422, detail="annual_ctc and basic_monthly are required.")
         values.setdefault("effective_from", date.today())
     return values
@@ -279,7 +300,7 @@ async def get_salary_structure_by_id(
     return success_response(_salary_dict(structure), "Salary structure retrieved.")
 
 
-@router.post("/salary-structures", response_model=APIResponse[dict], summary="Create new salary structure")
+@router.post("/salary-structures", status_code=status.HTTP_201_CREATED, response_model=APIResponse[dict], summary="Create new salary structure or reusable template")
 async def create_salary_structure(
     claims: Claims,
     db: DB,
@@ -288,19 +309,27 @@ async def create_salary_structure(
     _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE)
     company_id = _require_tenant_id(claims)
     payload = body or {}
-    try:
-        employee_id = uuid.UUID(str(payload.get("employee_id") or payload.get("employeeId")))
-    except (ValueError, TypeError):
-        raise HTTPException(status_code=422, detail="Valid employee_id is required.")
-    await _owned_employee(db, employee_id, company_id)
-    values = _structure_values(payload)
-    previous = (await db.execute(select(SalaryStructure).where(
-        SalaryStructure.employee_id == employee_id, SalaryStructure.company_id == company_id,
-        SalaryStructure.is_active.is_(True),
-    ))).scalars().all()
-    for row in previous:
-        row.is_active = False
-        row.effective_to = values["effective_from"]
+    raw_employee_id = payload.get("employee_id") if "employee_id" in payload else payload.get("employeeId")
+    employee_id: uuid.UUID | None = None
+    if raw_employee_id not in (None, ""):
+        try:
+            employee_id = uuid.UUID(str(raw_employee_id))
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=422, detail="Valid employee_id is required.")
+        await _owned_employee(db, employee_id, company_id)
+
+    is_template = employee_id is None
+    values = _structure_values(payload, is_template=is_template)
+
+    if employee_id is not None:
+        previous = (await db.execute(select(SalaryStructure).where(
+            SalaryStructure.employee_id == employee_id, SalaryStructure.company_id == company_id,
+            SalaryStructure.is_active.is_(True),
+        ))).scalars().all()
+        for row in previous:
+            row.is_active = False
+            row.effective_to = values["effective_from"]
+
     structure = SalaryStructure(company_id=company_id, employee_id=employee_id, **values)
     db.add(structure)
     await db.commit()

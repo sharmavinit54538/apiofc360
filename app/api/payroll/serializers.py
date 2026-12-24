@@ -98,10 +98,17 @@ def _payslip_dict(p: Payslip) -> dict:
 
 def _salary_dict(s: SalaryStructure) -> dict:
     """Serialize SalaryStructure ORM object to dictionary."""
+    raw_other = s.other_allowances if isinstance(s.other_allowances, dict) else {}
+    meta = raw_other.get("_template_meta") if isinstance(raw_other.get("_template_meta"), dict) else {}
     return {
         "id": safe_uuid_str(s.id),
         "employee_id": safe_uuid_str(s.employee_id),
         "company_id": safe_uuid_str(s.company_id),
+        "is_template": s.employee_id is None or bool(meta.get("is_template")),
+        "code": meta.get("code"),
+        "name": meta.get("name"),
+        "description": meta.get("description"),
+        "components": meta.get("components") if isinstance(meta.get("components"), list) else [],
         "annual_ctc": safe_float(s.annual_ctc),
         "basic_monthly": safe_float(s.basic_monthly),
         "hra_monthly": safe_float(s.hra_monthly),
