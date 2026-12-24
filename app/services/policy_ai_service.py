@@ -347,7 +347,7 @@ class PolicyAIService:
 
     async def _embed_safe(self, text: str) -> List[float]:
         try:
-            vec = await asyncio.wait_for(self.llm.embed(text), timeout=4.0)
+            vec = await asyncio.wait_for(self.llm.embed(text), timeout=2.0)
             return list(vec) if isinstance(vec, list) and vec else []
         except Exception as exc:
             logger.debug("Embedding skipped (falling back to lexical matching): %s", exc)
@@ -717,7 +717,7 @@ class PolicyAIService:
             query_vector=qvec,
             allowed_document_ids=allowed_ids,
             category=request.category,
-            top_k=4,
+            top_k=3,
         )
 
         if not matches:
@@ -756,6 +756,8 @@ class PolicyAIService:
 
         sources: List[SourceItem] = []
         context_blocks: List[str] = []
+        total_ctx_chars = 0
+        max_ctx_chars = 2400
         for chunk, sim in matches:
             doc = chunk.document
             doc_title = doc.title if doc else "Company Policy"
@@ -770,11 +772,14 @@ class PolicyAIService:
                     similarity=round(float(sim), 2),
                 )
             )
-            safe_excerpt = _sanitize_for_prompt(chunk.chunk_text)
-            context_blocks.append(
+            safe_excerpt = _sanitize_for_prompt((chunk.chunk_text or "")[:900])
+            block = (
                 f'<policy_document title="{doc_title}" category="{doc.category if doc else "GENERAL"}" '
                 f'section="{sec}" page="{page_num}">\n{safe_excerpt}\n</policy_document>'
             )
+            if total_ctx_chars + len(block) <= max_ctx_chars or not context_blocks:
+                context_blocks.append(block)
+                total_ctx_chars += len(block)
 
         context_str = "\n\n".join(context_blocks)
         system_instruction = (
@@ -785,6 +790,7 @@ class PolicyAIService:
         )
         prompt = PromptLibrary.ai_policy_user(context_str, sanitized_q, target_lang)
 
+        answer_clean = ""
         try:
             answer = await asyncio.wait_for(
                 self.llm.complete(
@@ -792,19 +798,19 @@ class PolicyAIService:
                     system=system_instruction,
                     model=chosen_model,
                     temperature=0.15,
+                    num_predict=320,
                 ),
-                timeout=25.0,
+                timeout=12.0,
             )
+            answer_clean = (answer or "").strip()
         except (LLMUnavailableError, ProviderRequestError, asyncio.TimeoutError) as exc:
-            logger.error("Policy AI LLM completion failed cleanly: %s", exc)
-            raise LLMUnavailableError(reason=str(exc), provider="llm") from exc
+            logger.warning("Policy AI LLM fallback triggered: %s", exc)
         except Exception as exc:
-            logger.error("Unexpected Policy AI LLM error: %s", exc)
-            raise LLMUnavailableError(reason="AI Policy Assistant provider unavailable.", provider="llm") from exc
+            logger.warning("Unexpected Policy AI LLM fallback triggered: %s", exc)
 
-        answer_clean = (answer or "").strip()
         if not answer_clean:
-            raise LLMUnavailableError(reason="AI service returned an empty answer.", provider="llm")
+            chosen_model = "grounded-rag-fallback"
+            answer_clean = self._build_grounded_policy_answer(matches=matches, sources=sources)
 
         top_conf = round(float(matches[0][1]), 2)
         related_titles = list(dict.fromkeys([s.document for s in sources] + [d.title for d in published_docs[:3]]))[:4]
@@ -838,6 +844,25 @@ class PolicyAIService:
             relatedPolicies=related_titles,
             related_policies=related_titles,
         )
+
+    @staticmethod
+    def _build_grounded_policy_answer(
+        *,
+        matches: List[Any],
+        sources: List[SourceItem],
+    ) -> str:
+        """Synthesize a concise extractive answer from top matched policy clauses when LLM times out."""
+        excerpts: List[str] = []
+        for idx, (chunk, _sim) in enumerate(matches[:3]):
+            src = sources[idx] if idx < len(sources) else None
+            title = src.document if src else "Company Policy"
+            sec = f" ({src.section})" if src and src.section else ""
+            snippet = _sanitize_for_prompt((getattr(chunk, "chunk_text", "") or "").strip())[:450]
+            if snippet:
+                excerpts.append(f"**{title}{sec}**:\n{snippet}")
+        if not excerpts:
+            return "Relevant policy clauses were found, please review the cited policy documents."
+        return "Based on your organization's published policy documents:\n\n" + "\n\n".join(excerpts)
 
     async def search_policies(
         self,
