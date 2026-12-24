@@ -112,18 +112,68 @@ async def calculate_overtime(
             emp_uuid = uuid.UUID(str(payload.employee_id))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="Invalid employee_id.") from exc
+
+    eff_month = payload.period_month
+    eff_year = payload.period_year
+    if payload.period_id and (eff_month is None or eff_year is None):
+        try:
+            p_uuid = uuid.UUID(str(payload.period_id))
+            from app.models.payroll_models import PayrollPeriod
+
+            period = (
+                await db.execute(
+                    select(PayrollPeriod).where(
+                        PayrollPeriod.id == p_uuid,
+                        PayrollPeriod.company_id == co_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if period is not None:
+                eff_month = eff_month or getattr(period, "period_month", None)
+                eff_year = eff_year or getattr(period, "period_year", None)
+        except ValueError:
+            pass
+
+    eff_hours = payload.overtime_hours if payload.overtime_hours is not None else (payload.units if payload.units is not None else 0.0)
+
+    # Fast-path when explicit unit rate is supplied (e.g. Variable Inputs / Calculator UI)
+    if payload.rate_per_unit is not None or payload.rate_per_unit_paise is not None:
+        rate_dec = (
+            Decimal(str(payload.rate_per_unit))
+            if payload.rate_per_unit is not None
+            else (Decimal(int(payload.rate_per_unit_paise)) / Decimal("100"))
+        )
+        hrs_dec = Decimal(str(eff_hours))
+        total_dec = (hrs_dec * rate_dec).quantize(Decimal("0.01"))
+        return success_response(
+            {
+                "basic_salary": float(payload.basic_salary or 0.0),
+                "overtime_hours": float(hrs_dec),
+                "ot_type": (payload.ot_type or "STANDARD").upper(),
+                "basis_source": "explicit_rate",
+                "hourly_rate": float(rate_dec.quantize(Decimal("0.01"))),
+                "hourly_rate_decimal": str(rate_dec.quantize(Decimal("0.01"))),
+                "multiplier": 1.0,
+                "total_overtime_pay": float(total_dec),
+                "total_overtime_pay_decimal": str(total_dec),
+                "amount_paise": int((total_dec * 100).to_integral_value()),
+                "formula": f"{hrs_dec} units * {rate_dec}",
+            },
+            "Overtime payout calculated successfully.",
+        )
+
     try:
         result = await OvertimeSettingService.calculate_overtime_pay(
             db=db,
             basic_salary=payload.basic_salary,
-            overtime_hours=payload.overtime_hours,
+            overtime_hours=eff_hours,
             company_id=co_id,
             ot_type=payload.ot_type,
             working_days=payload.working_days_in_month,
             hours_per_day=payload.working_hours_per_day,
             employee_id=emp_uuid,
-            period_month=payload.period_month,
-            period_year=payload.period_year,
+            period_month=eff_month,
+            period_year=eff_year,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

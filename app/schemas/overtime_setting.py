@@ -63,9 +63,13 @@ class PayrollOvertimeUpdateSchema(BaseModel):
 class CalculateOvertimeSchema(BaseModel):
     basic_salary: Optional[float] = Field(default=None, ge=0)
     employee_id: Optional[str] = None
+    period_id: Optional[str] = None
     period_month: Optional[int] = Field(default=None, ge=1, le=12)
     period_year: Optional[int] = Field(default=None, ge=2000, le=2200)
-    overtime_hours: float = Field(..., ge=0)
+    overtime_hours: Optional[float] = Field(default=None, ge=0)
+    units: Optional[float] = Field(default=None, ge=0)
+    rate_per_unit: Optional[float] = Field(default=None, ge=0)
+    rate_per_unit_paise: Optional[int] = Field(default=None, ge=0)
     ot_type: str = "STANDARD"  # STANDARD | WEEKEND | HOLIDAY | NIGHT_SHIFT | EMERGENCY
     working_days_in_month: Optional[int] = Field(default=None, ge=1, le=31)
     working_hours_per_day: Optional[float] = Field(default=None, gt=0, le=24)

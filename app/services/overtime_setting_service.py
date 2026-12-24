@@ -216,6 +216,7 @@ class OvertimeSettingService:
         salary_dec: Optional[Decimal] = Decimal(str(basic_salary)) if basic_salary is not None else None
         if salary_dec is None and employee_id is not None:
             from app.models.payroll import SalaryStructure
+            from app.models.payroll_models import Compensation
 
             sal_stmt = (
                 select(SalaryStructure.basic_monthly)
@@ -231,18 +232,43 @@ class OvertimeSettingService:
             if basic_val is not None:
                 salary_dec = Decimal(str(basic_val))
 
+            if salary_dec is None:
+                comp_stmt = (
+                    select(Compensation.basic_monthly_paise, Compensation.ctc_annual_paise)
+                    .where(
+                        Compensation.company_id == tenant_id,
+                        Compensation.employee_id == employee_id,
+                        Compensation.status == "ACTIVE",
+                    )
+                    .order_by(Compensation.effective_date.desc())
+                    .limit(1)
+                )
+                comp_row = (await db.execute(comp_stmt)).first()
+                if comp_row is not None:
+                    basic_paise, ctc_paise = comp_row[0], comp_row[1]
+                    if basic_paise and int(basic_paise) > 0:
+                        salary_dec = Decimal(int(basic_paise)) / Decimal("100")
+                    elif ctc_paise and int(ctc_paise) > 0:
+                        salary_dec = (Decimal(int(ctc_paise)) / Decimal("1200")).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+
         if salary_dec is None:
             raise ValueError("basic_salary or an active employee salary structure is required to calculate overtime pay.")
 
         basis_source = "explicit_input"
         if working_days is None or hours_per_day is None:
-            resolved_days, resolved_hours, basis_source = await OvertimeSettingService.resolve_company_schedule_basis(
-                db,
-                tenant_id,
-                employee_id=employee_id,
-                period_month=period_month,
-                period_year=period_year,
-            )
+            try:
+                resolved_days, resolved_hours, basis_source = await OvertimeSettingService.resolve_company_schedule_basis(
+                    db,
+                    tenant_id,
+                    employee_id=employee_id,
+                    period_month=period_month,
+                    period_year=period_year,
+                )
+            except Exception as exc:
+                logger.warning("resolve_company_schedule_basis fallback used: %s", exc)
+                resolved_days, resolved_hours, basis_source = 26, Decimal("8.00"), "default_basis"
             eff_days = int(working_days) if working_days is not None else resolved_days
             eff_hours = Decimal(str(hours_per_day)) if hours_per_day is not None else resolved_hours
         else:
