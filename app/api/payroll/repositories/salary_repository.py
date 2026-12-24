@@ -17,12 +17,17 @@ class SalaryRepository:
 
     async def get_by_employee_id(self, employee_id: uuid.UUID) -> Optional[SalaryStructure]:
         """Get active salary structure for employee."""
-        stmt = select(SalaryStructure).where(
-            SalaryStructure.employee_id == employee_id,
-            SalaryStructure.is_active == True
+        stmt = (
+            select(SalaryStructure)
+            .where(
+                SalaryStructure.employee_id == employee_id,
+                SalaryStructure.is_active == True,  # noqa: E712
+            )
+            .order_by(SalaryStructure.effective_from.desc(), SalaryStructure.created_at.desc())
+            .limit(1)
         )
         res = await self.db.execute(stmt)
-        return res.scalar_one_or_none()
+        return res.scalars().first()
 
     async def create_structure(self, structure: SalaryStructure) -> SalaryStructure:
         """Create and commit a new salary structure."""

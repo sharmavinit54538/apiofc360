@@ -49,6 +49,63 @@ class CompensationService:
         return employee
 
     @classmethod
+    async def _backfill_missing_from_salary_structures(
+        cls,
+        session: AsyncSession,
+        company_id: Optional[uuid.UUID] = None,
+    ) -> int:
+        """Ensure employees with an active SalaryStructure also have an ACTIVE Compensation row."""
+        from app.models.payroll import SalaryStructure
+
+        active_comp_emp_subq = select(Compensation.employee_id).where(Compensation.status == "ACTIVE")
+        if company_id:
+            active_comp_emp_subq = active_comp_emp_subq.where(Compensation.company_id == company_id)
+
+        ss_stmt = (
+            select(SalaryStructure)
+            .where(
+                SalaryStructure.employee_id.isnot(None),
+                SalaryStructure.is_active.is_(True),
+                SalaryStructure.employee_id.notin_(active_comp_emp_subq),
+            )
+            .order_by(SalaryStructure.effective_from.desc(), SalaryStructure.created_at.desc())
+        )
+        if company_id:
+            ss_stmt = ss_stmt.where(SalaryStructure.company_id == company_id)
+
+        missing_structures = (await session.execute(ss_stmt)).scalars().all()
+        if not missing_structures:
+            return 0
+
+        seen_emp_ids: set[uuid.UUID] = set()
+        created = 0
+        for ss in missing_structures:
+            if ss.employee_id is None or ss.employee_id in seen_emp_ids:
+                continue
+            seen_emp_ids.add(ss.employee_id)
+            raw_other = ss.other_allowances if isinstance(ss.other_allowances, dict) else {}
+            meta = raw_other.get("_template_meta") if isinstance(raw_other.get("_template_meta"), dict) else {}
+            label = meta.get("code") or meta.get("name") or str(ss.id)
+            session.add(
+                Compensation(
+                    company_id=ss.company_id or company_id,
+                    employee_id=ss.employee_id,
+                    ctc_annual_paise=int((Decimal(str(ss.annual_ctc or 0)) * 100).to_integral_value()),
+                    basic_monthly_paise=int((Decimal(str(ss.basic_monthly or 0)) * 100).to_integral_value()),
+                    hra_monthly_paise=int((Decimal(str(ss.hra_monthly or 0)) * 100).to_integral_value()),
+                    special_allowance_monthly_paise=int((Decimal(str(ss.special_allowance_monthly or 0)) * 100).to_integral_value()),
+                    effective_date=ss.effective_from or date.today(),
+                    status="ACTIVE",
+                    remarks=f"Synced from active salary structure {label}",
+                )
+            )
+            created += 1
+
+        if created:
+            await session.commit()
+        return created
+
+    @classmethod
     async def list_compensations(
         cls,
         session: AsyncSession,
@@ -58,6 +115,11 @@ class CompensationService:
         department: Optional[str] = None,
         search: Optional[str] = None,
     ) -> dict[str, Any]:
+        try:
+            await cls._backfill_missing_from_salary_structures(session, company_id=company_id)
+        except Exception:
+            await session.rollback()
+
         stmt = (
             select(Compensation)
             .join(Employee, Compensation.employee_id == Employee.id)

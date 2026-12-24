@@ -50,9 +50,6 @@ async def test_payroll_run_skips_402_subscription_check_in_non_prod():
     with patch(
         "app.services.entitlement_service.assert_feature_enabled",
         new=AsyncMock(side_effect=AssertionError("assert_feature_enabled must not be called in non-prod")),
-    ), patch(
-        "app.services.payroll.run_service.PayrollRunService.calculate_run",
-        new=AsyncMock(return_value=SimpleNamespace(id=uuid.uuid4())),
     ):
         try:
             await PayrollRunService.create_run(
@@ -136,3 +133,41 @@ def test_assign_salary_structure_creates_compensation_records():
         assert all("STD_MONTHLY" in (c.remarks or "") for c in comps)
     finally:
         app.dependency_overrides.clear()
+
+
+async def test_list_compensations_backfills_missing_active_salary_structures():
+    from app.services.payroll.compensation_service import CompensationService
+
+    company_id = uuid.uuid4()
+    emp_id = uuid.uuid4()
+    ss = SimpleNamespace(
+        id=uuid.uuid4(),
+        company_id=company_id,
+        employee_id=emp_id,
+        annual_ctc=Decimal("600000.00"),
+        basic_monthly=Decimal("25000.00"),
+        hra_monthly=Decimal("10000.00"),
+        special_allowance_monthly=Decimal("15000.00"),
+        other_allowances={"_template_meta": {"is_template": True, "code": "STD_MONTHLY"}},
+        effective_from=date(2026, 12, 1),
+    )
+
+    res = MagicMock()
+    res.scalars.return_value.all.return_value = [ss]
+    mock_session = AsyncMock()
+    mock_session.execute = AsyncMock(return_value=res)
+    added = []
+    mock_session.add = MagicMock(side_effect=lambda obj: added.append(obj))
+    mock_session.commit = AsyncMock()
+
+    created = await CompensationService._backfill_missing_from_salary_structures(
+        mock_session, company_id=company_id
+    )
+    assert created == 1
+    assert len(added) == 1
+    comp = added[0]
+    assert isinstance(comp, Compensation)
+    assert comp.employee_id == emp_id
+    assert comp.ctc_annual_paise == 60000000
+    assert comp.status == "ACTIVE"
+    mock_session.commit.assert_awaited_once()

@@ -113,8 +113,37 @@ async def get_employee_salary_structure(
     company_id = _require_tenant_id(claims)
     await _owned_employee(db, employee_id, company_id)
     service = SalaryService(db)
-    data = await service.get_by_employee(employee_id)
     from app.services.payroll.compensation_service import CompensationService
+    try:
+        data = await service.get_by_employee(employee_id)
+    except HTTPException:
+        try:
+            comp = await CompensationService.get_employee_compensation(db, employee_id=employee_id, company_id=company_id)
+        except HTTPException:
+            raise HTTPException(status_code=404, detail="Salary structure not found for employee.")
+        breakdown = await CompensationService.build_compensation_breakdown(db, comp=comp, company_id=company_id)
+        data = {
+            "id": str(comp.id),
+            "employee_id": str(comp.employee_id),
+            "company_id": str(comp.company_id) if comp.company_id else str(company_id),
+            "is_template": False,
+            "annual_ctc": float(Decimal(comp.ctc_annual_paise or 0) / 100),
+            "basic_monthly": float(Decimal(comp.basic_monthly_paise or 0) / 100),
+            "hra_monthly": float(Decimal(comp.hra_monthly_paise or 0) / 100),
+            "conveyance_monthly": 0.0,
+            "special_allowance_monthly": float(Decimal(comp.special_allowance_monthly_paise or 0) / 100),
+            "other_allowances": None,
+            "annual_bonus": 0.0,
+            "is_metro_city": False,
+            "rent_paid_monthly": None,
+            "tax_regime": "NEW",
+            "effective_from": comp.effective_date.isoformat() if comp.effective_date else None,
+            "effective_to": None,
+            "is_active": True,
+            "created_at": comp.created_at.isoformat() if comp.created_at else None,
+            "ctc_breakdown": breakdown,
+        }
+        return success_response(data, "Salary structure retrieved.")
     try:
         comp = await CompensationService.get_employee_compensation(db, employee_id=employee_id, company_id=company_id)
         breakdown = await CompensationService.build_compensation_breakdown(db, comp=comp, company_id=company_id)
@@ -386,8 +415,17 @@ async def assign_salary_structure(
     ))).scalar_one_or_none()
     if source is None:
         raise HTTPException(status_code=404, detail="Salary structure not found.")
+    payload = body or {}
+    raw_ids = payload.get("employeeIds")
+    if raw_ids is None:
+        raw_ids = payload.get("employee_ids")
+    if raw_ids is None:
+        single_id = payload.get("employeeId") or payload.get("employee_id")
+        raw_ids = [single_id] if single_id else []
+    if not isinstance(raw_ids, list):
+        raw_ids = [raw_ids]
     try:
-        employee_ids = [uuid.UUID(str(value)) for value in (body or {}).get("employeeIds", [])]
+        employee_ids = [uuid.UUID(str(value)) for value in raw_ids if value not in (None, "")]
     except (ValueError, TypeError):
         raise HTTPException(status_code=422, detail="Invalid employee ID.")
     for employee_id in employee_ids:
@@ -414,7 +452,7 @@ async def assign_salary_structure(
         for row in existing:
             row.is_active = False
             row.effective_to = source.effective_from
-        db.add(SalaryStructure(company_id=company_id, employee_id=employee_id,
+        db.add(SalaryStructure(company_id=company_id, employee_id=employee_id, is_active=True,
                                **{key: getattr(source, key) for key in fields}))
 
         existing_comp = (await db.execute(select(Compensation).where(
