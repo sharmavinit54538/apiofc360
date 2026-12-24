@@ -1027,37 +1027,49 @@ class AILeaveService:
             f"Caller Upcoming Leaves: {len(upcoming)}"
         )
 
-        llm = get_llm_client()
         chosen_model = getattr(settings, "OLLAMA_MODEL", "qwen3:30b")
-        answer_clean = ""
-        try:
-            answer = await asyncio.wait_for(
-                llm.chat(
-                    messages=[
-                        {"role": "system", "content": system_msg},
-                        {"role": "user", "content": sanitized_q},
-                    ],
-                    model=chosen_model,
-                    temperature=0.2,
-                ),
-                timeout=6.0,
-            )
-            answer_clean = (answer or "").strip()
-        except (LLMUnavailableError, ProviderRequestError, asyncio.TimeoutError) as exc:
-            logger.warning("Leave Assistant AI provider fallback triggered: %s", exc)
-        except Exception as exc:
-            logger.warning("Unexpected Leave Assistant AI fallback triggered: %s", exc)
+        answer_clean = self._build_grounded_leave_answer(
+            query=sanitized_q,
+            rules=rules,
+            balances=balances,
+            comp_off=comp_off,
+            holidays=holidays,
+            upcoming=upcoming,
+            fast_path_only=True,
+        )
+        if answer_clean:
+            chosen_model = "grounded-fast-path"
+        else:
+            llm = get_llm_client()
+            try:
+                answer = await asyncio.wait_for(
+                    llm.chat(
+                        messages=[
+                            {"role": "system", "content": system_msg},
+                            {"role": "user", "content": sanitized_q},
+                        ],
+                        model=chosen_model,
+                        temperature=0.2,
+                    ),
+                    timeout=4.5,
+                )
+                answer_clean = (answer or "").strip()
+            except (LLMUnavailableError, ProviderRequestError, asyncio.TimeoutError) as exc:
+                logger.warning("Leave Assistant AI provider fallback triggered: %s", exc)
+            except Exception as exc:
+                logger.warning("Unexpected Leave Assistant AI fallback triggered: %s", exc)
 
-        if not answer_clean:
-            chosen_model = "grounded-fallback"
-            answer_clean = self._build_grounded_leave_answer(
-                query=sanitized_q,
-                rules=rules,
-                balances=balances,
-                comp_off=comp_off,
-                holidays=holidays,
-                upcoming=upcoming,
-            )
+            if not answer_clean:
+                chosen_model = "grounded-fallback"
+                answer_clean = self._build_grounded_leave_answer(
+                    query=sanitized_q,
+                    rules=rules,
+                    balances=balances,
+                    comp_off=comp_off,
+                    holidays=holidays,
+                    upcoming=upcoming,
+                    fast_path_only=False,
+                )
 
         tokens = (len(sanitized_q) + len(answer_clean)) // 4
         interaction = AIInteraction(
@@ -1095,6 +1107,7 @@ class AILeaveService:
         comp_off: float,
         holidays: List[Dict[str, Any]],
         upcoming: List[Dict[str, Any]],
+        fast_path_only: bool = False,
     ) -> str:
         """Synthesize a fast grounded response from verified PostgreSQL leave records."""
         q_lower = query.lower()
@@ -1130,6 +1143,9 @@ class AILeaveService:
                 sections.append("Upcoming company holidays:\n" + "\n".join(hol_lines))
             else:
                 sections.append("No upcoming company holidays are recorded.")
+
+        if not sections and fast_path_only:
+            return ""
 
         if not sections:
             bal_summary = (
