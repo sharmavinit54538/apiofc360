@@ -345,12 +345,19 @@ class PayrollRunService:
         company_id: Optional[uuid.UUID] = None,
     ) -> PayrollRunEmployee:
         await cls.get_run(session, run_id, company_id=company_id)
-        stmt = select(PayrollRunEmployee).where(
-            PayrollRunEmployee.run_id == run_id,
-            PayrollRunEmployee.employee_id == employee_id,
+        stmt = (
+            select(PayrollRunEmployee)
+            .where(
+                PayrollRunEmployee.run_id == run_id,
+                or_(
+                    PayrollRunEmployee.employee_id == employee_id,
+                    PayrollRunEmployee.id == employee_id,
+                ),
+            )
+            .limit(1)
         )
         res = await session.execute(stmt)
-        item = res.scalar_one_or_none()
+        item = res.scalars().first()
         if not item:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
