@@ -50,10 +50,9 @@ def _make_ctx():
     return PolicyAssistantContext(
         company_id=uuid.uuid4(),
         user_id=uuid.uuid4(),
-        employee_id=uuid.uuid4(),
         role="employee",
-        department="Engineering",
-        scope="self",
+        is_admin=False,
+        employee=SimpleNamespace(id=uuid.uuid4()),
     )
 
 

@@ -927,8 +927,9 @@ class DocumentService:
             if mgr:
                 manager_name = f"{mgr.first_name} {mgr.last_name}".strip()
 
-        # Company name and tenant-owned branding
+        # Company name, address, and tenant-owned branding
         company_name = ""
+        company_address = ""
         comp_obj = None
         if emp.company_id:
             from app.models.company import Company
@@ -936,31 +937,73 @@ class DocumentService:
             comp_obj = comp_res.scalar_one_or_none()
             if comp_obj:
                 company_name = comp_obj.name or ""
+                profile = comp_obj.company_profile if isinstance(comp_obj.company_profile, dict) else {}
+                raw_addr = (
+                    profile.get("address")
+                    or profile.get("registered_address")
+                    or profile.get("headquarters")
+                    or profile.get("location")
+                    or ", ".join(
+                        str(p).strip()
+                        for p in (profile.get("city"), profile.get("state"), profile.get("country"))
+                        if p and str(p).strip()
+                    )
+                )
+                company_address = str(raw_addr or "").strip()
 
         from app.services.letter_service import dedupe_location as _dedupe_loc
+        emp_location = _dedupe_loc(str(emp.work_location or emp.branch or ""))
+        if not company_address:
+            company_address = emp_location
+        emp_email = str(
+            getattr(emp, "email", None)
+            or getattr(emp, "work_email", None)
+            or getattr(emp, "personal_email", None)
+            or ""
+        ).strip()
+        today_iso = date.today().isoformat()
+
         replacements: dict[str, str] = {
-            "{{employee_name}}": f"{emp.first_name or ''} {emp.last_name or ''}".strip(),
-            "{{employee_id}}": str(emp.employee_id or ""),
-            "{{department}}": str(emp.department or "General"),
-            "{{designation}}": str(emp.designation or "Staff"),
-            "{{joining_date}}": str(emp.joining_date or ""),
-            "{{salary}}": salary_str,
-            "{{company_name}}": company_name,
-            "{{today}}": date.today().isoformat(),
-            "{{manager_name}}": manager_name,
-            "{{location}}": _dedupe_loc(str(emp.work_location or emp.branch or "")),
-            "{{work_location}}": _dedupe_loc(str(emp.work_location or emp.branch or "")),
+            "employee_name": f"{emp.first_name or ''} {emp.last_name or ''}".strip(),
+            "employee_id": str(emp.employee_id or ""),
+            "email": emp_email,
+            "employee_email": emp_email,
+            "work_email": emp_email,
+            "department": str(emp.department or "General"),
+            "designation": str(emp.designation or "Staff"),
+            "role": str(emp.designation or "Staff"),
+            "job_title": str(emp.designation or "Staff"),
+            "joining_date": str(emp.joining_date or ""),
+            "effective_date": today_iso,
+            "salary": salary_str,
+            "ctc": salary_str,
+            "annual_ctc": salary_str,
+            "company_name": company_name,
+            "company_address": company_address,
+            "today": today_iso,
+            "current_date": today_iso,
+            "date": today_iso,
+            "issue_date": today_iso,
+            "manager_name": manager_name,
+            "location": emp_location,
+            "work_location": emp_location,
+            "recipient_org": "To Whom It May Concern",
+            "purpose": "Employment Verification",
         }
 
         # Extra dynamic fields with HTML escaping (Rule 3.7)
         if extra_fields:
             for k, v in extra_fields.items():
-                clean_k = k if k.startswith("{{") else f"{{{{{k}}}}}"
-                replacements[clean_k] = html.escape(str(v or ""))
+                key_name = str(k).strip().strip("{}").strip().lower()
+                if key_name:
+                    replacements[key_name] = html.escape(str(v if v is not None else ""))
 
-        body = template.template_body
-        for placeholder, value in replacements.items():
-            body = body.replace(placeholder, value)
+        import re as _re
+        body = _re.sub(
+            r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}",
+            lambda m: replacements.get(m.group(1).strip().lower(), ""),
+            template.template_body or "",
+        )
 
         result: dict[str, Any] = {
             "template_name": template.name,

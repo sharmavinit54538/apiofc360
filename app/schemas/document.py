@@ -264,9 +264,21 @@ class TemplateResponse(BaseModel):
 
 
 class TemplateGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     employee_id: uuid.UUID
-    fields: dict[str, str] = Field(default_factory=dict)
+    fields: dict[str, Any] = Field(default_factory=dict)
+    variables: dict[str, Any] | None = None
+    extra_fields: dict[str, Any] | None = None
+    custom_fields: dict[str, Any] | None = None
     save_as_document: bool = False
+
+    def merged_fields(self) -> dict[str, Any]:
+        merged: dict[str, Any] = {}
+        for source in (self.model_extra, self.custom_fields, self.extra_fields, self.variables, self.fields):
+            if isinstance(source, dict):
+                merged.update(source)
+        return merged
 
 
 # ---------------------------------------------------------------------------

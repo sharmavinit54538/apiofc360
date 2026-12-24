@@ -90,7 +90,7 @@ async def generate_document(
         template_uuid=id,
         employee_uuid=payload.employee_id,
         caller_claims=claims,
-        extra_fields=payload.fields,
+        extra_fields=payload.merged_fields(),
         save_as_document=payload.save_as_document,
     )
     return APIResponse[dict[str, Any]](
