@@ -251,7 +251,16 @@ class PayrollRun(Base):
 
     __tablename__ = "payroll_runs"
     __table_args__ = (
-        UniqueConstraint("company_id", "legal_entity_id", "period_month", "period_year", name="uq_payroll_run_company_period", postgresql_nulls_not_distinct=True),
+        Index(
+            "uq_payroll_run_company_period",
+            "company_id",
+            "legal_entity_id",
+            "period_month",
+            "period_year",
+            unique=True,
+            postgresql_where=text("status NOT IN ('CANCELLED', 'VOID', 'REJECTED')"),
+            postgresql_nulls_not_distinct=True,
+        ),
         Index("ix_payroll_runs_company_id", "company_id"),
         Index("ix_payroll_runs_company_period", "company_id", "period_year", "period_month"),
         Index("ix_payroll_runs_company_status", "company_id", "status"),

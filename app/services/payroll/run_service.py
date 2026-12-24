@@ -2256,6 +2256,7 @@ class PayrollRunService:
         blocking_count = sum(1 for iss in structured_issues if iss["severity"] == "BLOCKING_ERROR")
         warning_count = sum(1 for iss in structured_issues if iss["severity"] == "WARNING")
         info_count = sum(1 for iss in structured_issues if iss["severity"] == "INFORMATION")
+        employees_affected = len({str(iss["employee_id"]) for iss in structured_issues if iss.get("employee_id")})
 
         run.validation_status = "BLOCKED" if blocking_count > 0 else ("WARNING" if warning_count > 0 else "VALID")
         run.validation_errors = structured_issues
@@ -2272,9 +2273,11 @@ class PayrollRunService:
             "run_status": run.status,
             "validation_status": run.validation_status,
             "has_blocking_errors": blocking_count > 0,
+            "errors_count": blocking_count,
             "blocking_errors_count": blocking_count,
             "warnings_count": warning_count,
             "info_count": info_count,
+            "employees_affected": employees_affected,
             "total_employees": len(employees),
             "eligible_employees": len(eligible_ids),
             "issues_count": len(structured_issues),

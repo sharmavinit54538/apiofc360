@@ -153,6 +153,118 @@ async def get_employee_salary_structure(
     return success_response(data, "Salary structure retrieved.")
 
 
+@router.post(
+    "/employees/{employee_id}/salary-structure/assign",
+    status_code=status.HTTP_201_CREATED,
+    response_model=APIResponse[dict],
+    summary="Assign or auto-compute salary structure for an employee",
+)
+async def assign_employee_salary_structure(
+    employee_id: uuid.UUID,
+    claims: Claims,
+    db: DB,
+    body: dict = None,
+) -> APIResponse[dict]:
+    """Accept both snake_case (annual_ctc, effective_from) and camelCase (annualCtc, effectiveFrom)."""
+    _require_payroll_permission(claims, PAYROLL_SALARY_MANAGE)
+    company_id = _require_tenant_id(claims)
+    await _owned_employee(db, employee_id, company_id)
+
+    payload = dict(body or {})
+    from app.models.payroll_models import Compensation
+    from app.services.payroll.automation_service import compute_ctc_split
+
+    raw_ctc = (
+        payload.get("annual_ctc")
+        if payload.get("annual_ctc") not in (None, "")
+        else payload.get("annualCtc")
+        if payload.get("annualCtc") not in (None, "")
+        else payload.get("ctc")
+    )
+    try:
+        annual_ctc = Decimal(str(raw_ctc)) if raw_ctc not in (None, "") else Decimal("0")
+    except (InvalidOperation, TypeError):
+        raise HTTPException(status_code=422, detail="Invalid annual_ctc.")
+    if not annual_ctc.is_finite() or annual_ctc <= 0:
+        raise HTTPException(status_code=422, detail="annual_ctc must be greater than 0.")
+
+    split = compute_ctc_split(annual_ctc)
+    raw_eff = payload.get("effective_from") or payload.get("effectiveFrom")
+    try:
+        eff_from = date.fromisoformat(str(raw_eff)[:10]) if raw_eff else date.today()
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid effective_from.")
+
+    basic = Decimal(str(payload.get("basic_monthly") or payload.get("basicMonthly") or split["basic_monthly"])).quantize(Decimal("0.01"))
+    hra = Decimal(str(payload.get("hra_monthly") or payload.get("hraMonthly") or split["hra_monthly"])).quantize(Decimal("0.01"))
+    special = Decimal(str(payload.get("special_allowance_monthly") or payload.get("specialAllowanceMonthly") or split["special_allowance_monthly"])).quantize(Decimal("0.01"))
+
+    existing = (await db.execute(select(SalaryStructure).where(
+        SalaryStructure.employee_id == employee_id,
+        SalaryStructure.company_id == company_id,
+        SalaryStructure.is_active.is_(True),
+    ))).scalars().all()
+    for row in existing:
+        row.is_active = False
+        row.effective_to = eff_from
+
+    ss = SalaryStructure(
+        company_id=company_id,
+        employee_id=employee_id,
+        is_active=True,
+        annual_ctc=annual_ctc,
+        basic_monthly=basic,
+        hra_monthly=hra,
+        conveyance_monthly=Decimal("0.00"),
+        special_allowance_monthly=special,
+        effective_from=eff_from,
+    )
+    db.add(ss)
+
+    ctc_paise = int((annual_ctc * 100).to_integral_value())
+    basic_paise = int((basic * 100).to_integral_value())
+    hra_paise = int((hra * 100).to_integral_value())
+    special_paise = int((special * 100).to_integral_value())
+
+    comp = (await db.execute(select(Compensation).where(
+        Compensation.employee_id == employee_id,
+        Compensation.company_id == company_id,
+        Compensation.status == "ACTIVE",
+    ))).scalars().first()
+    if comp is None:
+        comp = Compensation(
+            company_id=company_id,
+            employee_id=employee_id,
+            ctc_annual_paise=ctc_paise,
+            basic_monthly_paise=basic_paise,
+            hra_monthly_paise=hra_paise,
+            special_allowance_monthly_paise=special_paise,
+            effective_date=eff_from,
+            status="ACTIVE",
+            remarks="Assigned via employee salary-structure endpoint",
+        )
+        db.add(comp)
+    else:
+        comp.ctc_annual_paise = ctc_paise
+        comp.basic_monthly_paise = basic_paise
+        comp.hra_monthly_paise = hra_paise
+        comp.special_allowance_monthly_paise = special_paise
+        comp.effective_date = eff_from
+
+    await db.commit()
+    await db.refresh(ss)
+    return success_response(
+        {
+            **_salary_dict(ss),
+            "ctc_annual_paise": ctc_paise,
+            "basic_monthly_paise": basic_paise,
+            "hra_monthly_paise": hra_paise,
+            "special_allowance_monthly_paise": special_paise,
+        },
+        "Employee salary structure assigned.",
+    )
+
+
 @router.get("/salary-structures", response_model=APIResponse[dict], summary="List all salary structures")
 async def list_salary_structures_alias(
     claims: Claims,

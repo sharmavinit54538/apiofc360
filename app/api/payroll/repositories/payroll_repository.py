@@ -757,12 +757,14 @@ class PayrollRepository:
             select(Compensation.id).where(
                 Compensation.employee_id == Employee.id,
                 Compensation.status == "ACTIVE",
+                Compensation.ctc_annual_paise > 0,
             )
         )
         has_sal_expr = exists(
             select(SalaryStructure.id).where(
                 SalaryStructure.employee_id == Employee.id,
                 SalaryStructure.is_active == True,  # noqa: E712
+                SalaryStructure.annual_ctc > 0,
             )
         )
         has_pan_expr = (
@@ -868,7 +870,7 @@ class PayrollRepository:
         seen_issue_keys: set[tuple[str, str]] = set()
 
         effective_runs = [r for r in runs if r.status not in EXCLUDED_RUN_STATUSES]
-        active_run = effective_runs[0] if effective_runs else (runs[0] if runs else None)
+        active_run = effective_runs[0] if effective_runs else None
         if active_run:
             # Check PayrollRunEmployee validation errors/warnings first
             pre_issues = (
@@ -1033,8 +1035,12 @@ class PayrollRepository:
             },
             {
                 "area": "Tax / Statutory Configuration",
-                "status": "Warning" if cfg is None else "Ready",
-                "details": "Active statutory rates configured" if cfg else "Using default statutory rules (company config not saved)",
+                "status": "Error" if cfg is None else "Ready",
+                "details": (
+                    "Active statutory rates configured"
+                    if cfg
+                    else "Missing active statutory configuration (blocking payroll run)"
+                ),
             },
         ]
 

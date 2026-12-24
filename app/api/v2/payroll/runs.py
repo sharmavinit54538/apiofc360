@@ -943,7 +943,30 @@ async def review_run_v2(
     c_uuid = _optional_claims_company(claims)
     preview = await PayrollRunService.get_preview(db, run_id=runId, company_id=c_uuid)
     val = await PayrollRunService.validate_run(db, run_id=runId, company_id=c_uuid)
-    return _ok({"summary": preview, "validation": val}, "Payroll run review summary generated")
+    run_status = str(val.get("run_status") or preview.get("status") or "").upper()
+    total_emps = int(preview.get("total_employees") or val.get("total_employees") or 0)
+    has_blocking = bool(val.get("has_blocking_errors") or int(val.get("errors_count") or 0) > 0)
+    ineligible_statuses = {"CANCELLED", "VOID", "REJECTED", "DRAFT", "FAILED"}
+    eligible_for_approval = (run_status not in ineligible_statuses) and total_emps > 0 and not has_blocking
+    if run_status in {"CANCELLED", "VOID", "REJECTED"}:
+        eligibility_reason = f"Run is {run_status} and not eligible for approval."
+    elif total_emps == 0:
+        eligibility_reason = "Run has 0 employees and is not eligible for approval."
+    elif has_blocking:
+        eligibility_reason = "Run has blocking validation errors and is not eligible for approval."
+    elif run_status in {"DRAFT", "FAILED"}:
+        eligibility_reason = f"Run is in {run_status} status and must be validated/processed before approval."
+    else:
+        eligibility_reason = "Eligible for approval."
+    return _ok(
+        {
+            "summary": preview,
+            "validation": val,
+            "eligible_for_approval": eligible_for_approval,
+            "eligibility_reason": eligibility_reason,
+        },
+        "Payroll run review summary generated",
+    )
 
 
 # 19. POST /api/v2/payroll/runs/{runId}/send-back

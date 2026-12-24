@@ -18,6 +18,7 @@ from app.db.database import get_db_session
 from app.models.company import Company
 from app.models.payroll import PayrollRun, Payslip
 from app.api.v2.payroll.accounting import router as accounting_router
+from app.api.v2.payroll.automation import router as automation_router
 from app.api.v2.payroll.cheque_cash_payments import router as cheque_cash_payments_router
 from app.api.v2.payroll.company_bank import router as company_bank_router
 from app.api.v2.payroll.compensation import router as compensation_router
@@ -91,6 +92,7 @@ async def get_platform_payroll_metrics(
 
 # Mount all domain sub-routers
 router.include_router(accounting_router)
+router.include_router(automation_router)
 router.include_router(cheque_cash_payments_router)
 router.include_router(company_bank_router)
 router.include_router(compensation_router)
