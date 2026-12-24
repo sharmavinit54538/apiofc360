@@ -1137,7 +1137,7 @@ class AILeaveService:
             else:
                 sections.append("No custom company leave policies are configured.")
 
-        if any(k in q_lower for k in ("holiday", "holidays", "off")):
+        if any(k in q_lower for k in ("holiday", "holidays", "day off", "days off")):
             if holidays:
                 hol_lines = [f"- {h['holiday_date']}: {h['name']}" for h in holidays[:10]]
                 sections.append("Upcoming company holidays:\n" + "\n".join(hol_lines))
