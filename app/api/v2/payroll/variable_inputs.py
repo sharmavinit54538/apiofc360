@@ -35,7 +35,16 @@ def _ok(data: Any, message: str = "Operation successful") -> dict[str, Any]:
     return {"success": True, "data": data, "message": message}
 
 
-def _var_dict(item) -> dict[str, Any]:
+def _var_dict(
+    item,
+    *,
+    created_by: Optional[uuid.UUID] = None,
+    user_names: Optional[dict[uuid.UUID, str]] = None,
+) -> dict[str, Any]:
+    names = user_names or {}
+    approved_uuid = getattr(item, "approved_by", None)
+    rejected_uuid = getattr(item, "rejected_by", None)
+    creator_uuid = created_by or getattr(item, "created_by", None)
     return {
         "id": str(item.id),
         "employee_id": str(item.employee_id),
@@ -47,14 +56,84 @@ def _var_dict(item) -> dict[str, Any]:
         "rate_per_unit_paise": item.rate_per_unit_paise,
         "description": item.description,
         "status": item.status,
-        "approved_by": str(item.approved_by) if item.approved_by else None,
+        "created_by": str(creator_uuid) if creator_uuid else None,
+        "created_by_name": names.get(creator_uuid) if creator_uuid else None,
+        "approved_by": str(approved_uuid) if approved_uuid else None,
+        "approved_by_name": names.get(approved_uuid) if approved_uuid else None,
         "approved_at": item.approved_at.isoformat() if item.approved_at else None,
         "remarks": item.remarks,
-        "rejected_by": str(item.rejected_by) if item.rejected_by else None,
+        "rejected_by": str(rejected_uuid) if rejected_uuid else None,
+        "rejected_by_name": names.get(rejected_uuid) if rejected_uuid else None,
         "rejected_at": item.rejected_at.isoformat() if item.rejected_at else None,
         "rejection_reason": item.rejection_reason,
         "created_at": item.created_at.isoformat() if item.created_at else None,
     }
+
+
+async def _enrich_var_dicts(
+    db: AsyncSession,
+    items: list[Any],
+    *,
+    creator_fallback: Optional[dict[uuid.UUID, uuid.UUID]] = None,
+) -> list[dict[str, Any]]:
+    """Batch-resolve created_by (from PayrollAuditLog), created_by_name, approved_by_name, and rejected_by_name."""
+    if not items:
+        return []
+    from sqlalchemy import select
+    from app.models.payroll import PayrollAuditLog
+    from app.models.user import User
+
+    creators: dict[uuid.UUID, uuid.UUID] = dict(creator_fallback or {})
+    item_ids = [it.id for it in items if getattr(it, "id", None) is not None and it.id not in creators]
+    if item_ids:
+        try:
+            audit_rows = (
+                await db.execute(
+                    select(PayrollAuditLog.entity_id, PayrollAuditLog.actor_id)
+                    .where(
+                        PayrollAuditLog.entity_type == "VariableInput",
+                        PayrollAuditLog.action.in_(("CREATE", "CREATED")),
+                        PayrollAuditLog.entity_id.in_(item_ids),
+                        PayrollAuditLog.actor_id.isnot(None),
+                    )
+                    .order_by(PayrollAuditLog.created_at.asc())
+                )
+            ).all()
+            for ent_id, actor_id in audit_rows:
+                if ent_id and actor_id and ent_id not in creators:
+                    creators[ent_id] = actor_id
+        except Exception:
+            pass
+
+    user_ids: set[uuid.UUID] = set()
+    for it in items:
+        if getattr(it, "approved_by", None):
+            user_ids.add(it.approved_by)
+        if getattr(it, "rejected_by", None):
+            user_ids.add(it.rejected_by)
+        cid = creators.get(it.id) or getattr(it, "created_by", None)
+        if cid:
+            user_ids.add(cid)
+
+    user_names: dict[uuid.UUID, str] = {}
+    if user_ids:
+        try:
+            rows = (
+                await db.execute(
+                    select(User.id, User.name, User.email).where(User.id.in_(list(user_ids)))
+                )
+            ).all()
+            for uid, uname, uemail in rows:
+                display = (uname or "").strip() or (uemail or "").strip()
+                if display:
+                    user_names[uid] = display
+        except Exception:
+            pass
+
+    return [
+        _var_dict(it, created_by=creators.get(it.id), user_names=user_names)
+        for it in items
+    ]
 
 
 # 1. GET /api/v2/payroll/variable-inputs
@@ -81,7 +160,7 @@ async def list_variable_inputs(
         page=page,
         limit=limit,
     )
-    items = [_var_dict(i) for i in res["items"]]
+    items = await _enrich_var_dicts(db, res["items"])
     return _ok({
         "items": items,
         "total": res["total"],
@@ -108,7 +187,8 @@ async def create_variable_input(
         user_id=user_id,
         user_role=user_role,
     )
-    return _ok(_var_dict(item), "Variable input created successfully")
+    enriched = await _enrich_var_dicts(db, [item], creator_fallback={item.id: user_id} if user_id else None)
+    return _ok(enriched[0], "Variable input created successfully")
 
 
 # 3. POST /api/v2/payroll/variable-inputs/bulk-preview
@@ -167,7 +247,8 @@ async def approve_variable_input(
         user_role=user_role,
         remarks=remarks,
     )
-    return _ok(_var_dict(item), "Variable input approved successfully")
+    enriched = await _enrich_var_dicts(db, [item])
+    return _ok(enriched[0], "Variable input approved successfully")
 
 
 # 6. POST /api/v2/payroll/variable-inputs/{id}/reject
@@ -189,7 +270,8 @@ async def reject_variable_input(
         user_role=user_role,
         reason=payload.reason,
     )
-    return _ok(_var_dict(item), "Variable input rejected")
+    enriched = await _enrich_var_dicts(db, [item])
+    return _ok(enriched[0], "Variable input rejected")
 
 
 # 7. POST /api/v2/payroll/variable-inputs/{id}/cancel
@@ -209,7 +291,8 @@ async def cancel_variable_input(
         user_role=_role(claims),
         reason=payload.reason if payload else None,
     )
-    return _ok(_var_dict(item), "Variable input cancelled")
+    enriched = await _enrich_var_dicts(db, [item])
+    return _ok(enriched[0], "Variable input cancelled")
 
 
 @router.get("/variable-inputs/{id}", summary="Get variable input by ID")
@@ -220,7 +303,8 @@ async def get_variable_input(
 ):
     _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE, PAYROLL_PROCESS)
     item = await VariableInputService.get_input(db, input_id=id, company_id=_require_tenant_id(claims))
-    return _ok(_var_dict(item), "Variable input retrieved successfully")
+    enriched = await _enrich_var_dicts(db, [item])
+    return _ok(enriched[0], "Variable input retrieved successfully")
 
 
 @router.put("/variable-inputs/{id}", summary="Update eligible variable input")
@@ -240,7 +324,8 @@ async def update_variable_input(
         user_id=_uid(claims),
         user_role=_role(claims),
     )
-    return _ok(_var_dict(item), "Variable input updated successfully")
+    enriched = await _enrich_var_dicts(db, [item])
+    return _ok(enriched[0], "Variable input updated successfully")
 
 
 @router.delete("/variable-inputs/{id}", summary="Delete unfinalized variable input")
