@@ -848,8 +848,14 @@ class PayrollRepository:
         attendance_regularizations_pending = int(pending_counts.att_pending or 0)
         leave_requests_pending = int(pending_counts.leave_pending or 0)
 
-        # Active statutory configuration check
-        cfg_stmt = select(StatutoryComplianceConfig).where(StatutoryComplianceConfig.is_active == True)  # noqa: E712
+        # Active statutory configuration check (aligned with PayrollRunService.validate_run)
+        from calendar import monthrange as _monthrange
+        _, _last_day = _monthrange(year, month)
+        _period_end = period.end_date if (period is not None and period.end_date is not None) else date(year, month, _last_day)
+        cfg_stmt = select(StatutoryComplianceConfig).where(
+            StatutoryComplianceConfig.is_active == True,  # noqa: E712
+            StatutoryComplianceConfig.effective_from <= _period_end,
+        )
         if company_id is not None:
             cfg_stmt = cfg_stmt.where(
                 or_(
@@ -859,7 +865,11 @@ class PayrollRepository:
             )
         cfg = (
             await self.db.execute(
-                cfg_stmt.order_by(StatutoryComplianceConfig.company_id.desc().nulls_last()).limit(1)
+                cfg_stmt.order_by(
+                    StatutoryComplianceConfig.company_id.desc().nulls_last(),
+                    StatutoryComplianceConfig.effective_from.desc(),
+                    StatutoryComplianceConfig.created_at.desc(),
+                ).limit(1)
             )
         ).scalar_one_or_none()
 

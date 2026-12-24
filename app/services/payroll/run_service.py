@@ -1669,7 +1669,7 @@ class PayrollRunService:
         company_obj = await session.get(Company, run.company_id) if run.company_id else None
         tenant_cfg_stmt = select(StatutoryComplianceConfig).where(
             StatutoryComplianceConfig.is_active == True,  # noqa: E712
-            StatutoryComplianceConfig.effective_from <= period_start,
+            StatutoryComplianceConfig.effective_from <= period_end,
         )
         if run.company_id:
             tenant_cfg_stmt = tenant_cfg_stmt.where(
