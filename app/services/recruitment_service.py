@@ -1463,11 +1463,68 @@ class RecruitmentService:
             logger.exception("book_interview_schedule_by_token: db error", exc_info=exc)
             raise DatabaseException() from exc
 
+    @staticmethod
+    def _serialize_interview_response(interview: Any) -> InterviewResponse:
+        resp = InterviewResponse.model_validate(interview)
+        app_obj = getattr(interview, "application", None)
+        if app_obj is not None:
+            resp.candidate_id = getattr(app_obj, "candidate_id", None)
+            full_name = f"{getattr(app_obj, 'first_name', '') or ''} {getattr(app_obj, 'last_name', '') or ''}".strip()
+            resp.candidate_name = full_name or None
+            resp.job_id = getattr(app_obj, "job_id", None)
+            job_obj = getattr(app_obj, "job", None)
+            if job_obj is not None:
+                resp.job_title = getattr(job_obj, "title", None)
+
+        rounds = list(getattr(interview, "rounds", None) or [])
+        if rounds:
+            idx = int(getattr(interview, "current_round_index", 0) or 0)
+            preferred = rounds[idx] if 0 <= idx < len(rounds) else rounds[0]
+            interviewer = getattr(preferred, "interviewer_name", None)
+            if not interviewer:
+                interviewer = next(
+                    (getattr(r, "interviewer_name", None) for r in rounds if getattr(r, "interviewer_name", None)),
+                    None,
+                )
+            resp.interviewer_name = interviewer
+
+        schedules = list(getattr(interview, "schedules", None) or [])
+        if schedules:
+            sched = sorted(
+                schedules,
+                key=lambda s: (getattr(s, "interview_date", None) or date.min, str(getattr(s, "interview_time", "") or "")),
+                reverse=True,
+            )[0]
+            sched_date = getattr(sched, "interview_date", None)
+            sched_time = getattr(sched, "interview_time", None)
+            if sched_date is not None:
+                resp.scheduled_date = sched_date
+            if sched_time is not None:
+                time_str = sched_time.isoformat() if hasattr(sched_time, "isoformat") else str(sched_time)
+                resp.scheduled_time = time_str
+                if sched_date is not None:
+                    resp.scheduled_at = f"{sched_date.isoformat()}T{time_str}"
+        return resp
+
+    @staticmethod
+    def _serialize_offer_response(offer: Any) -> OfferResponse:
+        resp = OfferResponse.model_validate(offer)
+        app_obj = getattr(offer, "application", None)
+        if app_obj is not None:
+            resp.candidate_id = getattr(app_obj, "candidate_id", None)
+            full_name = f"{getattr(app_obj, 'first_name', '') or ''} {getattr(app_obj, 'last_name', '') or ''}".strip()
+            resp.candidate_name = full_name or None
+            resp.job_id = getattr(app_obj, "job_id", None)
+            job_obj = getattr(app_obj, "job", None)
+            if job_obj is not None:
+                resp.job_title = getattr(job_obj, "title", None)
+        return resp
+
     async def list_interviews(self, status: str | None, page: int, limit: int) -> list[InterviewResponse]:
         try:
             offset = (page - 1) * limit
             ints = await self.repo.list_interviews(status=status, limit=limit, offset=offset)
-            return [InterviewResponse.model_validate(i) for i in ints]
+            return [self._serialize_interview_response(i) for i in ints]
         except SQLAlchemyError as exc:
             logger.exception("list_interviews: db error", exc_info=exc)
             raise DatabaseException() from exc
@@ -1477,7 +1534,7 @@ class RecruitmentService:
             interview = await self.repo.get_interview_by_id(interview_uuid)
             if not interview:
                 raise AppException(message="Interview not found.", status_code=status.HTTP_404_NOT_FOUND)
-            return InterviewResponse.model_validate(interview)
+            return self._serialize_interview_response(interview)
         except AppException:
             raise
         except SQLAlchemyError as exc:
@@ -3309,7 +3366,7 @@ class RecruitmentService:
             offset = (page - 1) * limit
             offers = await self.repo.list_offers(limit=limit, offset=offset)
             total = await self.repo.count_offers()
-            items = [OfferResponse.model_validate(o) for o in offers]
+            items = [self._serialize_offer_response(o) for o in offers]
             pages = math.ceil(total / limit) if limit > 0 else 0
             return {"items": items, "total": total, "page": page, "limit": limit, "pages": pages}
         except SQLAlchemyError as exc:

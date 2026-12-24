@@ -356,6 +356,59 @@ class TrainingAssignmentUpdate(BaseModel):
 
 # ---------------- API Endpoints ----------------
 
+async def _ensure_and_list_cycles(db: AsyncSession) -> list[dict]:
+    """Return all performance review cycles, seeding a default active annual cycle if none exist."""
+    res = await db.execute(
+        select(PerformanceReviewCycle).order_by(PerformanceReviewCycle.start_date.desc())
+    )
+    db_cycles = list(res.scalars().all())
+    if not db_cycles:
+        year = date.today().year
+        default_cycle = PerformanceReviewCycle(
+            id=uuid.uuid4(),
+            name=f"{year} Annual Review",
+            start_date=date(year, 1, 1),
+            end_date=date(year, 12, 31),
+            status="ACTIVE",
+        )
+        db.add(default_cycle)
+        await db.commit()
+        await db.refresh(default_cycle)
+        db_cycles = [default_cycle]
+    return [
+        {
+            "id": str(c.id),
+            "cycle_id": str(c.id),
+            "name": c.name,
+            "start_date": c.start_date.isoformat() if c.start_date else "",
+            "end_date": c.end_date.isoformat() if c.end_date else "",
+            "status": c.status,
+        }
+        for c in db_cycles
+    ]
+
+
+@router.get(
+    "/cycles",
+    status_code=status.HTTP_200_OK,
+    response_model=APIResponse[list[dict]],
+    summary="List performance review cycles (seeds a default active cycle if none exist)",
+)
+async def list_cycles(
+    claims: Annotated[dict, Depends(get_current_user_claims)] = None,
+    db: Annotated[AsyncSession, Depends(get_db_session)] = None,
+) -> APIResponse[list[dict]]:
+    """List evaluation review cycles for the authenticated tenant."""
+    reject_super_admin_operational_access(claims)
+    cycles = await _ensure_and_list_cycles(db)
+    return APIResponse[list[dict]](
+        success=True,
+        message="Performance review cycles retrieved.",
+        data=cycles,
+        errors=None,
+    )
+
+
 @router.post(
     "/cycles",
     status_code=status.HTTP_201_CREATED,
@@ -1219,12 +1272,15 @@ async def get_performance_data(
             "createdAt": g.created_at.isoformat() if g.created_at else ""
         })
 
+    cycles_list = await _ensure_and_list_cycles(db)
+
     return APIResponse[dict](
         success=True,
         message="Performance data retrieved.",
         data={
             "reviews": reviews_list,
             "goals": goals_list,
+            "cycles": cycles_list,
             "feedback360": [],
             "rewards": [],
             "courses": []

@@ -1119,6 +1119,14 @@ class InterviewResponse(BaseModel):
 
     id: uuid.UUID
     application_id: uuid.UUID
+    candidate_id: uuid.UUID | None = None
+    candidate_name: str | None = None
+    job_id: uuid.UUID | None = None
+    job_title: str | None = None
+    interviewer_name: str | None = None
+    scheduled_date: date | None = None
+    scheduled_time: str | None = None
+    scheduled_at: str | None = None
     status: str
     current_round_index: int
     created_at: datetime
@@ -1164,6 +1172,10 @@ class OfferResponse(BaseModel):
 
     id: uuid.UUID
     application_id: uuid.UUID
+    candidate_id: uuid.UUID | None = None
+    candidate_name: str | None = None
+    job_id: uuid.UUID | None = None
+    job_title: str | None = None
     ctc: Decimal
     joining_date: date
     offer_expiry_date: date

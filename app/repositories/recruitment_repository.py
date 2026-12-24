@@ -369,6 +369,7 @@ class RecruitmentRepository:
             .options(
                 selectinload(Interview.rounds),
                 selectinload(Interview.schedules),
+                selectinload(Interview.application).selectinload(Application.job),
             )
         )
         return result.scalar_one_or_none()
@@ -380,6 +381,7 @@ class RecruitmentRepository:
             .options(
                 selectinload(Interview.rounds),
                 selectinload(Interview.schedules),
+                selectinload(Interview.application).selectinload(Application.job),
             )
         )
         return result.scalar_one_or_none()
@@ -500,6 +502,7 @@ class RecruitmentRepository:
         stmt = select(Interview).options(
             selectinload(Interview.rounds),
             selectinload(Interview.schedules),
+            selectinload(Interview.application).selectinload(Application.job),
         )
         if status:
             stmt = stmt.where(Interview.status == status.upper())
@@ -1393,7 +1396,7 @@ class RecruitmentRepository:
 
     async def list_offers(self, limit: int = 50, offset: int = 0) -> list[Offer]:
         stmt = select(Offer).options(
-            selectinload(Offer.application),
+            selectinload(Offer.application).selectinload(Application.job),
             selectinload(Offer.documents),
         ).order_by(Offer.created_at.desc()).limit(limit).offset(offset)
         result = await self.session.execute(stmt)
