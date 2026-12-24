@@ -34,10 +34,10 @@ def _ok(data: Any, message: str = "Operation successful") -> dict[str, Any]:
     return {"success": True, "data": data, "message": message}
 
 
-def _period_dict(p) -> dict[str, Any]:
+def _period_dict(p, *, employee_count: int | None = None) -> dict[str, Any]:
     """Convert PayrollPeriod to dict matching frontend expectations."""
     now = datetime.now(timezone.utc)
-    return {
+    data = {
         "id": str(p.id),
         "company_id": str(p.company_id) if p.company_id else None,
         "name": p.name,
@@ -60,6 +60,65 @@ def _period_dict(p) -> dict[str, Any]:
         "created_at": p.created_at.isoformat() if p.created_at else None,
         "updated_at": p.updated_at.isoformat() if p.updated_at else None,
     }
+    if employee_count is not None:
+        data["employee_count"] = employee_count
+    return data
+
+
+async def _cycle_employee_counts(
+    db: AsyncSession,
+    company_id: uuid.UUID,
+    periods: list[Any],
+) -> dict[uuid.UUID, int]:
+    """Return eligible/included employee_count per cycle (latest active run count, else company active employees)."""
+    if not periods:
+        return {}
+    from sqlalchemy import func, select
+    from app.models.employee import Employee
+    from app.models.payroll import PayrollRun
+
+    counts: dict[uuid.UUID, int] = {}
+    period_ids = [p.id for p in periods if getattr(p, "id", None) is not None]
+    if period_ids:
+        try:
+            run_rows = (
+                await db.execute(
+                    select(PayrollRun.period_id, PayrollRun.total_employees)
+                    .where(
+                        PayrollRun.company_id == company_id,
+                        PayrollRun.period_id.in_(period_ids),
+                        PayrollRun.status.notin_(("CANCELLED", "VOID", "REJECTED")),
+                    )
+                    .order_by(PayrollRun.created_at.desc())
+                )
+            ).all()
+            for pid, emp_cnt in run_rows:
+                if pid not in counts and emp_cnt is not None and int(emp_cnt) > 0:
+                    counts[pid] = int(emp_cnt)
+        except Exception:
+            pass
+
+    if len(counts) < len(period_ids):
+        try:
+            active_emp_count = int(
+                (
+                    await db.execute(
+                        select(func.count(Employee.id)).where(
+                            Employee.company_id == company_id,
+                            Employee.is_deleted == False,  # noqa: E712
+                            Employee.is_active == True,  # noqa: E712
+                            Employee.status == "ACTIVE",
+                        )
+                    )
+                ).scalar()
+                or 0
+            )
+        except Exception:
+            active_emp_count = 0
+        for pid in period_ids:
+            counts.setdefault(pid, active_emp_count)
+
+    return counts
 
 
 # GET /api/v2/payroll/cycles
@@ -86,7 +145,8 @@ async def list_payroll_cycles(
         page=page,
         page_size=page_size,
     )
-    items = [_period_dict(c) for c in res["items"]]
+    emp_counts = await _cycle_employee_counts(db, c_uuid, res["items"])
+    items = [_period_dict(c, employee_count=emp_counts.get(c.id, 0)) for c in res["items"]]
     return _ok({"items": items, "total": res["total"], "page": res["page"], "page_size": res["page_size"]}, "Payroll periods retrieved successfully")
 
 
