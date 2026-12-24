@@ -17,8 +17,8 @@ from app.api.v1.ai_leave import get_ai_leave_service, require_leave_assistant_ac
 from app.api.v1.chat_assistant import get_chat_service  # noqa: E402
 from app.core.rbac import require_employee_or_above  # noqa: E402
 from app.main import app  # noqa: E402
-from app.schemas.ai_leave import LeaveAssistantContext  # noqa: E402
 from app.services.ai_leave_service import AILeaveService  # noqa: E402
+from app.services.leave_assistant_access import LeaveAssistantContext  # noqa: E402
 
 
 def _make_leave_service():
