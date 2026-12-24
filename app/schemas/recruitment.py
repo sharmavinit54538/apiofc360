@@ -1302,8 +1302,8 @@ class CandidateCreate(BaseModel):
     first_name: str = Field(..., min_length=1, max_length=100)
     last_name: str = Field(..., min_length=1, max_length=100)
     email: EmailStr
-    phone: str = Field(..., min_length=10, max_length=20)
-    location: str = Field(..., min_length=1, max_length=100)
+    phone: str | None = Field(None, max_length=20)
+    location: str | None = Field(None, max_length=100)
     summary: str | None = None
     skills: list[str] | None = None
     tags: list[str] | None = None
@@ -1362,8 +1362,8 @@ class CandidateResponse(BaseModel):
     first_name: str
     last_name: str
     email: str
-    phone: str
-    location: str
+    phone: str | None = ""
+    location: str | None = ""
     summary: str | None
     skills: list[str] | None
     tags: list[str] | None

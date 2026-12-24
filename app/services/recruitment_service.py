@@ -1825,6 +1825,9 @@ class RecruitmentService:
         try:
             cand_data = payload.model_dump()
             job_id = cand_data.pop("job_id", None)
+            cand_data["email"] = str(cand_data["email"]).strip().lower()
+            cand_data["phone"] = (cand_data.get("phone") or "").strip()[:20]
+            cand_data["location"] = (cand_data.get("location") or "").strip()[:100] or "Not specified"
             cand = await self.repo.create_candidate(**cand_data)
 
             application_id = None
@@ -1843,12 +1846,11 @@ class RecruitmentService:
                     first_name=cand.first_name,
                     last_name=cand.last_name,
                     email=cand.email,
-                    phone=cand.phone,
+                    phone=cand.phone or "",
                     current_location=cand.location,
                     skills=cand.skills,
                     source=cand.source or "DIRECT",
                     status="APPLIED",
-                    current_stage="Applied",
                 )
                 application_id = app_obj.id
                 applications_list = [

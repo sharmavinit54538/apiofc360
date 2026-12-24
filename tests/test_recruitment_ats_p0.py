@@ -574,3 +574,66 @@ async def test_serialize_job_response_handles_unloaded_orm_relationships():
     assert res.title == "Platform Engineer"
     assert res.skills == []
     assert res.status == "PUBLISHED"
+
+
+def test_post_candidates_with_job_id_and_optional_phone_creates_real_orm_application():
+    from app.models.recruitment import Application, Candidate
+
+    company_id = uuid.uuid4()
+    job_id = uuid.uuid4()
+    claims = {"sub": str(uuid.uuid4()), "company_id": str(company_id), "role": "hr_admin"}
+    now = datetime.now(timezone.utc)
+    job = SimpleNamespace(id=job_id, company_id=company_id, title="Senior QA", department="QA")
+
+    async def _real_create_candidate(**kwargs):
+        obj = Candidate(**kwargs)
+        obj.id = uuid.uuid4()
+        obj.created_at = now
+        obj.updated_at = now
+        return obj
+
+    async def _real_create_application(**kwargs):
+        # Raises TypeError if any invalid column kwarg (e.g. current_stage) is passed!
+        obj = Application(**kwargs)
+        obj.id = uuid.uuid4()
+        obj.created_at = now
+        obj.updated_at = now
+        return obj
+
+    mock_session = AsyncMock()
+    mock_session.commit = AsyncMock()
+    mock_session.rollback = AsyncMock()
+
+    svc = RecruitmentService.__new__(RecruitmentService)
+    svc.session = mock_session
+    svc.repo = AsyncMock()
+    svc.repo.create_candidate = AsyncMock(side_effect=_real_create_candidate)
+    svc.repo.get_job_by_id = AsyncMock(return_value=job)
+    svc.repo.create_application = AsyncMock(side_effect=_real_create_application)
+
+    app.dependency_overrides[require_tenant_admin] = lambda: claims
+    app.dependency_overrides[require_recruitment_writer] = lambda: claims
+    app.dependency_overrides[get_recruitment_service] = lambda: svc
+    try:
+        client = TestClient(app)
+        resp = client.post(
+            "/api/v1/candidates",
+            json={
+                "first_name": "Ananya",
+                "last_name": "Rao",
+                "email": "Ananya.Rao@Example.com",
+                "job_id": str(job_id),
+                "source": "SOURCING",
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        data = resp.json()["data"]
+        assert data["email"] == "ananya.rao@example.com"
+        assert data["phone"] == ""
+        assert data["location"] == "Not specified"
+        assert data["application_id"] is not None
+        assert len(data["applications"]) == 1
+        assert data["applications"][0]["status"] == "APPLIED"
+        assert mock_session.commit.await_count == 1
+    finally:
+        app.dependency_overrides.clear()
