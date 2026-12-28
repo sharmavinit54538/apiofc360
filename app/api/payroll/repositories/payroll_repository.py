@@ -948,12 +948,20 @@ class PayrollRepository:
                                 continue
                             seen_issue_keys.add(key)
                             affected_emp_ids.add(emp_id_str)
-                            is_blocking = "compensation" in str(msg).lower() or "salary" in str(msg).lower()
+                            entry_sev = str(entry.get("severity") or "").strip().upper()
+                            if entry_sev in ("BLOCKING_ERROR", "ERROR", "BLOCKING"):
+                                is_blocking = True
+                            elif entry_sev in ("WARNING", "WARN", "INFORMATION", "INFO"):
+                                is_blocking = False
+                            else:
+                                is_blocking = "compensation" in str(msg).lower() or "salary" in str(msg).lower()
                             target = errors_list if is_blocking else warnings_list
                             target.append({
                                 "id": f"val-{emp_id_str}-{j}",
                                 "type": "error" if is_blocking else "warning",
-                                "category": "Pre-Run Validation",
+                                "category": str(entry.get("category") or entry.get("code") or "Pre-Run Validation"),
+                                "code": entry.get("code"),
+                                "severity": entry_sev or ("BLOCKING_ERROR" if is_blocking else "WARNING"),
                                 "message": f"{ename}: {msg}",
                                 "employee_id": emp_id_str,
                                 "employee_name": ename,
@@ -961,15 +969,19 @@ class PayrollRepository:
                             })
                     elif isinstance(entry, dict) and (entry.get("detail") or entry.get("message")):
                         msg = str(entry.get("detail") or entry.get("message"))
+                        entry_sev = str(entry.get("severity") or "").strip().upper()
+                        is_blocking = entry_sev not in ("WARNING", "WARN", "INFORMATION", "INFO")
                         key = ("run", msg)
                         if key not in seen_issue_keys:
                             seen_issue_keys.add(key)
-                            errors_list.append({
+                            (errors_list if is_blocking else warnings_list).append({
                                 "id": f"run-err-{idx}",
-                                "type": "error",
+                                "type": "error" if is_blocking else "warning",
                                 "category": str(entry.get("code") or "Run Processing"),
+                                "code": entry.get("code"),
+                                "severity": entry_sev or ("BLOCKING_ERROR" if is_blocking else "WARNING"),
                                 "message": msg,
-                                "blocking": True,
+                                "blocking": is_blocking,
                             })
 
         # Add live missing salary structure & missing bank/PAN readiness gaps if not already captured

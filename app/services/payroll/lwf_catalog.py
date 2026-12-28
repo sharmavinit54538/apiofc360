@@ -74,6 +74,8 @@ LWF_STATE_ALIASES: dict[str, str] = {
     "CHENNAI": "TN", "COIMBATORE": "TN", "MADURAI": "TN",
     "HYDERABAD": "TS", "VISAKHAPATNAM": "AP", "VIJAYAWADA": "AP",
     "GURUGRAM": "HR", "GURGAON": "HR", "FARIDABAD": "HR",
+    "KURUKSHETRA": "HR", "PANIPAT": "HR", "KARNAL": "HR", "AMBALA": "HR",
+    "ROHTAK": "HR", "HISAR": "HR", "SONIPAT": "HR", "PANCHKULA": "HR",
     "NOIDA": "UP", "LUCKNOW": "UP", "KANPUR": "UP",
     "KOLKATA": "WB", "AHMEDABAD": "GJ", "SURAT": "GJ", "VADODARA": "GJ",
     "JAIPUR": "RJ", "INDORE": "MP", "BHOPAL": "MP",
