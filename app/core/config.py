@@ -128,6 +128,8 @@ class Settings(BaseSettings):
         "https://api.ofc360.com",
         "https://app.ofc360.com",
         "https://ofc360.vercel.app",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
     ]
     # Production CORS origins - only explicitly configured origins
     BACKEND_CORS_ORIGINS: list[str] = [
@@ -136,6 +138,8 @@ class Settings(BaseSettings):
         "https://www.ofc360.com",
         "https://app.ofc360.com",
         "https://ofc360.vercel.app",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
     ]
     # Development origins - only used when ENVIRONMENT is local/development/dev
     DEV_CORS_ORIGINS: list[str] = [
@@ -157,6 +161,8 @@ class Settings(BaseSettings):
         "https://www.ofc360.com",
         "https://app.ofc360.com",
         "https://ofc360.vercel.app",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
     ]
     TRUSTED_PROXY_CIDRS: str = ""
     REGISTER_RATE_LIMIT: str = "5/minute"

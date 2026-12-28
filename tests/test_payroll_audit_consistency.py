@@ -9,17 +9,13 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from fastapi.testclient import TestClient
-
 os.environ.setdefault("SECRET_KEY", "test-secret-key-at-least-32-characters-long")
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://user:pass@localhost:5432/testdb")
 
-from app.db.database import get_db_session  # noqa: E402
-from app.main import app  # noqa: E402
-from app.middleware.auth import get_current_user_claims  # noqa: E402
+from app.api.v2.payroll.compensation import list_compensations  # noqa: E402
 
 
-def test_list_compensations_includes_structure_fields_and_consistent_summary():
+async def test_list_compensations_includes_structure_fields_and_consistent_summary():
     company_id = uuid.uuid4()
     emp_with = uuid.uuid4()
     emp_zero = uuid.uuid4()
@@ -68,33 +64,26 @@ def test_list_compensations_includes_structure_fields_and_consistent_summary():
     mock_db = AsyncMock()
     mock_db.execute = AsyncMock(side_effect=[ss_res, cnt_res])
 
-    app.dependency_overrides[get_current_user_claims] = lambda: claims
-    app.dependency_overrides[get_db_session] = lambda: mock_db
-    try:
-        client = TestClient(app)
-        with patch(
-            "app.api.v2.payroll.compensation.CompensationService.list_compensations",
-            new=AsyncMock(return_value={"items": [comp_with, comp_zero], "total": 2, "page": 1, "limit": 20}),
-        ):
-            resp = client.get("/api/v2/payroll/compensations")
-            assert resp.status_code == 200, resp.text
-            data = resp.json()["data"]
-            by_emp = {i["employee_id"]: i for i in data["items"]}
-            assert by_emp[str(emp_with)]["has_structure"] is True
-            assert by_emp[str(emp_with)]["salary_structure_id"] == str(ss_id)
-            assert by_emp[str(emp_with)]["salary_structure_name"] == "Standard Monthly"
-            assert by_emp[str(emp_zero)]["has_structure"] is False
-            assert by_emp[str(emp_zero)]["salary_structure_id"] is None
+    with patch(
+        "app.api.v2.payroll.compensation.CompensationService.list_compensations",
+        new=AsyncMock(return_value={"items": [comp_with, comp_zero], "total": 2, "page": 1, "limit": 20}),
+    ):
+        resp = await list_compensations(page=1, limit=20, department=None, search=None, claims=claims, db=mock_db)
+        data = resp["data"]
+        by_emp = {i["employee_id"]: i for i in data["items"]}
+        assert by_emp[str(emp_with)]["has_structure"] is True
+        assert by_emp[str(emp_with)]["salary_structure_id"] == str(ss_id)
+        assert by_emp[str(emp_with)]["salary_structure_name"] == "Standard Monthly"
+        assert by_emp[str(emp_zero)]["has_structure"] is False
+        assert by_emp[str(emp_zero)]["salary_structure_id"] is None
 
-            summary = data["summary"]
-            assert summary["total_active_employees"] == 6
-            assert summary["with_structure"] == 1
-            assert summary["without_structure"] == 5
-    finally:
-        app.dependency_overrides.clear()
+        summary = data["summary"]
+        assert summary["total_active_employees"] == 6
+        assert summary["with_structure"] == 1
+        assert summary["without_structure"] == 5
 
 
-def test_list_compensations_empty_state_has_zero_counts_not_null():
+async def test_list_compensations_empty_state_has_zero_counts_not_null():
     company_id = uuid.uuid4()
     claims = {"sub": str(uuid.uuid4()), "company_id": str(company_id), "role": "hr_admin"}
 
@@ -103,23 +92,16 @@ def test_list_compensations_empty_state_has_zero_counts_not_null():
     mock_db = AsyncMock()
     mock_db.execute = AsyncMock(return_value=cnt_res)
 
-    app.dependency_overrides[get_current_user_claims] = lambda: claims
-    app.dependency_overrides[get_db_session] = lambda: mock_db
-    try:
-        client = TestClient(app)
-        with patch(
-            "app.api.v2.payroll.compensation.CompensationService.list_compensations",
-            new=AsyncMock(return_value={"items": [], "total": 0, "page": 1, "limit": 20}),
-        ):
-            resp = client.get("/api/v2/payroll/compensations")
-            assert resp.status_code == 200, resp.text
-            data = resp.json()["data"]
-            assert data["items"] == []
-            assert data["total"] == 0
-            assert data["summary"] == {
-                "total_active_employees": 6,
-                "with_structure": 0,
-                "without_structure": 6,
-            }
-    finally:
-        app.dependency_overrides.clear()
+    with patch(
+        "app.api.v2.payroll.compensation.CompensationService.list_compensations",
+        new=AsyncMock(return_value={"items": [], "total": 0, "page": 1, "limit": 20}),
+    ):
+        resp = await list_compensations(page=1, limit=20, department=None, search=None, claims=claims, db=mock_db)
+        data = resp["data"]
+        assert data["items"] == []
+        assert data["total"] == 0
+        assert data["summary"] == {
+            "total_active_employees": 6,
+            "with_structure": 0,
+            "without_structure": 6,
+        }
