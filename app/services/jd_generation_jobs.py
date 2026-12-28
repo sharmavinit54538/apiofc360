@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 _JOB_TTL_SECONDS = 3600
 _ACTIVE_TTL_SECONDS = 900
 _QUEUE_TIMEOUT_SECONDS = 120
-_WORKER_GRACE_SECONDS = 30
+_WORKER_GRACE_SECONDS = 10
 _local_lock = asyncio.Lock()
 _local_tasks: dict[str, asyncio.Task] = {}
 
@@ -195,6 +195,21 @@ async def run_jd_job(job_id: str) -> None:
         latest["company_context"] = None
         await _save(latest)
         logger.info("ai_jd_job stage=complete duration_ms=%.1f", (time.perf_counter() - started) * 1000)
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.error(
+            "ai_jd_job stage=timeout job_id=%s timeout_s=%s duration_ms=%.1f",
+            job_id,
+            settings.AI_JD_JOB_TIMEOUT_SECONDS,
+            (time.perf_counter() - started) * 1000,
+        )
+        try:
+            await _fail_job(
+                job_id,
+                code="AI_GENERATION_TIMEOUT",
+                message="AI job description generation timed out. Please retry or use the manual JD template.",
+            )
+        except Exception:
+            logger.exception("ai_jd_job stage=timeout_status_write job_id=%s", job_id)
     except asyncio.CancelledError:
         try:
             await _fail_job(job_id, code="AI_GENERATION_CANCELLED", message="JD generation was interrupted. Please retry.")

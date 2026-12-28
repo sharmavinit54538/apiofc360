@@ -68,3 +68,23 @@ def test_review_run_marks_cancelled_zero_emp_run_ineligible():
             assert data["validation"]["employees_affected"] == 1
     finally:
         app.dependency_overrides.clear()
+
+
+def test_recalculate_returns_422_not_500_when_statutory_validation_value_error_occurs():
+    from fastapi import HTTPException
+    company_id = uuid.uuid4()
+    run_id = uuid.uuid4()
+    claims = {"sub": str(uuid.uuid4()), "company_id": str(company_id), "role": "hr_admin"}
+
+    app.dependency_overrides[get_current_user_claims] = lambda: claims
+    app.dependency_overrides[get_db_session] = lambda: AsyncMock()
+    try:
+        client = TestClient(app)
+        with patch(
+            "app.api.v2.payroll.runs.PayrollRunService.recalculate_run",
+            new=AsyncMock(side_effect=HTTPException(status_code=422, detail="Maharashtra PT requires gender")),
+        ):
+            resp = client.post(f"/api/v2/payroll/runs/{run_id}/recalculate")
+            assert resp.status_code == 422
+    finally:
+        app.dependency_overrides.clear()

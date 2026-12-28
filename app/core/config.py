@@ -519,7 +519,7 @@ class Settings(BaseSettings):
     LLM_PRIMARY_PROVIDER: str = "ollama"
     LLM_TIMEOUT_SECONDS: int = 60
     AI_JD_TIMEOUT_SECONDS: int = 105
-    AI_JD_JOB_TIMEOUT_SECONDS: int = 600
+    AI_JD_JOB_TIMEOUT_SECONDS: int = 45
     LLM_MAX_RETRIES: int = 3
     LLM_RATE_LIMIT_RPM: int = 60
     LLM_DAILY_BUDGET_USD: float = 100.0

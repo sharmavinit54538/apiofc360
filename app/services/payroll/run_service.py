@@ -1575,6 +1575,7 @@ class PayrollRunService:
                 status="FAILED",
                 validation_status="ERROR",
                 validation_errors=[{"code": error_code, "detail": detail}],
+                validation_notes=detail[:400],
                 processing_token=None,
                 processing_lease_until=None,
             )
@@ -3037,15 +3038,21 @@ class PayrollRunService:
             )
 
         period_record = await session.get(PayrollPeriod, run.period_id) if run.period_id else None
-        config_date = (
-            period_record.start_date if period_record and period_record.start_date
+        last_day = calendar.monthrange(run.period_year, run.period_month)[1]
+        period_start = (
+            period_record.start_date
+            if period_record and period_record.start_date
             else date(run.period_year, run.period_month, 1)
         )
-        # Select the most specific active config effective for this payroll
-        # period. Tenant config takes precedence over global fallback; ordering
-        # is deterministic when historical active rows overlap.
+        period_end = (
+            period_record.end_date
+            if period_record and period_record.end_date
+            else date(run.period_year, run.period_month, last_day)
+        )
+        # Select the most specific active config effective during this payroll
+        # period (matching validate_run's effective_from <= period_end lookup).
         cfg_stmt = select(StatutoryComplianceConfig).where(StatutoryComplianceConfig.is_active == True)
-        cfg_stmt = cfg_stmt.where(StatutoryComplianceConfig.effective_from <= config_date)
+        cfg_stmt = cfg_stmt.where(StatutoryComplianceConfig.effective_from <= period_end)
         if run.company_id:
             cfg_stmt = cfg_stmt.where(
                 or_(
@@ -3068,17 +3075,6 @@ class PayrollRunService:
         config = (await session.execute(cfg_stmt.limit(1))).scalar_one_or_none() or StatutoryComplianceConfig()
         company_obj = await session.get(Company, run.company_id) if run.company_id else None
 
-        last_day = calendar.monthrange(run.period_year, run.period_month)[1]
-        period_start = (
-            period_record.start_date
-            if period_record and period_record.start_date
-            else date(run.period_year, run.period_month, 1)
-        )
-        period_end = (
-            period_record.end_date
-            if period_record and period_record.end_date
-            else date(run.period_year, run.period_month, last_day)
-        )
         calendar_days = Decimal(str((period_end - period_start).days + 1))
         lop_basis = str(getattr(config, "lop_basis", "CALENDAR_DAYS") or "CALENDAR_DAYS").upper()
         if lop_basis not in {"CALENDAR_DAYS", "FIXED_30", "SCHEDULED_WORKING_DAYS"}:
@@ -4155,21 +4151,40 @@ class PayrollRunService:
                 esi_res = {"employer_esi_paise": 0}
                 grat_res = {"monthly_gratuity_provision_paise": 0}
             elif run_country == "IN":
-                pt_res, lwf_res = evaluate_pt_and_lwf_with_context(
-                    emp=emp,
-                    branch=br,
-                    emp_state=emp_state,
-                    state_rule=state_rule,
-                    gross_paise=gross_paise,
-                    period_month=run.period_month,
-                    period_start=period_start,
-                    annual_salary_paise=annual_salary_for_pt,
-                    half_yearly_income_paise=half_yearly_income_for_pt,
-                    ytd_pt_paise=prior_pt_paise,
-                    half_year_pt_paid_paise=hy_pt_prior,
-                    is_exit_month=is_exit_month,
-                    regime=emp_regime,
-                )
+                try:
+                    pt_res, lwf_res = evaluate_pt_and_lwf_with_context(
+                        emp=emp,
+                        branch=br,
+                        emp_state=emp_state,
+                        state_rule=state_rule,
+                        gross_paise=gross_paise,
+                        period_month=run.period_month,
+                        period_start=period_start,
+                        annual_salary_paise=annual_salary_for_pt,
+                        half_yearly_income_paise=half_yearly_income_for_pt,
+                        ytd_pt_paise=prior_pt_paise,
+                        half_year_pt_paid_paise=hy_pt_prior,
+                        is_exit_month=is_exit_month,
+                        regime=emp_regime,
+                    )
+                except ValueError as exc:
+                    emp_label = (
+                        f"{emp.first_name or ''} {emp.last_name or ''}".strip()
+                        or getattr(emp, "employee_id", None)
+                        or str(emp.id)
+                    )
+                    detail = f"Employee {emp_label} ({emp.id}) statutory compliance review required ({emp_state}): {exc}"
+                    await cls.mark_processing_failed(
+                        session,
+                        run_id,
+                        error_code="STATUTORY_COMPLIANCE_BLOCKED",
+                        detail=detail,
+                        claim_token=token,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=detail,
+                    ) from exc
                 pt_paise = pt_res["pt_paise"]
                 employee_lwf_paise = lwf_res["employee_lwf_paise"]
             else:

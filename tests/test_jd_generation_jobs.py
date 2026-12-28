@@ -81,6 +81,7 @@ async def test_hung_generation_is_bounded(job_store, monkeypatch):
     await jobs.run_jd_job(job_id)
 
     assert store[job_id]["state"] == "FAILED"
+    assert store[job_id]["error"]["code"] == "AI_GENERATION_TIMEOUT"
     assert store[job_id]["payload"] is None
 
 
@@ -93,3 +94,27 @@ async def test_abandoned_running_job_expires_on_poll(job_store):
 
     assert status["status"] == "FAILED"
     assert status["error"]["code"] == "AI_GENERATION_TIMEOUT"
+
+
+def test_celery_soft_time_limit_marks_job_failed(monkeypatch):
+    from app.workers import jd_generation_tasks as task_mod
+
+    class SoftTimeLimitExceeded(Exception):
+        pass
+
+    failed_calls = []
+
+    async def boom(_job_id):
+        raise SoftTimeLimitExceeded("soft limit hit")
+
+    async def fake_fail(job_id, *, code, message):
+        failed_calls.append((job_id, code, message))
+
+    monkeypatch.setattr(jobs, "run_jd_job", boom)
+    monkeypatch.setattr(jobs, "_fail_job", fake_fail)
+
+    if task_mod.celery_app is not None:
+        task_mod.generate_jd_task("job-soft-limit")
+        assert len(failed_calls) == 1
+        assert failed_calls[0][0] == "job-soft-limit"
+        assert failed_calls[0][1] == "AI_GENERATION_TIMEOUT"

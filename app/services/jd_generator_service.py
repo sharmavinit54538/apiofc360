@@ -1158,11 +1158,11 @@ class JDGeneratorService:
 
         length_low = (payload.length or "Standard").strip().lower()
         length_guidance = {
-            "short": "Short (~180-230 words total): 2-3 sentence job_overview, 3-4 concise responsibilities, 2 qualifications, 4 recommended_skills, 2 preferred_skills, 2 tools_and_technologies, 2 performance_expectations, [] career_growth.",
-            "concise": "Concise (~180-230 words total): 2-3 sentence job_overview, 3-4 concise responsibilities, 2 qualifications, 4 recommended_skills, 2 preferred_skills, 2 tools_and_technologies, 2 performance_expectations, [] career_growth.",
-            "standard": "Standard (~360-460 words total): 3-4 crisp sentences in job_overview (purpose, contribution, context, candidate profile), 4-5 actionable key_responsibilities, 3 qualifications, 4-5 concrete recommended_skills, 2-3 preferred_skills, 3-4 tools_and_technologies, 2-3 distinct performance_expectations, 1-2 career_growth points.",
-            "detailed": "Detailed (~700-900 words total): 5-6 sentences in job_overview, 6-7 detailed key_responsibilities, 4-5 qualifications, 5-6 recommended_skills, 3-4 preferred_skills, 4-5 tools_and_technologies, 3-4 performance_expectations, 2-3 career_growth points.",
-        }.get(length_low, "Standard (~360-460 words total): 3-4 crisp sentences in job_overview, 4-5 actionable key_responsibilities, 3 qualifications, 4-5 recommended_skills, 2-3 preferred_skills, 3-4 tools_and_technologies, 2-3 performance_expectations, 1-2 career_growth points.")
+            "short": "Short (~150-200 words total): 2 crisp sentences in job_overview, 3 concise responsibilities (<=14 words each), 2 qualifications, 4 recommended_skills, 2 preferred_skills, 2 tools_and_technologies, 2 performance_expectations, [] career_growth.",
+            "concise": "Concise (~150-200 words total): 2 crisp sentences in job_overview, 3 concise responsibilities (<=14 words each), 2 qualifications, 4 recommended_skills, 2 preferred_skills, 2 tools_and_technologies, 2 performance_expectations, [] career_growth.",
+            "standard": "Standard (~240-320 words total): 3 crisp sentences in job_overview (purpose, contribution, candidate profile), 4 concise key_responsibilities (<=16 words each), 2-3 qualifications, 4 concrete recommended_skills, 2 preferred_skills, 3 tools_and_technologies, 2 distinct performance_expectations, 1-2 career_growth points.",
+            "detailed": "Detailed (~420-550 words total): 4 sentences in job_overview, 5-6 key_responsibilities (<=18 words each), 3-4 qualifications, 5 recommended_skills, 3 preferred_skills, 4 tools_and_technologies, 3 performance_expectations, 2 career_growth points.",
+        }.get(length_low, "Standard (~240-320 words total): 3 crisp sentences in job_overview, 4 concise key_responsibilities (<=16 words each), 2-3 qualifications, 4 recommended_skills, 2 preferred_skills, 3 tools_and_technologies, 2 performance_expectations, 1-2 career_growth points.")
 
         degree_rule = (
             "Preserve education_supplied/approved_qualifications in qualifications."
@@ -1184,7 +1184,7 @@ class JDGeneratorService:
             f"<recruiter_input_json>\n{json.dumps(compact_spec, ensure_ascii=False)}\n</recruiter_input_json>"
         )
 
-        max_pred = 650 if length_low in {"short", "concise"} else (1800 if length_low == "detailed" else 1100)
+        max_pred = 420 if length_low in {"short", "concise"} else (850 if length_low == "detailed" else 550)
         inference_start = time.perf_counter()
         raw_text, meta = await self._call_llm_with_retry(
             prompt,
