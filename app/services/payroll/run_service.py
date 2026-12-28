@@ -343,8 +343,28 @@ class PayrollRunService:
         run_id: uuid.UUID,
         employee_id: uuid.UUID,
         company_id: Optional[uuid.UUID] = None,
-    ) -> Any:
+    ) -> dict[str, Any]:
+        from calendar import monthrange as _monthrange
+
         run = await cls.get_run(session, run_id, company_id=company_id)
+
+        # 1. Load payroll period metadata
+        period_obj = None
+        if getattr(run, "period_id", None) is not None:
+            period_obj = (
+                await session.execute(
+                    select(PayrollPeriod).where(PayrollPeriod.id == run.period_id).limit(1)
+                )
+            ).scalar_one_or_none()
+        yr = int(getattr(run, "period_year", None) or (period_obj.period_year if period_obj else date.today().year))
+        mo = int(getattr(run, "period_month", None) or (period_obj.period_month if period_obj else date.today().month))
+        _, last_day = _monthrange(yr, mo)
+        p_start = getattr(period_obj, "start_date", None) or date(yr, mo, 1)
+        p_end = getattr(period_obj, "end_date", None) or date(yr, mo, last_day)
+        period_name = (getattr(period_obj, "name", None) if period_obj else None) or f"{p_start.strftime('%B %Y')} Payroll"
+        period_range = f"{p_start.strftime('%d %b %Y')} – {p_end.strftime('%d %b %Y')}"
+
+        # 2. Load PayrollRunEmployee row (by employee_id or row id)
         stmt = (
             select(PayrollRunEmployee)
             .where(
@@ -356,51 +376,145 @@ class PayrollRunService:
             )
             .limit(1)
         )
-        res = await session.execute(stmt)
-        item = res.scalars().first()
-        if item is not None:
-            return item
+        item = (await session.execute(stmt)).scalars().first()
 
-        # Fallback for uncalculated / CANCELLED / BLOCKED runs: return a structured breakdown
-        # if the employee belongs to the run's company so "View Payroll" never 404s.
+        # 3. Load Employee record
+        emp_lookup_id = item.employee_id if item is not None else employee_id
         emp_stmt = select(Employee).where(
-            Employee.id == employee_id,
+            Employee.id == emp_lookup_id,
             Employee.is_deleted == False,  # noqa: E712
         )
         if run.company_id is not None:
             emp_stmt = emp_stmt.where(Employee.company_id == run.company_id)
         emp = (await session.execute(emp_stmt.limit(1))).scalar_one_or_none()
-        if not emp:
+
+        if item is None and emp is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Employee payroll record not found for this run.",
             )
 
+        target_emp_id = emp.id if emp is not None else item.employee_id
+        full_name = (
+            f"{getattr(emp, 'first_name', '') or ''} {getattr(emp, 'last_name', '') or ''}".strip()
+            or getattr(emp, "employee_id", None)
+            or "Employee"
+        ) if emp is not None else "Employee"
+        raw_status = (getattr(emp, "employment_status", None) or getattr(emp, "status", None) or "") if emp is not None else ""
+        employment_status = str(raw_status).replace("_", " ").title() if raw_status else "Active"
+        joining_date_val = getattr(emp, "joining_date", None) if emp is not None else None
+        joining_date_str = joining_date_val.isoformat() if joining_date_val is not None else None
+
+        # 4. Attendance & payable days (defaults to 0 when unrecorded)
+        working_days = float(getattr(item, "working_days", None) or getattr(item, "total_working_days", None) or 0) if item is not None else 0.0
+        present_days = float(getattr(item, "present_days", None) or 0) if item is not None else 0.0
+        absent_days = float(getattr(item, "absent_days", None) or 0) if item is not None else 0.0
+        paid_leave_days = float(getattr(item, "paid_leave_days", None) or 0) if item is not None else 0.0
+        lop_days = float(getattr(item, "lop_days", None) or 0) if item is not None else 0.0
+        payable_days = float(getattr(item, "payable_days", None) or 0) if item is not None else 0.0
+        attendance = {
+            "working_days": working_days,
+            "present_days": present_days,
+            "absent_days": absent_days,
+            "paid_leave_days": paid_leave_days,
+            "lop_days": lop_days,
+            "payable_days": payable_days,
+        }
+
+        # 5. Earnings & deductions breakdown (always arrays, never null)
+        if item is not None:
+            raw_earnings = getattr(item, "earnings_breakdown", None) or getattr(item, "earnings", None)
+            raw_deductions = getattr(item, "deductions_breakdown", None) or getattr(item, "deductions", None)
+            earnings = list(raw_earnings) if isinstance(raw_earnings, list) else []
+            deductions = list(raw_deductions) if isinstance(raw_deductions, list) else []
+            gross_paise = int(getattr(item, "gross_pay_paise", None) or getattr(item, "gross_earnings_paise", None) or 0)
+            ded_paise = int(getattr(item, "total_deductions_paise", None) or getattr(item, "deductions_paise", None) or 0)
+            net_paise = int(getattr(item, "net_pay_paise", None) or max(0, gross_paise - ded_paise))
+            is_processed = True
+        else:
+            earnings = []
+            deductions = []
+            gross_paise = 0
+            ded_paise = 0
+            net_paise = 0
+            is_processed = False
+
+        # 6. Validation findings with separated blocking vs warning counts
         raw_issues = run.validation_errors if isinstance(run.validation_errors, list) else []
         emp_issues = [
             iss for iss in raw_issues
-            if isinstance(iss, dict) and str(iss.get("employee_id") or "") == str(emp.id)
+            if isinstance(iss, dict) and str(iss.get("employee_id") or "") == str(target_emp_id)
         ]
-        full_name = f"{emp.first_name or ''} {emp.last_name or ''}".strip() or emp.employee_id or "Employee"
-        has_blocking = any(
-            str(iss.get("severity") or "").upper() in ("BLOCKING_ERROR", "ERROR")
-            for iss in emp_issues
+        blocking_errors_count = sum(
+            1 for iss in emp_issues
+            if str(iss.get("severity") or "").upper() in ("BLOCKING_ERROR", "ERROR", "BLOCKING")
         )
+        warnings_count = sum(
+            1 for iss in emp_issues
+            if str(iss.get("severity") or "").upper() in ("WARNING", "WARN")
+        )
+        info_count = max(0, len(emp_issues) - blocking_errors_count - warnings_count)
+
+        if item is not None and getattr(item, "validation_status", None):
+            val_status = item.validation_status
+        elif blocking_errors_count > 0:
+            val_status = "ERROR"
+        elif warnings_count > 0:
+            val_status = "WARNING"
+        else:
+            val_status = "NOT_PROCESSED"
+
+        val_msgs = (
+            list(getattr(item, "validation_messages", None) or [])
+            if item is not None and getattr(item, "validation_messages", None)
+            else [iss.get("message") for iss in emp_issues if iss.get("message")]
+        )
+
         return {
-            "id": str(emp.id),
+            "id": str(item.id) if item is not None else str(target_emp_id),
             "run_id": str(run.id),
             "run_status": run.status,
-            "employee_id": str(emp.id),
+            "period_id": str(run.period_id) if getattr(run, "period_id", None) else None,
+            "period_name": period_name,
+            "payroll_period": period_range,
+            "period_start": p_start.isoformat(),
+            "period_end": p_end.isoformat(),
+            "month": mo,
+            "year": yr,
+            "employee_id": str(target_emp_id),
             "employee_name": full_name,
-            "employee_code": emp.employee_id,
-            "department": emp.department,
-            "designation": emp.designation,
-            "is_processed": False,
-            "gross_pay_paise": 0,
-            "total_deductions_paise": 0,
-            "net_pay_paise": 0,
-            "validation_status": "ERROR" if has_blocking else ("WARNING" if emp_issues else "NOT_PROCESSED"),
-            "validation_messages": [iss.get("message") for iss in emp_issues if iss.get("message")],
+            "employee_code": getattr(emp, "employee_id", None) if emp is not None else None,
+            "department": getattr(emp, "department", None) if emp is not None else None,
+            "designation": getattr(emp, "designation", None) if emp is not None else None,
+            "employment_status": employment_status,
+            "joining_date": joining_date_str,
+            "is_processed": is_processed,
+            "attendance": attendance,
+            "working_days": working_days,
+            "present_days": present_days,
+            "absent_days": absent_days,
+            "paid_leave_days": paid_leave_days,
+            "lop_days": lop_days,
+            "payable_days": payable_days,
+            "earnings": earnings,
+            "deductions": deductions,
+            "gross_pay_paise": gross_paise,
+            "total_deductions_paise": ded_paise,
+            "net_pay_paise": net_paise,
+            "gross_earnings": round(gross_paise / 100.0, 2),
+            "total_deductions": round(ded_paise / 100.0, 2),
+            "net_pay": round(net_paise / 100.0, 2),
+            "validation_status": val_status,
+            "validation_messages": val_msgs,
+            "blocking_errors_count": blocking_errors_count,
+            "warnings_count": warnings_count,
+            "info_count": info_count,
+            "validation_summary": {
+                "blocking_errors_count": blocking_errors_count,
+                "warnings_count": warnings_count,
+                "info_count": info_count,
+                "total_count": len(emp_issues),
+            },
             "issues": emp_issues,
         }
 
