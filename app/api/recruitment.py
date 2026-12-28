@@ -298,10 +298,20 @@ async def generate_recruitment_job_description(
     request: Request,
 ) -> Any:
     """Generate a structured, role-specific job description using AI."""
+    from app.services.entitlement_service import assert_ai_quota, increment_ai_usage
     from app.services.jd_generator_service import get_jd_generator_service
     from app.services.jd_normalizer import extract_authorized_company_context
     import logging
     import time
+
+    company_id = None
+    if claims.get("company_id"):
+        try:
+            company_id = uuid.UUID(str(claims["company_id"]))
+        except (ValueError, TypeError):
+            company_id = None
+    if company_id is not None:
+        await assert_ai_quota(db, company_id, category="jd_generation")
 
     started = time.perf_counter()
     company_ctx = await extract_authorized_company_context(db, claims)
@@ -309,12 +319,18 @@ async def generate_recruitment_job_description(
     if "respond-async" in request.headers.get("Prefer", ""):
         from app.services.jd_generation_jobs import submit_jd_job
         accepted = await submit_jd_job(payload, company_ctx, claims)
+        if company_id is not None:
+            await increment_ai_usage(db, company_id, delta=1, category="jd_generation")
+            await db.commit()
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
             content={"success": True, "message": "JD generation queued", "data": accepted, "errors": None},
         )
     generator = get_jd_generator_service()
     structured_jd = await generator.generate_structured_jd(payload, company_ctx)
+    if company_id is not None and not structured_jd.metadata.get("fallback_activated"):
+        await increment_ai_usage(db, company_id, delta=1, category="jd_generation")
+        await db.commit()
     logging.getLogger(__name__).info("ai_jd_stage stage=response_build duration_ms=%.1f", (time.perf_counter() - started) * 1000)
     msg = (
         "AI generation unavailable; returned deterministic manual JD template."
@@ -383,15 +399,28 @@ async def cancel_recruitment_jd_generation_job(
 async def modify_recruitment_job_description(
     payload: JobDescriptionModifyStructuredRequest,
     claims: Annotated[dict, Depends(require_recruitment_writer)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[Any]:
     """Modify or refine job description using multi-provider AI."""
+    from app.services.entitlement_service import assert_ai_quota, increment_ai_usage
     from app.services.jd_generator_service import get_jd_generator_service
+    company_id = None
+    if claims.get("company_id"):
+        try:
+            company_id = uuid.UUID(str(claims["company_id"]))
+        except (ValueError, TypeError):
+            company_id = None
+    if company_id is not None:
+        await assert_ai_quota(db, company_id, category="jd_generation")
     generator = get_jd_generator_service()
     modified = await generator.modify_job_description(
         current_jd=payload.current_jd,
         action=payload.action,
         custom_instruction=payload.custom_instruction,
     )
+    if company_id is not None:
+        await increment_ai_usage(db, company_id, delta=1, category="jd_generation")
+        await db.commit()
     return APIResponse[Any](
         success=True,
         message=f"Job description modified successfully via {payload.action} action.",

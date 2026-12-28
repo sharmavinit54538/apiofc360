@@ -230,6 +230,9 @@ class DocumentService:
         saved_file_path = saved_info["file_path"]
 
         try:
+            if company_id is not None:
+                from app.services.entitlement_service import assert_storage_available
+                await assert_storage_available(self.session, company_id, int(saved_info.get("file_size") or 0))
             # 4. Check for duplicate upload (Rule 3.7)
             existing_docs, _ = await self.repo.list_employee_documents(
                 company_id=company_id,
@@ -598,6 +601,9 @@ class DocumentService:
         saved_file_path = saved_info["file_path"]
 
         try:
+            if company_id is not None:
+                from app.services.entitlement_service import assert_storage_available
+                await assert_storage_available(self.session, company_id, int(saved_info.get("file_size") or 0))
             doc_kwargs = payload.model_dump()
             doc_kwargs.update({
                 "company_id": company_id,

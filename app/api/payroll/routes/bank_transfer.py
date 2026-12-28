@@ -89,6 +89,8 @@ async def download_bank_file(
 ):
     _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_PAYMENT_INITIATE, PAYROLL_PAYMENT_RECONCILE)
     cid = _require_tenant_id(claims)
+    from app.services.entitlement_service import assert_feature_enabled
+    await assert_feature_enabled(db, cid, "bank_advice_export")
     stmt = select(BankAdviceFile).where(BankAdviceFile.id == file_id, BankAdviceFile.company_id == cid)
     res = await db.execute(stmt)
     record = res.scalars().first()
@@ -125,6 +127,8 @@ async def create_transfer_batch(
 ) -> APIResponse[dict]:
     _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
     cid = _require_tenant_id(claims)
+    from app.services.entitlement_service import assert_feature_enabled
+    await assert_feature_enabled(db, cid, "payment_batch_disbursement")
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     res = await service.create_transfer_batch(payload.dict())
     return success_response(res, "Transfer batch created.")
@@ -138,6 +142,8 @@ async def generate_bank_file(
 ) -> APIResponse[dict]:
     _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
     cid = _require_tenant_id(claims)
+    from app.services.entitlement_service import assert_feature_enabled
+    await assert_feature_enabled(db, cid, "bank_advice_export")
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     res = await service.generate_bank_file(payload.format)
     return success_response(res, "Bank file generated.")
@@ -150,6 +156,8 @@ async def initiate_payments(
 ) -> APIResponse[dict]:
     _require_payroll_permission(claims, PAYROLL_PAYMENT_INITIATE)
     cid = _require_tenant_id(claims)
+    from app.services.entitlement_service import assert_feature_enabled
+    await assert_feature_enabled(db, cid, "payment_batch_disbursement")
     service = BankService(db, company_id=cid, actor_id=_uid(claims))
     res = await service.initiate_payments()
     return success_response(res, "Payments initiated.")

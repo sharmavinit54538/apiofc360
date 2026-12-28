@@ -1334,6 +1334,24 @@ class HRAdminOnboardingService:
         if dup.scalars().first():
             raise ConflictException(message=f"Leave policy '{clean_name}' already exists in this organization.")
 
+        from app.services.entitlement_service import assert_resource_limit
+        existing_policy_count = (
+            await self.session.execute(
+                select(func.count(LeavePolicy.id)).where(
+                    LeavePolicy.company_id == company_id,
+                    func.upper(func.coalesce(LeavePolicy.status, "ACTIVE")) == "ACTIVE",
+                )
+            )
+        ).scalar() or 0
+        await assert_resource_limit(
+            self.session,
+            company_id,
+            "max_leave_policies",
+            int(existing_policy_count),
+            1,
+            resource_label="leave policy",
+        )
+
         policy = LeavePolicy(
             id=uuid.uuid4(),
             company_id=company_id,

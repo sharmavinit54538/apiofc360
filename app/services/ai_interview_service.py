@@ -137,6 +137,8 @@ class AIInterviewService:
 
     async def invite(self, claims, application_id, mode="TEXT", existing_round=None):
         cid, actor = tenant(claims)
+        from app.services.entitlement_service import assert_ai_quota, increment_ai_usage
+        await assert_ai_quota(self.db, cid, category="ai_interview")
         base = frontend_origin(settings)
         if mode=="VIDEO":
             from app.services.interview_media import check_config
@@ -181,6 +183,7 @@ class AIInterviewService:
             self.db.add(Question(id=uuid.uuid4(), interview_session_id=run.id, order_index=idx, **data))
         self.db.add(event(run, "INVITED", actor, mode=mode, previous_status=app.status))
         app.status = "INTERVIEW_SCHEDULED"
+        await increment_ai_usage(self.db, cid, delta=1, category="ai_interview")
         result = dict(session_id=str(run.id), status=run.status, interview_type=mode,
                       questions_count=len(items), invite_url=f"{base}/ai-interview/{raw}", email_sent=False)
         await self.db.commit()

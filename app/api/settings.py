@@ -651,6 +651,21 @@ async def create_role(
         {"id": "role-lead", "name": "Department Manager", "description": "View team stats...", "permissions": ["team:manage"], "isSystem": False},
         {"id": "role-emp", "name": "Employee", "description": "Access self-service...", "permissions": ["portal:access"], "isSystem": True},
     ]
+
+    from app.services.entitlement_service import assert_feature_enabled, assert_resource_limit
+    await assert_feature_enabled(session, company_id, "custom_rbac")
+    default_role_ids = {"role-admin", "role-hr", "role-lead", "role-emp"}
+    custom_role_count = sum(
+        1 for r in roles if not r.get("isSystem", False) and r.get("id") not in default_role_ids
+    )
+    await assert_resource_limit(
+        session,
+        company_id,
+        "max_custom_roles",
+        custom_role_count,
+        1,
+        resource_label="custom role",
+    )
         
     new_id = f"role-{uuid.uuid4().hex[:8]}"
     new_role = {
@@ -703,6 +718,9 @@ async def update_role(
         
     hr_settings = company.hr_settings or {}
     roles = hr_settings.get("roles") or []
+
+    from app.services.entitlement_service import assert_feature_enabled
+    await assert_feature_enabled(session, company_id, "custom_rbac")
     
     found_role = None
     for r in roles:
@@ -756,6 +774,9 @@ async def delete_role(
         
     hr_settings = company.hr_settings or {}
     roles = hr_settings.get("roles") or []
+
+    from app.services.entitlement_service import assert_feature_enabled
+    await assert_feature_enabled(session, company_id, "custom_rbac")
     
     original_len = len(roles)
     roles = [r for r in roles if r["id"] != role_id]

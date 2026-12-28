@@ -41,15 +41,13 @@ async def _enforce_ai_copilot_entitlement(
     service: ChatAssistantService,
     company_id: Optional[uuid.UUID],
 ) -> None:
-    """Enforce AI Copilot entitlement in production and record usage."""
+    """Enforce AI HR Assistant entitlement/quota and record usage."""
     if company_id is None or getattr(service, "session", None) is None:
         return
-    from app.core.config import settings
-    from app.services.entitlement_service import assert_feature_enabled, increment_ai_usage
+    from app.services.entitlement_service import assert_ai_quota, increment_ai_usage
 
-    if (settings.ENVIRONMENT or "").strip().lower() in {"production", "prod"}:
-        await assert_feature_enabled(service.session, company_id, "ai_copilot")
-    await increment_ai_usage(service.session, company_id, delta=1)
+    await assert_ai_quota(service.session, company_id, category="hr_assistant")
+    await increment_ai_usage(service.session, company_id, delta=1, category="hr_assistant")
 
 
 def get_company_id_from_claims(claims: dict) -> Optional[uuid.UUID]:

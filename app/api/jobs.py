@@ -63,9 +63,8 @@ async def create_job(
     user_id = uuid.UUID(claims["sub"])
     company_id = _extract_company_id(claims)
     if company_id is not None and getattr(service, "session", None) is not None:
-        from app.core.config import settings
         job_status = (getattr(payload, "status", None) or "DRAFT").strip().upper()
-        if job_status != "DRAFT" and (settings.ENVIRONMENT or "").strip().lower() in {"production", "prod"}:
+        if job_status != "DRAFT":
             from app.services.entitlement_service import assert_feature_enabled
             await assert_feature_enabled(service.session, company_id, "recruitment")
     idem_key = request.headers.get("Idempotency-Key")
@@ -216,6 +215,16 @@ async def publish_job(
 ) -> APIResponse[JobPublishResponse]:
     """Publish a job posting to a specific channel."""
     company_id = _extract_company_id(claims)
+    existing_job = await service.repo.get_job_by_id(id, company_id=company_id)
+    if (
+        company_id is not None
+        and payload.is_active
+        and existing_job is not None
+        and str(existing_job.status or "").upper() not in {"OPEN", "ACTIVE", "PUBLISHED"}
+        and getattr(service, "session", None) is not None
+    ):
+        from app.services.entitlement_service import assert_feature_enabled
+        await assert_feature_enabled(service.session, company_id, "recruitment")
     chan = await service.publish_job_channel(id, payload.channel_name, payload.is_active, company_id=company_id)
     
     # Sync job status based on active channels
@@ -454,14 +463,21 @@ async def generate_description(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[JobDescriptionStructuredResponse]:
     """Generate a structured, role-specific job description using AI."""
+    from app.services.entitlement_service import assert_ai_quota, increment_ai_usage
     from app.services.jd_generator_service import get_jd_generator_service
     import logging
     import time
+    company_id = _extract_company_id(claims)
+    if company_id is not None:
+        await assert_ai_quota(db, company_id, category="jd_generation")
     started = time.perf_counter()
     company_ctx = await _extract_company_context(db, claims)
     logging.getLogger(__name__).info("ai_jd_stage stage=organization_lookup duration_ms=%.1f", (time.perf_counter() - started) * 1000)
     generator = get_jd_generator_service()
     structured_jd = await generator.generate_structured_jd(payload, company_ctx)
+    if company_id is not None and not structured_jd.metadata.get("fallback_activated"):
+        await increment_ai_usage(db, company_id, delta=1, category="jd_generation")
+        await db.commit()
     logging.getLogger(__name__).info("ai_jd_stage stage=response_build duration_ms=%.1f", (time.perf_counter() - started) * 1000)
     msg = (
         "AI generation unavailable; returned deterministic manual JD template."
@@ -590,15 +606,23 @@ class JobDescriptionModifyRequest(BaseModel):
 async def modify_description(
     payload: JobDescriptionModifyRequest,
     claims: Annotated[dict, Depends(require_recruitment_writer)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> APIResponse[Any]:
     """Modify the job description using multi-provider AI (improve, expand, shorten, professional, concise, detailed, fresher-friendly, senior-level, technical, custom)."""
+    from app.services.entitlement_service import assert_ai_quota, increment_ai_usage
     from app.services.jd_generator_service import get_jd_generator_service
+    company_id = _extract_company_id(claims)
+    if company_id is not None:
+        await assert_ai_quota(db, company_id, category="jd_generation")
     generator = get_jd_generator_service()
     modified = await generator.modify_job_description(
         current_jd=payload.current_description,
         action=payload.action,
         custom_instruction=payload.custom_instruction,
     )
+    if company_id is not None:
+        await increment_ai_usage(db, company_id, delta=1, category="jd_generation")
+        await db.commit()
     return APIResponse[Any](
         success=True,
         message=f"Job description modified successfully via {payload.action} action.",

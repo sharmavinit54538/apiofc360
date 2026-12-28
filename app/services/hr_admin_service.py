@@ -67,6 +67,28 @@ class HRAdminService:
                 errors=[{"field": "role", "message": "Unauthorized role selection."}],
             )
 
+        from app.services.entitlement_service import assert_can_add_employees, assert_resource_limit
+        await assert_can_add_employees(self.session, company_id, additional_count=1)
+        if role_str in {"hr_admin", "it_admin"}:
+            admin_count = (
+                await self.session.execute(
+                    select(func.count(User.id)).where(
+                        User.company_id == company_id,
+                        User.role.in_(["hr_admin", "it_admin"]),
+                        (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                        User.is_active.is_(True),
+                    )
+                )
+            ).scalar() or 0
+            await assert_resource_limit(
+                self.session,
+                company_id,
+                "max_hr_admins",
+                int(admin_count),
+                1,
+                resource_label="HR/Admin",
+            )
+
         # 2. Email uniqueness check across users, employees, and managers
         email_clean = str(payload.email).strip().lower()
         existing_user = await self.session.execute(

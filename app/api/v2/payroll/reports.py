@@ -94,6 +94,9 @@ async def get_payroll_report(
 ):
     _require_payroll_permission(claims, PAYROLL_REPORTS, PAYROLL_READ)
     c_uuid = _require_tenant_id(claims)
+    if str(reportKey or "").strip().lower().replace("-", "_") in {"bank_advice", "bank_advice_report"}:
+        from app.services.entitlement_service import assert_feature_enabled
+        await assert_feature_enabled(db, c_uuid, "bank_advice_export")
 
     filters = {
         "periodId": str(periodId) if periodId else None,
@@ -135,6 +138,9 @@ async def export_payroll_report(
 ):
     _require_payroll_permission(claims, PAYROLL_REPORTS)
     company_id = _require_tenant_id(claims)
+    if str(reportKey or "").strip().lower().replace("-", "_") in {"bank_advice", "bank_advice_report"}:
+        from app.services.entitlement_service import assert_feature_enabled
+        await assert_feature_enabled(db, company_id, "bank_advice_export")
     export_id = uuid.uuid4()
     job_id = await dispatch_report_export(
         export_id=export_id,

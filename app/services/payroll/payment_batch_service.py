@@ -1271,6 +1271,11 @@ class PaymentBatchService:
                 detail=f"Payroll run '{run_id}' not found.",
             )
 
+        target_company_id = company_id or run.company_id
+        if target_company_id is not None:
+            from app.services.entitlement_service import assert_feature_enabled
+            await assert_feature_enabled(session, target_company_id, "payment_batch_disbursement")
+
         held_map = {str(item.employee_id): item.reason for item in (held_employee_ids or [])}
         fingerprint = hashlib.sha256(
             json.dumps(
@@ -2181,6 +2186,11 @@ class PaymentBatchService:
                 detail="Batch must be approved before submitting to the bank.",
             )
 
+        target_company_id = company_id or batch.company_id
+        if target_company_id is not None:
+            from app.services.entitlement_service import assert_feature_enabled
+            await assert_feature_enabled(session, target_company_id, "payment_batch_disbursement")
+
         # Prevent duplicate bank reference reuse across different batches in the same company
         dup_ref = (
             await session.execute(
@@ -2269,6 +2279,10 @@ class PaymentBatchService:
         company_id: Optional[uuid.UUID] = None,
     ) -> PaymentBatchBankFile:
         batch = await cls.get_batch(session, batch_id, lock=True, company_id=company_id)
+        target_company_id = company_id or batch.company_id
+        if target_company_id is not None:
+            from app.services.entitlement_service import assert_feature_enabled
+            await assert_feature_enabled(session, target_company_id, "bank_advice_export")
         cls.assert_export_approved(batch)
         canonical_format = cls.normalise_bank_format(file_format)
 
@@ -2386,6 +2400,10 @@ class PaymentBatchService:
         cls, session: AsyncSession, batch_id: uuid.UUID, company_id: Optional[uuid.UUID] = None
     ) -> tuple[bytes, str, str]:
         batch = await cls.get_batch(session, batch_id, company_id=company_id)
+        target_company_id = company_id or batch.company_id
+        if target_company_id is not None:
+            from app.services.entitlement_service import assert_feature_enabled
+            await assert_feature_enabled(session, target_company_id, "bank_advice_export")
         cls.assert_export_approved(batch)
         stmt = (
             select(PaymentBatchBankFile)

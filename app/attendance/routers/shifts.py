@@ -341,6 +341,20 @@ async def create_shift(
     """Create a validated shift configuration with initial effective-dated version v1."""
     company_id = _get_company_id(claims)
     user_id = _get_user_id(claims)
+    from sqlalchemy import func as sa_func, select as sa_select
+    from app.models.shift import Shift
+    from app.services.entitlement_service import assert_resource_limit
+
+    shift_count = (
+        await db.execute(
+            sa_select(sa_func.count(Shift.id)).where(
+                Shift.company_id == company_id,
+                Shift.deleted_at.is_(None),
+                Shift.is_active.is_(True),
+            )
+        )
+    ).scalar() or 0
+    await assert_resource_limit(db, company_id, "max_shifts", int(shift_count), 1, resource_label="shift")
     shift = await ShiftManagementService(db).create_shift(
         company_id=company_id,
         created_by=user_id,

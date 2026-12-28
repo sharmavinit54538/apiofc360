@@ -33,6 +33,10 @@ def _db_id(value: object, bind: sa.engine.Connection) -> object:
     return str(value) if bind.dialect.name == "sqlite" else value
 
 
+def _cast(param: str, pg_type: str, bind: sa.engine.Connection) -> str:
+    return f"CAST(:{param} AS {pg_type})" if bind.dialect.name == "postgresql" else f":{param}"
+
+
 def _paise_to_rupees_str(paise: int) -> str:
     return f"{(Decimal(paise) / Decimal('100')):.2f}"
 
@@ -109,45 +113,57 @@ def upgrade() -> None:
                 "features": json.dumps(spec["features"]),
             }
             if existing_id is None:
+                id_expr = _cast("id", "uuid", bind)
+                base_expr = _cast("base_monthly_price", "numeric", bind)
+                per_emp_expr = _cast("per_employee_monthly_price", "numeric", bind)
+                ydisc_expr = _cast("yearly_discount_percent", "numeric", bind)
+                tax_expr = _cast("tax_rate_percent", "numeric", bind)
+                feat_expr = _cast("features", "json", bind)
                 bind.execute(
                     sa.text(
-                        """
+                        f"""
                         INSERT INTO subscription_plans (
                             id, plan_id, plan_code, name, description, currency,
                             base_monthly_price, included_employees, per_employee_monthly_price,
                             yearly_discount_percent, tax_rate_percent, min_employees, max_employees,
                             is_active, is_popular, is_custom, display_order, features
                         ) VALUES (
-                            :id, :plan_id, :plan_code, :name, :description, :currency,
-                            :base_monthly_price, :included_employees, :per_employee_monthly_price,
-                            :yearly_discount_percent, :tax_rate_percent, :min_employees, :max_employees,
-                            :is_active, :is_popular, :is_custom, :display_order, :features
+                            {id_expr}, :plan_id, :plan_code, :name, :description, :currency,
+                            {base_expr}, :included_employees, {per_emp_expr},
+                            {ydisc_expr}, {tax_expr}, :min_employees, :max_employees,
+                            :is_active, :is_popular, :is_custom, :display_order, {feat_expr}
                         )
                         """
                     ),
                     params,
                 )
             else:
+                id_expr = _cast("id", "uuid", bind)
+                base_expr = _cast("base_monthly_price", "numeric", bind)
+                per_emp_expr = _cast("per_employee_monthly_price", "numeric", bind)
+                ydisc_expr = _cast("yearly_discount_percent", "numeric", bind)
+                tax_expr = _cast("tax_rate_percent", "numeric", bind)
+                feat_expr = _cast("features", "json", bind)
                 bind.execute(
                     sa.text(
-                        """
+                        f"""
                         UPDATE subscription_plans
                         SET name = :name,
                             description = :description,
                             currency = :currency,
-                            base_monthly_price = :base_monthly_price,
+                            base_monthly_price = {base_expr},
                             included_employees = :included_employees,
-                            per_employee_monthly_price = :per_employee_monthly_price,
-                            yearly_discount_percent = :yearly_discount_percent,
-                            tax_rate_percent = :tax_rate_percent,
+                            per_employee_monthly_price = {per_emp_expr},
+                            yearly_discount_percent = {ydisc_expr},
+                            tax_rate_percent = {tax_expr},
                             min_employees = :min_employees,
                             max_employees = :max_employees,
                             is_active = :is_active,
                             is_popular = :is_popular,
                             is_custom = :is_custom,
                             display_order = :display_order,
-                            features = :features
-                        WHERE id = :id
+                            features = {feat_expr}
+                        WHERE id = {id_expr}
                         """
                     ),
                     params,
@@ -183,20 +199,24 @@ def upgrade() -> None:
                 "features_json": json.dumps(spec["features"]),
                 "metadata_json": json.dumps(spec["metadata_json"]),
             }
+            id_expr = _cast("id", "uuid", bind)
+            ent_expr = _cast("entitlements_json", "json", bind)
+            feat_expr = _cast("features_json", "json", bind)
+            meta_expr = _cast("metadata_json", "json", bind)
             if existing_bp_id is None:
                 bind.execute(
                     sa.text(
-                        """
+                        f"""
                         INSERT INTO billing_plans (
                             id, legacy_plan_id, code, name, description, plan_type,
                             is_active, is_popular, is_custom, is_trial_eligible, trial_days,
                             included_employees, min_employees, max_employees, display_order,
                             entitlements_json, features_json, metadata_json, is_deleted
                         ) VALUES (
-                            :id, :legacy_plan_id, :code, :name, :description, :plan_type,
+                            {id_expr}, :legacy_plan_id, :code, :name, :description, :plan_type,
                             :is_active, :is_popular, :is_custom, :is_trial_eligible, :trial_days,
                             :included_employees, :min_employees, :max_employees, :display_order,
-                            :entitlements_json, :features_json, :metadata_json, false
+                            {ent_expr}, {feat_expr}, {meta_expr}, false
                         )
                         """
                     ),
@@ -205,7 +225,7 @@ def upgrade() -> None:
             else:
                 bind.execute(
                     sa.text(
-                        """
+                        f"""
                         UPDATE billing_plans
                         SET name = :name,
                             description = :description,
@@ -219,22 +239,23 @@ def upgrade() -> None:
                             min_employees = :min_employees,
                             max_employees = :max_employees,
                             display_order = :display_order,
-                            entitlements_json = :entitlements_json,
-                            features_json = :features_json,
-                            metadata_json = :metadata_json,
+                            entitlements_json = {ent_expr},
+                            features_json = {feat_expr},
+                            metadata_json = {meta_expr},
                             is_deleted = false
-                        WHERE id = :id
+                        WHERE id = {id_expr}
                         """
                     ),
                     bp_params,
                 )
 
+            plan_id_expr = _cast("plan_id", "uuid", bind)
             for cycle, y_disc in (("monthly", "0.00"), ("yearly", spec["yearly_discount_percent"])):
                 existing_price_id = bind.execute(
                     sa.text(
-                        """
+                        f"""
                         SELECT id FROM billing_plan_prices
-                        WHERE plan_id = :plan_id AND gateway_mode = 'all' AND billing_cycle = :cycle
+                        WHERE plan_id = {plan_id_expr} AND gateway_mode = 'all' AND billing_cycle = :cycle
                         LIMIT 1
                         """
                     ),
@@ -250,18 +271,21 @@ def upgrade() -> None:
                     "yearly_discount_percent": y_disc,
                     "tax_rate_percent": spec["tax_rate_percent"],
                 }
+                p_id_expr = _cast("id", "uuid", bind)
+                ydisc_expr = _cast("yearly_discount_percent", "numeric", bind)
+                tax_expr = _cast("tax_rate_percent", "numeric", bind)
                 if existing_price_id is None:
                     bind.execute(
                         sa.text(
-                            """
+                            f"""
                             INSERT INTO billing_plan_prices (
                                 id, plan_id, gateway_mode, currency, billing_cycle,
                                 base_amount_paise, per_employee_amount_paise,
                                 yearly_discount_percent, tax_rate_percent, is_active
                             ) VALUES (
-                                :id, :plan_id, 'all', :currency, :billing_cycle,
+                                {p_id_expr}, {plan_id_expr}, 'all', :currency, :billing_cycle,
                                 :base_amount_paise, :per_employee_amount_paise,
-                                :yearly_discount_percent, :tax_rate_percent, true
+                                {ydisc_expr}, {tax_expr}, true
                             )
                             """
                         ),
@@ -270,15 +294,15 @@ def upgrade() -> None:
                 else:
                     bind.execute(
                         sa.text(
-                            """
+                            f"""
                             UPDATE billing_plan_prices
                             SET currency = :currency,
                                 base_amount_paise = :base_amount_paise,
                                 per_employee_amount_paise = :per_employee_amount_paise,
-                                yearly_discount_percent = :yearly_discount_percent,
-                                tax_rate_percent = :tax_rate_percent,
+                                yearly_discount_percent = {ydisc_expr},
+                                tax_rate_percent = {tax_expr},
                                 is_active = true
-                            WHERE id = :id
+                            WHERE id = {p_id_expr}
                             """
                         ),
                         price_params,
@@ -286,15 +310,16 @@ def upgrade() -> None:
 
     # 4. Backfill limits_json on existing billing_entitlements rows matching catalog plans.
     if "billing_entitlements" in tables:
+        lim_expr = _cast("limits_json", "json", bind)
         for spec in OFC360_PLAN_CATALOG:
             ent = spec["entitlements"]
             limits_payload = {k: ent.get(k) for k in LIMIT_KEYS}
             limits_payload["is_trial"] = spec["code"] == "free_trial"
             bind.execute(
                 sa.text(
-                    """
+                    f"""
                     UPDATE billing_entitlements
-                    SET limits_json = :limits_json,
+                    SET limits_json = {lim_expr},
                         max_active_jobs = :max_active_jobs,
                         max_ai_requests_monthly = :max_ai_requests_monthly,
                         max_storage_mb = :max_storage_mb

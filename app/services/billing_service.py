@@ -45,6 +45,13 @@ from app.models.billing import (
 from app.models.company import Company
 from app.models.subscription import Subscription
 from app.models.subscription_plan import SubscriptionPlan
+from app.services.billing_plans_catalog import (
+    LIMIT_KEYS,
+    OFC360_PLAN_CATALOG,
+    TRIAL_DURATION_DAYS,
+    TRIAL_MAX_EMPLOYEES,
+    canonical_plan_code,
+)
 from app.services.billing_notification_service import send_billing_email
 from app.services.entitlement_service import (
     evaluate_effective_subscription_status,
@@ -262,74 +269,61 @@ async def _transition_subscription(
 
 
 async def ensure_billing_plans_synced(session: AsyncSession) -> List[BillingPlan]:
-    """Ensure billing_plans / billing_plan_prices reflect approved subscription_plans rows."""
+    """Ensure billing_plans / billing_plan_prices contain all canonical OFC360 plans."""
     existing = (
         await session.execute(
             select(BillingPlan).where(BillingPlan.is_deleted.is_(False)).order_by(BillingPlan.display_order.asc())
         )
     ).scalars().all()
     if existing:
-        return list(existing)
+        existing_codes = {p.code for p in existing}
+        missing_specs = [s for s in OFC360_PLAN_CATALOG if s["code"] not in existing_codes]
+        if not missing_specs:
+            return list(existing)
+    else:
+        missing_specs = list(OFC360_PLAN_CATALOG)
 
-    legacy_rows = (
-        await session.execute(select(SubscriptionPlan).order_by(SubscriptionPlan.display_order.asc()))
-    ).scalars().all()
     created: List[BillingPlan] = []
-    for row in legacy_rows:
-        ent = {
-            "core_hr": True,
-            "attendance": True,
-            "leave": True,
-            "payroll": row.plan_code in {"business_hr", "enterprise"} or row.plan_id in {"growth", "enterprise"},
-            "recruitment": True,
-            "ai_copilot": row.plan_code in {"business_hr", "enterprise"} or row.plan_id in {"growth", "enterprise"},
-            "ai_interview": row.plan_code in {"business_hr", "enterprise"} or row.plan_id in {"growth", "enterprise"},
-            "advanced_analytics": row.plan_code == "enterprise" or row.plan_id == "enterprise",
-            "multi_org": row.plan_code == "enterprise" or row.plan_id == "enterprise",
-            "max_active_jobs": None if row.plan_code == "enterprise" else (50 if row.plan_code == "business_hr" else 10),
-            "max_ai_requests_monthly": None if row.plan_code == "enterprise" else (2500 if row.plan_code == "business_hr" else 500),
-            "max_storage_mb": None if row.plan_code == "enterprise" else (25600 if row.plan_code == "business_hr" else 5120),
-        }
+    for spec in missing_specs:
         bp = BillingPlan(
-            id=row.id,
-            legacy_plan_id=row.plan_id,
-            code=row.plan_code,
-            name=row.name,
-            description=row.description,
-            plan_type="custom" if row.is_custom else "standard",
-            is_active=bool(row.is_active),
-            is_popular=bool(row.is_popular),
-            is_custom=bool(row.is_custom),
-            is_trial_eligible=not bool(row.is_custom),
-            trial_days=settings.BILLING_DEFAULT_TRIAL_DAYS,
-            included_employees=int(row.included_employees or 50),
-            min_employees=int(row.min_employees or 1),
-            max_employees=row.max_employees,
-            display_order=int(row.display_order or 0),
-            entitlements_json=ent,
-            features_json=list(row.features or []),
+            id=uuid.UUID(spec["id"]),
+            legacy_plan_id=spec["legacy_plan_id"],
+            code=spec["code"],
+            name=spec["name"],
+            description=spec["description"],
+            plan_type=spec["plan_type"],
+            is_active=bool(spec["is_active"]),
+            is_popular=bool(spec["is_popular"]),
+            is_custom=bool(spec["is_custom"]),
+            is_trial_eligible=bool(spec["is_trial_eligible"]),
+            trial_days=int(spec["trial_days"]),
+            included_employees=int(spec["included_employees"]),
+            min_employees=int(spec["min_employees"]),
+            max_employees=spec["max_employees"],
+            display_order=int(spec["display_order"]),
+            entitlements_json=dict(spec["entitlements"]),
+            features_json=list(spec["features"]),
+            metadata_json=dict(spec["metadata_json"]),
         )
         session.add(bp)
         await session.flush()
-        base_paise = _round_paise(Decimal(str(row.base_monthly_price)) * Decimal("100"))
-        per_emp_paise = _round_paise(Decimal(str(row.per_employee_monthly_price or 0)) * Decimal("100"))
-        for cycle, y_disc in (("monthly", Decimal("0.00")), ("yearly", Decimal(str(row.yearly_discount_percent or 0)))):
+        for cycle, y_disc in (("monthly", Decimal("0.00")), ("yearly", Decimal(spec["yearly_discount_percent"]))):
             session.add(
                 BillingPlanPrice(
                     plan_id=bp.id,
                     gateway_mode="all",
-                    currency=(row.currency or "INR").upper(),
+                    currency=spec["currency"],
                     billing_cycle=cycle,
-                    base_amount_paise=base_paise,
-                    per_employee_amount_paise=per_emp_paise,
+                    base_amount_paise=int(spec["base_monthly_paise"]),
+                    per_employee_amount_paise=int(spec["per_employee_amount_paise"]),
                     yearly_discount_percent=y_disc,
-                    tax_rate_percent=Decimal(str(row.tax_rate_percent if row.tax_rate_percent is not None else Decimal("18.00"))),
+                    tax_rate_percent=Decimal(spec["tax_rate_percent"]),
                     is_active=True,
                 )
             )
         created.append(bp)
     await session.flush()
-    return created
+    return sorted([*existing, *created], key=lambda p: p.display_order)
 
 
 async def resolve_billing_plan(
@@ -346,9 +340,11 @@ async def resolve_billing_plan(
         raise AppException(message="A valid plan_id or plan_code is required.", status_code=400, code="INVALID_SUBSCRIPTION_PLAN")
 
     async def _lookup(ident: str) -> Optional[BillingPlan]:
+        aliased = canonical_plan_code(ident) or ident
         clauses = [
             func.lower(BillingPlan.legacy_plan_id) == ident,
             func.lower(BillingPlan.code) == ident,
+            func.lower(BillingPlan.code) == aliased,
         ]
         try:
             u = uuid.UUID(ident)
@@ -418,9 +414,17 @@ def serialize_billing_plan(plan: BillingPlan) -> Dict[str, Any]:
     base_m = Decimal(monthly.base_amount_paise if monthly else 0) / Decimal("100")
     per_emp = Decimal(monthly.per_employee_amount_paise if monthly else 0) / Decimal("100")
     y_disc = Decimal(str(yearly.yearly_discount_percent if yearly else 0))
-    y_gross = Decimal(yearly.base_amount_paise if yearly else 0) * 12 / 100
-    y_net = (y_gross * (Decimal("100") - y_disc) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    meta = dict(plan.metadata_json or {})
+    if meta.get("yearly_base_amount_paise") is not None:
+        y_net_paise = int(meta["yearly_base_amount_paise"])
+        y_net = (Decimal(y_net_paise) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    else:
+        y_gross = Decimal(yearly.base_amount_paise if yearly else 0) * 12 / 100
+        y_net = (y_gross * (Decimal("100") - y_disc) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        y_net_paise = _round_paise(y_net * Decimal("100"))
     tax_rate = Decimal(str((monthly or yearly).tax_rate_percent if (monthly or yearly) else Decimal("18.00")))
+    ent = dict(plan.entitlements_json or {})
+    limits = {k: ent.get(k) for k in LIMIT_KEYS if k in ent}
 
     return {
         "id": str(plan.id),
@@ -433,6 +437,7 @@ def serialize_billing_plan(plan: BillingPlan) -> Dict[str, Any]:
         "base_monthly_price": float(base_m),
         "monthly_price": float(base_m),
         "yearly_price": float(y_net),
+        "yearly_base_amount_paise": y_net_paise,
         "pricing_versions": {cycle: str(price.id) for cycle, price in prices_by_cycle.items()},
         "base_monthly_paise": int(monthly.base_amount_paise if monthly else 0),
         "per_employee_monthly_paise": int(monthly.per_employee_amount_paise if monthly else 0),
@@ -451,7 +456,9 @@ def serialize_billing_plan(plan: BillingPlan) -> Dict[str, Any]:
         "trial_days": int(plan.trial_days),
         "razorpay_monthly_plan_id": monthly.razorpay_plan_id if monthly else None,
         "razorpay_yearly_plan_id": yearly.razorpay_plan_id if yearly else None,
-        "entitlements": dict(plan.entitlements_json or {}),
+        "entitlements": ent,
+        "limits": limits,
+        "metadata": meta,
         "features": list(plan.features_json or []),
     }
 
@@ -595,11 +602,11 @@ async def calculate_authoritative_quote(
     plan = await resolve_billing_plan(session, plan_id=plan_id, plan_code=plan_code)
     if plan.is_custom or plan.plan_type == "custom":
         raise AppException(message="Please contact sales for a custom enterprise plan.", status_code=400, code="CUSTOM_PLAN_REQUIRES_SALES")
-    if plan.plan_type == "free":
-        raise AppException(message="Free plans do not require paid checkout.", status_code=400, code="FREE_PLAN_NO_CHECKOUT")
+    if plan.plan_type in {"free", "trial"}:
+        raise AppException(message="Free/trial plans do not require paid checkout.", status_code=400, code="FREE_PLAN_NO_CHECKOUT")
 
     price = await resolve_plan_price(session, plan=plan, billing_cycle=cycle, gateway_mode=mode)
-    included = int(plan.included_employees or 50)
+    included = int(plan.included_employees or 25)
     resolved_emp = included if employee_count is None else int(employee_count)
     min_emp = int(plan.min_employees or 1)
     if resolved_emp < min_emp:
@@ -608,11 +615,20 @@ async def calculate_authoritative_quote(
         raise AppException(message=f"Employee count cannot exceed {int(plan.max_employees)} for plan '{plan.name}'.", status_code=400, code="EMPLOYEE_LIMIT_EXCEEDED", field="employee_count")
 
     extra_emp = max(0, resolved_emp - included)
-    monthly_gross = int(price.base_amount_paise) + (extra_emp * int(price.per_employee_amount_paise))
+    monthly_base = int(price.base_amount_paise)
+    monthly_extra = extra_emp * int(price.per_employee_amount_paise)
+    monthly_gross = monthly_base + monthly_extra
     if cycle == "yearly":
         base_paise = monthly_gross * 12
         y_disc_pct = Decimal(str(price.yearly_discount_percent or 0))
-        annual_disc = _round_paise(Decimal(base_paise) * y_disc_pct / Decimal("100"))
+        yearly_base_override = (plan.metadata_json or {}).get("yearly_base_amount_paise")
+        if yearly_base_override is not None:
+            target_yearly_base = int(yearly_base_override)
+            extra_annual = monthly_extra * 12
+            extra_disc = _round_paise(Decimal(extra_annual) * y_disc_pct / Decimal("100"))
+            annual_disc = max(0, (monthly_base * 12 - target_yearly_base) + extra_disc)
+        else:
+            annual_disc = _round_paise(Decimal(base_paise) * y_disc_pct / Decimal("100"))
     else:
         base_paise = monthly_gross
         annual_disc = 0
@@ -1902,13 +1918,14 @@ async def start_free_trial(
     if prior_sub is not None:
         raise AppException(message="Organization already has or previously used a subscription/trial.", status_code=409, code="TRIAL_ALREADY_USED")
 
-    plan = await resolve_billing_plan(session, plan_code=plan_code or "starter_hr")
+    plan = await resolve_billing_plan(session, plan_code=plan_code or "free_trial")
     if not plan.is_trial_eligible:
         raise AppException(message=f"Plan '{plan.name}' is not eligible for a free trial.", status_code=400, code="PLAN_NOT_TRIAL_ELIGIBLE")
 
     now = datetime.now(timezone.utc)
-    days = int(plan.trial_days or trial_days)
+    days = int(plan.trial_days or trial_days or TRIAL_DURATION_DAYS)
     trial_end = now + timedelta(days=days)
+    trial_seat_cap = min(int(plan.included_employees or TRIAL_MAX_EMPLOYEES), TRIAL_MAX_EMPLOYEES)
 
     sub = BillingSubscription(
         company_id=company_id,
@@ -1917,8 +1934,8 @@ async def start_free_trial(
         billing_mode="manual_trial",
         status=BillingSubscriptionStatus.TRIALING.value,
         billing_cycle="monthly",
-        seat_limit=int(plan.included_employees or 50),
-        included_employees=int(plan.included_employees or 50),
+        seat_limit=trial_seat_cap,
+        included_employees=trial_seat_cap,
         extra_employees=0,
         currency="INR",
         unit_amount_paise=0,
