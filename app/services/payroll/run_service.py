@@ -2607,15 +2607,20 @@ class PayrollRunService:
             lease_until = getattr(run, "processing_lease_until", None)
             if lease_until is not None and lease_until.tzinfo is None:
                 lease_until = lease_until.replace(tzinfo=timezone.utc)
-            if lease_until is not None and lease_until > now_utc:
+            updated_at = getattr(run, "updated_at", None)
+            if updated_at is not None and updated_at.tzinfo is None:
+                updated_at = updated_at.replace(tzinfo=timezone.utc)
+            stale_by_heartbeat = updated_at is not None and (now_utc - updated_at) > timedelta(minutes=10)
+            if lease_until is not None and lease_until > now_utc and not stale_by_heartbeat:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="Payroll run is currently processing; wait for completion before recalculating.",
                 )
             logger.warning(
-                "Recovering stale PROCESSING payroll run %s (lease_until=%s)",
+                "Recovering stale PROCESSING payroll run %s (lease_until=%s, updated_at=%s)",
                 run.id,
                 lease_until,
+                updated_at,
             )
             run.processing_token = None
             run.processing_lease_until = None
