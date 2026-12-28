@@ -1531,9 +1531,26 @@ class PayrollRunService:
         await session.commit()
 
         # Re-execute calculation engine
-        return await cls.execute_run_calculation(
-            session, run_id, user_id=user_id, user_role=user_role, company_id=company_id
-        )
+        try:
+            return await cls.execute_run_calculation(
+                session, run_id, user_id=user_id, user_role=user_role, company_id=company_id
+            )
+        except Exception as exc:
+            logger.exception("recalculate_run failed for %s: %s", run_id, exc)
+            try:
+                await session.rollback()
+                stuck = (
+                    await session.execute(select(PayrollRun).where(PayrollRun.id == run_id).limit(1))
+                ).scalar_one_or_none()
+                if stuck is not None and stuck.status == "PROCESSING":
+                    stuck.status = "FAILED"
+                    stuck.processing_token = None
+                    stuck.processing_lease_until = None
+                    stuck.validation_notes = f"Recalculation failed: {str(exc)[:400]}"
+                    await session.commit()
+            except Exception as reset_exc:
+                logger.error("Failed to reset stuck PROCESSING status for %s: %s", run_id, reset_exc)
+            raise
 
     @classmethod
     async def mark_processing_failed(
@@ -2586,10 +2603,22 @@ class PayrollRunService:
                 detail=f"Cannot recalculate payroll run in '{run.status}' state.",
             )
         if run.status == "PROCESSING":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Payroll run is currently processing; wait for completion before recalculating.",
+            now_utc = datetime.now(timezone.utc)
+            lease_until = getattr(run, "processing_lease_until", None)
+            if lease_until is not None and lease_until.tzinfo is None:
+                lease_until = lease_until.replace(tzinfo=timezone.utc)
+            if lease_until is not None and lease_until > now_utc:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Payroll run is currently processing; wait for completion before recalculating.",
+                )
+            logger.warning(
+                "Recovering stale PROCESSING payroll run %s (lease_until=%s)",
+                run.id,
+                lease_until,
             )
+            run.processing_token = None
+            run.processing_lease_until = None
 
         from app.services.payroll.financial_reconciliation_service import FinancialReconciliationService
         await FinancialReconciliationService.assert_run_reversal_not_required(session, run)
@@ -2697,9 +2726,26 @@ class PayrollRunService:
         )
         await session.commit()
 
-        return await cls.execute_run_calculation(
-            session, run_id, user_id=user_id, user_role=user_role, company_id=company_id
-        )
+        try:
+            return await cls.execute_run_calculation(
+                session, run_id, user_id=user_id, user_role=user_role, company_id=company_id
+            )
+        except Exception as exc:
+            logger.exception("recalculate_run failed for %s: %s", run_id, exc)
+            try:
+                await session.rollback()
+                stuck = (
+                    await session.execute(select(PayrollRun).where(PayrollRun.id == run_id).limit(1))
+                ).scalar_one_or_none()
+                if stuck is not None and stuck.status == "PROCESSING":
+                    stuck.status = "FAILED"
+                    stuck.processing_token = None
+                    stuck.processing_lease_until = None
+                    stuck.validation_notes = f"Recalculation failed: {str(exc)[:400]}"
+                    await session.commit()
+            except Exception as reset_exc:
+                logger.error("Failed to reset stuck PROCESSING status for %s: %s", run_id, reset_exc)
+            raise
 
     @classmethod
     async def _advance_deduction_for_employee(
