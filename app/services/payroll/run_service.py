@@ -4092,7 +4092,18 @@ class PayrollRunService:
                 previous_employer_income_paise=0,
             )
 
-            if run_country == "IN":
+            if run_country == "IN" and gross_paise == 0 and paid_days <= Decimal("0"):
+                pt_res = {"pt_paise": 0}
+                lwf_res = {"employee_lwf_paise": 0, "employer_lwf_paise": 0}
+                pt_paise = 0
+                employee_lwf_paise = 0
+                employee_pf_paise = 0
+                employee_esi_paise = 0
+                tds_paise = 0
+                pf_res = {"total_employer_pf_paise": 0, "employer_edli_paise": 0, "employer_admin_paise": 0}
+                esi_res = {"employer_esi_paise": 0}
+                grat_res = {"monthly_gratuity_provision_paise": 0}
+            elif run_country == "IN":
                 pt_res, lwf_res = evaluate_pt_and_lwf_with_context(
                     emp=emp,
                     branch=br,
@@ -4139,29 +4150,33 @@ class PayrollRunService:
             )
             declared_ytd_paise = int(getattr(decl, "ytd_tds_paise", 0) or 0) if decl else 0
             ytd_for_projection = prior_tds_paise if has_prior_history else declared_ytd_paise
-            tds_res = StatutoryService.calculate_tds(
-                annual_gross_paise=recurring_annual_gross_paise,
-                tax_regime=emp_regime,
-                declarations=decl_dict,
-                verified_declarations=verified_declarations,
-                use_verified_declarations=bool(decl and decl.use_verified_amounts and cutoff_passed),
-                proof_cutoff_passed=cutoff_passed,
-                financial_year=fy_label,
-                tax_rule=tax_rules_by_regime.get("OLD" if str(emp_regime).upper().strip().startswith("OLD") else "NEW"),
-                current_month=salary_payment_date.month,
-                remaining_months=rem_months,
-                ytd_tds_paise=ytd_for_projection,
-                previous_employer_tds_paise=int(getattr(decl, "previous_employer_tds_paise", 0) or 0) if decl else 0,
-                previous_employer_income_paise=int(getattr(decl, "previous_employer_income_paise", 0) or 0) if decl else 0,
-                one_time_bonus_paise=current_one_time_paise + (int(getattr(decl, "one_time_bonus_paise", 0) or 0) if decl else 0),
-                variable_pay_paise=int(getattr(decl, "variable_pay_paise", 0) or 0) if decl else 0,
-                basic_annual_paise=emp_basic_paise * 12,
-                hra_annual_paise=emp_hra_paise * 12,
-                residency_status=getattr(emp, "residency_status", "RESIDENT") or "RESIDENT",
-                date_of_birth=getattr(emp, "date_of_birth", None),
-                is_exit_month=is_exit_month,
-            )
-            tds_paise = tds_res["current_month_tds_paise"]
+            if gross_paise == 0 and paid_days <= Decimal("0"):
+                tds_paise = 0
+                tds_res = {"current_month_tds_paise": 0}
+            else:
+                tds_res = StatutoryService.calculate_tds(
+                    annual_gross_paise=recurring_annual_gross_paise,
+                    tax_regime=emp_regime,
+                    declarations=decl_dict,
+                    verified_declarations=verified_declarations,
+                    use_verified_declarations=bool(decl and decl.use_verified_amounts and cutoff_passed),
+                    proof_cutoff_passed=cutoff_passed,
+                    financial_year=fy_label,
+                    tax_rule=tax_rules_by_regime.get("OLD" if str(emp_regime).upper().strip().startswith("OLD") else "NEW"),
+                    current_month=salary_payment_date.month,
+                    remaining_months=rem_months,
+                    ytd_tds_paise=ytd_for_projection,
+                    previous_employer_tds_paise=int(getattr(decl, "previous_employer_tds_paise", 0) or 0) if decl else 0,
+                    previous_employer_income_paise=int(getattr(decl, "previous_employer_income_paise", 0) or 0) if decl else 0,
+                    one_time_bonus_paise=current_one_time_paise + (int(getattr(decl, "one_time_bonus_paise", 0) or 0) if decl else 0),
+                    variable_pay_paise=int(getattr(decl, "variable_pay_paise", 0) or 0) if decl else 0,
+                    basic_annual_paise=emp_basic_paise * 12,
+                    hra_annual_paise=emp_hra_paise * 12,
+                    residency_status=getattr(emp, "residency_status", "RESIDENT") or "RESIDENT",
+                    date_of_birth=getattr(emp, "date_of_birth", None),
+                    is_exit_month=is_exit_month,
+                )
+                tds_paise = tds_res["current_month_tds_paise"]
             # Never mutate decl.ytd_tds_paise during speculative/unfinalized runs.
 
             grat_res = StatutoryService.calculate_gratuity(
