@@ -711,6 +711,7 @@ class BillingEntitlement(TimestampMixin, Base):
     max_active_jobs: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_ai_requests_monthly: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_storage_mb: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    limits_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, server_default=text("'{}'"))
     read_only_mode: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     effective_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     source: Mapped[str] = mapped_column(String(32), nullable=False, default="subscription")
@@ -730,6 +731,10 @@ class BillingUsage(TimestampMixin, Base):
     active_employees_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     active_jobs_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     ai_requests_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ai_jd_generations_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    ai_interviews_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    ai_hr_messages_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    api_requests_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     storage_used_mb: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 

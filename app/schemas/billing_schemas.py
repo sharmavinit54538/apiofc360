@@ -92,7 +92,7 @@ class VerifySubscriptionPaymentRequest(BaseModel):
 
 
 class StartTrialRequest(BaseModel):
-    plan_code: Optional[str] = Field(default="starter_hr", max_length=100)
+    plan_code: Optional[str] = Field(default="free_trial", max_length=100)
 
 
 class ChangePlanRequest(BaseModel):
