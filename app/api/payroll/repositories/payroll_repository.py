@@ -1105,6 +1105,35 @@ class PayrollRepository:
             elif not is_act or su in ("DISABLED", "INACTIVE", "DEACTIVATED", "ARCHIVED", "DELETED"):
                 population_breakdown["inactive_other"] += 1
 
+        pending_run_obj = next(
+            (r for r in runs if r.status in ("PENDING_APPROVAL", "UNDER_REVIEW")),
+            None,
+        )
+        pending_breakdown: list[dict[str, Any]] = []
+        if runs_pending_approval > 0:
+            pending_breakdown.append({
+                "type": "payroll_run",
+                "count": runs_pending_approval,
+                "target_id": str(pending_run_obj.id) if pending_run_obj else None,
+                "route": f"/dashboard/payroll/runs/{pending_run_obj.id}" if pending_run_obj else "/dashboard/payroll/runs",
+            })
+        if variable_inputs_pending > 0:
+            pending_breakdown.append({
+                "type": "variable_input",
+                "count": variable_inputs_pending,
+                "target_id": None,
+                "route": "/dashboard/payroll/variable-inputs",
+            })
+        if compensation_revisions_pending > 0:
+            pending_breakdown.append({
+                "type": "compensation_revision",
+                "count": compensation_revisions_pending,
+                "target_id": None,
+                "route": "/dashboard/payroll/compensation",
+            })
+
+        primary_pending = pending_breakdown[0] if pending_breakdown else None
+
         return {
             "eligible_employees": eligible_count,
             "population_breakdown": population_breakdown,
@@ -1131,6 +1160,10 @@ class PayrollRepository:
                 "approved_runs_count": approved_runs_count,
                 "rejected_runs_count": rejected_runs_count,
                 "status": approval_status,
+                "pending_run_id": str(pending_run_obj.id) if pending_run_obj else None,
+                "primary_pending_type": primary_pending["type"] if primary_pending else None,
+                "primary_pending_route": primary_pending["route"] if primary_pending else None,
+                "pending_breakdown": pending_breakdown,
             },
         }
 

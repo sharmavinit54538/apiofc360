@@ -47,6 +47,10 @@ async def list_compensations(
     claims: Claims = None,
     db: AsyncSession = Depends(get_db_session),
 ):
+    from sqlalchemy import func, select
+    from app.models.employee import Employee
+    from app.models.payroll import SalaryStructure
+
     _require_payroll_permission(claims, PAYROLL_READ, PAYROLL_SALARY_MANAGE)
     c_uuid = _require_tenant_id(claims)
     res = await CompensationService.list_compensations(
@@ -57,7 +61,83 @@ async def list_compensations(
         department=department,
         search=search,
     )
-    return _ok(res, "Compensations retrieved successfully")
+    raw_items = list(res.get("items") or [])
+    emp_ids = [c.employee_id for c in raw_items if getattr(c, "employee_id", None) is not None]
+
+    struct_by_emp: dict[uuid.UUID, SalaryStructure] = {}
+    if emp_ids:
+        try:
+            ss_rows = (
+                await db.execute(
+                    select(SalaryStructure)
+                    .where(
+                        SalaryStructure.company_id == c_uuid,
+                        SalaryStructure.employee_id.in_(emp_ids),
+                        SalaryStructure.is_active.is_(True),
+                    )
+                    .order_by(SalaryStructure.effective_from.desc(), SalaryStructure.created_at.desc())
+                )
+            ).scalars().all()
+            for ss in ss_rows:
+                if ss.employee_id is not None and ss.employee_id not in struct_by_emp:
+                    struct_by_emp[ss.employee_id] = ss
+        except Exception:
+            pass
+
+    enriched_items: list[dict[str, Any]] = []
+    with_structure_count = 0
+    for c in raw_items:
+        d = _comp_detail(c)
+        ss = struct_by_emp.get(c.employee_id)
+        ss_meta = {}
+        if ss is not None and isinstance(getattr(ss, "other_allowances", None), dict):
+            raw_m = ss.other_allowances.get("_template_meta")
+            if isinstance(raw_m, dict):
+                ss_meta = raw_m
+        has_struct = bool(
+            (ss is not None and float(ss.annual_ctc or 0) > 0)
+            or int(getattr(c, "ctc_annual_paise", 0) or 0) > 0
+        )
+        if has_struct:
+            with_structure_count += 1
+        d["salary_structure_id"] = str(ss.id) if ss is not None else None
+        d["salary_structure_name"] = ss_meta.get("name") or ss_meta.get("code") or None
+        d["has_structure"] = has_struct
+        enriched_items.append(d)
+
+    total_active_emps = 0
+    try:
+        total_active_emps = int(
+            (
+                await db.execute(
+                    select(func.count(Employee.id)).where(
+                        Employee.company_id == c_uuid,
+                        Employee.is_deleted == False,  # noqa: E712
+                        Employee.is_active == True,  # noqa: E712
+                        Employee.status == "ACTIVE",
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+    except Exception:
+        total_active_emps = len(enriched_items)
+
+    without_structure = max(0, total_active_emps - with_structure_count)
+    return _ok(
+        {
+            "items": enriched_items,
+            "total": int(res.get("total") or 0),
+            "page": int(res.get("page") or page),
+            "limit": int(res.get("limit") or limit),
+            "summary": {
+                "total_active_employees": total_active_emps,
+                "with_structure": with_structure_count,
+                "without_structure": without_structure,
+            },
+        },
+        "Compensations retrieved successfully",
+    )
 
 
 def _comp_detail(c) -> dict[str, Any]:
