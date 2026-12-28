@@ -767,6 +767,18 @@ class PayrollRepository:
                 SalaryStructure.annual_ctc > 0,
             )
         )
+        has_any_comp_expr = exists(
+            select(Compensation.id).where(
+                Compensation.employee_id == Employee.id,
+                Compensation.status == "ACTIVE",
+            )
+        )
+        has_any_sal_expr = exists(
+            select(SalaryStructure.id).where(
+                SalaryStructure.employee_id == Employee.id,
+                SalaryStructure.is_active == True,  # noqa: E712
+            )
+        )
         has_pan_expr = (
             Employee.pan_number.isnot(None)
             & (func.length(func.btrim(cast(Employee.pan_number, Text))) > 0)
@@ -779,6 +791,8 @@ class PayrollRepository:
             has_bank_expr.label("has_bank"),
             has_comp_expr.label("has_comp"),
             has_sal_expr.label("has_sal"),
+            has_any_comp_expr.label("has_any_comp"),
+            has_any_sal_expr.label("has_any_sal"),
         ).where(
             Employee.is_deleted == False,  # noqa: E712
             Employee.is_active == True,  # noqa: E712
@@ -795,15 +809,19 @@ class PayrollRepository:
         missing_pan = []
         missing_bank = []
         missing_comp = []
+        zero_ctc_comp = []
 
-        for eid, fname, lname, has_pan, has_bank, has_comp, has_sal in employees:
+        for eid, fname, lname, has_pan, has_bank, has_comp, has_sal, has_any_comp, has_any_sal in employees:
             full_name = f"{fname or ''} {lname or ''}".strip() or "Employee"
             if not has_pan:
                 missing_pan.append((str(eid), full_name))
             if not has_bank:
                 missing_bank.append((str(eid), full_name))
             if not has_comp and not has_sal:
-                missing_comp.append((str(eid), full_name))
+                if has_any_comp or has_any_sal:
+                    zero_ctc_comp.append((str(eid), full_name))
+                else:
+                    missing_comp.append((str(eid), full_name))
 
         # Pending approvals across queues (single round-trip scalar subselects)
         runs_conds = [PayrollRun.status.in_(("PENDING_APPROVAL", "UNDER_REVIEW"))]
@@ -1014,10 +1032,19 @@ class PayrollRepository:
             },
             {
                 "area": "Salary Structures",
-                "status": "Error" if missing_comp else ("Warning" if eligible_count == 0 else "Ready"),
+                "status": "Error" if (missing_comp or zero_ctc_comp) else ("Warning" if eligible_count == 0 else "Ready"),
+                "missing_structure_count": len(missing_comp),
+                "zero_ctc_count": len(zero_ctc_comp),
                 "details": (
-                    f"{len(missing_comp)} active employees lack Compensation or Salary Structure"
-                    if missing_comp
+                    ", ".join(
+                        part
+                        for part in (
+                            f"{len(missing_comp)} active employee(s) missing Salary Structure" if missing_comp else "",
+                            f"{len(zero_ctc_comp)} active employee(s) have assigned Salary Structure with ₹0.00 CTC" if zero_ctc_comp else "",
+                        )
+                        if part
+                    )
+                    if (missing_comp or zero_ctc_comp)
                     else "All active employees have compensation assigned"
                 ),
             },
