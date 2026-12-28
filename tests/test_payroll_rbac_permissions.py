@@ -12,6 +12,9 @@ import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
+from fastapi import HTTPException
+from starlette.requests import Request
+
 from app.api.payroll.exceptions import ForbiddenException
 from app.api.payroll.permissions import (
     MAKER_CHECKER_VIOLATION,
@@ -27,6 +30,8 @@ from app.api.payroll.permissions import (
     enforce_maker_checker,
     resolve_payroll_permissions,
 )
+from app.api.sidebar import _get_permissions_for_role, get_sidebar_permissions
+from app.services.payroll_insights_access import require_payroll_insights_access
 
 _COMPANY_ID = str(uuid.uuid4())
 _MIGRATION_PATH = (
@@ -261,3 +266,102 @@ def test_seed_payroll_rbac_migration_idempotent_and_reversible():
         assert not ({"payroll.approve", "payroll.finalize", "payroll.payment.reconcile", "payroll.fnf.approve"} & _codes_for(hr_role_id))
         assert "payroll.approve" in _codes_for(new_exec_id)
         assert "payroll.finalize" in _codes_for(new_exec_id)
+
+
+@pytest.mark.asyncio
+async def test_maker_checker_allows_executive_checker_after_hr_admin_maker():
+    hr_maker = uuid.uuid4()
+    exec_checker = uuid.uuid4()
+    session = AsyncMock()
+    with patch(
+        "app.services.payroll.audit_service.PayrollAuditService.log_event",
+        new_callable=AsyncMock,
+    ):
+        allowed = await enforce_maker_checker(
+            session,
+            entity_type="PayrollRun",
+            entity_id=uuid.uuid4(),
+            company_id=uuid.UUID(_COMPANY_ID),
+            maker_ids=[hr_maker],
+            approver_id=exec_checker,
+            actor_role="executive",
+            action="APPROVE",
+            before_status="UNDER_REVIEW",
+        )
+    assert allowed is True
+
+
+@pytest.mark.parametrize("role", ["executive", "cfo", "ceo", "hr_admin", "hr-admin"])
+def test_sidebar_shows_payroll_and_payroll_approval_for_approvers(role: str):
+    data = _get_permissions_for_role(role)
+    assert "payroll:read" in data["permissions"]
+    assert PAYROLL_READ in data["permissions"]
+    assert PAYROLL_APPROVE in data["permissions"]
+    assert PAYROLL_FINALIZE in data["permissions"]
+    assert data["modules"]["payroll"] is True
+    assert data["modules"]["payroll_approval"] is True
+
+    sidebar_ids = {item["id"] for item in data["sidebar"]}
+    assert "payroll" in sidebar_ids
+    assert "payroll_approval" in sidebar_ids
+
+
+@pytest.mark.parametrize("role", ["it_admin", "it-admin", "manager", "employee", "super_admin", "coo", "cto"])
+def test_sidebar_hides_payroll_approval_for_non_approvers(role: str):
+    data = _get_permissions_for_role(role)
+    assert PAYROLL_APPROVE not in data["permissions"]
+    assert data["modules"]["payroll_approval"] is False
+    assert "payroll_approval" not in {item["id"] for item in data["sidebar"]}
+    if role == "cto":
+        assert "payroll:read" not in data["permissions"]
+        assert PAYROLL_READ not in data["permissions"]
+        assert data["modules"]["payroll"] is False
+
+
+def test_sidebar_shows_payroll_approval_for_explicit_payroll_approve_claim():
+    data = _get_permissions_for_role("manager", explicit_payroll_perms=[PAYROLL_APPROVE])
+    assert data["modules"]["payroll_approval"] is True
+    assert "payroll" in {item["id"] for item in data["sidebar"]}
+    assert "payroll_approval" in {item["id"] for item in data["sidebar"]}
+
+
+@pytest.mark.asyncio
+async def test_sidebar_endpoint_respects_explicit_empty_permissions():
+    resp = await get_sidebar_permissions(claims=_claims("executive", permissions=[]))
+    assert resp.data["modules"]["payroll_approval"] is False
+    assert PAYROLL_APPROVE not in resp.data["permissions"]
+    assert "payroll_approval" not in {item["id"] for item in resp.data["sidebar"]}
+
+
+def _mock_request() -> Request:
+    class _Route:
+        name = "test_payroll_dashboard"
+
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/v1/ai/payroll/dashboard",
+            "query_string": b"",
+            "headers": [],
+            "route": _Route(),
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_payroll_insights_access_allows_executive_and_blocks_restricted_roles():
+    session = AsyncMock()
+    req = _mock_request()
+    for role in ("executive", "hr_admin", "hr-admin", "cfo", "ceo", "coo"):
+        cid = await require_payroll_insights_access(req, _claims(role), session)
+        assert cid == uuid.UUID(_COMPANY_ID)
+
+    for role in ("cto", "it_admin", "manager", "employee", "super_admin"):
+        with pytest.raises(HTTPException) as exc_info:
+            await require_payroll_insights_access(req, _claims(role), session)
+        assert exc_info.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc_info:
+        await require_payroll_insights_access(req, _claims("executive", permissions=[]), session)
+    assert exc_info.value.status_code == 403
