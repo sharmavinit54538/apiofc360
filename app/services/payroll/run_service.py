@@ -2193,12 +2193,12 @@ class PayrollRunService:
             if not is_earnings_only and not att_snap.get("has_attendance_data", False):
                 _add_issue(
                     emp=emp,
-                    code="MISSING_REQUIRED_ATTENDANCE" if require_attendance else "MISSING_ATTENDANCE_POLICY_WARNING",
-                    severity="BLOCKING_ERROR" if require_attendance else "WARNING",
+                    code="MISSING_ATTENDANCE_POLICY_WARNING",
+                    severity="WARNING",
                     category="ATTENDANCE",
                     message=(
-                        f"{emp.first_name} {emp.last_name} has no recorded attendance or approved leave for "
-                        f"{run.period_month:02d}/{run.period_year}."
+                        f"No attendance recorded for {run.period_month:02d}/{run.period_year} — "
+                        "salary calculated with 0 payable days (₹0.00)."
                     ),
                 )
 
@@ -3753,8 +3753,8 @@ class PayrollRunService:
                 "lop_basis": lop_basis,
                 "period_days": int(calendar_days),
                 "basis_days": 30 if lop_basis == "FIXED_30" else int(calendar_days),
-                "paid_days": Decimal("0") if is_earnings_only else (Decimal("30") if lop_basis == "FIXED_30" else calendar_days),
-                "lop_days": Decimal("0"),
+                "paid_days": Decimal("0"),
+                "lop_days": Decimal("30") if lop_basis == "FIXED_30" else calendar_days,
                 "input_arrears_paise": 0,
                 "input_bonus_paise": 0,
             }

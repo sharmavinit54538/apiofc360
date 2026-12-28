@@ -454,14 +454,8 @@ class AttendanceIntegrationService:
                 source = "NO_ATTENDANCE_DATA"
                 has_attendance_data = False
                 max_period_basis = Decimal(str(emp_basis_days))
-                if is_suspended and bool(hr_cfg.get("unpaid_suspension_policy", True)):
-                    lop_days = max_period_basis
-                    paid_days = Decimal("0")
-                else:
-                    # Only deduct un-employed days outside joining/exit boundaries here;
-                    # missing attendance policy validation determines if run blocks.
-                    lop_days = min(max_period_basis, Decimal(outside_employment_days))
-                    paid_days = max(Decimal("0"), max_period_basis - lop_days)
+                lop_days = max_period_basis
+                paid_days = Decimal("0")
                 input_arrears_paise = 0
                 input_bonus_paise = 0
 
