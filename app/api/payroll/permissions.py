@@ -75,14 +75,18 @@ _HR_ADMIN_PERMISSIONS = frozenset(
         PAYROLL_VALIDATE,
         PAYROLL_PROCESS,
         PAYROLL_REVIEW,
+        PAYROLL_APPROVE,
+        PAYROLL_FINALIZE,
+        PAYROLL_PAYMENT_INITIATE,
+        PAYROLL_PAYMENT_RECONCILE,
         PAYROLL_REPORTS,
         PAYROLL_PAYSLIP_SELF,
         PAYROLL_SETTINGS_MANAGE,
         PAYROLL_SALARY_MANAGE,
         PAYROLL_FNF_MANAGE,
+        PAYROLL_FNF_APPROVE,
         PAYROLL_LOCK_ATTENDANCE,
         PAYROLL_UNLOCK_ATTENDANCE,
-        PAYROLL_PAYMENT_INITIATE,
     }
 )
 _PAYROLL_ADMIN_PERMISSIONS = frozenset(
@@ -207,7 +211,9 @@ def _raw_role_str(claims: dict | None) -> Optional[str]:
     if not isinstance(claims, dict):
         return None
     role = claims.get("role")
-    return str(role).strip().lower() if role else None
+    if not role:
+        return None
+    return str(role).strip().lower().replace("-", "_").replace(" ", "_")
 
 
 def resolve_payroll_permissions(claims: dict | None) -> set[str]:
@@ -289,12 +295,10 @@ def _uid(claims: dict | None) -> Optional[uuid.UUID]:
 
 def _role(claims: dict | None) -> Optional[str]:
     """Extract and strictly normalize role string from JWT claims using RoleEnum."""
-    if not isinstance(claims, dict):
+    raw = _raw_role_str(claims)
+    if not raw:
         return None
-    role = claims.get("role")
-    if not role:
-        return None
-    parsed = RoleEnum.from_str(str(role), strict=True)
+    parsed = RoleEnum.from_str(raw, strict=True)
     return parsed.value if parsed is not None else None
 
 

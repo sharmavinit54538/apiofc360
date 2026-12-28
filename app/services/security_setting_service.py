@@ -10,6 +10,10 @@ from sqlalchemy import select, update, delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.payroll.permissions import (
+    ALL_PAYROLL_PERMISSIONS,
+    ROLE_DEFAULT_PAYROLL_PERMISSIONS,
+)
 from app.models.security_setting import (
     SecurityRole,
     SecurityPermission,
@@ -20,6 +24,17 @@ from app.models.security_setting import (
     SecurityAuditLog,
     SecurityAlert,
 )
+
+
+def _payroll_action_name(code: str) -> str:
+    """Derive action label (e.g. APPROVE, PAYMENT_RECONCILE) from a payroll permission code."""
+    return code.removeprefix("payroll.").replace(".", "_").replace(":", "_").upper()
+
+
+def _default_payroll_perms_for_role_code(role_code: str) -> list[str]:
+    """Return canonical payroll permissions from ROLE_DEFAULT_PAYROLL_PERMISSIONS."""
+    norm = str(role_code or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return sorted(ROLE_DEFAULT_PAYROLL_PERMISSIONS.get(norm, frozenset()))
 
 
 def _require_company_id(company_id: Optional[uuid.UUID]) -> uuid.UUID:
@@ -92,6 +107,58 @@ class SecuritySettingService:
             res = await db.execute(stmt)
             roles = res.scalars().all()
 
+            # Seed canonical payroll role_permissions for newly provisioned tenant roles.
+            perm_res = await db.execute(
+                select(SecurityPermission).where(
+                    SecurityPermission.permission_code.in_(ALL_PAYROLL_PERMISSIONS)
+                )
+            )
+            perm_by_code = {p.permission_code: p for p in perm_res.scalars().all()}
+            for code in ALL_PAYROLL_PERMISSIONS:
+                if code not in perm_by_code:
+                    perm = SecurityPermission(
+                        module_name="PAYROLL",
+                        action_name=_payroll_action_name(code),
+                        permission_code=code,
+                        description=f"Payroll permission: {code}",
+                    )
+                    db.add(perm)
+                    perm_by_code[code] = perm
+            try:
+                await db.flush()
+                role_ids = [r.id for r in roles]
+                existing_pairs = set(
+                    (
+                        await db.execute(
+                            select(RolePermission.role_id, RolePermission.permission_id).where(
+                                RolePermission.role_id.in_(role_ids)
+                            )
+                        )
+                    ).all()
+                ) if role_ids else set()
+                for r in roles:
+                    for code in _default_payroll_perms_for_role_code(r.role_code):
+                        perm = perm_by_code.get(code)
+                        if perm is not None and (r.id, perm.id) not in existing_pairs:
+                            db.add(RolePermission(role_id=r.id, permission_id=perm.id))
+                            existing_pairs.add((r.id, perm.id))
+                await db.commit()
+            except IntegrityError:
+                await db.rollback()
+
+        role_ids = [r.id for r in roles]
+        perms_by_role: Dict[uuid.UUID, List[str]] = {}
+        if role_ids:
+            rp_rows = (
+                await db.execute(
+                    select(RolePermission.role_id, SecurityPermission.permission_code)
+                    .join(SecurityPermission, SecurityPermission.id == RolePermission.permission_id)
+                    .where(RolePermission.role_id.in_(role_ids))
+                )
+            ).all()
+            for role_id, perm_code in rp_rows:
+                perms_by_role.setdefault(role_id, []).append(perm_code)
+
         return [
             {
                 "id": str(r.id),
@@ -100,7 +167,11 @@ class SecuritySettingService:
                 "description": r.description or "",
                 "is_system_role": r.is_system_role,
                 "is_active": r.is_active,
-                "permissions": ["PAYROLL_VIEW", "PAYROLL_EDIT", "SALARY_VIEW", "TAX_EDIT", "SETTINGS_ADMIN"] if r.role_code == "SUPER_ADMIN" else ["PAYROLL_VIEW", "SALARY_VIEW"]
+                "permissions": (
+                    sorted(set(perms_by_role[r.id]))
+                    if r.id in perms_by_role
+                    else _default_payroll_perms_for_role_code(r.role_code)
+                ),
             }
             for r in roles
         ]
