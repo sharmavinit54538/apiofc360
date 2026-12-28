@@ -485,6 +485,31 @@ class EmployeeService:
                     errors=[{"field": "role", "message": "Super Admin role cannot be assigned."}],
                 )
 
+            normalized_create_role = (payload.role or "").strip().lower().replace("-", "_").replace(" ", "_")
+            if company_obj is not None and normalized_create_role in {"hr_admin", "it_admin"}:
+                from sqlalchemy import func
+                from app.models.user import User
+                from app.services.entitlement_service import assert_resource_limit
+
+                admin_count = (
+                    await self.session.execute(
+                        select(func.count(User.id)).where(
+                            User.company_id == company_id,
+                            User.role.in_(["hr_admin", "it_admin"]),
+                            (User.is_deleted.is_(False) | User.is_deleted.is_(None)),
+                            User.is_active.is_(True),
+                        )
+                    )
+                ).scalar() or 0
+                await assert_resource_limit(
+                    self.session,
+                    company_id,
+                    "max_hr_admins",
+                    int(admin_count),
+                    1,
+                    resource_label="HR/Admin",
+                )
+
             if await self.repo.get_by_personal_email(personal_email):
                 raise ConflictException(
                     message="Email already exists.",

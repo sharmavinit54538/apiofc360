@@ -29,7 +29,7 @@ from app.services.billing_plans_catalog import (
     canonical_plan_code,
     get_plan_spec,
 )
-from app.services.billing_service import serialize_billing_plan
+from app.services.billing_service import calculate_authoritative_quote, serialize_billing_plan
 from app.services.entitlement_service import (
     assert_ai_quota,
     assert_api_quota,
@@ -451,3 +451,104 @@ def test_update_plans_migration_idempotent_and_reversible():
             mod.downgrade()
         assert "limits_json" not in {c["name"] for c in sa.inspect(conn).get_columns("billing_entitlements")}
         assert "api_requests_count" not in {c["name"] for c in sa.inspect(conn).get_columns("billing_usage")}
+
+
+@pytest.mark.asyncio
+async def test_calculate_authoritative_quote_exact_pricing_and_rejections():
+    now = datetime.now(timezone.utc)
+    company = MagicMock(id=_CID)
+    customer = MagicMock(
+        country="IN",
+        state_code="MH",
+        place_of_supply_state_code="MH",
+        tax_exempt=False,
+    )
+    supplier = {"state_code": "MH", "gst_enabled": True}
+
+    def _build_plan_and_price(code: str, cycle: str):
+        spec = get_plan_spec(code)
+        bp = BillingPlan(
+            id=uuid.UUID(spec["id"]),
+            legacy_plan_id=spec["legacy_plan_id"],
+            code=spec["code"],
+            name=spec["name"],
+            description=spec["description"],
+            plan_type=spec["plan_type"],
+            is_active=True,
+            is_popular=spec["is_popular"],
+            is_custom=spec["is_custom"],
+            is_trial_eligible=spec["is_trial_eligible"],
+            trial_days=spec["trial_days"],
+            included_employees=spec["included_employees"],
+            min_employees=spec["min_employees"],
+            max_employees=spec["max_employees"],
+            display_order=spec["display_order"],
+            entitlements_json=dict(spec["entitlements"]),
+            features_json=list(spec["features"]),
+            metadata_json=dict(spec["metadata_json"]),
+        )
+        price = BillingPlanPrice(
+            id=uuid.uuid4(),
+            plan_id=bp.id,
+            gateway_mode="all",
+            currency="INR",
+            billing_cycle=cycle,
+            base_amount_paise=spec["base_monthly_paise"],
+            per_employee_amount_paise=spec["per_employee_amount_paise"],
+            yearly_discount_percent=Decimal(spec["yearly_discount_percent"] if cycle == "yearly" else "0.00"),
+            tax_rate_percent=Decimal("18.00"),
+            effective_from=now - timedelta(days=1),
+            is_active=True,
+        )
+        return bp, price
+
+    session = AsyncMock()
+    with (
+        patch("app.services.billing_service.get_or_create_billing_customer", new=AsyncMock(return_value=customer)),
+        patch("app.services.billing_service.get_supplier_snapshot", new=AsyncMock(return_value=supplier)),
+    ):
+        starter_bp, starter_yr = _build_plan_and_price("starter_hr", "yearly")
+        with (
+            patch("app.services.billing_service.resolve_billing_plan", new=AsyncMock(return_value=starter_bp)),
+            patch("app.services.billing_service.resolve_plan_price", new=AsyncMock(return_value=starter_yr)),
+        ):
+            q = await calculate_authoritative_quote(
+                session, company=company, plan_code="starter_hr", billing_cycle="yearly", employee_count=25, gateway_mode="test"
+            )
+            assert q.taxable_amount_paise == 2400000
+
+        pro_bp, pro_yr = _build_plan_and_price("professional", "yearly")
+        with (
+            patch("app.services.billing_service.resolve_billing_plan", new=AsyncMock(return_value=pro_bp)),
+            patch("app.services.billing_service.resolve_plan_price", new=AsyncMock(return_value=pro_yr)),
+        ):
+            q = await calculate_authoritative_quote(
+                session, company=company, plan_code="professional", billing_cycle="yearly", employee_count=100, gateway_mode="test"
+            )
+            assert q.taxable_amount_paise == 4999000
+
+        pro_bp_m, pro_mo = _build_plan_and_price("professional", "monthly")
+        with (
+            patch("app.services.billing_service.resolve_billing_plan", new=AsyncMock(return_value=pro_bp_m)),
+            patch("app.services.billing_service.resolve_plan_price", new=AsyncMock(return_value=pro_mo)),
+        ):
+            q = await calculate_authoritative_quote(
+                session, company=company, plan_code="professional", billing_cycle="monthly", employee_count=101, gateway_mode="test"
+            )
+            assert q.taxable_amount_paise == 499900 + 7900
+
+        ent_bp, _ = _build_plan_and_price("enterprise", "monthly")
+        with patch("app.services.billing_service.resolve_billing_plan", new=AsyncMock(return_value=ent_bp)):
+            with pytest.raises(AppException) as exc_ent:
+                await calculate_authoritative_quote(
+                    session, company=company, plan_code="enterprise", billing_cycle="monthly", gateway_mode="test"
+                )
+            assert exc_ent.value.code == "CUSTOM_PLAN_REQUIRES_SALES"
+
+        trial_bp, _ = _build_plan_and_price("free_trial", "monthly")
+        with patch("app.services.billing_service.resolve_billing_plan", new=AsyncMock(return_value=trial_bp)):
+            with pytest.raises(AppException) as exc_tr:
+                await calculate_authoritative_quote(
+                    session, company=company, plan_code="free_trial", billing_cycle="monthly", gateway_mode="test"
+                )
+            assert exc_tr.value.code == "FREE_PLAN_NO_CHECKOUT"
