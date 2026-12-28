@@ -343,8 +343,8 @@ class PayrollRunService:
         run_id: uuid.UUID,
         employee_id: uuid.UUID,
         company_id: Optional[uuid.UUID] = None,
-    ) -> PayrollRunEmployee:
-        await cls.get_run(session, run_id, company_id=company_id)
+    ) -> Any:
+        run = await cls.get_run(session, run_id, company_id=company_id)
         stmt = (
             select(PayrollRunEmployee)
             .where(
@@ -358,12 +358,51 @@ class PayrollRunService:
         )
         res = await session.execute(stmt)
         item = res.scalars().first()
-        if not item:
+        if item is not None:
+            return item
+
+        # Fallback for uncalculated / CANCELLED / BLOCKED runs: return a structured breakdown
+        # if the employee belongs to the run's company so "View Payroll" never 404s.
+        emp_stmt = select(Employee).where(
+            Employee.id == employee_id,
+            Employee.is_deleted == False,  # noqa: E712
+        )
+        if run.company_id is not None:
+            emp_stmt = emp_stmt.where(Employee.company_id == run.company_id)
+        emp = (await session.execute(emp_stmt.limit(1))).scalar_one_or_none()
+        if not emp:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Employee payroll record not found for this run.",
             )
-        return item
+
+        raw_issues = run.validation_errors if isinstance(run.validation_errors, list) else []
+        emp_issues = [
+            iss for iss in raw_issues
+            if isinstance(iss, dict) and str(iss.get("employee_id") or "") == str(emp.id)
+        ]
+        full_name = f"{emp.first_name or ''} {emp.last_name or ''}".strip() or emp.employee_id or "Employee"
+        has_blocking = any(
+            str(iss.get("severity") or "").upper() in ("BLOCKING_ERROR", "ERROR")
+            for iss in emp_issues
+        )
+        return {
+            "id": str(emp.id),
+            "run_id": str(run.id),
+            "run_status": run.status,
+            "employee_id": str(emp.id),
+            "employee_name": full_name,
+            "employee_code": emp.employee_id,
+            "department": emp.department,
+            "designation": emp.designation,
+            "is_processed": False,
+            "gross_pay_paise": 0,
+            "total_deductions_paise": 0,
+            "net_pay_paise": 0,
+            "validation_status": "ERROR" if has_blocking else ("WARNING" if emp_issues else "NOT_PROCESSED"),
+            "validation_messages": [iss.get("message") for iss in emp_issues if iss.get("message")],
+            "issues": emp_issues,
+        }
 
     @staticmethod
     def maker_ids_for_run(run: PayrollRun) -> list[uuid.UUID]:
@@ -1922,11 +1961,28 @@ class PayrollRunService:
                 "PF_FORM11_EVIDENCE_BLOCKED",
             }:
                 return
+            emp_full_name = (
+                f"{getattr(emp, 'first_name', '') or ''} {getattr(emp, 'last_name', '') or ''}".strip()
+                or getattr(emp, "employee_id", None)
+                or "Employee"
+            ) if emp else category
+            sev_upper = str(severity or "INFORMATION").strip().upper()
+            if sev_upper in ("ERROR", "BLOCKING", "BLOCKING_ERROR"):
+                sev_norm = "BLOCKING_ERROR"
+                sev_level = "ERROR"
+            elif sev_upper in ("WARN", "WARNING"):
+                sev_norm = "WARNING"
+                sev_level = "WARNING"
+            else:
+                sev_norm = "INFORMATION"
+                sev_level = "INFO"
             structured_issues.append({
                 "employee_id": str(eid) if eid else None,
-                "name": f"{emp.first_name} {emp.last_name}".strip() if emp else category,
+                "name": emp_full_name,
+                "employee_name": emp_full_name if emp else None,
                 "code": code,
-                "severity": severity,
+                "severity": sev_norm,
+                "severity_level": sev_level,
                 "category": category,
                 "message": message,
                 "issues": [message],
@@ -2278,6 +2334,7 @@ class PayrollRunService:
             "warnings_count": warning_count,
             "info_count": info_count,
             "employees_affected": employees_affected,
+            "affected_employees_count": employees_affected,
             "total_employees": len(employees),
             "eligible_employees": len(eligible_ids),
             "issues_count": len(structured_issues),
